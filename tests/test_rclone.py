@@ -762,6 +762,106 @@ class RcloneRunnerTests(unittest.TestCase):
         self.assertFalse(kwargs["output_filter"](json.dumps({"stats": {"bytes": 1}})))
         self.assertTrue(kwargs["output_filter"](json.dumps({"level": "notice", "msg": "normal"})))
 
+    def test_storage_folder_upload_parses_human_rclone_progress_without_logging_it(self):
+        progress = []
+        log_lines = []
+        progress_lines = [
+            "Transferred: 20.284 GiB / 21.809 GiB, 93%, 25.354 MiB/s, ETA 1m1s",
+            json.dumps({"level": "notice", "msg": "Transferred: 2 / 4, 50%"}),
+            "* RealGirls/group_8.7z.001: 67% / 1.947 GiB, 11.100 MiB/s, 57s",
+        ]
+        error_line = json.dumps({"level": "error", "msg": "HTTP 429: rate limit"})
+
+        class HumanProgressRunner(FakeSubprocessRunner):
+            def run(self, command, **kwargs):
+                self.commands.append((command, kwargs))
+                for line in [*progress_lines, error_line]:
+                    kwargs["output_callback"](line)
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "source"
+            active_file = source / "RealGirls" / "group_8.7z.001"
+            active_file.parent.mkdir(parents=True)
+            active_file.write_bytes(b"payload")
+            config = root / "rclone.conf"
+            config.write_text("[remote]\n", encoding="utf-8")
+            files_from0 = root / "files-from0.bin"
+            files_from0.write_bytes(b"RealGirls/group_8.7z.001\0")
+            fake = HumanProgressRunner()
+            with patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"):
+                RcloneRunner(
+                    fake, transfer_callback=progress.append, log_callback=log_lines.append
+                ).copy_folder(
+                    source,
+                    "remote:backup",
+                    config,
+                    workspace_root=root,
+                    config_root=root,
+                    files_from0=files_from0,
+                    expected_paths=["RealGirls/group_8.7z.001"],
+                )
+
+        self.assertEqual(len(progress), 3)
+        self.assertEqual(progress[0]["batch_bytes_current"], round(20.284 * 1024**3))
+        self.assertEqual(progress[0]["batch_bytes_total"], round(21.809 * 1024**3))
+        self.assertEqual(progress[0]["batch_speed_bps"], round(25.354 * 1024**2))
+        self.assertEqual(progress[0]["batch_eta_seconds"], 61)
+        self.assertEqual(progress[1]["batch_transfers_complete"], 2)
+        self.assertEqual(progress[1]["batch_transfers_total"], 4)
+        self.assertEqual(progress[2]["name"], "RealGirls/group_8.7z.001")
+        self.assertEqual(progress[2]["percent"], 67.0)
+        self.assertEqual(progress[2]["bytes_total"], round(1.947 * 1024**3))
+        self.assertEqual(progress[2]["bytes_current"], round(0.67 * 1.947 * 1024**3))
+        self.assertEqual(progress[2]["speed_bps"], round(11.1 * 1024**2))
+        self.assertEqual(progress[2]["eta_seconds"], 57)
+        self.assertEqual(progress[2]["batch_bytes_current"], round(20.284 * 1024**3))
+        self.assertEqual(progress[2]["batch_transfers_complete"], 2)
+        self.assertEqual(log_lines, [error_line])
+        output_filter = fake.commands[0][1]["output_filter"]
+        self.assertTrue(all(not output_filter(line) for line in progress_lines))
+        self.assertTrue(output_filter(error_line))
+
+    def test_invalid_human_progress_does_not_interrupt_storage_upload(self):
+        progress = []
+        log_lines = []
+        invalid_progress = (
+            f"Transferred: {'9' * 1000} GiB / 1 GiB, 93%, 25 MiB/s, ETA 1m1s"
+        )
+
+        class InvalidProgressRunner(FakeSubprocessRunner):
+            def run(self, command, **kwargs):
+                self.commands.append((command, kwargs))
+                kwargs["output_callback"](invalid_progress)
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "source"
+            source.mkdir()
+            config = root / "rclone.conf"
+            config.write_text("[remote]\n", encoding="utf-8")
+            files_from0 = root / "files-from0.bin"
+            files_from0.write_bytes(b"file.bin\0")
+            fake = InvalidProgressRunner()
+            with patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"):
+                copied = RcloneRunner(
+                    fake, transfer_callback=progress.append, log_callback=log_lines.append
+                ).copy_folder(
+                    source,
+                    "remote:backup",
+                    config,
+                    workspace_root=root,
+                    config_root=root,
+                    files_from0=files_from0,
+                    expected_paths=["file.bin"],
+                )
+
+        self.assertEqual(copied, set())
+        self.assertEqual(progress, [])
+        self.assertEqual(log_lines, [invalid_progress])
+
     def test_rclone_download_reports_structured_file_progress(self):
         progress = []
 

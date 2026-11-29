@@ -3,6 +3,8 @@ from __future__ import annotations
 import configparser
 import hashlib
 import json
+import math
+import re
 import shutil
 import subprocess
 import tempfile
@@ -28,6 +30,132 @@ _PERMANENT_DELETE_FLAGS = {
     "yandex": "--yandex-hard-delete",
 }
 _PERMANENT_DELETE_DEFAULT_BACKENDS = frozenset({"ftp", "local", "sftp", "webdav"})
+_MAX_RCLONE_PROGRESS_INTEGER = (1 << 63) - 1
+
+_RCLONE_SIZE = r"\d+(?:\.\d+)?\s*[KMGTPE]?i?B"
+_RCLONE_TRANSFER_SUMMARY = re.compile(
+    rf"^\s*Transferred:\s*(?P<current>{_RCLONE_SIZE})\s*/\s*"
+    rf"(?P<total>{_RCLONE_SIZE})\s*,\s*(?P<percent>(?:\d+(?:\.\d+)?%|-))\s*,\s*"
+    rf"(?P<speed>{_RCLONE_SIZE}/s)\s*,\s*ETA\s+(?P<eta>\S+)\s*$",
+    re.IGNORECASE,
+)
+_RCLONE_TRANSFER_COUNT = re.compile(
+    r"^\s*Transferred:\s*(?P<current>\d+)\s*/\s*(?P<total>\d+)\s*,\s*"
+    r"(?P<percent>\d+(?:\.\d+)?)%\s*$",
+    re.IGNORECASE,
+)
+_RCLONE_ACTIVE_PERCENT = re.compile(
+    rf"^\s*\*\s*(?P<name>.+?):\s*(?P<percent>\d+(?:\.\d+)?)%\s*/\s*"
+    rf"(?P<total>{_RCLONE_SIZE})\s*,\s*(?P<speed>{_RCLONE_SIZE}/s)\s*,\s*(?P<eta>\S+)\s*$",
+    re.IGNORECASE,
+)
+_RCLONE_ACTIVE_BYTES = re.compile(
+    rf"^\s*\*\s*(?P<name>.+?):\s*(?P<current>{_RCLONE_SIZE})\s*/\s*"
+    rf"(?P<total>{_RCLONE_SIZE})\s*,\s*(?P<speed>{_RCLONE_SIZE}/s)\s*,\s*(?P<eta>\S+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _rclone_quantity_bytes(value: str) -> int | None:
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMGTPE]?i?B)\s*", value, re.IGNORECASE)
+    if not match:
+        return None
+    number = float(match.group(1))
+    unit = match.group(2)
+    prefix = unit[0].casefold() if len(unit) > 1 else ""
+    power = {"k": 1, "m": 2, "g": 3, "t": 4, "p": 5, "e": 6}.get(prefix, 0)
+    base = 1024 if "i" in unit.casefold() else 1000
+    byte_count = number * base**power
+    if not math.isfinite(byte_count) or byte_count > _MAX_RCLONE_PROGRESS_INTEGER:
+        return None
+    return max(0, int(round(byte_count)))
+
+
+def _rclone_progress_count(value: str) -> int | None:
+    digits = value.lstrip("0") or "0"
+    if len(digits) > len(str(_MAX_RCLONE_PROGRESS_INTEGER)):
+        return None
+    count = int(digits)
+    return count if count <= _MAX_RCLONE_PROGRESS_INTEGER else None
+
+
+def _rclone_eta_seconds(value: str) -> int | None:
+    raw = str(value or "").strip().casefold()
+    if not raw or raw in {"-", "unknown", "infinite", "∞"}:
+        return None
+    compact = re.sub(r"\s+", "", raw)
+    matches = list(re.finditer(r"(\d+(?:\.\d+)?)([hms])", compact))
+    if not matches or "".join(match.group(0) for match in matches) != compact:
+        return None
+    factors = {"h": 3600, "m": 60, "s": 1}
+    seconds = sum(
+        float(item.group(1)) * factors[item.group(2)]
+        for item in matches
+    )
+    if not math.isfinite(seconds) or seconds > _MAX_RCLONE_PROGRESS_INTEGER:
+        return None
+    return max(0, int(round(seconds)))
+
+
+def _parse_rclone_human_progress(line: str) -> dict[str, object] | None:
+    """Normalize rclone's human `-P` progress lines for job monitoring."""
+    summary = _RCLONE_TRANSFER_SUMMARY.match(line)
+    if summary:
+        current = _rclone_quantity_bytes(summary.group("current"))
+        total = _rclone_quantity_bytes(summary.group("total"))
+        speed = _rclone_quantity_bytes(summary.group("speed")[:-2])
+        eta = _rclone_eta_seconds(summary.group("eta"))
+        if current is None or total is None or speed is None:
+            return None
+        return {
+            "batch_bytes_current": current,
+            "batch_bytes_total": total,
+            "batch_speed_bps": speed,
+            "batch_eta_seconds": eta,
+            "batch_percent": (
+                min(100.0, max(0.0, float(summary.group("percent")[:-1])))
+                if summary.group("percent").endswith("%")
+                else None
+            ),
+        }
+
+    transfer_count = _RCLONE_TRANSFER_COUNT.match(line)
+    if transfer_count:
+        current = _rclone_progress_count(transfer_count.group("current"))
+        total = _rclone_progress_count(transfer_count.group("total"))
+        if current is None or total is None:
+            return None
+        return {
+            "batch_transfers_complete": current,
+            "batch_transfers_total": total,
+            "batch_percent": min(100.0, max(0.0, float(transfer_count.group("percent")))),
+        }
+
+    active = _RCLONE_ACTIVE_PERCENT.match(line)
+    if active:
+        total = _rclone_quantity_bytes(active.group("total"))
+        percent = min(100.0, max(0.0, float(active.group("percent"))))
+        current = round(total * percent / 100) if total is not None else None
+    else:
+        active = _RCLONE_ACTIVE_BYTES.match(line)
+        if not active:
+            return None
+        total = _rclone_quantity_bytes(active.group("total"))
+        current = _rclone_quantity_bytes(active.group("current"))
+        percent = min(100.0, max(0.0, current * 100 / total)) if total else None
+
+    speed = _rclone_quantity_bytes(active.group("speed")[:-2])
+    eta = _rclone_eta_seconds(active.group("eta"))
+    if current is None or total is None or speed is None:
+        return None
+    return {
+        "name": active.group("name").strip()[:512],
+        "bytes_current": current,
+        "bytes_total": total,
+        "speed_bps": speed,
+        "eta_seconds": eta,
+        "percent": percent,
+    }
 
 
 class RcloneError(RuntimeError):
@@ -375,6 +503,8 @@ class RcloneRunner:
         if callback is None and log_callback is None and object_callback is None:
             return None
 
+        human_progress_state: dict[str, object] = {}
+
         def on_line(line: str) -> None:
             stats: object = None
             try:
@@ -456,6 +586,28 @@ class RcloneRunner:
                 except Exception:
                     # Transfer accounting must never change the outcome of a transfer.
                     pass
+            progress_text = (
+                str(payload.get("msg") or "")
+                if isinstance(payload, dict)
+                else line
+            )
+            try:
+                human_progress = _parse_rclone_human_progress(progress_text)
+            except (ArithmeticError, TypeError, ValueError):
+                # Bad telemetry must not interrupt an otherwise healthy transfer.
+                human_progress = None
+            if human_progress is not None:
+                # rclone emits batch totals, transfer counts, and active-file
+                # details on separate lines. Keep the latest values together so
+                # a file update does not erase the most recent batch speed/count.
+                human_progress_state.update(human_progress)
+                try:
+                    if callback is not None:
+                        callback(dict(human_progress_state))
+                except Exception:
+                    # Telemetry must never change the outcome of a transfer.
+                    pass
+                return
             if log_callback is not None:
                 log_callback(line)
 
@@ -466,8 +618,11 @@ class RcloneRunner:
         try:
             value = json.loads(line)
         except (TypeError, ValueError, json.JSONDecodeError):
-            return True
-        return not (isinstance(value, dict) and isinstance(value.get("stats"), dict))
+            return _parse_rclone_human_progress(line) is None
+        if isinstance(value, dict) and isinstance(value.get("stats"), dict):
+            return False
+        message = str(value.get("msg") or "") if isinstance(value, dict) else ""
+        return _parse_rclone_human_progress(message) is None
 
     @staticmethod
     def _remote_entry_name(value: str) -> str:
