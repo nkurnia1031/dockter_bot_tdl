@@ -185,7 +185,7 @@ jobs:
               pattern='^(Dockerfile|Dockerfile\.base|\.dockerignore|requirements\.txt|bot\.py|pkg_resources\.py|\.docker/.*|leave-helper/.*|tme3bot/.*|utility/.*|\.github/workflows/docker-images\.yml)$'
               ;;
             worker)
-              pattern='^(Dockerfile|Dockerfile\.base|\.dockerignore|requirements\.txt|requirements-tts\.txt|bot\.py|pkg_resources\.py|\.docker/.*|leave-helper/.*|tme3bot/.*|utility/.*)$'
+              pattern='^(Dockerfile|Dockerfile\.base|\.dockerignore|requirements\.txt|requirements-tts\.txt|bot\.py|pkg_resources\.py|\.docker/.*|leave-helper/.*|tme3bot/.*|utility/.*|\.github/workflows/docker-images\.yml)$'
               ;;
             resolver)
               pattern='^(Dockerfile\.resolver|Dockerfile\.resolver\.dockerignore|requirements-resolver\.txt|tme3bot/__init__\.py|tme3bot/safelink\.py|tme3bot/worker/__init__\.py|tme3bot/worker/resolver_addon\.py|tme3bot/worker/safelink_resolver\.py)$'
@@ -247,7 +247,7 @@ jobs:
           context: .
           file: ./${{ matrix.dockerfile }}
           target: ${{ matrix.target }}
-          platforms: ${{ matrix.image == 'gateway' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
             TME3BOT_BASE_IMAGE=${{ needs.base.outputs.base_ref }}
