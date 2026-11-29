@@ -1,6 +1,9 @@
 import io
+import json
+import threading
 import urllib.error
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import Mock, call, patch
 
 from fastapi.testclient import TestClient
@@ -67,6 +70,57 @@ class CapturingPublisher:
 
 
 class WorkerContractTests(unittest.TestCase):
+    def test_authenticated_worker_request_uses_application_user_agent_and_preserves_payload(self):
+        captured = {}
+
+        class WorkerHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                captured["path"] = self.path
+                captured["authorization"] = self.headers.get("Authorization")
+                captured["user_agent"] = self.headers.get("User-Agent")
+                captured["content_type"] = self.headers.get("Content-Type")
+                body_size = int(self.headers.get("Content-Length", "0"))
+                captured["payload"] = json.loads(self.rfile.read(body_size))
+                response = json.dumps({"accepted": True, "task_ids": ["task-1"]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+            def log_message(self, _format, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), WorkerHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        class LocalRegistry:
+            def get(self, name):
+                if name != "remote":
+                    return None
+                return {
+                    "url": f"http://127.0.0.1:{server.server_port}",
+                    "token": "worker-test-token",
+                }
+
+        try:
+            payload = {"urls": ["https://example.test/file.zip"], "route": "tor"}
+            result = WorkerHttpDispatcher(LocalRegistry()).aria2_links_enqueue(
+                "remote", payload
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+        self.assertEqual(result, {"accepted": True, "task_ids": ["task-1"]})
+        self.assertEqual(captured["path"], "/internal/v1/aria2/links/enqueue")
+        self.assertEqual(captured["authorization"], "Bearer worker-test-token")
+        self.assertEqual(captured["user_agent"], "tme3bot-worker-client/1")
+        self.assertEqual(captured["content_type"], "application/json")
+        self.assertEqual(captured["payload"], payload)
+
     @patch("tme3bot.infrastructure.http_client.build_opener")
     def test_fast_worker_health_probe_uses_cloudflare_accepted_user_agent(self, build_opener):
         response = Mock()

@@ -32,6 +32,10 @@ from tme3bot.domain.worker_contract import (
 from tme3bot.profile_provisioning import profile_transfer_is_secure
 
 
+# Cloudflare rejects urllib's generic Python-urllib value on worker hostnames.
+WORKER_CLIENT_USER_AGENT = "tme3bot-worker-client/1"
+
+
 class JsonHttpError(RuntimeError):
     def __init__(
         self,
@@ -67,6 +71,7 @@ def request_worker_bytes(
         headers={
             "Authorization": f"Bearer {token}",
             "Accept": "*/*",
+            "User-Agent": WORKER_CLIENT_USER_AGENT,
         },
         method="GET",
     )
@@ -107,6 +112,7 @@ def request_json(
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "User-Agent": WORKER_CLIENT_USER_AGENT,
         },
     )
     try:
@@ -160,6 +166,7 @@ class WorkerHttpDispatcher:
             "Authorization": f"Bearer {record['token']}",
             "Accept": "application/json, application/zip",
             "Content-Type": content_type,
+            "User-Agent": WORKER_CLIENT_USER_AGENT,
         }
         headers.update(extra_headers or {})
         request = Request(
@@ -1070,7 +1077,11 @@ class WorkerHttpDispatcher:
         request = Request(
             str(record["url"]).rstrip("/")
             + f"/internal/v1/tts/artifacts/{quote(job_id, safe='')}/{quote(artifact_ref, safe='')}",
-            headers={"Authorization": f"Bearer {record['token']}", "Accept": "audio/mpeg"},
+            headers={
+                "Authorization": f"Bearer {record['token']}",
+                "Accept": "audio/mpeg",
+                "User-Agent": WORKER_CLIENT_USER_AGENT,
+            },
             method="GET",
         )
         try:
