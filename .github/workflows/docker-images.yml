@@ -45,6 +45,11 @@ jobs:
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "base_ref=${base_ref}" >> "$GITHUB_OUTPUT"
 
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -69,7 +74,7 @@ jobs:
           fi
 
           changed_files="$(git diff --name-only "$BEFORE_SHA" "$CURRENT_SHA")"
-          pattern='^(Dockerfile\.base|\.dockerignore|requirements\.txt|\.docker/.*|leave-helper/.*)$'
+          pattern='^(Dockerfile\.base|\.dockerignore|requirements\.txt|\.docker/.*|leave-helper/.*|\.github/workflows/docker-images\.yml)$'
           if printf '%s\n' "$changed_files" | grep -Eq "$pattern"; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
@@ -105,7 +110,7 @@ jobs:
         with:
           context: .
           file: ./Dockerfile.base
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: |
             ghcr.io/${{ steps.meta.outputs.owner }}/tme3bot-base:py310-tdl0203-${{ steps.meta.outputs.tag }}
@@ -145,6 +150,11 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -172,7 +182,7 @@ jobs:
           changed_files="$(git diff --name-only "$BEFORE_SHA" "$CURRENT_SHA")"
           case "$IMAGE" in
             gateway)
-              pattern='^(Dockerfile|Dockerfile\.base|\.dockerignore|requirements\.txt|bot\.py|pkg_resources\.py|\.docker/.*|leave-helper/.*|tme3bot/.*|utility/.*)$'
+              pattern='^(Dockerfile|Dockerfile\.base|\.dockerignore|requirements\.txt|bot\.py|pkg_resources\.py|\.docker/.*|leave-helper/.*|tme3bot/.*|utility/.*|\.github/workflows/docker-images\.yml)$'
               ;;
             worker)
               pattern='^(Dockerfile|Dockerfile\.base|\.dockerignore|requirements\.txt|requirements-tts\.txt|bot\.py|pkg_resources\.py|\.docker/.*|leave-helper/.*|tme3bot/.*|utility/.*)$'
@@ -237,7 +247,7 @@ jobs:
           context: .
           file: ./${{ matrix.dockerfile }}
           target: ${{ matrix.target }}
-          platforms: linux/amd64
+          platforms: ${{ matrix.image == 'gateway' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
           push: true
           build-args: |
             TME3BOT_BASE_IMAGE=${{ needs.base.outputs.base_ref }}
