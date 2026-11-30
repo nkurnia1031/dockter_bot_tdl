@@ -35,6 +35,7 @@ from tme3bot.api.schemas import (
     DownloadBatchRequest,
     DownloadRequest,
     ErrorResponse,
+    GatewayOriginFanoutRequest,
     ExportRequest,
     ItemListResponse,
     JobEventListResponse,
@@ -66,6 +67,7 @@ from tme3bot.api.schemas import (
     WorkerListResponse,
     WorkerEventRequest,
     WorkerEnabledRequest,
+    WorkerIdentityRequest,
     WorkerRequest,
     WorkerRouteRequest,
     WorkerUpdateRequest,
@@ -979,7 +981,7 @@ def create_backend_app(context: BackendContext) -> FastAPI:
     async def upload_profile_session(
         request: Request,
         name: str = Query(..., min_length=1, max_length=48),
-        worker: str = Query(..., min_length=1, max_length=48),
+        worker: str = Query(..., min_length=1, max_length=253),
         local_only: bool = Query(False),
         actor=Depends(current_actor),
     ):
@@ -1897,6 +1899,51 @@ def _add_management_routes(
                 body.name, body.url, body.token, enabled=body.enabled
             )
         }
+
+    @app.put(
+        "/internal/v1/management/workers/{name}/identity",
+        include_in_schema=False,
+        dependencies=[Depends(require_management)],
+    )
+    def management_migrate_worker(name: str, body: WorkerIdentityRequest):
+        try:
+            return {"name": context.worker_registry.migrate_identity(name, body.fqdn)}
+        except ValueError as exc:
+            raise DomainError("WORKER_IDENTITY_INVALID", str(exc), status_code=422) from exc
+
+    @app.post(
+        "/internal/v1/management/gateway/origin",
+        include_in_schema=False,
+        response_model=ObjectResponse,
+        dependencies=[Depends(require_management)],
+    )
+    def update_workers_gateway_origin(
+        body: GatewayOriginFanoutRequest
+    ):
+        from tme3bot.application.gateway_origin_updates import GatewayOriginUpdates
+
+        try:
+            return GatewayOriginUpdates(
+                context.worker_registry, context.worker_dispatcher
+            ).update(body.origin, workers=body.workers)
+        except ValueError as exc:
+            raise DomainError(
+                "GATEWAY_ORIGIN_INVALID",
+                "Origin Gateway atau pilihan worker tidak valid.",
+                status_code=422,
+            ) from exc
+        except KeyError as exc:
+            raise DomainError(
+                "WORKER_NOT_FOUND",
+                "Worker yang dipilih tidak ditemukan.",
+                status_code=404,
+            ) from exc
+        except RuntimeError as exc:
+            raise DomainError(
+                "GATEWAY_ORIGIN_UPDATE_UNAVAILABLE",
+                "Backend belum mendukung pembaruan endpoint Gateway worker.",
+                status_code=503,
+            ) from exc
 
     @app.delete(
         "/internal/v1/management/workers/{name}",

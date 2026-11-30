@@ -793,6 +793,10 @@ class ControlPlane:
             "checked_at": checked_at,
         }
 
+    def _resolve_worker_name(self, name: str) -> str:
+        resolve = getattr(self.worker_registry, "resolve_name", None)
+        return resolve(name) if callable(resolve) else name
+
     def _worker_names_for_mode(self, selected=None) -> list[str]:
         registry = self.worker_registry
         if registry is None:
@@ -801,7 +805,7 @@ class ControlPlane:
         records = list_workers() if callable(list_workers) else None
         names = list(records) if isinstance(records, dict) else list(registry.names())
         if selected is not None:
-            selected_names = {str(name) for name in selected}
+            selected_names = {self._resolve_worker_name(str(name)) for name in selected}
             names = [name for name in names if name in selected_names]
         if not isinstance(records, dict):
             records = {}
@@ -899,6 +903,7 @@ class ControlPlane:
             selected_worker = routed if routed in owners else sorted(owners)[0]
         else:
             selected_worker = routed
+        selected_worker = self._resolve_worker_name(selected_worker)
         if not selected_worker:
             raise DomainError("WORKER_REQUIRED", "Worker target wajib dipilih.", status_code=422)
         if self.worker_registry is not None:

@@ -35,7 +35,7 @@ from tme3bot.profile_diagnostics import (
     PROFILE_UPLOAD_LANE_PHASES,
     PROFILE_UPLOAD_LANE_STATUSES,
 )
-from tme3bot.worker_registry import WORKER_NAME_RE
+from tme3bot.worker_registry import valid_worker_name
 from tme3bot.worker_registry import worker_names_for_config
 
 _WORKER_RUNTIME_SCAN_TARGETS = {
@@ -655,6 +655,9 @@ def register_workers(app, context, *, current_actor):
 
     def _require_worker_available_in_mode(worker: str) -> str:
         name = str(worker or "").strip().lower()
+        resolve = getattr(context.worker_registry, "resolve_name", None)
+        if callable(resolve):
+            name = resolve(name)
         if name not in _workers_available_in_mode():
             config = getattr(context, "config", None)
             if str(getattr(config, "gateway_mode", "full") or "full").lower() == "lite":
@@ -695,7 +698,7 @@ def register_workers(app, context, *, current_actor):
             name = str(raw.get("name") or "").strip().lower()
             status = str(raw.get("status") or "")
             if (
-                not WORKER_NAME_RE.fullmatch(name)
+                not valid_worker_name(name)
                 or name not in allowed_workers
                 or status not in {"success", "failed", "disabled"}
             ):
@@ -1260,7 +1263,7 @@ def register_workers(app, context, *, current_actor):
             name = str(selected_worker or "").strip().lower()
             _require_worker_available_in_mode(name)
             record = records.get(name)
-            if not WORKER_NAME_RE.fullmatch(name) or record is None:
+            if not valid_worker_name(name) or record is None:
                 raise DomainError(
                     "WORKER_NOT_FOUND", "Worker tidak ditemukan.", status_code=404
                 )
@@ -1272,7 +1275,7 @@ def register_workers(app, context, *, current_actor):
         else:
             for raw_name, record in sorted(records.items()):
                 name = str(raw_name or "").strip().lower()
-                if not WORKER_NAME_RE.fullmatch(name):
+                if not valid_worker_name(name):
                     continue
                 if not bool(record.get("enabled", True)):
                     workers.append({
@@ -2382,6 +2385,11 @@ def register_workers(app, context, *, current_actor):
                     "restart_active_job_count": int(
                         restart_status.get("restart_active_job_count") or 0
                     ),
+                    "gateway_origin_update": (
+                        dict(registered_workers[name]["gateway_origin_update"])
+                        if isinstance(registered_workers[name].get("gateway_origin_update"), dict)
+                        else None
+                    ),
                 }
             )
         return {"items": items}
@@ -2541,7 +2549,7 @@ def register_workers(app, context, *, current_actor):
         body: ProfileWorkerScanRequest, actor=Depends(current_actor)
     ):
         worker = str(body.worker or "").strip().lower()
-        if not WORKER_NAME_RE.fullmatch(worker):
+        if not valid_worker_name(worker):
             raise DomainError(
                 "WORKER_NAME_INVALID", "Nama worker tidak valid.", status_code=422
             )
@@ -2577,7 +2585,7 @@ def register_workers(app, context, *, current_actor):
     ):
         worker = str(body.worker or "").strip().lower()
         runtime = str(body.runtime or "").strip().lower()
-        if not WORKER_NAME_RE.fullmatch(worker) or runtime not in _WORKER_RUNTIME_SCAN_TARGETS:
+        if not valid_worker_name(worker) or runtime not in _WORKER_RUNTIME_SCAN_TARGETS:
             raise DomainError(
                 "PROFILE_SCAN_TARGET_INVALID",
                 "Target scan runtime worker tidak valid.",
@@ -2620,7 +2628,7 @@ def register_workers(app, context, *, current_actor):
         profile = normalize_profile_name(str(body.profile or ""))
         runtime = str(body.runtime or "").strip().lower()
         if (
-            not WORKER_NAME_RE.fullmatch(worker)
+            not valid_worker_name(worker)
             or not profile
             or runtime not in _PROFILE_RUNTIME_SCAN_TARGETS
         ):
@@ -2676,7 +2684,7 @@ def register_workers(app, context, *, current_actor):
     def _local_profiles_for_worker(name: str, actor, *, start_upload_prep: bool):
         del actor
         worker = str(name or "").strip().lower()
-        if not WORKER_NAME_RE.fullmatch(worker):
+        if not valid_worker_name(worker):
             raise DomainError("WORKER_NAME_INVALID", "Nama worker tidak valid.", status_code=422)
         _require_worker_available_in_mode(worker)
         if context.worker_registry.get(worker) is None:

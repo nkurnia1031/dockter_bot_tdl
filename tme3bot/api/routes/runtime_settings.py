@@ -120,7 +120,7 @@ def register_runtime_settings(
             dependencies=[Depends(require_internal)],
         )
         def worker_settings_manifest(
-            worker: str = Query(..., min_length=1, max_length=48),
+            worker: str = Query(..., min_length=1, max_length=253),
             worker_token: str | None = Header(default=None, alias="X-Worker-Token"),
         ):
             selected = validate_worker_identity(worker, worker_token)

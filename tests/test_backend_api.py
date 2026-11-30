@@ -210,6 +210,7 @@ class FakeDispatcher:
         self.quick_verifications = []
         self.quick_deletions = []
         self.fast_worker_checks = []
+        self.gateway_origin_updates = []
         self.runtime_settings = {
             "storage_profile": "storage",
             "storage_profile_available": True,
@@ -226,6 +227,10 @@ class FakeDispatcher:
     def dispatch(self, worker, payload):
         self.commands.append((worker, payload))
         return {"position": 1}
+
+    def update_gateway_origin(self, worker, origin):
+        self.gateway_origin_updates.append((worker, origin))
+        return {"origin": origin, "applied": True}
 
     def job_progress_snapshots(self, worker, job_ids):
         selected = [str(job_id) for job_id in job_ids]
@@ -459,6 +464,15 @@ class FakeWorkers:
 
     def list(self):
         return dict(self.values)
+
+    def resolve_name(self, name):
+        return name
+
+    def record_gateway_origin_update(self, name, update):
+        if name not in self.values:
+            return False
+        self.values[name]["gateway_origin_update"] = dict(update)
+        return True
 
     def names(self):
         return sorted(self.values)
@@ -735,6 +749,86 @@ class BackendApiTests(unittest.TestCase):
         self.context = context
         self.app = create_backend_app(context)
         self.client = TestClient(self.app)
+
+    def test_management_gateway_origin_update_requires_management_auth_and_records_ack(self):
+        self.workers.values["remote-1"] = {
+            "url": "https://remote-1.example.test",
+            "token": "remote-worker-token",
+            "enabled": True,
+        }
+        payload = {
+            "origin": "https://gateway-new.example.test",
+            "workers": ["remote-1"],
+        }
+
+        denied = self.client.post(
+            "/internal/v1/management/gateway/origin", json=payload
+        )
+        self.assertEqual(denied.status_code, 401)
+
+        updated = self.client.post(
+            "/internal/v1/management/gateway/origin",
+            headers={"Authorization": "Bearer management"},
+            json=payload,
+        )
+
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(
+            updated.json()["items"][0]["status"], "acknowledged"
+        )
+        self.assertEqual(
+            self.dispatcher.gateway_origin_updates,
+            [("remote-1", "https://gateway-new.example.test")],
+        )
+        self.assertEqual(
+            self.workers.values["remote-1"]["gateway_origin_update"]["status"],
+            "acknowledged",
+        )
+
+    def test_worker_listing_accepts_and_returns_canonical_fqdn_identity(self):
+        self.workers.values["worker3-api.example.test"] = {
+            "url": "https://worker3-api.example.test",
+            "token": "remote-worker-token",
+            "enabled": True,
+        }
+
+        response = self.client.get(
+            "/api/v1/workers", headers=self.login(42)
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn(
+            "worker3-api.example.test",
+            [item["name"] for item in response.json()["items"]],
+        )
+
+    def test_management_worker_identity_migration_keeps_legacy_alias_and_transport(self):
+        from tme3bot.worker_registry import WorkerRegistry
+
+        registry = WorkerRegistry(Path(self.temp.name) / "managed-workers.json")
+        registry.upsert(
+            "remote-1", "https://worker-api.example.test", "worker-token"
+        )
+        self.context.worker_registry = registry
+
+        denied = self.client.put(
+            "/internal/v1/management/workers/remote-1/identity",
+            json={"fqdn": "worker-api.example.test"},
+        )
+        self.assertEqual(denied.status_code, 401)
+
+        migrated = self.client.put(
+            "/internal/v1/management/workers/remote-1/identity",
+            headers={"Authorization": "Bearer management"},
+            json={"fqdn": "worker-api.example.test"},
+        )
+
+        self.assertEqual(migrated.status_code, 200, migrated.text)
+        self.assertEqual(migrated.json(), {"name": "worker-api.example.test"})
+        self.assertEqual(registry.names(), ["worker-api.example.test"])
+        self.assertEqual(registry.resolve_name("remote-1"), "worker-api.example.test")
+        self.assertEqual(registry.get("remote-1")["url"], "https://worker-api.example.test")
+        self.assertEqual(registry.get("remote-1")["token"], "worker-token")
 
     def test_runtime_mode_is_public_and_reports_only_mode(self):
         response = self.client.get("/api/v1/runtime/mode")

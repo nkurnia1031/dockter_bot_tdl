@@ -16,7 +16,7 @@ def register_activity(app, journal, *, current_actor, operations=None) -> None:
         status_code: int | None = Query(default=None, ge=100, le=599),
         actor_user_id: int | None = Query(default=None, gt=0),
         profile: str | None = Query(default=None, max_length=48),
-        worker: str | None = Query(default=None, max_length=48),
+        worker: str | None = Query(default=None, max_length=253),
         request_id: str | None = Query(default=None, max_length=64),
         operation_id: str | None = Query(default=None, max_length=64),
         since: str | None = Query(default=None, max_length=40),

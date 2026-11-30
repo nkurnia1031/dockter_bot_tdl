@@ -1339,6 +1339,38 @@ class ProfileProvisioningTests(unittest.TestCase):
             self.assertNotIn("secret", str(logs))
             self.assertNotIn("root/.tdl/data", str(logs))
 
+    def test_profile_worker_audit_fields_preserve_canonical_fqdn(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = ProfileProvisioningStore(root / "storage.db", root / "vault")
+            worker = "worker3-api.naufix.space"
+
+            store.append_diagnostic_log(
+                category="profile_export",
+                actor_user_id=42,
+                event_type="source_check",
+                code="PROFILE_SOURCE_READY",
+                profile="archive",
+                worker=worker,
+            )
+            store.append_profile_install_event(
+                profile="archive",
+                worker=worker,
+                run_id="install-run",
+                phase="install",
+                status="succeeded",
+            )
+            store.record_legacy_discovery("archive", 902, source_worker=worker)
+
+            self.assertEqual(
+                store.diagnostic_logs(42, "profile_export")[0]["worker"], worker
+            )
+            self.assertEqual(
+                store.profile_install_events("archive", worker)["items"][0]["worker"],
+                worker,
+            )
+            self.assertEqual(store.legacy_candidates("archive")[0]["source_worker"], worker)
+
     def test_failed_adoption_can_be_retried_with_a_selected_worker(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

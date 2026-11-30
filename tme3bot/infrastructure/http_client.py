@@ -237,6 +237,15 @@ class WorkerHttpDispatcher:
                 kind="protocol",
             ) from exc
 
+    def update_gateway_origin(self, worker: str, origin: str) -> dict[str, Any]:
+        return self._profile_json(
+            worker,
+            "PUT",
+            "/internal/v1/gateway/origin",
+            {"origin": origin},
+            timeout=8,
+        )
+
     def validate_profile_session(self, worker: str, archive_data: bytes) -> int:
         data, _ = self._profile_request(
             worker, "POST", "/internal/v1/profiles/validate", archive_data,

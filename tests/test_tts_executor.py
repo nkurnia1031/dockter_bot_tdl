@@ -66,6 +66,7 @@ class _Executor(WorkerJobExecutor):
             tts_data_root=Path(root) / "tts",
             backup_node_name="local",
             backend_api_url="http://backend",
+            live_backend_origin=lambda: "http://backend",
             backend_internal_token="internal",
         )
         self.runtime_settings = SimpleNamespace(tts_settings=lambda: {})

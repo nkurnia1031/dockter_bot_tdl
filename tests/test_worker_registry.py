@@ -146,5 +146,41 @@ class WorkerRegistryTests(unittest.TestCase):
                 )
 
 
+class WorkerIdentityTests(unittest.TestCase):
+    def test_normalizes_fqdn_identity(self):
+        from tme3bot.worker_registry import normalize_worker_identity, canonical_worker_identity
+        self.assertEqual(normalize_worker_identity("Worker3-API.Example."), "worker3-api.example")
+        self.assertEqual(canonical_worker_identity("https://worker3-api.example/"), "worker3-api.example")
+
+    def test_rejects_non_fqdn_identity_and_noncanonical_endpoint(self):
+        from tme3bot.worker_registry import normalize_worker_identity, canonical_worker_identity
+        for value in ("local", "https://worker.example", "worker.example/path", "worker.example:443", "bad..example", "worker.example..", "127.0.0.1"):
+            with self.assertRaises(ValueError):
+                normalize_worker_identity(value)
+        for value in (
+            "http://worker.example",
+            "https://worker.example:443",
+            "https://worker.example:",
+            "https://worker.example/path",
+            "https://worker.example?",
+            "https://worker.example#",
+        ):
+            with self.assertRaises(ValueError):
+                canonical_worker_identity(value)
+
+    def test_migration_keeps_old_target_resolvable_after_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'workers.json'
+            registry = WorkerRegistry(path, {'local': 'http://worker-local:8080'}, {'local': 'token'})
+            registry.migrate_identity('local', 'local-api.example')
+            reloaded = WorkerRegistry(path, {'local': 'http://worker-local:8080'}, {'local': 'token'})
+            self.assertEqual(reloaded.names(), ['local-api.example'])
+            self.assertEqual(reloaded.resolve_name('local'), 'local-api.example')
+            self.assertEqual(reloaded.get('local')['url'], 'http://worker-local:8080')
+            self.assertEqual(reloaded.get('local')['token'], 'token')
+            self.assertTrue(reloaded.set_enabled('local', False))
+            self.assertEqual(reloaded.enabled_names(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

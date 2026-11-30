@@ -113,6 +113,31 @@ describe('WorkersPage TTS health controls', () => {
     expect(await screen.findByText(/Domain link publik: belum diatur/)).toBeTruthy();
   });
 
+  it('shows whether each worker acknowledged a Gateway endpoint update', async () => {
+    apiMock.mockImplementation(async (path: string) => {
+      if (path === '/workers') {
+        return {
+          items: [{
+            name: 'worker3-api.naufix.space',
+            url: 'https://worker3-api.naufix.space',
+            enabled: true,
+            gateway_origin_update: {
+              origin: 'https://gateway-new.example.test',
+              status: 'acknowledged',
+            },
+          }],
+        };
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    });
+
+    render(WorkersPage);
+
+    expect(await screen.findByText(
+      'Endpoint Gateway diterima worker: https://gateway-new.example.test',
+    )).toBeTruthy();
+  });
+
   it('saves an independent TDL upload stall timeout for a worker', async () => {
     render(WorkersPage);
     await screen.findByText('remote-tts');

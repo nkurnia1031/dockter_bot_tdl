@@ -244,6 +244,7 @@ class _VerifyExecutor(TdlAccessExecutorMixin):
     def __init__(self):
         self.config = SimpleNamespace(
             backend_api_url="https://backend.example",
+            live_backend_origin=lambda: "https://backend.example",
             backend_internal_token="internal",
             backup_node_name="local",
         )

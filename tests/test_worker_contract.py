@@ -70,6 +70,62 @@ class CapturingPublisher:
 
 
 class WorkerContractTests(unittest.TestCase):
+    def test_gateway_origin_update_uses_authenticated_worker_contract(self):
+        captured = {}
+
+        class WorkerHandler(BaseHTTPRequestHandler):
+            def do_PUT(self):
+                captured["path"] = self.path
+                captured["authorization"] = self.headers.get("Authorization")
+                captured["user_agent"] = self.headers.get("User-Agent")
+                body_size = int(self.headers.get("Content-Length", "0"))
+                captured["payload"] = json.loads(self.rfile.read(body_size))
+                response = json.dumps(
+                    {"origin": captured["payload"]["origin"], "applied": True}
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+            def log_message(self, _format, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), WorkerHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        class LocalRegistry:
+            def get(self, name):
+                if name != "worker-api.example":
+                    return None
+                return {
+                    "url": f"http://127.0.0.1:{server.server_port}",
+                    "token": "worker-test-token",
+                }
+
+        try:
+            dispatcher = WorkerHttpDispatcher(LocalRegistry())
+            result = dispatcher.update_gateway_origin(
+                "worker-api.example", "https://gateway-new.example"
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+        self.assertEqual(
+            result,
+            {"origin": "https://gateway-new.example", "applied": True},
+        )
+        self.assertEqual(captured["path"], "/internal/v1/gateway/origin")
+        self.assertEqual(captured["authorization"], "Bearer worker-test-token")
+        self.assertEqual(captured["user_agent"], "tme3bot-worker-client/1")
+        self.assertEqual(
+            captured["payload"], {"origin": "https://gateway-new.example"}
+        )
+
     def test_authenticated_worker_request_uses_application_user_agent_and_preserves_payload(self):
         captured = {}
 

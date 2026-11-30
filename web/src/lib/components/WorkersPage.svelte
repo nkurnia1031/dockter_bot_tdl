@@ -10,6 +10,7 @@
     name: string; url: string; public_url?: string; enabled?: boolean; selected?: boolean;
     healthy?: boolean; latency_ms?: number; health_status?: string; supervisor_online?: boolean;
     restart_operation_id?: string | null; restart_status?: string | null; restart_active_job_count?: number;
+    gateway_origin_update?: { origin: string; status: string; error_code?: string } | null;
   };
   type RestartPreflight = {
     worker: string; health_status: string; health_probe_attempts: number;
@@ -80,6 +81,13 @@
   }
   function restartStatusLabel(status?: string | null): string {
     return ({ queued: 'menunggu supervisor', restarting: 'sedang direstart', succeeded: 'restart selesai', failed: 'restart gagal' } as Record<string, string>)[status || ''] || '';
+  }
+  function gatewayOriginStatusLabel(status?: string): string {
+    return ({
+      pending: 'menunggu acknowledgement',
+      acknowledged: 'diterima worker',
+      unapplied: 'belum diterapkan',
+    } as Record<string, string>)[status || ''] || status || 'unknown';
   }
   async function load() {
     try {
@@ -361,7 +369,7 @@
     {#each workers as worker}
       <div class="border-b border-[var(--line)] last:border-0">
         <article class="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
-          <div class="min-w-0"><div class="flex items-center gap-2"><b>{worker.name}</b>{#if worker.selected}<span class="badge succeeded">Route aktif</span>{/if}{#if worker.enabled === false}<span class="badge failed">Nonaktif</span>{:else}<span class="badge">Aktif</span>{/if}{#if worker.restart_status}<span class="badge">{restartStatusLabel(worker.restart_status)}</span>{/if}</div><p class="muted mt-1 truncate text-sm">{worker.url}</p><p class="muted mt-1 truncate text-xs">Domain link publik: {worker.public_url || 'belum diatur'}</p><p class="muted mt-1 text-xs">{worker.enabled === false ? 'Tidak menerima job baru; job lama tidak dihentikan.' : `Kesehatan: ${worker.health_status || 'unknown'} · supervisor ${worker.supervisor_online ? 'terhubung' : 'offline'}.`}</p></div>
+          <div class="min-w-0"><div class="flex items-center gap-2"><b>{worker.name}</b>{#if worker.selected}<span class="badge succeeded">Route aktif</span>{/if}{#if worker.enabled === false}<span class="badge failed">Nonaktif</span>{:else}<span class="badge">Aktif</span>{/if}{#if worker.restart_status}<span class="badge">{restartStatusLabel(worker.restart_status)}</span>{/if}</div><p class="muted mt-1 truncate text-sm">{worker.url}</p><p class="muted mt-1 truncate text-xs">Domain link publik: {worker.public_url || 'belum diatur'}</p><p class="muted mt-1 text-xs">{worker.enabled === false ? 'Tidak menerima job baru; job lama tidak dihentikan.' : `Kesehatan: ${worker.health_status || 'unknown'} · supervisor ${worker.supervisor_online ? 'terhubung' : 'offline'}.`}</p>{#if worker.gateway_origin_update}<p class="muted mt-1 truncate text-xs">Endpoint Gateway {gatewayOriginStatusLabel(worker.gateway_origin_update.status)}: {worker.gateway_origin_update.origin}{worker.gateway_origin_update.error_code ? ` · ${worker.gateway_origin_update.error_code}` : ''}</p>{/if}</div>
           <div class="flex flex-wrap gap-2"><button class="button secondary" onclick={() => select(worker)} disabled={worker.selected || worker.enabled === false}><CheckCircle2 size={15}/>Pilih</button><button class={`button ${worker.enabled === false ? '' : 'danger'}`} onclick={() => toggle(worker)}>{worker.enabled === false ? 'Aktifkan' : 'Nonaktifkan'}</button><button class="button secondary" onclick={() => prepareRestart(worker)} disabled={restartBusy}>{#if worker.restart_operation_id}<RefreshCw size={15}/>Lihat restart{:else}<RefreshCw size={15}/>Restart worker{/if}</button><button class="button secondary" onclick={() => toggleSettings(worker)}><Settings2 size={15}/>{settingsOpen === worker.name ? 'Tutup' : 'Runtime'}</button><button class="button secondary" onclick={() => { editing = worker; editUrl = worker.url; editPublicUrl = worker.public_url || ''; editToken = ''; editOpen = true; }}><Pencil size={15}/>Edit</button><button class="button ghost text-rose-600" onclick={() => { deleting = worker; deleteOpen = true; }}><Trash2 size={15}/></button></div>
         </article>
         {#if settingsOpen === worker.name}

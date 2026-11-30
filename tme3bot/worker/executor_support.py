@@ -441,7 +441,7 @@ def json_value(value: Any) -> Any:
 
 
 class WorkerEventPublisher:
-    def __init__(self, backend_url: str, token: str) -> None:
+    def __init__(self, backend_url: str | Callable[[], str], token: str) -> None:
         self.backend_url = backend_url
         self.token = token
         self._sequences: dict[str, int] = {}
@@ -516,7 +516,7 @@ class WorkerEventPublisher:
             started = time.monotonic()
             try:
                 response = request_json(
-                    self.backend_url,
+                    self.backend_url() if callable(self.backend_url) else self.backend_url,
                     self.token,
                     "POST",
                     f"/internal/v1/jobs/{job_id}/events",
@@ -736,7 +736,7 @@ class WorkerEventPublisher:
         for attempt in range(attempts):
             try:
                 response = request_json(
-                    self.backend_url,
+                    self.backend_url() if callable(self.backend_url) else self.backend_url,
                     self.token,
                     "POST",
                     f"/internal/v1/jobs/{job_id}/events",

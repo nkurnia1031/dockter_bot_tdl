@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from tme3bot.api.schemas import (
+    GatewayOriginUpdateRequest,
     WorkerJobRequest,
     WorkerProgressSnapshotsRequest,
     WorkerRuntimeSettingsRequest,
@@ -41,6 +42,7 @@ bearer = HTTPBearer(auto_error=False)
 class WorkerContext:
     config: Any
     executor: Any
+    gateway_origin: Any = None
 
 
 def create_worker_app(context: WorkerContext) -> FastAPI:
@@ -97,6 +99,39 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
             raise DomainError(
                 "WORKER_UNAUTHORIZED", "Worker token tidak valid.", status_code=401
             )
+
+    def current_gateway_origin():
+        origin = getattr(context.gateway_origin, "get", None)
+        if not callable(origin):
+            raise DomainError(
+                "GATEWAY_ORIGIN_UNAVAILABLE",
+                "Penyimpanan endpoint Gateway belum tersedia.",
+                status_code=503,
+            )
+        return {"origin": origin()}
+
+    @app.get("/internal/v1/gateway/origin", dependencies=[Depends(authorize)])
+    def gateway_origin_status():
+        return current_gateway_origin()
+
+    @app.put("/internal/v1/gateway/origin", dependencies=[Depends(authorize)])
+    def update_gateway_origin(body: GatewayOriginUpdateRequest):
+        update = getattr(context.gateway_origin, "update", None)
+        if not callable(update):
+            raise DomainError(
+                "GATEWAY_ORIGIN_UNAVAILABLE",
+                "Penyimpanan endpoint Gateway belum tersedia.",
+                status_code=503,
+            )
+        try:
+            applied = update(body.origin)
+        except ValueError as exc:
+            raise DomainError(
+                "GATEWAY_ORIGIN_INVALID",
+                "Origin Gateway harus berupa FQDN HTTPS yang valid.",
+                status_code=422,
+            ) from exc
+        return {"origin": applied, "applied": True}
 
     def profile_operation(callback, code: str, message: str):
         try:

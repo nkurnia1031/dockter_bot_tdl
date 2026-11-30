@@ -11,7 +11,7 @@ def register_tdl_access(app, context, *, current_actor, require_internal) -> Non
     @app.get("/api/v1/tdl-access/verification")
     def get_tdl_access_verification(
         purpose: str = Query(..., pattern="^(tts|storage)$"),
-        worker: str = Query(..., min_length=1, max_length=48),
+        worker: str = Query(..., min_length=1, max_length=253),
         actor=Depends(current_actor),
     ):
         del actor
@@ -57,7 +57,7 @@ def register_tdl_access(app, context, *, current_actor, require_internal) -> Non
     )
     def get_tdl_access_target(
         job_id: str,
-        worker: str = Query(..., min_length=1, max_length=48),
+        worker: str = Query(..., min_length=1, max_length=253),
     ):
         job = context.control_plane.jobs.get(job_id)
         if job is None or job.kind != "tdl_access_verify":

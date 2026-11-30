@@ -1376,6 +1376,63 @@ class ControlPlaneTests(unittest.TestCase):
             self.control.set_worker_route(self.actor, "local")
         self.assertEqual(route_error.exception.code, "WORKER_DISABLED")
 
+    def test_active_job_keeps_legacy_worker_target_after_identity_migration(self):
+        endpoint = "https://worker-api.example.test"
+        registry = WorkerRegistry(
+            Path(self.temp.name) / "identity-migration-workers.json",
+            {"remote-1": endpoint},
+            {"remote-1": "worker-token"},
+        )
+        job = Job(
+            id="identity-migration-active-job",
+            kind="export",
+            profile="default",
+            actor_user_id=42,
+            worker="remote-1",
+            status=JobStatus.RUNNING,
+            payload={"url": "https://t.me/c/1/2"},
+        )
+        self.jobs.create(job)
+
+        registry.migrate_identity("remote-1", "worker-api.example.test")
+        self.control.worker_registry = registry
+        stored = self.jobs.get(job.id)
+
+        self.assertEqual(stored.worker, "remote-1")
+        self.assertEqual(registry.resolve_name(stored.worker), "worker-api.example.test")
+        self.assertEqual(registry.get(stored.worker)["url"], endpoint)
+
+    def test_historical_job_remains_queryable_by_legacy_target_after_identity_migration(self):
+        endpoint = "https://worker-api.example.test"
+        registry = WorkerRegistry(
+            Path(self.temp.name) / "identity-migration-history-workers.json",
+            {"remote-1": endpoint},
+            {"remote-1": "worker-token"},
+        )
+        job = Job(
+            id="identity-migration-history-job",
+            kind="export",
+            profile="default",
+            actor_user_id=42,
+            worker="remote-1",
+            status=JobStatus.SUCCEEDED,
+            payload={"url": "https://t.me/c/1/2"},
+        )
+        self.jobs.create(job)
+
+        registry.migrate_identity("remote-1", "worker-api.example.test")
+        self.control.worker_registry = registry
+        history = self.jobs.list(
+            actor_user_id=42,
+            statuses=(JobStatus.SUCCEEDED,),
+            limit=20,
+        )
+
+        self.assertEqual([item.id for item in history], [job.id])
+        self.assertEqual(history[0].worker, "remote-1")
+        self.assertEqual(registry.resolve_name(history[0].worker), "worker-api.example.test")
+        self.assertEqual(registry.get(history[0].worker)["url"], endpoint)
+
     def test_tts_routes_to_least_loaded_enabled_worker_and_round_robins_ties(self):
         registry = WorkerRegistry(
             Path(self.temp.name) / "tts-workers.json",

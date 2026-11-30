@@ -26,7 +26,7 @@ _STATUSES = {"queued", "running", "succeeded", "failed", "waiting", "cancelled"}
 
 def register_profile_install_events(app, context, *, require_internal) -> None:
     def authenticated_worker(
-        worker_name: str = Header(..., alias="X-Worker-Name", min_length=1, max_length=48),
+        worker_name: str = Header(..., alias="X-Worker-Name", min_length=1, max_length=253),
         worker_token: str = Header(..., alias="X-Worker-Token", min_length=1, max_length=512),
     ) -> str:
         return authenticated_worker_identity(context, worker_name, worker_token)

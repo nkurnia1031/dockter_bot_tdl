@@ -3,6 +3,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from tme3bot.domain.models import DomainError
@@ -1234,6 +1235,74 @@ class WorkerCommandStoreTests(unittest.TestCase):
             finally:
                 publisher.stop_sender()
         self.assertEqual(sent_sequences, [2, 2])
+        self.assertEqual(self.store.pending_event_count(), 0)
+
+    def test_outbox_retry_uses_latest_gateway_origin_and_replays_idempotently(self):
+        from tme3bot.worker.gateway_origin import GatewayOrigin
+
+        origin = GatewayOrigin(
+            Path(self.temp.name) / "gateway-origin.json",
+            "https://gateway-old.example",
+        )
+        publisher = WorkerEventPublisher(origin.get, "backend-token")
+        publisher.attach_outbox(self.store)
+        publisher.emit("job-origin-switch", "succeeded", "completed")
+
+        first_attempt = threading.Event()
+        allow_retry = threading.Event()
+        delivered = threading.Event()
+        requests = []
+        applied_events = set()
+        original_retry = self.store.retry_event
+
+        def backend(base_url, _token, _method, _path, payload, **_kwargs):
+            requests.append((base_url, payload["sequence"]))
+            key = ("job-origin-switch", payload["sequence"])
+            applied_events.add(key)
+            if len(requests) == 1:
+                first_attempt.set()
+                self.assertTrue(allow_retry.wait(2))
+                # Simulate a lost acknowledgement after the old Gateway applied
+                # the event. The new Gateway must accept the replay idempotently.
+                raise TimeoutError("acknowledgement lost")
+            delivered.set()
+            return {"accepted": True}
+
+        def retry_immediately(event_id, lease_token, error_type):
+            retried = original_retry(event_id, lease_token, error_type)
+            if retried:
+                due = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+                with self.store._write_transaction() as db:
+                    db.execute(
+                        "UPDATE worker_event_outbox SET available_at=? WHERE id=?",
+                        (due, event_id),
+                    )
+            return retried
+
+        with patch(
+            "tme3bot.worker.executor_support.request_json", side_effect=backend
+        ), patch.object(self.store, "retry_event", side_effect=retry_immediately):
+            publisher.start_sender()
+            try:
+                self.assertTrue(first_attempt.wait(2))
+                origin.update("https://gateway-new.example")
+                allow_retry.set()
+                self.assertTrue(delivered.wait(2))
+                deadline = time.monotonic() + 1
+                while self.store.pending_event_count() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            finally:
+                allow_retry.set()
+                publisher.stop_sender()
+
+        self.assertEqual(
+            requests,
+            [
+                ("https://gateway-old.example", 2),
+                ("https://gateway-new.example", 2),
+            ],
+        )
+        self.assertEqual(applied_events, {("job-origin-switch", 2)})
         self.assertEqual(self.store.pending_event_count(), 0)
 
     def test_sender_survives_retry_write_failure_and_reclaims_expired_lease(self):

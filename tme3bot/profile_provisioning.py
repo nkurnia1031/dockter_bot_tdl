@@ -518,7 +518,7 @@ class ProfileProvisioningStore:
                 "VALUES(?,?,?,?,?,?,?,?,?)",
                 (
                     category, int(actor_user_id), str(operation_id) if operation_id else None,
-                    str(profile)[:48] if profile else None, str(worker)[:48] if worker else None,
+                    str(profile)[:48] if profile else None, str(worker)[:253] if worker else None,
                     event_type, code, json.dumps(safe_details, separators=(",", ":")), created_at,
                 ),
             )
@@ -560,7 +560,7 @@ class ProfileProvisioningStore:
                 "(profile,worker,run_id,sequence,revision,phase,status,code,details_json,created_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (
-                    str(profile)[:48], str(worker)[:48], str(run_id)[:64],
+                    str(profile)[:48], str(worker)[:253], str(run_id)[:64],
                     int(sequence) if sequence is not None else None,
                     int(revision) if revision is not None else None,
                     re.sub(r"[^a-z0-9_-]", "", str(phase).lower())[:64] or "event",
@@ -944,7 +944,7 @@ class ProfileProvisioningStore:
                 "INSERT INTO profile_legacy_candidates(profile,telegram_user_id,source_worker,discovered_at) "
                 "VALUES(?,?,?,?) ON CONFLICT(profile,telegram_user_id,source_worker) "
                 "DO UPDATE SET discovered_at=excluded.discovered_at",
-                (normalized, int(telegram_user_id), str(source_worker)[:48], _now()),
+                (normalized, int(telegram_user_id), str(source_worker)[:253], _now()),
             )
         return True
 

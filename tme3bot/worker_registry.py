@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import threading
@@ -18,6 +19,50 @@ _GATEWAY_LOCAL_ENDPOINT_HOSTS = frozenset({
 
 def normalize_worker_name(value: str) -> str:
     return value.strip().lower()
+
+_FQDN_RE = re.compile(r"^(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+
+
+def normalize_worker_identity(value: str) -> str:
+    """Normalize and validate a worker API FQDN used as canonical identity."""
+    identity = str(value or "").strip().lower().removesuffix(".")
+    try:
+        ipaddress.ip_address(identity)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("Worker identity must not be an IP address.")
+    if not _FQDN_RE.fullmatch(identity):
+        raise ValueError("Worker identity must be a valid FQDN without scheme, path, or port.")
+    return identity
+
+
+def valid_worker_name(value: str) -> bool:
+    if WORKER_NAME_RE.fullmatch(value):
+        return True
+    try:
+        return normalize_worker_identity(value) == value
+    except ValueError:
+        return False
+
+
+def canonical_worker_identity(url: str) -> str:
+    """Return the hostname of an HTTPS worker origin as its canonical identity."""
+    raw = str(url or "").strip()
+    parsed = urlsplit(raw)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Worker canonical endpoint must be HTTPS.")
+    if (
+        parsed.port is not None
+        or parsed.netloc.endswith(":")
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or "?" in raw
+        or "#" in raw
+    ):
+        raise ValueError("Worker canonical endpoint must not contain a port, path, query, or fragment.")
+    return normalize_worker_identity(parsed.hostname)
 
 
 def _endpoint_host(value: str) -> str:
@@ -153,8 +198,52 @@ class WorkerRegistry:
             if bool(value.get("enabled", True))
         ]
 
+    @staticmethod
+    def _resolve(workers, name):
+        requested = normalize_worker_name(name)
+        if requested in workers:
+            return requested
+        matches = [key for key, record in workers.items() if requested in record.get("aliases", [])]
+        if len(matches) > 1:
+            raise ValueError("Ambiguous worker alias")
+        return matches[0] if matches else requested
+
+    def resolve_name(self, name: str) -> str:
+        """Resolve legacy names without rewriting stored job targets."""
+        return self._resolve(self.list(), name)
+
     def get(self, name: str) -> dict[str, object] | None:
-        return self.list().get(normalize_worker_name(name))
+        workers = self.list()
+        return workers.get(self._resolve(workers, name))
+
+    def migrate_identity(self, name: str, fqdn: str) -> str:
+        """Rename a registry entry while preserving old references and transport settings."""
+        canonical = normalize_worker_identity(fqdn)
+        with self._lock:
+            workers = self._read_locked()
+            previous = self._resolve(workers, name)
+            if previous not in workers:
+                raise ValueError("Unknown worker")
+            if previous == canonical:
+                return canonical
+            if canonical in workers or self._resolve(workers, canonical) != canonical:
+                raise ValueError("Worker identity already exists")
+            record = workers.pop(previous)
+            record["aliases"] = sorted(set(record.get("aliases", [])) | {previous})
+            workers[canonical] = record
+            self._write_locked(workers)
+        return canonical
+
+    def record_gateway_origin_update(self, name: str, update: dict[str, object]) -> bool:
+        name = normalize_worker_name(name)
+        with self._lock:
+            workers = self._read_locked()
+            name = self._resolve(workers, name)
+            if name not in workers:
+                return False
+            workers[name]["gateway_origin_update"] = dict(update)
+            self._write_locked(workers)
+        return True
 
     def upsert(
         self, name: str, url: str, token: str, enabled: bool | None = None,
@@ -163,7 +252,7 @@ class WorkerRegistry:
         name = normalize_worker_name(name)
         url, token = url.strip().rstrip("/"), token.strip()
         if not WORKER_NAME_RE.fullmatch(name):
-            raise ValueError("Nama worker hanya boleh berisi a-z, 0-9, '-' atau '_'.")
+            name = normalize_worker_identity(name)
         if not url.startswith(("http://", "https://")):
             raise ValueError("URL worker harus dimulai http:// atau https://.")
         if not token:
@@ -173,6 +262,7 @@ class WorkerRegistry:
         ) if public_url is not None else None
         with self._lock:
             workers = self._read_locked()
+            name = self._resolve(workers, name)
             current = workers.get(name, {})
             workers[name] = {
                 "url": url,
@@ -185,7 +275,10 @@ class WorkerRegistry:
                     if current_public_url is not None
                     else str(current.get("public_url") or "")
                 ),
+                "aliases": list(current.get("aliases", [])) if isinstance(current.get("aliases", []), list) else [],
             }
+            if isinstance(current.get("gateway_origin_update"), dict):
+                workers[name]["gateway_origin_update"] = dict(current["gateway_origin_update"])
             self._write_locked(workers)
         return name
 
@@ -193,6 +286,7 @@ class WorkerRegistry:
         name = normalize_worker_name(name)
         with self._lock:
             workers = self._read_locked()
+            name = self._resolve(workers, name)
             if name not in workers:
                 return False
             workers[name]["enabled"] = bool(enabled)
@@ -203,6 +297,7 @@ class WorkerRegistry:
         name = normalize_worker_name(name)
         with self._lock:
             workers = self._read_locked()
+            name = self._resolve(workers, name)
             if name not in workers:
                 return False
             del workers[name]
@@ -231,20 +326,24 @@ class WorkerRegistry:
         raw = payload.get("workers", {}) if isinstance(payload, dict) else {}
         if not isinstance(raw, dict):
             return {}
-        workers = {
-            normalize_worker_name(str(name)): {
+        workers = {}
+        for name, value in raw.items():
+            if not isinstance(value, dict) or not str(value.get("url", "")).strip():
+                continue
+            worker = {
                 "url": str(value.get("url", "")).strip().rstrip("/"),
                 "token": str(value.get("token", "")).strip(),
                 "enabled": _as_enabled(value.get("enabled", True)),
                 "public_url": str(value.get("public_url", "")).strip().rstrip("/"),
+                "aliases": [normalize_worker_name(str(alias)) for alias in value.get("aliases", []) if str(alias).strip()] if isinstance(value.get("aliases", []), list) else [],
             }
-            for name, value in raw.items()
-            if isinstance(value, dict) and str(value.get("url", "")).strip()
-        }
+            if isinstance(value.get("gateway_origin_update"), dict):
+                worker["gateway_origin_update"] = dict(value["gateway_origin_update"])
+            workers[normalize_worker_name(str(name))] = worker
         changed = False
         for name, url in self.bootstrap_endpoints.items():
             normalized = normalize_worker_name(name)
-            if normalized not in workers and str(url).strip():
+            if self._resolve(workers, normalized) not in workers and str(url).strip():
                 workers[normalized] = {
                     "url": str(url).strip().rstrip("/"),
                     "token": str(self.bootstrap_tokens.get(name, "")),

@@ -8,6 +8,9 @@ from tme3bot.domain.models import DomainError
 def authenticated_worker_identity(context, worker_name: str, worker_token: str) -> str:
     name = str(worker_name or "").strip().lower()
     registry = getattr(context, "worker_registry", None)
+    resolve = getattr(registry, "resolve_name", None)
+    if callable(resolve):
+        name = resolve(name)
     record = registry.get(name) if registry is not None else None
     if not record or not worker_token:
         raise DomainError("WORKER_UNAUTHORIZED", "Identitas worker tidak valid.", status_code=401)

@@ -13,7 +13,7 @@ from tme3bot.names import normalize_profile_name
 from tme3bot.profile_diagnostics import PROFILE_TDL_DIAGNOSTIC_CODES
 
 
-_WORKER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+from tme3bot.worker_registry import valid_worker_name
 
 
 def _safe_tdl_diagnostics(payload, *, worker: str, profile: str) -> dict:
@@ -109,7 +109,7 @@ def register_backups(app, context, *, current_actor, job_dict):
     ):
         worker = str(body.worker or "").strip().lower()
         profile = normalize_profile_name(body.profile)
-        if not _WORKER_NAME_RE.fullmatch(worker):
+        if not valid_worker_name(worker):
             raise DomainError("WORKER_NAME_INVALID", "Nama worker tidak valid.", status_code=422)
         if not profile:
             raise DomainError("PROFILE_NAME_INVALID", "Nama profil tidak valid.", status_code=422)
@@ -141,7 +141,7 @@ def register_backups(app, context, *, current_actor, job_dict):
         del actor
         worker = str(body.get("worker") or "").strip().lower()
         profile = normalize_profile_name(str(body.get("profile") or ""))
-        if not _WORKER_NAME_RE.fullmatch(worker):
+        if not valid_worker_name(worker):
             raise DomainError("WORKER_NAME_INVALID", "Nama worker tidak valid.", status_code=422)
         if not profile:
             raise DomainError("PROFILE_NAME_INVALID", "Nama profil tidak valid.", status_code=422)

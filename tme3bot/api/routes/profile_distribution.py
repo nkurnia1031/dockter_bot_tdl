@@ -32,7 +32,7 @@ def register_profile_distribution(
         return value
 
     def authenticated_worker(
-        worker_name: str = Header(..., alias="X-Worker-Name", min_length=1, max_length=48),
+        worker_name: str = Header(..., alias="X-Worker-Name", min_length=1, max_length=253),
         worker_token: str = Header(..., alias="X-Worker-Token", min_length=1, max_length=512),
     ) -> str:
         from tme3bot.api.worker_auth import authenticated_worker_identity

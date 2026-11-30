@@ -12,6 +12,7 @@ from typing import Any, Callable
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from tme3bot.infrastructure.http_client import WORKER_CLIENT_USER_AGENT
 from tme3bot.names import normalize_profile_name
 from tme3bot.persistence import write_json_atomic_private
 
@@ -154,7 +155,8 @@ class ProfileDistributionEventReporter:
     ) -> tuple[bytes, Any]:
         if self._request_override is not None:
             return self._request_override(method, path, data)
-        base_url = str(getattr(self.config, "backend_api_url", "") or "").rstrip("/")
+        resolve = getattr(self.config, "live_backend_origin", None)
+        base_url = str((resolve() if callable(resolve) else getattr(self.config, "backend_api_url", "")) or "").rstrip("/")
         internal_token = str(getattr(self.config, "backend_internal_token", "") or "")
         worker_name = str(getattr(self.config, "backup_node_name", "") or "").strip()
         token_provider = self._worker_token_provider
@@ -170,6 +172,7 @@ class ProfileDistributionEventReporter:
             "X-Worker-Name": worker_name,
             "X-Worker-Token": worker_token,
             "Accept": "application/json",
+            "User-Agent": WORKER_CLIENT_USER_AGENT,
         }
         if data is not None:
             headers["Content-Type"] = "application/json"

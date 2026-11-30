@@ -209,7 +209,7 @@ class TtsExecutorMixin:
                 f"[TTS] sintesis selesai bagian={result['part_count']} karakter={result['character_count']}"
             )
             registration = request_json(
-                self.config.backend_api_url,
+                self.config.live_backend_origin(),
                 self.config.backend_internal_token,
                 "POST",
                 "/internal/v1/tts/artifacts/ready",
@@ -285,7 +285,7 @@ class TtsExecutorMixin:
                 sender_profile: str | None = None,
             ) -> None:
                 request_json(
-                    self.config.backend_api_url,
+                    self.config.live_backend_origin(),
                     self.config.backend_internal_token,
                     "PATCH",
                     f"/internal/v1/tts/deliveries/{delivery_id}/worker-result",
@@ -337,7 +337,7 @@ class TtsExecutorMixin:
                         )
                 try:
                     state = request_json(
-                        self.config.backend_api_url,
+                        self.config.live_backend_origin(),
                         self.config.backend_internal_token,
                         "GET",
                         f"/internal/v1/tts/jobs/{job_id}/delivery?worker={worker_name}",
@@ -354,7 +354,7 @@ class TtsExecutorMixin:
                         "[TTS] status outbox tidak tersedia saat pembatalan; artefak dipertahankan"
                     )
                 request_json(
-                    self.config.backend_api_url,
+                    self.config.live_backend_origin(),
                     self.config.backend_internal_token,
                     "POST",
                     f"/internal/v1/tts/jobs/{job_id}/cancel-delivery",
@@ -370,7 +370,7 @@ class TtsExecutorMixin:
                     publish_paused()
                     self._wait_if_paused(job_id)
                 pending = request_json(
-                    self.config.backend_api_url,
+                    self.config.live_backend_origin(),
                     self.config.backend_internal_token,
                     "GET",
                     f"/internal/v1/tts/deliveries/worker-pending?worker={worker_name}&job_id={job_id}&limit=1",
@@ -549,7 +549,7 @@ class TtsExecutorMixin:
                                 f"[TTS] bagian={part_index}/{total_parts} sudah ditemukan di chat tujuan melalui TDL; upload dilewati"
                             )
                             state = request_json(
-                                self.config.backend_api_url,
+                                self.config.live_backend_origin(),
                                 self.config.backend_internal_token,
                                 "GET",
                                 f"/internal/v1/tts/jobs/{job_id}/delivery?worker={worker_name}",
@@ -806,7 +806,7 @@ class TtsExecutorMixin:
                         )
                         pending_upload_verifications.append((delivery_id, verification))
                     state = request_json(
-                        self.config.backend_api_url,
+                        self.config.live_backend_origin(),
                         self.config.backend_internal_token,
                         "GET",
                         f"/internal/v1/tts/jobs/{job_id}/delivery?worker={worker_name}",
@@ -827,7 +827,7 @@ class TtsExecutorMixin:
                         }
                     continue
                 state = request_json(
-                    self.config.backend_api_url,
+                    self.config.live_backend_origin(),
                     self.config.backend_internal_token,
                     "GET",
                     f"/internal/v1/tts/jobs/{job_id}/delivery?worker={worker_name}",
@@ -849,7 +849,7 @@ class TtsExecutorMixin:
                     )
                     all_verified = finalize_upload_verifications()
                     state = request_json(
-                        self.config.backend_api_url,
+                        self.config.live_backend_origin(),
                         self.config.backend_internal_token,
                         "GET",
                         f"/internal/v1/tts/jobs/{job_id}/delivery?worker={worker_name}",

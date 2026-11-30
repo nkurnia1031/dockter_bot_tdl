@@ -178,6 +178,7 @@ class WorkerResponse(ApiResponse):
     restart_operation_id: str | None = None
     restart_status: str | None = None
     restart_active_job_count: int = 0
+    gateway_origin_update: dict[str, Any] | None = None
 
 
 class WorkerListResponse(ApiResponse):
@@ -402,7 +403,7 @@ class BackupRuntimeSettingsRequest(BaseModel):
 
 class BackupVerificationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    worker: str = Field(min_length=1, max_length=48)
+    worker: str = Field(min_length=1, max_length=253)
     profile: str = Field(min_length=1, max_length=48)
     run_id: str = Field(min_length=1, max_length=128)
 
@@ -421,7 +422,7 @@ class RuntimeSettingsPutRequest(BaseModel):
 
 class RuntimeSettingsAckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    worker: str = Field(min_length=1, max_length=48)
+    worker: str = Field(min_length=1, max_length=253)
     scope: str = Field(min_length=1, max_length=24)
     applied_version: int = Field(ge=0)
     success: bool = True
@@ -440,6 +441,21 @@ class WorkerRequest(BaseModel):
     enabled: bool = True
 
 
+class WorkerIdentityRequest(BaseModel):
+    fqdn: str = Field(min_length=1, max_length=253)
+
+
+class GatewayOriginUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    origin: str = Field(min_length=8, max_length=256)
+
+
+class GatewayOriginFanoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    origin: str = Field(min_length=8, max_length=256)
+    workers: list[str] | None = Field(default=None, min_length=1, max_length=100)
+
+
 class WorkerUpdateRequest(BaseModel):
     url: str
     token: str | None = None
@@ -452,16 +468,16 @@ class WorkerEnabledRequest(BaseModel):
 
 
 class WorkerRuntimeScanRequest(BaseModel):
-    worker: str = Field(min_length=1, max_length=48)
+    worker: str = Field(min_length=1, max_length=253)
     runtime: str = Field(min_length=1, max_length=48)
 
 
 class ProfileWorkerScanRequest(BaseModel):
-    worker: str = Field(min_length=1, max_length=48)
+    worker: str = Field(min_length=1, max_length=253)
 
 
 class ProfileRuntimeScanRequest(BaseModel):
-    worker: str = Field(min_length=1, max_length=48)
+    worker: str = Field(min_length=1, max_length=253)
     profile: str = Field(min_length=1, max_length=48)
     runtime: str = Field(min_length=1, max_length=48)
 
@@ -505,7 +521,7 @@ class StorageRcloneDownloadSource(BaseModel):
 
 class StorageDownloadRequest(BaseModel):
     provider: Literal["telegram", "rclone"]
-    worker: str = Field(min_length=1, max_length=48)
+    worker: str = Field(min_length=1, max_length=253)
     profile: str | None = Field(default=None, min_length=1, max_length=48)
     item_ids: list[int] = Field(default_factory=list, max_length=500)
     folder_ids: list[int] = Field(default_factory=list, max_length=100)
@@ -515,7 +531,7 @@ class StorageDownloadRequest(BaseModel):
 
 
 class RcloneStorageActionRequest(BaseModel):
-    worker: str = Field(min_length=1, max_length=48)
+    worker: str = Field(min_length=1, max_length=253)
     action: Literal["create_folder", "rename"]
     path: str = Field(default="", max_length=2048)
     name: str = Field(min_length=1, max_length=120)
@@ -528,7 +544,7 @@ class RcloneStorageManageSource(BaseModel):
 
 
 class RcloneStorageManageRequest(BaseModel):
-    worker: str = Field(min_length=1, max_length=48)
+    worker: str = Field(min_length=1, max_length=253)
     action: Literal["copy", "move", "trash", "restore", "purge"]
     sources: list[RcloneStorageManageSource] = Field(min_length=1, max_length=200)
     destination_path: str = Field(default="", max_length=2048)
@@ -541,7 +557,7 @@ class StoragePublicLinkRevokeRequest(BaseModel):
 
 
 class StorageSyncRequest(BaseModel):
-    worker: str = Field(min_length=1, max_length=48)
+    worker: str = Field(min_length=1, max_length=253)
     profile: str = Field(min_length=1, max_length=48)
 
 
@@ -600,12 +616,12 @@ class WorkerJobRequest(BaseModel):
 class TtsJobRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     text: str = Field(min_length=1, max_length=100_000)
-    worker: str | None = Field(default=None, min_length=1, max_length=48)
+    worker: str | None = Field(default=None, min_length=1, max_length=253)
 
 
 class ChatSendJobRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    worker: str = Field(min_length=1, max_length=48)
+    worker: str = Field(min_length=1, max_length=253)
     chat_ref: str = Field(min_length=1, max_length=2048)
     folders: list[str] = Field(min_length=1, max_length=500)
     profiles: list[str] = Field(min_length=1, max_length=50)
@@ -616,14 +632,14 @@ class ChatSendJobRequest(BaseModel):
 class TdlAccessVerificationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     purpose: Literal["tts", "storage"]
-    worker: str = Field(min_length=1, max_length=48)
+    worker: str = Field(min_length=1, max_length=253)
 
 
 class SafelinkJobRequest(BaseModel):
     # Validate length in the domain layer so FastAPI's validation response
     # never echoes a caller-supplied shortlink in its error details.
     url: str
-    worker: str | None = Field(default=None, min_length=1, max_length=48)
+    worker: str | None = Field(default=None, min_length=1, max_length=253)
 
 
 class DecryptHistoryCreateRequest(BaseModel):

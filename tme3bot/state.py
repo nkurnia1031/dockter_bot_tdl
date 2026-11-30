@@ -7,9 +7,10 @@ import urllib.request
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from tme3bot.chat_refs import canonical_chat_key
+from tme3bot.infrastructure.http_client import WORKER_CLIENT_USER_AGENT
 from tme3bot.persistence import utc_now_iso, write_json_atomic
 
 
@@ -256,8 +257,8 @@ class StateStore:
 class HttpStateStore:
     """StateStore-compatible client used by a worker without a local state file."""
 
-    def __init__(self, base_url: str, token: str, profile_name: str) -> None:
-        self.base_url = base_url.rstrip("/")
+    def __init__(self, base_url: str | Callable[[], str], token: str, profile_name: str) -> None:
+        self.base_url = base_url if callable(base_url) else base_url.rstrip("/")
         self.token = token
         self.profile_name = profile_name
 
@@ -362,15 +363,20 @@ class HttpStateStore:
         })
 
     def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        if not self.base_url:
+        origin = self.base_url() if callable(self.base_url) else self.base_url
+        if not origin:
             raise RuntimeError("BACKEND_API_URL wajib diisi untuk APP_ROLE=worker.")
         data = json.dumps(payload or {}).encode("utf-8") if method != "GET" else None
-        url = self.base_url + path
+        url = origin + path
         if method == "GET" and payload:
             from urllib.parse import urlencode
             url += "?" + urlencode(payload)
         request = urllib.request.Request(url, data=data, method=method,
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+                "User-Agent": WORKER_CLIENT_USER_AGENT,
+            })
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.loads(response.read().decode("utf-8"))

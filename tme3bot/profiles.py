@@ -19,7 +19,7 @@ from tme3bot.service import BatchDownloadService, ExportService
 from tme3bot.state import HttpStateStore, StateStore
 from tme3bot.tdl import TDLClient
 from tme3bot.leave import LeaveService
-from tme3bot.worker_registry import WorkerRegistry
+from tme3bot.worker_registry import WorkerRegistry, normalize_worker_name
 
 LOGGER = logging.getLogger(__name__)
 DOWNLOAD_MODE_SHARED = "shared"
@@ -200,22 +200,30 @@ class ProfileManager:
                 routes.append("remote")
         return routes or ["local"]
 
+    def _resolve_worker_route(self, route: str | None) -> str:
+        name = normalize_worker_name(route or "")
+        resolve = getattr(self.worker_registry, "resolve_name", None)
+        return resolve(name) if callable(resolve) else name
+
     def worker_route(self, profile_name: str) -> str:
         normalized = normalize_profile_name(profile_name) or self.default_profile
         with self._lock:
             self._load_worker_routes_locked()
             assert self._worker_routes is not None
-            selected = self._worker_routes.get(normalized)
-            if selected in self.available_worker_routes():
-                return selected
-            configured = (self.base_config.worker_routes or {}).get(normalized)
-            if configured in self.available_worker_routes():
-                return configured
-            return "local" if "local" in self.available_worker_routes() else self.available_worker_routes()[0]
+            available = self.available_worker_routes()
+            for candidate in (
+                self._worker_routes.get(normalized),
+                (self.base_config.worker_routes or {}).get(normalized),
+                "local",
+            ):
+                resolved = self._resolve_worker_route(candidate)
+                if resolved in available:
+                    return resolved
+            return available[0]
 
     def set_worker_route(self, profile_name: str, route: str) -> str:
         normalized = normalize_profile_name(profile_name) or self.default_profile
-        selected = normalize_profile_name(route)
+        selected = self._resolve_worker_route(route)
         if selected not in self.available_worker_routes():
             raise ValueError(f"Worker tidak tersedia: {route}.")
         with self._lock:
@@ -239,9 +247,9 @@ class ProfileManager:
         raw = payload.get("profiles", {}) if isinstance(payload, dict) else {}
         if isinstance(raw, dict):
             self._worker_routes = {
-                normalize_profile_name(str(profile)): normalize_profile_name(str(route))
+                normalize_profile_name(str(profile)): normalize_worker_name(str(route))
                 for profile, route in raw.items()
-                if normalize_profile_name(str(profile)) and normalize_profile_name(str(route))
+                if normalize_profile_name(str(profile)) and normalize_worker_name(str(route))
             }
 
     def download_mode(self, profile_name: str) -> str:
@@ -278,7 +286,7 @@ class ProfileManager:
                 store = self.source_state_store_factory(self.source_repository, normalized)
             elif mode == "http":
                 store = HttpStateStore(
-                    profile_config.backend_api_url,
+                    profile_config.backend_origin_provider or profile_config.backend_api_url,
                     profile_config.backend_internal_token,
                     normalized,
                 )
@@ -546,7 +554,7 @@ def build_profile_runtime(
         # Workers must use the gateway API.  A local state.json here would
         # silently diverge as soon as a profile changes worker.
         state_store = HttpStateStore(
-            config.backend_api_url, config.backend_internal_token, profile_name
+            config.backend_origin_provider or config.backend_api_url, config.backend_internal_token, profile_name
         )
     elif state_store is None:
         # Backend owns state.json and must not accidentally call itself through

@@ -449,14 +449,19 @@ def run_queue(config: AppConfig) -> None:
 
 
 def run_worker(config: AppConfig) -> None:
+    from dataclasses import replace
+    from tme3bot.worker.gateway_origin import GatewayOrigin
+
+    origin = GatewayOrigin(config.database_root / "gateway-origin.json", config.backend_api_url)
+    config = replace(config, backend_origin_provider=origin.get)
     profiles = ProfileManager(config)
     publisher = WorkerEventPublisher(
-        config.backend_api_url, config.backend_internal_token
+        config.live_backend_origin, config.backend_internal_token
     )
     executor = WorkerJobExecutor(config, profiles, publisher)
     executor.start()
     uvicorn.run(
-        create_worker_app(WorkerContext(config, executor)),
+        create_worker_app(WorkerContext(config, executor, origin)),
         host=config.worker_bind_host,
         port=config.worker_port,
         log_level=config.log_level.lower(),

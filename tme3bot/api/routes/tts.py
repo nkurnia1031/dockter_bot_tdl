@@ -130,7 +130,7 @@ def register_tts(app, context, *, current_actor, job_dict, require_internal, req
         include_in_schema=False,
         dependencies=[Depends(require_internal)],
     )
-    def tts_delivery_state(job_id: str, worker: str = Query(..., min_length=1, max_length=48)):
+    def tts_delivery_state(job_id: str, worker: str = Query(..., min_length=1, max_length=253)):
         job = context.control_plane.jobs.get(job_id)
         if job is None or job.kind != "tts":
             raise DomainError("TTS_JOB_NOT_FOUND", "Job TTS tidak ditemukan.", status_code=404)
@@ -174,7 +174,7 @@ def register_tts(app, context, *, current_actor, job_dict, require_internal, req
         dependencies=[Depends(require_internal)],
     )
     def worker_pending_tts_deliveries(
-        worker: str = Query(..., min_length=1, max_length=48),
+        worker: str = Query(..., min_length=1, max_length=253),
         job_id: str = Query(..., min_length=1, max_length=120),
         limit: int = Query(1, ge=1, le=10),
     ):

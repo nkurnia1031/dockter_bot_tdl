@@ -186,6 +186,7 @@ class _SynchronousWorkerExecutor(WorkerJobExecutor):
             tts_data_root=Path(root) / "tts",
             backup_node_name="local",
             backend_api_url="http://backend",
+            live_backend_origin=lambda: "http://backend",
             backend_internal_token="internal",
             worker_api_token="worker-secret",
         )

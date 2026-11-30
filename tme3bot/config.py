@@ -4,6 +4,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from tme3bot.channel_ref import channel_chat_id, channel_tdl_ref, compact_channel_ref
 from tme3bot.database_paths import DatabasePaths
@@ -108,6 +109,7 @@ class AppConfig:
     worker_api_tokens: dict[str, str] | None = None
     worker_storage_profile: str = "storage"
     backend_api_url: str = ""
+    backend_origin_provider: Callable[[], str] | None = None
     redis_url: str = ""
     durable_dispatch_enabled: bool = False
     backend_bind_host: str = "0.0.0.0"
@@ -132,6 +134,9 @@ class AppConfig:
     tts_newnym_after_retries: int = 3
     telegram_tts_chat_id: str = ""
     safelink_resolver_enabled: bool = False
+
+    def live_backend_origin(self) -> str:
+        return self.backend_origin_provider() if self.backend_origin_provider else self.backend_api_url
 
     def validate_runtime(self) -> None:
         """Fail fast when a production role is missing its trust boundary."""

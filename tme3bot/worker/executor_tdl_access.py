@@ -84,7 +84,7 @@ class TdlAccessExecutorMixin:
             raise RuntimeError("TDL_ACCESS_PURPOSE_INVALID: tujuan verifikasi tidak valid.")
 
         target = request_json(
-            self.config.backend_api_url,
+            self.config.live_backend_origin(),
             self.config.backend_internal_token,
             "GET",
             f"/internal/v1/tdl-access/jobs/{quote(job_id, safe='')}/target?worker={quote(worker, safe='')}",

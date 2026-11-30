@@ -284,6 +284,71 @@ class ProfileTests(unittest.TestCase):
             reloaded = ProfileManager(config)
             self.assertEqual(reloaded.worker_route("default"), "remote")
 
+    def test_saved_worker_alias_resolves_to_same_worker_after_identity_migration(self):
+        from tme3bot.worker_registry import WorkerRegistry
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = self.make_config(root)
+            registry = WorkerRegistry(root / "workers.json")
+            registry.upsert("remote-1", "https://remote-api.example", "worker-token")
+            ProfileManager(config, worker_registry=registry).set_worker_route("default", "remote-1")
+            registry.migrate_identity("remote-1", "remote-api.example")
+            manager = ProfileManager(config, worker_registry=registry)
+            self.assertEqual(manager.worker_route("default"), "remote-api.example")
+            self.assertEqual(registry.get("remote-1"), registry.get(manager.worker_route("default")))
+
+    def test_http_state_store_uses_live_gateway_origin_and_application_user_agent(self):
+        origins = ["https://gateway-old.example"]
+        requests = []
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b'{"sources":{}}'
+
+        def urlopen(request, timeout):
+            requests.append(
+                (
+                    request.full_url,
+                    request.get_header("Authorization"),
+                    request.get_header("User-agent"),
+                    timeout,
+                )
+            )
+            return Response()
+
+        from unittest.mock import patch
+
+        store = HttpStateStore(lambda: origins[0], "internal-token", "default")
+        with patch("tme3bot.state.urllib.request.urlopen", side_effect=urlopen):
+            self.assertEqual(store.list_sources(), [])
+            origins[0] = "https://gateway-new.example"
+            self.assertEqual(store.list_sources(), [])
+
+        self.assertEqual(
+            requests,
+            [
+                (
+                    "https://gateway-old.example/internal/v1/profiles/default/state/sources",
+                    "Bearer internal-token",
+                    "tme3bot-worker-client/1",
+                    30,
+                ),
+                (
+                    "https://gateway-new.example/internal/v1/profiles/default/state/sources",
+                    "Bearer internal-token",
+                    "tme3bot-worker-client/1",
+                    30,
+                ),
+            ],
+        )
+
     def test_backend_profile_registry_is_authoritative_after_worker_profile_disappears(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

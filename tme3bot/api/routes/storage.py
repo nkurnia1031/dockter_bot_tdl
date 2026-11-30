@@ -601,7 +601,7 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
     def revoke_storage_download_link(
         link_id: str,
         body: StoragePublicLinkRevokeRequest,
-        worker: str = Query(..., min_length=1, max_length=48),
+        worker: str = Query(..., min_length=1, max_length=253),
         actor=Depends(current_actor),
     ):
         if body.confirmed is not True:
