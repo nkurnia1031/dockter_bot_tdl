@@ -105,6 +105,10 @@ class ContainerBuildTests(unittest.TestCase):
             gateway_services["worker-local"]["environment"]["WORKER_PORT"],
             "${WORKER_LOCAL_CONTAINER_PORT:-8080}",
         )
+        self.assertEqual(
+            gateway_services["worker-local"]["environment"]["BACKEND_API_URL"],
+            "${WORKER_LOCAL_BACKEND_API_URL:-http://backend:${BACKEND_PORT:-8080}}",
+        )
         self.assertEqual(gateway_services["aria2"]["profiles"], ["full", "lite-local"])
         for name in ("tts-1", "tts-2", "tts-3"):
             self.assertEqual(gateway_services[name]["profiles"], ["full", "lite-local"])
@@ -131,7 +135,11 @@ class ContainerBuildTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("COMPOSE_PROJECT_NAME=tme3bot-gateway", gateway_here)
-        self.assertIn("BACKEND_HOST_PORT=8081", gateway_here)
+        self.assertIn("BACKEND_HOST_PORT=8080", gateway_here)
+        self.assertIn(
+            "WORKER_LOCAL_BACKEND_API_URL=https://ui.utama.naufix.space",
+            gateway_here,
+        )
         telegram_service = gateway.split("  telegram:", 1)[1].split(
             "  worker-local:", 1
         )[0]
@@ -147,6 +155,17 @@ class ContainerBuildTests(unittest.TestCase):
         self.assertIn("FROM runtime-base AS worker", dockerfile)
         self.assertFalse((PROJECT_ROOT / "Dockerfile.web").exists())
         self.assertTrue((PROJECT_ROOT / "deploy" / "nginx" / "tme3bot-ui.conf").is_file())
+
+    def test_ui_nginx_template_proxies_internal_worker_callbacks(self) -> None:
+        template = (PROJECT_ROOT / "deploy" / "nginx" / "tme3bot-ui.conf").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("location /internal/v1/", template)
+        internal_location = template.split("location /internal/v1/", 1)[1].split(
+            "location ", 1
+        )[0]
+        self.assertIn("proxy_pass http://127.0.0.1:8080;", internal_location)
+        self.assertIn("proxy_no_cache 1;", internal_location)
 
     def test_resolver_image_is_private_addon_instead_of_a_worker(self) -> None:
         dockerfile = (PROJECT_ROOT / "Dockerfile.resolver").read_text(encoding="utf-8")

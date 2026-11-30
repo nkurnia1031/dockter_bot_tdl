@@ -120,6 +120,7 @@ services:
       - ${DATABASE_ROOT:-/srv/tme3bot/db/gateway}:/database
       - ${UTILITY_WORKSPACE_HOST:-/www/wwwroot/downloads}:${UTILITY_WORKSPACE_ROOT:-/workspace}
     environment:
+      BACKEND_API_URL: ${WORKER_LOCAL_BACKEND_API_URL:-http://backend:${BACKEND_PORT:-8080}}
       WORKER_PORT: ${WORKER_LOCAL_CONTAINER_PORT:-8080}
       DATABASE_ROOT: /database/worker-local
       TTS_DATA_ROOT: /data/tts
