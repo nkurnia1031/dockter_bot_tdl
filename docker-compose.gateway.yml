@@ -110,6 +110,8 @@ services:
     env_file:
       - ${LOCAL_WORKER_ENV_FILE:-.env.worker.local}
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:${WORKER_LOCAL_HOST_PORT:-18080}:${WORKER_LOCAL_CONTAINER_PORT:-8080}"
     depends_on:
       backend:
         condition: service_healthy
@@ -118,6 +120,7 @@ services:
       - ${DATABASE_ROOT:-/srv/tme3bot/db/gateway}:/database
       - ${UTILITY_WORKSPACE_HOST:-/www/wwwroot/downloads}:${UTILITY_WORKSPACE_ROOT:-/workspace}
     environment:
+      WORKER_PORT: ${WORKER_LOCAL_CONTAINER_PORT:-8080}
       DATABASE_ROOT: /database/worker-local
       TTS_DATA_ROOT: /data/tts
       ARIA2_RPC_URL: http://aria2:6800/jsonrpc

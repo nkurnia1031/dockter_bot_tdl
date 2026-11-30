@@ -94,6 +94,17 @@ class ContainerBuildTests(unittest.TestCase):
         self.assertIn("telegram:", gateway)
         self.assertEqual(gateway_services["telegram"]["profiles"], ["full"])
         self.assertEqual(gateway_services["worker-local"]["profiles"], ["full", "lite-local"])
+        self.assertEqual(
+            gateway_services["worker-local"]["ports"],
+            [
+                "127.0.0.1:${WORKER_LOCAL_HOST_PORT:-18080}:"
+                "${WORKER_LOCAL_CONTAINER_PORT:-8080}"
+            ],
+        )
+        self.assertEqual(
+            gateway_services["worker-local"]["environment"]["WORKER_PORT"],
+            "${WORKER_LOCAL_CONTAINER_PORT:-8080}",
+        )
         self.assertEqual(gateway_services["aria2"]["profiles"], ["full", "lite-local"])
         for name in ("tts-1", "tts-2", "tts-3"):
             self.assertEqual(gateway_services[name]["profiles"], ["full", "lite-local"])
