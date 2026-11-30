@@ -443,6 +443,7 @@ class WorkerRequest(BaseModel):
 
 class WorkerIdentityRequest(BaseModel):
     fqdn: str = Field(min_length=1, max_length=253)
+    endpoint_url: str | None = Field(default=None, min_length=8, max_length=512)
 
 
 class GatewayOriginUpdateRequest(BaseModel):

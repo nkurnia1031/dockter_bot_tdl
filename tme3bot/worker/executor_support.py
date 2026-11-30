@@ -455,6 +455,9 @@ class WorkerEventPublisher:
         self._sender_thread: threading.Thread | None = None
         self._last_outbox_warning_at = time.monotonic()
 
+    def _backend_origin(self) -> str:
+        return self.backend_url() if callable(self.backend_url) else self.backend_url
+
     def attach_outbox(self, outbox) -> None:
         """Enable durable event delivery while retaining legacy test adapters."""
         self._outbox = outbox
@@ -516,7 +519,7 @@ class WorkerEventPublisher:
             started = time.monotonic()
             try:
                 response = request_json(
-                    self.backend_url() if callable(self.backend_url) else self.backend_url,
+                    self._backend_origin(),
                     self.token,
                     "POST",
                     f"/internal/v1/jobs/{job_id}/events",
@@ -736,7 +739,7 @@ class WorkerEventPublisher:
         for attempt in range(attempts):
             try:
                 response = request_json(
-                    self.backend_url() if callable(self.backend_url) else self.backend_url,
+                    self._backend_origin(),
                     self.token,
                     "POST",
                     f"/internal/v1/jobs/{job_id}/events",

@@ -65,6 +65,13 @@ def canonical_worker_identity(url: str) -> str:
     return normalize_worker_identity(parsed.hostname)
 
 
+def _validate_canonical_worker_endpoint(name: str, url: str) -> None:
+    if WORKER_NAME_RE.fullmatch(name):
+        return
+    if normalize_worker_identity(name) != name or canonical_worker_identity(url) != name:
+        raise ValueError("Canonical worker identity must match its HTTPS API endpoint FQDN.")
+
+
 def _endpoint_host(value: str) -> str:
     try:
         return str(urlsplit(value).hostname or "").strip().lower().rstrip(".")
@@ -179,6 +186,8 @@ class WorkerRegistry:
     def list(self) -> dict[str, dict[str, object]]:
         with self._lock:
             workers = self._read_locked()
+            for name, value in workers.items():
+                _validate_canonical_worker_endpoint(name, str(value.get("url") or ""))
             return {name: dict(value) for name, value in workers.items()}
 
     def names(self) -> list[str]:
@@ -216,7 +225,9 @@ class WorkerRegistry:
         workers = self.list()
         return workers.get(self._resolve(workers, name))
 
-    def migrate_identity(self, name: str, fqdn: str) -> str:
+    def migrate_identity(
+        self, name: str, fqdn: str, endpoint_url: str | None = None
+    ) -> str:
         """Rename a registry entry while preserving old references and transport settings."""
         canonical = normalize_worker_identity(fqdn)
         with self._lock:
@@ -224,11 +235,20 @@ class WorkerRegistry:
             previous = self._resolve(workers, name)
             if previous not in workers:
                 raise ValueError("Unknown worker")
+            record = workers[previous]
+            target_url = str(
+                endpoint_url if endpoint_url is not None else record.get("url") or ""
+            ).strip().rstrip("/")
+            _validate_canonical_worker_endpoint(canonical, target_url)
             if previous == canonical:
+                if record.get("url") != target_url:
+                    record["url"] = target_url
+                    self._write_locked(workers)
                 return canonical
             if canonical in workers or self._resolve(workers, canonical) != canonical:
                 raise ValueError("Worker identity already exists")
             record = workers.pop(previous)
+            record["url"] = target_url
             record["aliases"] = sorted(set(record.get("aliases", [])) | {previous})
             workers[canonical] = record
             self._write_locked(workers)
@@ -263,6 +283,7 @@ class WorkerRegistry:
         with self._lock:
             workers = self._read_locked()
             name = self._resolve(workers, name)
+            _validate_canonical_worker_endpoint(name, url)
             current = workers.get(name, {})
             workers[name] = {
                 "url": url,
@@ -316,6 +337,8 @@ class WorkerRegistry:
                 for name, url in self.bootstrap_endpoints.items()
                 if str(url).strip()
             }
+            for name, value in workers.items():
+                _validate_canonical_worker_endpoint(name, str(value["url"]))
             if workers:
                 self._write_locked(workers)
             return workers
@@ -344,8 +367,10 @@ class WorkerRegistry:
         for name, url in self.bootstrap_endpoints.items():
             normalized = normalize_worker_name(name)
             if self._resolve(workers, normalized) not in workers and str(url).strip():
+                endpoint = str(url).strip().rstrip("/")
+                _validate_canonical_worker_endpoint(normalized, endpoint)
                 workers[normalized] = {
-                    "url": str(url).strip().rstrip("/"),
+                    "url": endpoint,
                     "token": str(self.bootstrap_tokens.get(name, "")),
                     "enabled": True,
                     "public_url": "",

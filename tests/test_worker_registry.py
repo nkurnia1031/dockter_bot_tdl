@@ -172,14 +172,54 @@ class WorkerIdentityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'workers.json'
             registry = WorkerRegistry(path, {'local': 'http://worker-local:8080'}, {'local': 'token'})
-            registry.migrate_identity('local', 'local-api.example')
+            registry.migrate_identity(
+                'local', 'local-api.example', 'https://local-api.example'
+            )
             reloaded = WorkerRegistry(path, {'local': 'http://worker-local:8080'}, {'local': 'token'})
             self.assertEqual(reloaded.names(), ['local-api.example'])
             self.assertEqual(reloaded.resolve_name('local'), 'local-api.example')
-            self.assertEqual(reloaded.get('local')['url'], 'http://worker-local:8080')
+            self.assertEqual(reloaded.get('local')['url'], 'https://local-api.example')
             self.assertEqual(reloaded.get('local')['token'], 'token')
             self.assertTrue(reloaded.set_enabled('local', False))
             self.assertEqual(reloaded.enabled_names(), [])
+
+    def test_canonical_identity_and_api_endpoint_must_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            registry = WorkerRegistry(Path(directory) / 'workers.json')
+            with self.assertRaises(ValueError):
+                registry.upsert(
+                    'worker-api.example', 'https://other-api.example', 'token'
+                )
+
+            registry.upsert(
+                'worker-api.example', 'https://worker-api.example', 'token'
+            )
+            with self.assertRaises(ValueError):
+                registry.upsert(
+                    'worker-api.example', 'https://other-api.example', 'token'
+                )
+            self.assertEqual(
+                registry.get('worker-api.example')['url'],
+                'https://worker-api.example',
+            )
+
+    def test_identity_migration_requires_matching_or_explicit_new_endpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            registry = WorkerRegistry(Path(directory) / 'workers.json')
+            registry.upsert('remote-1', 'https://old-api.example', 'token')
+
+            with self.assertRaises(ValueError):
+                registry.migrate_identity('remote-1', 'new-api.example')
+            self.assertEqual(registry.names(), ['remote-1'])
+
+            registry.migrate_identity(
+                'remote-1', 'new-api.example', 'https://new-api.example'
+            )
+            self.assertEqual(registry.resolve_name('remote-1'), 'new-api.example')
+            self.assertEqual(
+                registry.get('remote-1')['url'], 'https://new-api.example'
+            )
+            self.assertEqual(registry.get('remote-1')['token'], 'token')
 
 
 if __name__ == "__main__":

@@ -1907,7 +1907,11 @@ def _add_management_routes(
     )
     def management_migrate_worker(name: str, body: WorkerIdentityRequest):
         try:
-            return {"name": context.worker_registry.migrate_identity(name, body.fqdn)}
+            return {
+                "name": context.worker_registry.migrate_identity(
+                    name, body.fqdn, body.endpoint_url
+                )
+            }
         except ValueError as exc:
             raise DomainError("WORKER_IDENTITY_INVALID", str(exc), status_code=422) from exc
 

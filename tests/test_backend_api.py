@@ -820,14 +820,17 @@ class BackendApiTests(unittest.TestCase):
         migrated = self.client.put(
             "/internal/v1/management/workers/remote-1/identity",
             headers={"Authorization": "Bearer management"},
-            json={"fqdn": "worker-api.example.test"},
+            json={
+                "fqdn": "new-worker-api.example.test",
+                "endpoint_url": "https://new-worker-api.example.test",
+            },
         )
 
         self.assertEqual(migrated.status_code, 200, migrated.text)
-        self.assertEqual(migrated.json(), {"name": "worker-api.example.test"})
-        self.assertEqual(registry.names(), ["worker-api.example.test"])
-        self.assertEqual(registry.resolve_name("remote-1"), "worker-api.example.test")
-        self.assertEqual(registry.get("remote-1")["url"], "https://worker-api.example.test")
+        self.assertEqual(migrated.json(), {"name": "new-worker-api.example.test"})
+        self.assertEqual(registry.names(), ["new-worker-api.example.test"])
+        self.assertEqual(registry.resolve_name("remote-1"), "new-worker-api.example.test")
+        self.assertEqual(registry.get("remote-1")["url"], "https://new-worker-api.example.test")
         self.assertEqual(registry.get("remote-1")["token"], "worker-token")
 
     def test_runtime_mode_is_public_and_reports_only_mode(self):
