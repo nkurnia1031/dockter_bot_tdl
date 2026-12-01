@@ -823,6 +823,7 @@ class BackendApiTests(unittest.TestCase):
             json={
                 "fqdn": "new-worker-api.example.test",
                 "endpoint_url": "https://new-worker-api.example.test",
+                "preserve_previous_alias": True,
             },
         )
 
@@ -832,6 +833,31 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(registry.resolve_name("remote-1"), "new-worker-api.example.test")
         self.assertEqual(registry.get("remote-1")["url"], "https://new-worker-api.example.test")
         self.assertEqual(registry.get("remote-1")["token"], "worker-token")
+
+    def test_management_worker_identity_migration_supports_fresh_worker3_tunnel(self):
+        from tme3bot.worker_registry import WorkerRegistry
+
+        registry = WorkerRegistry(Path(self.temp.name) / "fresh-workers.json")
+        registry.upsert("remote-1", "https://old-api.example.test", "worker-token")
+        self.context.worker_registry = registry
+
+        migrated = self.client.put(
+            "/internal/v1/management/workers/remote-1/identity",
+            headers={"Authorization": "Bearer management"},
+            json={
+                "fqdn": "bot.worker3.naufix.space",
+                "endpoint_url": "https://worker3-api.naufix.space",
+            },
+        )
+
+        self.assertEqual(migrated.status_code, 200, migrated.text)
+        self.assertEqual(registry.names(), ["bot.worker3.naufix.space"])
+        self.assertEqual(
+            registry.get("bot.worker3.naufix.space")["url"],
+            "https://worker3-api.naufix.space",
+        )
+        self.assertEqual(registry.list()["bot.worker3.naufix.space"]["aliases"], [])
+        self.assertIsNone(registry.get("remote-1"))
 
     def test_runtime_mode_is_public_and_reports_only_mode(self):
         response = self.client.get("/api/v1/runtime/mode")

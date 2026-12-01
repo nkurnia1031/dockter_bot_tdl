@@ -1911,7 +1911,10 @@ def _add_management_routes(
         try:
             return {
                 "name": context.worker_registry.migrate_identity(
-                    name, body.fqdn, body.endpoint_url
+                    name,
+                    body.fqdn,
+                    body.endpoint_url,
+                    preserve_previous_alias=body.preserve_previous_alias,
                 )
             }
         except ValueError as exc:

@@ -293,7 +293,9 @@ class ProfileTests(unittest.TestCase):
             registry = WorkerRegistry(root / "workers.json")
             registry.upsert("remote-1", "https://remote-api.example", "worker-token")
             ProfileManager(config, worker_registry=registry).set_worker_route("default", "remote-1")
-            registry.migrate_identity("remote-1", "remote-api.example")
+            registry.migrate_identity(
+                "remote-1", "remote-api.example", preserve_previous_alias=True
+            )
             manager = ProfileManager(config, worker_registry=registry)
             self.assertEqual(manager.worker_route("default"), "remote-api.example")
             self.assertEqual(registry.get("remote-1"), registry.get(manager.worker_route("default")))

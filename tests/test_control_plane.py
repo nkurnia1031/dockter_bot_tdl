@@ -1394,7 +1394,9 @@ class ControlPlaneTests(unittest.TestCase):
         )
         self.jobs.create(job)
 
-        registry.migrate_identity("remote-1", "worker-api.example.test")
+        registry.migrate_identity(
+            "remote-1", "worker-api.example.test", preserve_previous_alias=True
+        )
         self.control.worker_registry = registry
         stored = self.jobs.get(job.id)
 
@@ -1420,7 +1422,9 @@ class ControlPlaneTests(unittest.TestCase):
         )
         self.jobs.create(job)
 
-        registry.migrate_identity("remote-1", "worker-api.example.test")
+        registry.migrate_identity(
+            "remote-1", "worker-api.example.test", preserve_previous_alias=True
+        )
         self.control.worker_registry = registry
         history = self.jobs.list(
             actor_user_id=42,

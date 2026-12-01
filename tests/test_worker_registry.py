@@ -168,12 +168,13 @@ class WorkerIdentityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 canonical_worker_identity(value)
 
-    def test_migration_keeps_old_target_resolvable_after_reload(self):
+    def test_migration_can_keep_old_target_resolvable_after_reload(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'workers.json'
             registry = WorkerRegistry(path, {'local': 'http://worker-local:8080'}, {'local': 'token'})
             registry.migrate_identity(
-                'local', 'local-api.example', 'https://local-api.example'
+                'local', 'local-api.example', 'https://local-api.example',
+                preserve_previous_alias=True,
             )
             reloaded = WorkerRegistry(path, {'local': 'http://worker-local:8080'}, {'local': 'token'})
             self.assertEqual(reloaded.names(), ['local-api.example'])
@@ -183,24 +184,40 @@ class WorkerIdentityTests(unittest.TestCase):
             self.assertTrue(reloaded.set_enabled('local', False))
             self.assertEqual(reloaded.enabled_names(), [])
 
-    def test_canonical_identity_and_api_endpoint_must_match(self):
+    def test_canonical_identity_validates_https_endpoint_independently(self):
         with tempfile.TemporaryDirectory() as directory:
             registry = WorkerRegistry(Path(directory) / 'workers.json')
-            with self.assertRaises(ValueError):
-                registry.upsert(
-                    'worker-api.example', 'https://other-api.example', 'token'
-                )
-
             registry.upsert(
                 'worker-api.example', 'https://worker-api.example', 'token'
             )
-            with self.assertRaises(ValueError):
-                registry.upsert(
-                    'worker-api.example', 'https://other-api.example', 'token'
-                )
+            registry.upsert(
+                'worker-api.example', 'https://other-api.example', 'token'
+            )
             self.assertEqual(
                 registry.get('worker-api.example')['url'],
-                'https://worker-api.example',
+                'https://other-api.example',
+            )
+            for endpoint in (
+                'http://other-api.example',
+                'https://other-api.example:443',
+                'https://other-api.example/path',
+            ):
+                with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
+                    registry.upsert('worker-api.example', endpoint, 'token')
+
+    def test_canonical_worker_identity_can_use_distinct_https_tunnel_domain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            registry = WorkerRegistry(Path(directory) / "workers.json")
+
+            name = registry.upsert(
+                "bot.worker3.naufix.space",
+                "https://worker3-api.naufix.space",
+                "worker-token",
+            )
+
+            self.assertEqual(name, "bot.worker3.naufix.space")
+            self.assertEqual(
+                registry.get(name)["url"], "https://worker3-api.naufix.space"
             )
 
     def test_identity_migration_requires_matching_or_explicit_new_endpoint(self):
@@ -213,13 +230,13 @@ class WorkerIdentityTests(unittest.TestCase):
             self.assertEqual(registry.names(), ['remote-1'])
 
             registry.migrate_identity(
-                'remote-1', 'new-api.example', 'https://new-api.example'
+                'remote-1', 'new-api.example', 'https://new-api.example',
             )
-            self.assertEqual(registry.resolve_name('remote-1'), 'new-api.example')
+            self.assertIsNone(registry.get('remote-1'))
             self.assertEqual(
-                registry.get('remote-1')['url'], 'https://new-api.example'
+                registry.get('new-api.example')['url'], 'https://new-api.example'
             )
-            self.assertEqual(registry.get('remote-1')['token'], 'token')
+            self.assertEqual(registry.get('new-api.example')['token'], 'token')
 
 
 if __name__ == "__main__":

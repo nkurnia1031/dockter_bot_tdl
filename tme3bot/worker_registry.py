@@ -68,8 +68,12 @@ def canonical_worker_identity(url: str) -> str:
 def _validate_canonical_worker_endpoint(name: str, url: str) -> None:
     if WORKER_NAME_RE.fullmatch(name):
         return
-    if normalize_worker_identity(name) != name or canonical_worker_identity(url) != name:
-        raise ValueError("Canonical worker identity must match its HTTPS API endpoint FQDN.")
+    if normalize_worker_identity(name) != name:
+        raise ValueError("Canonical worker identity must be a normalized FQDN.")
+    # A worker identity names the route/job target. A tunnel can expose that
+    # worker through a different HTTPS hostname, so validate the transport
+    # endpoint independently from the target identity.
+    canonical_worker_identity(url)
 
 
 def _endpoint_host(value: str) -> str:
@@ -226,9 +230,14 @@ class WorkerRegistry:
         return workers.get(self._resolve(workers, name))
 
     def migrate_identity(
-        self, name: str, fqdn: str, endpoint_url: str | None = None
+        self,
+        name: str,
+        fqdn: str,
+        endpoint_url: str | None = None,
+        *,
+        preserve_previous_alias: bool = False,
     ) -> str:
-        """Rename a registry entry while preserving old references and transport settings."""
+        """Rename a registry entry while optionally preserving old references."""
         canonical = normalize_worker_identity(fqdn)
         with self._lock:
             workers = self._read_locked()
@@ -239,17 +248,34 @@ class WorkerRegistry:
             target_url = str(
                 endpoint_url if endpoint_url is not None else record.get("url") or ""
             ).strip().rstrip("/")
+            if (
+                previous != canonical
+                and endpoint_url is None
+                and canonical_worker_identity(target_url) != canonical
+            ):
+                raise ValueError(
+                    "Explicit endpoint URL required when the worker identity changes."
+                )
             _validate_canonical_worker_endpoint(canonical, target_url)
             if previous == canonical:
+                changed = False
                 if record.get("url") != target_url:
                     record["url"] = target_url
+                    changed = True
+                if not preserve_previous_alias and record.get("aliases"):
+                    record["aliases"] = []
+                    changed = True
+                if changed:
                     self._write_locked(workers)
                 return canonical
             if canonical in workers or self._resolve(workers, canonical) != canonical:
                 raise ValueError("Worker identity already exists")
             record = workers.pop(previous)
             record["url"] = target_url
-            record["aliases"] = sorted(set(record.get("aliases", [])) | {previous})
+            if preserve_previous_alias:
+                record["aliases"] = sorted(set(record.get("aliases", [])) | {previous})
+            else:
+                record["aliases"] = []
             workers[canonical] = record
             self._write_locked(workers)
         return canonical

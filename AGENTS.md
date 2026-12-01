@@ -29,13 +29,22 @@ port 22; gunakan domain ini untuk operasi Gateway. Jangan gunakan
 Ticket #167 menetapkan identitas worker `bot.worker1.naufix.space`,
 `bot.worker2.naufix.space`, `bot.worker3.naufix.space`, dan
 `bot.utama.naufix.space`. Worker3 API tetap melewati tunnel
-`worker3-api.naufix.space`. Worker-local harus diakses sebagai worker melalui
-HTTPS di `bot.utama.naufix.space`. Perbaikan allowlist Nginx callback
-worker-local sudah diterapkan. Saat terakhir diperiksa, worker-local masih
-melaporkan `BACKUP_NODE_NAME=default`; setel ke `bot.utama.naufix.space` pada
-file env root-only sebelum deployment dan pastikan container memakai nilai itu.
-Sebelum menyatakan #167 selesai, verifikasi source `origin/main`, image yang
-sedang berjalan, registry/route FQDN, dan TLS health check.
+`worker3-api.naufix.space`; registry identity dan `BACKUP_NODE_NAME` worker3
+tetap `bot.worker3.naufix.space`, sedangkan URL API memakai domain tunnel.
+Worker-local harus diakses sebagai worker melalui HTTPS di
+`bot.utama.naufix.space`. Perbaikan allowlist Nginx callback worker-local sudah
+diterapkan. Snapshot operasional Gateway pada 2026-12-01: registry worker1,
+worker2, dan worker-local sudah memakai FQDN; Worker3 masih tersimpan sebagai
+key `worker3-api.naufix.space` dengan alias `bot.worker3.naufix.space`, dan
+route default masih menunjuk key lama. Worker-local masih melaporkan
+`BACKUP_NODE_NAME=default`. Migrasikan Worker3 ke key
+`bot.worker3.naufix.space` dengan endpoint HTTPS
+`worker3-api.naufix.space`, hapus alias lama, ubah route ke key kanonis, dan
+setel worker-local ke `bot.utama.naufix.space` pada file env root-only. Pastikan
+container memakai konfigurasi itu. Fresh-start identity migration tidak
+mempertahankan alias sebelumnya secara default. Sebelum menyatakan #167 selesai,
+verifikasi source `origin/main`, image yang berjalan, registry/route FQDN, dan
+TLS health check.
 
 Worker `worker3-api` memakai host domain `bot.worker3.naufix.space` dan Compose
 project `tme3bot-worker-utama`. Dari Gateway gunakan SSH alias `worker3` pada
@@ -381,9 +390,9 @@ label Compose dan pastikan `IMAGE_TAG` di `.env` Gateway cocok dengan commit
 yang dituju; jangan mencetak nilai env ke log.
 
 ```bash
-ssh root@aapanel.naufix.space 'cd /www/wwwroot/dockter_bot_tdl && git pull --ff-only origin main'
-ssh root@aapanel.naufix.space 'cd /www/wwwroot/dockter_bot_tdl && COMPOSE_PROJECT_NAME=tme3bot-gateway python3 run.py deploy gateway --pull'
-ssh root@aapanel.naufix.space 'cd /www/wwwroot/dockter_bot_tdl && python3 run.py deploy web'
+ssh -i ~/.ssh/id_ed25519_dockter_gateway -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes root@aapanel.naufix.space 'cd /www/wwwroot/dockter_bot_tdl && git pull --ff-only origin main'
+ssh -i ~/.ssh/id_ed25519_dockter_gateway -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes root@aapanel.naufix.space 'cd /www/wwwroot/dockter_bot_tdl && COMPOSE_PROJECT_NAME=tme3bot-gateway GATEWAY_MODE=full GATEWAY_LITE_LOCAL_STACK=on python3 run.py deploy gateway --pull'
+ssh -i ~/.ssh/id_ed25519_dockter_gateway -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes root@aapanel.naufix.space 'cd /www/wwwroot/dockter_bot_tdl && python3 run.py deploy web'
 ```
 
 Worker-local yang menjadi target ticket #167 berjalan sebagai service
