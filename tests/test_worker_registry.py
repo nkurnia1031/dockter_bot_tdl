@@ -188,6 +188,18 @@ class WorkerIdentityTests(unittest.TestCase):
             self.assertEqual(reloaded.list()['local-api.example']['aliases'], [])
             self.assertTrue(reloaded.set_enabled('local-api.example', False))
             self.assertEqual(reloaded.enabled_names(), [])
+            self.assertEqual(
+                reloaded.upsert(
+                    'local', 'http://worker-local:8080', 'replacement-token'
+                ),
+                'local',
+            )
+            reactivated = WorkerRegistry(
+                path,
+                {'local': 'http://worker-local:8080'},
+                {'local': 'bootstrap-token'},
+            )
+            self.assertEqual(reactivated.get('local')['token'], 'replacement-token')
 
     def test_migration_accepts_canonical_name_that_is_an_alias_of_same_worker(self):
         with tempfile.TemporaryDirectory() as directory:
