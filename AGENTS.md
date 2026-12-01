@@ -39,18 +39,30 @@ Ticket #167 menetapkan identitas worker `bot.worker1.naufix.space`,
 tetap `bot.worker3.naufix.space`, sedangkan URL API memakai domain tunnel.
 Worker-local harus diakses sebagai worker melalui HTTPS di
 `bot.utama.naufix.space`. Perbaikan allowlist Nginx callback worker-local sudah
-diterapkan. Snapshot operasional Gateway pada 2026-12-01: registry worker1,
-worker2, dan worker-local sudah memakai FQDN; Worker3 masih tersimpan sebagai
-key `worker3-api.naufix.space` dengan alias `bot.worker3.naufix.space`, dan
-route default masih menunjuk key lama. Worker-local masih melaporkan
-`BACKUP_NODE_NAME=default`. Migrasikan Worker3 ke key
-`bot.worker3.naufix.space` dengan endpoint HTTPS
-`worker3-api.naufix.space`, hapus alias lama, ubah route ke key kanonis, dan
-setel worker-local ke `bot.utama.naufix.space` pada file env root-only. Pastikan
-container memakai konfigurasi itu. Identity migration menghapus alias lama dan
-memindahkan route profile ke nama kanonis. Sebelum menyatakan #167 selesai,
-verifikasi source `origin/main`, image yang berjalan, registry/route FQDN, dan
-TLS health check.
+diterapkan. Verifikasi operasional #167 pada 2026-12-01: registry Gateway
+memakai key kanonis `bot.worker1.naufix.space`, `bot.worker2.naufix.space`,
+`bot.worker3.naufix.space`, dan `bot.utama.naufix.space`, tanpa alias lama.
+Endpoint Worker1 dan Worker2 masing-masing `https://bot.worker1.naufix.space`
+dan `https://bot.worker2.naufix.space`.
+Endpoint Worker3 tetap HTTPS melalui tunnel `worker3-api.naufix.space`; route
+tersimpan tidak lagi menunjuk key lama. `BACKUP_NODE_NAME` Worker3 dan
+worker-local sudah kanonis. Worker1, worker2, Worker3, dan worker-local lulus
+`/healthz` lewat HTTPS dengan validasi TLS. Gateway, worker-local, dan Worker3
+memakai image `6a03b25eba94` dari source `main`/`origin/main` `6a03b25`; kontrak
+API worker1/2 cocok dengan source, tetapi tag image kedua host itu belum dapat
+diperiksa karena SSH public-key authentication ditolak. UI
+`https://ui.utama.naufix.space` merespons same-origin; aaPanel tetap listen di
+port 7800.
+
+Konteks migrasi profil Worker3 (terpisah dari acceptance #167): Worker3 memakai
+`/www/wwwroot/downloads/HasilConvert/bot/akultan` sebagai mount
+`/data`. Inventaris dan diagnosis TDL pasca-deploy menunjukkan tiga profil
+siap; sembilan store Bolt di `/database` cocok dengan store sumber. Katalog
+profil Gateway masih menyimpan inventory Worker3 di bawah key lama
+`worker3-api.naufix.space`. Setelah rename registry, operator perlu menjalankan
+Scan untuk `bot.worker3.naufix.space` sekali di UI agar katalog memakai key
+kanonis. Scan katalog memerlukan autentikasi pengguna; sesi Gateway ini tidak
+memiliki trusted-device credential.
 
 Worker `worker3-api` memakai host domain `bot.worker3.naufix.space` dan Compose
 project `tme3bot-worker-utama`. Dari Gateway gunakan SSH alias `worker3` pada
