@@ -65,7 +65,7 @@ class GatewayOriginTests(unittest.TestCase):
                 clock=lambda: fixed_now,
             ).update(
                 "https://gateway-new.example",
-                workers=["remote-2"],
+                workers=["worker-api.example"],
             )
             self.assertEqual(cutover["items"][0]["status"], "acknowledged")
             self.assertEqual(worker_origin.get(), "https://gateway-new.example")

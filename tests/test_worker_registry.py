@@ -176,7 +176,11 @@ class WorkerIdentityTests(unittest.TestCase):
             registry.migrate_identity(
                 'local', 'local-api.example', 'https://local-api.example',
             )
-            reloaded = WorkerRegistry(path)
+            reloaded = WorkerRegistry(
+                path,
+                {'local': 'http://worker-local:8080'},
+                {'local': 'token'},
+            )
             self.assertEqual(reloaded.names(), ['local-api.example'])
             self.assertIsNone(reloaded.get('local'))
             self.assertEqual(reloaded.get('local-api.example')['url'], 'https://local-api.example')

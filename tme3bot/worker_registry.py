@@ -185,6 +185,7 @@ class WorkerRegistry:
         self.path = path
         self.bootstrap_endpoints = bootstrap_endpoints or {}
         self.bootstrap_tokens = bootstrap_tokens or {}
+        self._retired_names: set[str] = set()
         self._lock = threading.RLock()
 
     def list(self) -> dict[str, dict[str, object]]:
@@ -255,6 +256,12 @@ class WorkerRegistry:
                     "Explicit endpoint URL required when the worker identity changes."
                 )
             _validate_canonical_worker_endpoint(canonical, target_url)
+            self._retired_names.update(
+                old_name
+                for old_name in [previous, *record.get("aliases", [])]
+                if old_name != canonical
+            )
+            self._retired_names.discard(canonical)
             if previous == canonical:
                 changed = False
                 if record.get("url") != target_url:
@@ -308,6 +315,7 @@ class WorkerRegistry:
             workers = self._read_locked()
             name = self._resolve(workers, name)
             _validate_canonical_worker_endpoint(name, url)
+            self._retired_names.discard(name)
             current = workers.get(name, {})
             workers[name] = {
                 "url": url,
@@ -351,6 +359,7 @@ class WorkerRegistry:
 
     def _read_locked(self) -> dict[str, dict[str, object]]:
         if not self.path.exists():
+            self._retired_names = set()
             workers = {
                 normalize_worker_name(name): {
                     "url": str(url).rstrip("/"),
@@ -369,13 +378,31 @@ class WorkerRegistry:
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            self._retired_names = set()
             return {}
+        raw_retired = (
+            payload.get("retired_worker_names", [])
+            if isinstance(payload, dict)
+            else []
+        )
+        self._retired_names = (
+            {
+                normalize_worker_name(str(name))
+                for name in raw_retired
+                if str(name).strip()
+            }
+            if isinstance(raw_retired, list)
+            else set()
+        )
         raw = payload.get("workers", {}) if isinstance(payload, dict) else {}
         if not isinstance(raw, dict):
             return {}
         workers = {}
         for name, value in raw.items():
             if not isinstance(value, dict) or not str(value.get("url", "")).strip():
+                continue
+            normalized_name = normalize_worker_name(str(name))
+            if normalized_name in self._retired_names:
                 continue
             worker = {
                 "url": str(value.get("url", "")).strip().rstrip("/"),
@@ -386,11 +413,15 @@ class WorkerRegistry:
             }
             if isinstance(value.get("gateway_origin_update"), dict):
                 worker["gateway_origin_update"] = dict(value["gateway_origin_update"])
-            workers[normalize_worker_name(str(name))] = worker
+            workers[normalized_name] = worker
         changed = False
         for name, url in self.bootstrap_endpoints.items():
             normalized = normalize_worker_name(name)
-            if self._resolve(workers, normalized) not in workers and str(url).strip():
+            if (
+                normalized not in self._retired_names
+                and self._resolve(workers, normalized) not in workers
+                and str(url).strip()
+            ):
                 endpoint = str(url).strip().rstrip("/")
                 _validate_canonical_worker_endpoint(normalized, endpoint)
                 workers[normalized] = {
@@ -405,7 +436,13 @@ class WorkerRegistry:
         return workers
 
     def _write_locked(self, workers: dict[str, dict[str, object]]) -> None:
-        write_json_atomic_private(self.path, {"workers": workers})
+        write_json_atomic_private(
+            self.path,
+            {
+                "workers": workers,
+                "retired_worker_names": sorted(self._retired_names),
+            },
+        )
 
     @staticmethod
     def _normalize_public_url(value: str) -> str:
