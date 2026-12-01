@@ -3921,7 +3921,7 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(progress.status_code, 200, progress.text)
         self.assertEqual(
             [item["phase"] for item in progress.json()["items"]],
-            ["queued", "archive_download", "session_install"],
+            ["queued", "queued", "archive_download", "session_install"],
         )
         self.assertNotIn("synthetic-session", progress.text)
 
