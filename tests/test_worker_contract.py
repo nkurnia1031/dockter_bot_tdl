@@ -387,7 +387,33 @@ class WorkerContractTests(unittest.TestCase):
         with patch.object(dispatcher, "_profile_json", return_value={"items": []}) as profile_json:
             dispatcher.scan_local_profiles("remote")
         profile_json.assert_called_once_with(
-            "remote", "POST", "/internal/v1/profiles/local/scan", timeout=20
+            "remote", "POST", "/internal/v1/profiles/local/scan", timeout=45
+        )
+
+    def test_profile_inventory_allows_slow_worker_diagnostics_to_finish(self):
+        dispatcher = WorkerHttpDispatcher(ContractWorkerRegistry())
+        with patch.object(dispatcher, "_profile_json", return_value={"items": []}) as profile_json:
+            dispatcher.profile_local_inventory("remote")
+
+        profile_json.assert_called_once_with(
+            "remote", "GET", "/internal/v1/profiles/local", timeout=45
+        )
+
+    def test_tts_health_waits_for_slow_helper_probes(self):
+        dispatcher = WorkerHttpDispatcher(ContractWorkerRegistry())
+        with patch(
+            "tme3bot.infrastructure.http_client.request_json",
+            return_value={"ready": True},
+        ) as request:
+            result = dispatcher.tts_health("remote")
+
+        self.assertEqual(result, {"ready": True})
+        request.assert_called_once_with(
+            "http://worker.test",
+            "worker-token",
+            "GET",
+            "/internal/v1/tts/health",
+            timeout=30,
         )
 
     def test_resolver_readiness_uses_private_http_addon_health(self):

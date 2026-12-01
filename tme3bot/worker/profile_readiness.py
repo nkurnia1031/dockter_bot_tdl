@@ -70,7 +70,7 @@ class ProfileReadinessCanary:
         diagnose_profile_tdl: Callable[[str], dict],
         temp_root: Path,
         upload_session_fingerprint: Callable[[str], str] | None = None,
-        download_progress_timeout_seconds: float = 20.0,
+        download_progress_timeout_seconds: float = 60.0,
     ):
         self.profile_manager = profile_manager
         self.diagnose_profile_tdl = diagnose_profile_tdl

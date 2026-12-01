@@ -46,6 +46,12 @@ karena sumbernya belum masuk allowlist. Setelah aturan diperbarui,
 `nginx -t` dan reload berhasil, dan kedua worker mendapat HTTP 200 dari state
 API Gateway. Saat VPS berpindah, periksa kembali allowlist sumber tersebut;
 jangan mengganti URL koneksi domain dengan alamat IP.
+Pada tanggal yang sama, worker3 juga menerima HTTP 403: koneksinya tetap menuju
+`ui.utama.naufix.space`, tetapi Nginx melihat egress `31.56.195.25`, berbeda
+dari A record `bot.worker3.naufix.space` (`163.52.135.227`). Allowlist Gateway
+ditambah untuk egress aktual itu; `nginx -t`, reload, dan pembacaan state API
+worker3 berhasil, dengan 14 source terbaca. Saat diagnosis, gunakan alamat
+sumber dari log Nginx/worker, bukan asumsi bahwa alamat itu sama dengan DNS A.
 
 Ticket #167–#171 dan parent #166 sudah ditutup. Worker1, Worker2, Worker3,
 worker-local, worker4, dan worker5 terdaftar dengan identitas FQDN kanonis.

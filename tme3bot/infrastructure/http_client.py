@@ -279,11 +279,11 @@ class WorkerHttpDispatcher:
         self._profile_json(worker, "DELETE", f"/internal/v1/profiles/login/{quote(operation_id, safe='')}")
 
     def profile_local_inventory(self, worker: str) -> dict[str, Any]:
-        return self._profile_json(worker, "GET", "/internal/v1/profiles/local", timeout=20)
+        return self._profile_json(worker, "GET", "/internal/v1/profiles/local", timeout=45)
 
     def scan_local_profiles(self, worker: str) -> dict[str, Any]:
         return self._profile_json(
-            worker, "POST", "/internal/v1/profiles/local/scan", timeout=20
+            worker, "POST", "/internal/v1/profiles/local/scan", timeout=45
         )
 
     def delete_local_profile(self, worker: str, profile: str) -> dict[str, Any]:
@@ -927,7 +927,7 @@ class WorkerHttpDispatcher:
             str(record["token"]),
             "GET",
             "/internal/v1/tts/health",
-            timeout=12,
+            timeout=30,
         )
 
     def aria2_health(self, worker: str) -> dict[str, Any]:

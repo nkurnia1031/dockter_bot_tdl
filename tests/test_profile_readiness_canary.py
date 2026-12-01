@@ -6,6 +6,7 @@ import unittest
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from tme3bot.tdl import ExportResult, UploadResult
 from tme3bot.worker.profile_readiness import (
@@ -340,6 +341,58 @@ class ProfileReadinessCanaryTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started_at, 1.5)
         self.assertTrue(result["checks"]["download"]["ready"])
         self.assertTrue(download.interrupted.wait(timeout=0.2))
+
+    def test_default_download_canary_accepts_progress_after_slow_start(self):
+        uploads = []
+        counter = [700]
+        clock = SimpleNamespace(now=100.0)
+        runtime = SimpleNamespace(
+            export_operation_lock=threading.RLock(),
+            download_operation_lock=threading.RLock(),
+            upload_operation_lock=threading.RLock(),
+            export_tdl_client=_ExportClient(uploads, counter),
+            upload_tdl_client=_ExportClient(uploads, counter),
+        )
+
+        class _DelayedDownloadClient:
+            progress_callback = None
+
+            def download(self, _export_path, _download_dir, *, process_started_callback=None):
+                process_started_callback()
+                clock.now += 25.0
+                self.progress_callback(_Message(speed_bps=4096, speed="4KiB/s"))
+
+            @staticmethod
+            def interrupt_current():
+                return True
+
+        class _Timer:
+            def __init__(self, _interval, _callback):
+                pass
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+
+        runtime.download_tdl_client = _DelayedDownloadClient()
+        with tempfile.TemporaryDirectory() as directory:
+            canary = ProfileReadinessCanary(
+                SimpleNamespace(runtime=lambda _profile: runtime),
+                lambda _profile: {"ready": True},
+                Path(directory),
+            )
+            with (
+                patch("tme3bot.worker.profile_readiness.time.monotonic", lambda: clock.now),
+                patch("tme3bot.worker.profile_readiness.threading.Timer", _Timer),
+            ):
+                result = canary.run(
+                    "default", "storage-chat", "tts-chat", lambda *_args: None,
+                    checks=["download"],
+                )
+
+        self.assertTrue(result["checks"]["download"]["ready"])
 
     def test_canary_operation_exposes_live_raw_tdl_logs_with_only_secrets_redacted(self):
         uploads = []
