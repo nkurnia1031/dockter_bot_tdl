@@ -47,11 +47,11 @@ karena sumbernya belum masuk allowlist. Setelah aturan diperbarui,
 API Gateway. Saat VPS berpindah, periksa kembali allowlist sumber tersebut;
 jangan mengganti URL koneksi domain dengan alamat IP.
 Pada tanggal yang sama, worker3 juga menerima HTTP 403: koneksinya tetap menuju
-`ui.utama.naufix.space`, tetapi Nginx melihat egress `31.56.195.25`, berbeda
-dari A record `bot.worker3.naufix.space` (`163.52.135.227`). Allowlist Gateway
-ditambah untuk egress aktual itu; `nginx -t`, reload, dan pembacaan state API
-worker3 berhasil, dengan 14 source terbaca. Saat diagnosis, gunakan alamat
-sumber dari log Nginx/worker, bukan asumsi bahwa alamat itu sama dengan DNS A.
+`ui.utama.naufix.space`, tetapi Nginx melihat alamat egress aktual yang berbeda
+dari A record `bot.worker3.naufix.space`. Allowlist Gateway ditambah untuk
+egress aktual tersebut; `nginx -t`, reload, dan pembacaan state API worker3
+berhasil, dengan 14 source terbaca. Saat diagnosis, gunakan alamat sumber dari
+log Nginx/worker, bukan asumsi bahwa alamat itu sama dengan DNS A.
 
 Ticket #167–#171 dan parent #166 sudah ditutup. Worker1, Worker2, Worker3,
 worker-local, worker4, dan worker5 terdaftar dengan identitas FQDN kanonis.
@@ -83,11 +83,19 @@ listener tetap ada; root vhost HTTP mengembalikan 404. Jangan restart atau
 mengganti pengelola LiteSpeed hanya untuk mengubah status unit tanpa
 memastikan cara aaPanel mengelolanya. aaPanel tetap merespons pada port 7800.
 
-CI untuk source `22e445a0ab7b` lulus, image Gateway/Worker tersedia, Gateway
-Full sudah berjalan pada image tersebut dan Web release dari fitur target
-selektif sudah diterbitkan ke `/www/wwwroot/ui.utama.naufix.space`. Backend
-Gateway, UI, worker-local, worker4, dan worker5 memberi health HTTP 200; UI
-dan endpoint worker remote lulus validasi TLS.
+CI untuk source `13ed9dc` (perbaikan toleransi probe canary Download 60 detik
+dan penyaringan baris readiness worker lama yang sudah tidak terdaftar) lulus
+dan image Gateway/Worker sudah dideploy ke Gateway serta seluruh enam worker
+kanonis. Web release dari fitur target selektif tetap berada di
+`/www/wwwroot/ui.utama.naufix.space`. Konfigurasi Rclone untuk Quick
+Mode/storage pada worker4 dan worker5 sudah disinkronkan dari container worker3
+dengan permission root-only `0600`. Layanan background host yang tidak dipakai
+(`site_total`, `postfix-mta-sts-resolver`, `sendmail` beserta cron-nya,
+`tor@default` host worker2, `ModemManager`, `fwupd`, `udisks2`) sudah
+dinonaktifkan sambil mempertahankan aaPanel (`btpanel`), reverse proxy
+(`nginx`/`caddy`), dan container Docker. Verifikasi scan profil akhir
+menunjukkan seluruh 102/102 sel `ready` (0 merah), dan endpoint Gateway serta
+keenam worker memberi HTTP 200 dengan TLS valid.
 
 Trusted Device Gateway sudah disetujui dan sesi browser lokal tersedia; jangan
 meminta enrollment atau persetujuan ulang. Playwright Python belum tersedia
@@ -98,9 +106,10 @@ helper `tools.trusted_device_browser.open_trusted_context()`; jangan menyalin
 cookie atau storage state ke log/chat.
 
 Worker `worker3-api` memakai host domain `bot.worker3.naufix.space` dan Compose
-project `tme3bot-worker-utama`. Dari Gateway gunakan SSH alias `worker3` pada
-port `19166` dengan host-key checking ketat. Registry dan route Gateway memakai
-nama FQDN kanonis dari ticket #167, tanpa alias lama.
+project `tme3bot-worker-utama`. Dari Gateway gunakan SSH alias lokal `worker3`
+(dengan port non-standar yang sudah dikonfigurasi di SSH config lokal) dan
+host-key checking ketat. Registry dan route Gateway memakai nama FQDN kanonis
+dari ticket #167, tanpa alias lama.
 
 GitHub Actions memakai `pnpm check`, `pnpm test`, dan `pnpm build` untuk Svelte,
 lalu mem-publish bundle static `web-latest`. Verifikasi rollback terakhir:
@@ -465,10 +474,10 @@ ssh -i ~/.ssh/id_ed25519_dockter_gateway -o UserKnownHostsFile=~/.ssh/known_host
 
 Worker `worker3-api` memakai tunnel `worker3-api.naufix.space` dan identitas
 kanonis `bot.worker3.naufix.space`, dari checkout `/www/wwwroot/dockter_bot_tdl`
-dengan project `tme3bot-worker-utama`. Gateway memiliki alias SSH `worker3`
-untuk domain `bot.worker3.naufix.space` pada port `19166`; gunakan alias itu
-dan jangan mengasumsikan port eksternal 22. Deploy worker setelah memastikan
-tidak ada job aktif:
+dengan project `tme3bot-worker-utama`. Gateway memiliki alias SSH lokal
+`worker3` untuk domain `bot.worker3.naufix.space` pada port non-standar;
+gunakan alias itu dan jangan mengasumsikan port eksternal 22. Deploy worker
+setelah memastikan tidak ada job aktif:
 
 ```bash
 ssh worker3 'cd /www/wwwroot/dockter_bot_tdl && git pull --ff-only origin main && python3 run.py deploy worker --pull'
