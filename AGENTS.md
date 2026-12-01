@@ -61,10 +61,12 @@ aktif di Vault. Operator menetapkan `state.json` tetap kanonis di Gateway;
 worker3/4/5 memakai `BACKEND_API_URL` ke `https://ui.utama.naufix.space`, jadi
 state dibaca bersama melalui API dan tidak disalin ke masing-masing VPS.
 Pemilihan target distribusi Vault kini eksplisit dan telah dideploy, tetapi
-operasi adopsi/distribusi belum dijalankan. Environment Gateway belum memiliki
-Trusted Device lokal. Sebelum Vault, operator menjalankan `init` di Gateway,
-mengunggah enrollment JSON ke Pengaturan → Perangkat tepercaya, menyetujui
-fingerprint, lalu menjalankan `prepare-browser` di Gateway:
+distribusi belum dijalankan; profil Worker3 sudah aktif di Vault sehingga
+adopsi baru tidak diperlukan. Environment Gateway belum memiliki Trusted
+Device lokal. Sebelum Vault, operator menjalankan
+`init` di Gateway, mengunggah enrollment JSON ke Pengaturan → Perangkat
+tepercaya, menyetujui fingerprint, lalu menjalankan `prepare-browser` di
+Gateway:
 
 ```bash
 python3 -m tools.trusted_device init --origin https://ui.utama.naufix.space --name "Codex Gateway"
