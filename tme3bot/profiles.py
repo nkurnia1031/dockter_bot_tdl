@@ -19,7 +19,11 @@ from tme3bot.service import BatchDownloadService, ExportService
 from tme3bot.state import HttpStateStore, StateStore
 from tme3bot.tdl import TDLClient
 from tme3bot.leave import LeaveService
-from tme3bot.worker_registry import WorkerRegistry, normalize_worker_name
+from tme3bot.worker_registry import (
+    WorkerRegistry,
+    normalize_worker_name,
+    valid_worker_name,
+)
 
 LOGGER = logging.getLogger(__name__)
 DOWNLOAD_MODE_SHARED = "shared"
@@ -223,15 +227,105 @@ class ProfileManager:
 
     def set_worker_route(self, profile_name: str, route: str) -> str:
         normalized = normalize_profile_name(profile_name) or self.default_profile
-        selected = self._resolve_worker_route(route)
-        if selected not in self.available_worker_routes():
-            raise ValueError(f"Worker tidak tersedia: {route}.")
         with self._lock:
+            selected = self._resolve_worker_route(route)
+            if selected not in self.available_worker_routes():
+                raise ValueError(f"Worker tidak tersedia: {route}.")
             self._load_worker_routes_locked()
             assert self._worker_routes is not None
             self._worker_routes[normalized] = selected
             write_json_atomic(self.worker_routes_path, {"profiles": self._worker_routes})
         return selected
+
+    def migrate_worker_identity(
+        self,
+        name: str,
+        canonical_name: str,
+        endpoint_url: str | None = None,
+    ) -> str:
+        """Migrate registry identity and profile routes under the route lock."""
+        if self.worker_registry is None:
+            raise ValueError("Worker registry is unavailable.")
+        canonical = normalize_worker_name(canonical_name)
+        if not valid_worker_name(canonical):
+            raise ValueError("Worker identity must be a valid name or FQDN.")
+
+        with self._lock:
+            previous = self.worker_registry.resolve_name(name)
+            previous_record = self.worker_registry.list().get(previous)
+            if previous_record is None:
+                raise ValueError("Unknown worker")
+            previous_names = [name, previous]
+            aliases = previous_record.get("aliases", [])
+            if isinstance(aliases, list):
+                previous_names.extend(str(alias) for alias in aliases)
+
+            self._load_worker_routes_locked()
+            assert self._worker_routes is not None
+            original_routes = dict(self._worker_routes)
+            routes_file_existed = self.worker_routes_path.exists()
+            try:
+                self.migrate_worker_routes(previous_names, canonical)
+                return self.worker_registry.migrate_identity(
+                    name, canonical, endpoint_url
+                )
+            except Exception:
+                self._worker_routes = original_routes
+                try:
+                    if routes_file_existed:
+                        write_json_atomic(
+                            self.worker_routes_path,
+                            {"profiles": original_routes},
+                        )
+                    else:
+                        self.worker_routes_path.unlink(missing_ok=True)
+                except OSError as rollback_error:
+                    raise RuntimeError(
+                        "Worker route rollback failed during identity migration."
+                    ) from rollback_error
+                raise
+
+    def migrate_worker_routes(
+        self, previous_names: list[str] | tuple[str, ...], canonical_name: str
+    ) -> int:
+        """Rewrite persisted and configured profile routes during identity migration."""
+        canonical = normalize_worker_name(canonical_name)
+        if not valid_worker_name(canonical):
+            raise ValueError("Worker identity must be a valid name or FQDN.")
+        previous = {
+            normalize_worker_name(str(name))
+            for name in previous_names
+            if normalize_worker_name(str(name))
+        }
+        if not previous:
+            return 0
+
+        with self._lock:
+            self._load_worker_routes_locked()
+            assert self._worker_routes is not None
+            profiles: set[str] = set()
+            configured = getattr(self.base_config, "worker_routes", None) or {}
+            if isinstance(configured, dict):
+                for profile, route in configured.items():
+                    normalized_profile = normalize_profile_name(str(profile))
+                    if (
+                        normalized_profile
+                        and normalize_worker_name(str(route)) in previous
+                    ):
+                        profiles.add(normalized_profile)
+            profiles.update(
+                profile
+                for profile, route in self._worker_routes.items()
+                if normalize_worker_name(route) in previous
+            )
+
+            for profile in profiles:
+                self._worker_routes[profile] = canonical
+            if profiles:
+                write_json_atomic(
+                    self.worker_routes_path, {"profiles": self._worker_routes}
+                )
+            return len(profiles)
 
     def _load_worker_routes_locked(self) -> None:
         if self._worker_routes is not None:

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -168,21 +169,48 @@ class WorkerIdentityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 canonical_worker_identity(value)
 
-    def test_migration_can_keep_old_target_resolvable_after_reload(self):
+    def test_migration_drops_previous_names_after_reload(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'workers.json'
             registry = WorkerRegistry(path, {'local': 'http://worker-local:8080'}, {'local': 'token'})
             registry.migrate_identity(
                 'local', 'local-api.example', 'https://local-api.example',
-                preserve_previous_alias=True,
             )
-            reloaded = WorkerRegistry(path, {'local': 'http://worker-local:8080'}, {'local': 'token'})
+            reloaded = WorkerRegistry(path)
             self.assertEqual(reloaded.names(), ['local-api.example'])
-            self.assertEqual(reloaded.resolve_name('local'), 'local-api.example')
-            self.assertEqual(reloaded.get('local')['url'], 'https://local-api.example')
-            self.assertEqual(reloaded.get('local')['token'], 'token')
-            self.assertTrue(reloaded.set_enabled('local', False))
+            self.assertIsNone(reloaded.get('local'))
+            self.assertEqual(reloaded.get('local-api.example')['url'], 'https://local-api.example')
+            self.assertEqual(reloaded.get('local-api.example')['token'], 'token')
+            self.assertEqual(reloaded.list()['local-api.example']['aliases'], [])
+            self.assertTrue(reloaded.set_enabled('local-api.example', False))
             self.assertEqual(reloaded.enabled_names(), [])
+
+    def test_migration_accepts_canonical_name_that_is_an_alias_of_same_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'workers.json'
+            registry = WorkerRegistry(path)
+            registry.upsert(
+                'worker3-api.example', 'https://worker3-api.example', 'token'
+            )
+            payload = json.loads(path.read_text(encoding='utf-8'))
+            payload['workers']['worker3-api.example']['aliases'] = [
+                'bot.worker3.example'
+            ]
+            path.write_text(json.dumps(payload), encoding='utf-8')
+
+            registry.migrate_identity(
+                'worker3-api.example',
+                'bot.worker3.example',
+                'https://worker3-api.example',
+            )
+
+            self.assertEqual(registry.names(), ['bot.worker3.example'])
+            self.assertIsNone(registry.get('worker3-api.example'))
+            self.assertEqual(
+                registry.list()['bot.worker3.example']['url'],
+                'https://worker3-api.example',
+            )
+            self.assertEqual(registry.list()['bot.worker3.example']['aliases'], [])
 
     def test_canonical_identity_validates_https_endpoint_independently(self):
         with tempfile.TemporaryDirectory() as directory:

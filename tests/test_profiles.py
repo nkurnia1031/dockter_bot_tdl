@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -284,21 +285,59 @@ class ProfileTests(unittest.TestCase):
             reloaded = ProfileManager(config)
             self.assertEqual(reloaded.worker_route("default"), "remote")
 
-    def test_saved_worker_alias_resolves_to_same_worker_after_identity_migration(self):
+    def test_saved_worker_route_migrates_with_identity_without_alias(self):
         from tme3bot.worker_registry import WorkerRegistry
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = self.make_config(root)
             registry = WorkerRegistry(root / "workers.json")
-            registry.upsert("remote-1", "https://remote-api.example", "worker-token")
-            ProfileManager(config, worker_registry=registry).set_worker_route("default", "remote-1")
-            registry.migrate_identity(
-                "remote-1", "remote-api.example", preserve_previous_alias=True
+            registry.upsert(
+                "worker3-api.example",
+                "https://worker3-api.example",
+                "worker-token",
+            )
+            workers = registry.list()
+            workers["worker3-api.example"]["aliases"] = ["bot.worker3.example"]
+            registry._write_locked(workers)
+            manager = ProfileManager(config, worker_registry=registry)
+            manager.set_worker_route("default", "worker3-api.example")
+            self.assertEqual(
+                manager.migrate_worker_identity(
+                    "worker3-api.example",
+                    "bot.worker3.example",
+                    "https://worker3-api.example",
+                ),
+                "bot.worker3.example",
             )
             manager = ProfileManager(config, worker_registry=registry)
-            self.assertEqual(manager.worker_route("default"), "remote-api.example")
-            self.assertEqual(registry.get("remote-1"), registry.get(manager.worker_route("default")))
+            self.assertEqual(manager.worker_route("default"), "bot.worker3.example")
+            self.assertIsNone(registry.get("worker3-api.example"))
+            self.assertEqual(registry.list()["bot.worker3.example"]["aliases"], [])
+            self.assertEqual(
+                json.loads(manager.worker_routes_path.read_text(encoding="utf-8")),
+                {"profiles": {"default": "bot.worker3.example"}},
+            )
+
+    def test_worker_identity_migration_restores_routes_when_registry_rejects_target(self):
+        from tme3bot.worker_registry import WorkerRegistry
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = self.make_config(root)
+            registry = WorkerRegistry(root / "workers.json")
+            registry.upsert("worker-one.example", "https://worker-one.example", "one")
+            registry.upsert("worker-two.example", "https://worker-two.example", "two")
+            manager = ProfileManager(config, worker_registry=registry)
+            manager.set_worker_route("default", "worker-one.example")
+
+            with self.assertRaises(ValueError):
+                manager.migrate_worker_identity(
+                    "worker-one.example", "worker-two.example"
+                )
+
+            self.assertEqual(manager.worker_route("default"), "worker-one.example")
+            self.assertIsNotNone(registry.get("worker-one.example"))
 
     def test_http_state_store_uses_live_gateway_origin_and_application_user_agent(self):
         origins = ["https://gateway-old.example"]

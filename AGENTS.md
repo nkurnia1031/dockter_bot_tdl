@@ -21,10 +21,16 @@ container Web di production; bundle tetap berada di
 `/www/wwwroot/ui.utama.naufix.space`.
 
 Gateway Full production diakses lewat SSH domain `aapanel.naufix.space` pada
-port 22; gunakan domain ini untuk operasi Gateway. Jangan gunakan
-`aapanel2.naufix.space` sebagai host Gateway. Domain HTTP aaPanel tetap
-`aapanel.naufix.space:7800`; Web UI dan Gateway API memakai
-`ui.utama.naufix.space`.
+port 22. SSH config lokal yang terverifikasi mengarah ke domain ini dengan
+host-key checking ketat; fingerprint ED25519 yang tercatat pada 2026-11-30
+adalah `SHA256:JaqGPLNPqD4J3Bow13VyuERErOUnuj78yLumDpj0iSI`. Sebelum operasi
+Gateway, pastikan `ssh -G aapanel.naufix.space` menampilkan `hostname
+aapanel.naufix.space` dan `stricthostkeychecking true`, lalu pastikan hostname
+remote adalah `instance-20260718-2151`. Jalankan SSH langsung ke domain itu
+dengan konfigurasi lokal yang sudah ada. Catatan migrasi Gateway Lite lama di
+`.scratch/gateway-remote2-migration/` sudah usang dan bukan sumber instruksi
+operasional. Domain HTTP aaPanel tetap `aapanel.naufix.space:7800`; Web UI dan
+Gateway API memakai `ui.utama.naufix.space`.
 
 Ticket #167 menetapkan identitas worker `bot.worker1.naufix.space`,
 `bot.worker2.naufix.space`, `bot.worker3.naufix.space`, dan
@@ -41,8 +47,8 @@ route default masih menunjuk key lama. Worker-local masih melaporkan
 `bot.worker3.naufix.space` dengan endpoint HTTPS
 `worker3-api.naufix.space`, hapus alias lama, ubah route ke key kanonis, dan
 setel worker-local ke `bot.utama.naufix.space` pada file env root-only. Pastikan
-container memakai konfigurasi itu. Fresh-start identity migration tidak
-mempertahankan alias sebelumnya secara default. Sebelum menyatakan #167 selesai,
+container memakai konfigurasi itu. Identity migration menghapus alias lama dan
+memindahkan route profile ke nama kanonis. Sebelum menyatakan #167 selesai,
 verifikasi source `origin/main`, image yang berjalan, registry/route FQDN, dan
 TLS health check.
 
@@ -383,16 +389,18 @@ gateway/worker, dan mem-publish release static Web. Deploy dilakukan dari root
 production yang benar agar Compose project dan volume yang sudah ada tetap
 digunakan.
 
-Gateway Full production diakses pada domain SSH `aapanel.naufix.space`, dengan
-root `/www/wwwroot/dockter_bot_tdl` dan Compose project `tme3bot-gateway`.
-`aapanel2.naufix.space` bukan target deploy Gateway. Sebelum deploy, verifikasi
-label Compose dan pastikan `IMAGE_TAG` di `.env` Gateway cocok dengan commit
-yang dituju; jangan mencetak nilai env ke log.
+Gateway Full production memakai SSH domain `aapanel.naufix.space`, root
+`/www/wwwroot/dockter_bot_tdl`, dan Compose project `tme3bot-gateway`. Perintah
+di bawah memverifikasi hostname remote sebelum menarik source, deploy, atau
+mempublikasikan Web. Gunakan SSH config lokal; jangan memaksa identity file
+lain. Sebelum deploy, verifikasi label Compose dan pastikan `IMAGE_TAG` di
+`.env` Gateway cocok dengan commit yang dituju; jangan mencetak nilai env ke
+log.
 
 ```bash
-ssh -i ~/.ssh/id_ed25519_dockter_gateway -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes root@aapanel.naufix.space 'cd /www/wwwroot/dockter_bot_tdl && git pull --ff-only origin main'
-ssh -i ~/.ssh/id_ed25519_dockter_gateway -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes root@aapanel.naufix.space 'cd /www/wwwroot/dockter_bot_tdl && COMPOSE_PROJECT_NAME=tme3bot-gateway GATEWAY_MODE=full GATEWAY_LITE_LOCAL_STACK=on python3 run.py deploy gateway --pull'
-ssh -i ~/.ssh/id_ed25519_dockter_gateway -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes root@aapanel.naufix.space 'cd /www/wwwroot/dockter_bot_tdl && python3 run.py deploy web'
+ssh aapanel.naufix.space 'test "$(hostname -s)" = instance-20260718-2151 && cd /www/wwwroot/dockter_bot_tdl && git pull --ff-only origin main'
+ssh aapanel.naufix.space 'test "$(hostname -s)" = instance-20260718-2151 && cd /www/wwwroot/dockter_bot_tdl && COMPOSE_PROJECT_NAME=tme3bot-gateway GATEWAY_MODE=full GATEWAY_LITE_LOCAL_STACK=on python3 run.py deploy gateway --pull'
+ssh aapanel.naufix.space 'test "$(hostname -s)" = instance-20260718-2151 && cd /www/wwwroot/dockter_bot_tdl && python3 run.py deploy web'
 ```
 
 Worker-local yang menjadi target ticket #167 berjalan sebagai service

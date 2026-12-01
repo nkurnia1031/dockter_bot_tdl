@@ -234,10 +234,8 @@ class WorkerRegistry:
         name: str,
         fqdn: str,
         endpoint_url: str | None = None,
-        *,
-        preserve_previous_alias: bool = False,
     ) -> str:
-        """Rename a registry entry while optionally preserving old references."""
+        """Rename a registry entry and remove aliases from its previous identity."""
         canonical = normalize_worker_identity(fqdn)
         with self._lock:
             workers = self._read_locked()
@@ -262,20 +260,20 @@ class WorkerRegistry:
                 if record.get("url") != target_url:
                     record["url"] = target_url
                     changed = True
-                if not preserve_previous_alias and record.get("aliases"):
+                if record.get("aliases"):
                     record["aliases"] = []
                     changed = True
                 if changed:
                     self._write_locked(workers)
                 return canonical
-            if canonical in workers or self._resolve(workers, canonical) != canonical:
+            canonical_owner = self._resolve(workers, canonical)
+            if canonical in workers or (
+                canonical_owner != canonical and canonical_owner != previous
+            ):
                 raise ValueError("Worker identity already exists")
             record = workers.pop(previous)
             record["url"] = target_url
-            if preserve_previous_alias:
-                record["aliases"] = sorted(set(record.get("aliases", [])) | {previous})
-            else:
-                record["aliases"] = []
+            record["aliases"] = []
             workers[canonical] = record
             self._write_locked(workers)
         return canonical

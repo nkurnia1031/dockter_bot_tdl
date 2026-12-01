@@ -46,6 +46,7 @@ from tme3bot.infrastructure.tdl_access_store import SqliteTdlAccessStore
 from tme3bot.profile_provisioning import ProfileProvisioningStore, build_profile_bundle
 from tme3bot.profile_distribution_store import ProfileDistributionStore
 from tme3bot.profile_registry import ProfileRegistry
+from tme3bot.profiles import ProfileManager
 from tme3bot.storage_catalog import StorageCatalog
 from tme3bot.storage_links import sign_storage_item
 from tme3bot.utility import UtilityFolderStore, UtilitySettingsStore
@@ -802,7 +803,7 @@ class BackendApiTests(unittest.TestCase):
             [item["name"] for item in response.json()["items"]],
         )
 
-    def test_management_worker_identity_migration_keeps_legacy_alias_and_transport(self):
+    def test_management_worker_identity_migration_drops_old_alias(self):
         from tme3bot.worker_registry import WorkerRegistry
 
         registry = WorkerRegistry(Path(self.temp.name) / "managed-workers.json")
@@ -810,6 +811,21 @@ class BackendApiTests(unittest.TestCase):
             "remote-1", "https://worker-api.example.test", "worker-token"
         )
         self.context.worker_registry = registry
+        profile_manager = ProfileManager(
+            type(
+                "Config",
+                (),
+                {
+                    "state_file": Path(self.temp.name) / "profile-state.json",
+                    "default_profile": "default",
+                    "app_role": "backend",
+                    "worker_routes": {},
+                },
+            )(),
+            worker_registry=registry,
+        )
+        profile_manager.set_worker_route("default", "remote-1")
+        self.context.profile_manager = profile_manager
 
         denied = self.client.put(
             "/internal/v1/management/workers/remote-1/identity",
@@ -823,26 +839,57 @@ class BackendApiTests(unittest.TestCase):
             json={
                 "fqdn": "new-worker-api.example.test",
                 "endpoint_url": "https://new-worker-api.example.test",
-                "preserve_previous_alias": True,
             },
         )
 
         self.assertEqual(migrated.status_code, 200, migrated.text)
         self.assertEqual(migrated.json(), {"name": "new-worker-api.example.test"})
         self.assertEqual(registry.names(), ["new-worker-api.example.test"])
-        self.assertEqual(registry.resolve_name("remote-1"), "new-worker-api.example.test")
-        self.assertEqual(registry.get("remote-1")["url"], "https://new-worker-api.example.test")
-        self.assertEqual(registry.get("remote-1")["token"], "worker-token")
+        self.assertIsNone(registry.get("remote-1"))
+        self.assertEqual(registry.get("new-worker-api.example.test")["url"], "https://new-worker-api.example.test")
+        self.assertEqual(registry.get("new-worker-api.example.test")["token"], "worker-token")
+        self.assertEqual(
+            profile_manager.worker_route("default"), "new-worker-api.example.test"
+        )
+        self.assertEqual(
+            json.loads(profile_manager.worker_routes_path.read_text(encoding="utf-8")),
+            {"profiles": {"default": "new-worker-api.example.test"}},
+        )
 
     def test_management_worker_identity_migration_supports_fresh_worker3_tunnel(self):
         from tme3bot.worker_registry import WorkerRegistry
 
-        registry = WorkerRegistry(Path(self.temp.name) / "fresh-workers.json")
-        registry.upsert("remote-1", "https://old-api.example.test", "worker-token")
+        registry_path = Path(self.temp.name) / "fresh-workers.json"
+        registry = WorkerRegistry(registry_path)
+        registry.upsert(
+            "worker3-api.naufix.space",
+            "https://worker3-api.naufix.space",
+            "worker-token",
+        )
+        registry_payload = json.loads(registry_path.read_text(encoding="utf-8"))
+        registry_payload["workers"]["worker3-api.naufix.space"]["aliases"] = [
+            "bot.worker3.naufix.space"
+        ]
+        registry_path.write_text(json.dumps(registry_payload), encoding="utf-8")
         self.context.worker_registry = registry
+        profile_manager = ProfileManager(
+            type(
+                "Config",
+                (),
+                {
+                    "state_file": Path(self.temp.name) / "worker3-profile-state.json",
+                    "default_profile": "default",
+                    "app_role": "backend",
+                    "worker_routes": {},
+                },
+            )(),
+            worker_registry=registry,
+        )
+        profile_manager.set_worker_route("default", "worker3-api.naufix.space")
+        self.context.profile_manager = profile_manager
 
         migrated = self.client.put(
-            "/internal/v1/management/workers/remote-1/identity",
+            "/internal/v1/management/workers/worker3-api.naufix.space/identity",
             headers={"Authorization": "Bearer management"},
             json={
                 "fqdn": "bot.worker3.naufix.space",
@@ -857,7 +904,10 @@ class BackendApiTests(unittest.TestCase):
             "https://worker3-api.naufix.space",
         )
         self.assertEqual(registry.list()["bot.worker3.naufix.space"]["aliases"], [])
-        self.assertIsNone(registry.get("remote-1"))
+        self.assertIsNone(registry.get("worker3-api.naufix.space"))
+        self.assertEqual(
+            profile_manager.worker_route("default"), "bot.worker3.naufix.space"
+        )
 
     def test_runtime_mode_is_public_and_reports_only_mode(self):
         response = self.client.get("/api/v1/runtime/mode")

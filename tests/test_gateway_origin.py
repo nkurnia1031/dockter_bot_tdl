@@ -43,9 +43,7 @@ class GatewayOriginTests(unittest.TestCase):
             registry.upsert(
                 "remote-2", "https://worker-api.example", "worker-token"
             )
-            registry.migrate_identity(
-                "remote-2", "worker-api.example", preserve_previous_alias=True
-            )
+            registry.migrate_identity("remote-2", "worker-api.example")
 
             class Dispatcher:
                 def update_gateway_origin(self, worker, origin):
@@ -277,9 +275,7 @@ class GatewayOriginTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             registry = WorkerRegistry(Path(directory) / "workers.json")
             registry.upsert("remote-one", "https://worker-one.example", "token-one")
-            registry.migrate_identity(
-                "remote-one", "worker-one.example", preserve_previous_alias=True
-            )
+            registry.migrate_identity("remote-one", "worker-one.example")
             registry.upsert("remote-two", "https://worker-two.example", "token-two")
 
             class Dispatcher:
@@ -295,7 +291,7 @@ class GatewayOriginTests(unittest.TestCase):
 
             result = updates.update(
                 "https://gateway-new.example",
-                workers=["remote-one", "remote-two"],
+                workers=["worker-one.example", "remote-two"],
             )
 
             self.assertEqual(result["origin"], "https://gateway-new.example")

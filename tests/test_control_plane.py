@@ -1376,7 +1376,7 @@ class ControlPlaneTests(unittest.TestCase):
             self.control.set_worker_route(self.actor, "local")
         self.assertEqual(route_error.exception.code, "WORKER_DISABLED")
 
-    def test_active_job_keeps_legacy_worker_target_after_identity_migration(self):
+    def test_active_job_keeps_stored_worker_name_after_identity_migration(self):
         endpoint = "https://worker-api.example.test"
         registry = WorkerRegistry(
             Path(self.temp.name) / "identity-migration-workers.json",
@@ -1394,17 +1394,14 @@ class ControlPlaneTests(unittest.TestCase):
         )
         self.jobs.create(job)
 
-        registry.migrate_identity(
-            "remote-1", "worker-api.example.test", preserve_previous_alias=True
-        )
+        registry.migrate_identity("remote-1", "worker-api.example.test")
         self.control.worker_registry = registry
         stored = self.jobs.get(job.id)
 
         self.assertEqual(stored.worker, "remote-1")
-        self.assertEqual(registry.resolve_name(stored.worker), "worker-api.example.test")
-        self.assertEqual(registry.get(stored.worker)["url"], endpoint)
+        self.assertIsNone(registry.get(stored.worker))
 
-    def test_historical_job_remains_queryable_by_legacy_target_after_identity_migration(self):
+    def test_historical_job_remains_queryable_after_identity_migration(self):
         endpoint = "https://worker-api.example.test"
         registry = WorkerRegistry(
             Path(self.temp.name) / "identity-migration-history-workers.json",
@@ -1422,9 +1419,7 @@ class ControlPlaneTests(unittest.TestCase):
         )
         self.jobs.create(job)
 
-        registry.migrate_identity(
-            "remote-1", "worker-api.example.test", preserve_previous_alias=True
-        )
+        registry.migrate_identity("remote-1", "worker-api.example.test")
         self.control.worker_registry = registry
         history = self.jobs.list(
             actor_user_id=42,
@@ -1434,8 +1429,7 @@ class ControlPlaneTests(unittest.TestCase):
 
         self.assertEqual([item.id for item in history], [job.id])
         self.assertEqual(history[0].worker, "remote-1")
-        self.assertEqual(registry.resolve_name(history[0].worker), "worker-api.example.test")
-        self.assertEqual(registry.get(history[0].worker)["url"], endpoint)
+        self.assertIsNone(registry.get(history[0].worker))
 
     def test_tts_routes_to_least_loaded_enabled_worker_and_round_robins_ties(self):
         registry = WorkerRegistry(
