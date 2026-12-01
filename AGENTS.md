@@ -37,37 +37,48 @@ Ticket #167 menetapkan identitas worker `bot.worker1.naufix.space`,
 `bot.utama.naufix.space`. Worker3 API tetap melewati tunnel
 `worker3-api.naufix.space`; registry identity dan `BACKUP_NODE_NAME` worker3
 tetap `bot.worker3.naufix.space`, sedangkan URL API memakai domain tunnel.
-Worker-local harus diakses sebagai worker melalui HTTPS di
-`bot.utama.naufix.space`. Perbaikan allowlist Nginx callback worker-local sudah
-diterapkan. Verifikasi operasional #167 pada 2026-12-01: registry Gateway
-memakai key kanonis `bot.worker1.naufix.space`, `bot.worker2.naufix.space`,
-`bot.worker3.naufix.space`, dan `bot.utama.naufix.space`, tanpa alias lama.
-Endpoint Worker1 dan Worker2 masing-masing `https://bot.worker1.naufix.space`
-dan `https://bot.worker2.naufix.space`.
-Endpoint Worker3 tetap HTTPS melalui tunnel `worker3-api.naufix.space`; route
-tersimpan tidak lagi menunjuk key lama. `BACKUP_NODE_NAME` Worker3 dan
-worker-local sudah kanonis. Worker1, worker2, Worker3, dan worker-local lulus
-`/healthz` lewat HTTPS dengan validasi TLS. Gateway, worker-local, dan Worker3
-memakai image `6a03b25eba94` dari source `main`/`origin/main` `6a03b25`; kontrak
-API worker1/2 cocok dengan source, tetapi tag image kedua host itu belum dapat
-diperiksa karena SSH public-key authentication ditolak. UI
-`https://ui.utama.naufix.space` merespons same-origin; aaPanel tetap listen di
-port 7800.
+Worker-local memakai HTTPS di `bot.utama.naufix.space`. Perbaikan allowlist
+Nginx callback worker-local sudah diterapkan. Ticket #167, #168, dan #169 sudah
+ditutup. Verifikasi #167 memastikan registry dan route memakai key kanonis
+tanpa alias lama, `BACKUP_NODE_NAME` worker3 dan worker-local kanonis, serta
+Worker1, Worker2, Worker3, dan worker-local lulus `/healthz` melalui HTTPS.
 
-Konteks migrasi profil Worker3 (terpisah dari acceptance #167): Worker3 memakai
-`/www/wwwroot/downloads/HasilConvert/bot/akultan` sebagai mount
-`/data`. Inventaris dan diagnosis TDL pasca-deploy menunjukkan tiga profil
-siap; sembilan store Bolt di `/database` cocok dengan store sumber. Katalog
-profil Gateway masih menyimpan inventory Worker3 di bawah key lama
-`worker3-api.naufix.space`. Setelah rename registry, operator perlu menjalankan
-Scan untuk `bot.worker3.naufix.space` sekali di UI agar katalog memakai key
-kanonis. Scan katalog memerlukan autentikasi pengguna; sesi Gateway ini tidak
-memiliki trusted-device credential.
+CI untuk source `22e445a0ab7b` lulus, image Gateway/Worker tersedia, Gateway
+Full sudah berjalan pada image tersebut dan Web release dari fitur target
+selektif sudah diterbitkan ke `/www/wwwroot/ui.utama.naufix.space`. Pada
+2026-12-01, backend Gateway, UI, worker-local, worker4, dan worker5 memberi
+health HTTP 200; UI dan endpoint worker remote lulus validasi TLS. Worker4
+memakai Nginx aktif; worker5 mempertahankan proses LiteSpeed pada port 80 dan
+Caddy pada port 443. aaPanel tetap merespons pada port 7800. Worker4/5
+terdaftar memakai FQDN dan token, tetap `enabled=false`.
+
+Ticket #170: Workspace worker3 sudah disalin ke worker4/5 melalui SSH domain.
+Dry-run checksum akhir tidak menemukan perubahan; inventaris sumber berisi
+3.315 entry dan 62.890.088 byte. Folder `kasm-vps-recovery`, `downloads`, dan
+root profil `/www/wwwroot/downloads/HasilConvert/bot/akultan` dikecualikan;
+staging sementara sudah dihapus. Identity Worker3 cocok dengan satu profil
+aktif di Vault. Operator menetapkan `state.json` tetap kanonis di Gateway;
+worker3/4/5 memakai `BACKEND_API_URL` ke `https://ui.utama.naufix.space`, jadi
+state dibaca bersama melalui API dan tidak disalin ke masing-masing VPS.
+Pemilihan target distribusi Vault kini eksplisit dan telah dideploy, tetapi
+operasi adopsi/distribusi belum dijalankan. Environment Gateway belum memiliki
+Trusted Device lokal. Sebelum Vault, operator menjalankan `init` di Gateway,
+mengunggah enrollment JSON ke Pengaturan → Perangkat tepercaya, menyetujui
+fingerprint, lalu menjalankan `prepare-browser` di Gateway:
+
+```bash
+python3 -m tools.trusted_device init --origin https://ui.utama.naufix.space --name "Codex Gateway"
+python3 -m tools.trusted_device prepare-browser --origin https://ui.utama.naufix.space
+```
+
+Pilih hanya worker4 dan worker5 pada distribusi. Ticket #171 dan parent #166
+tetap terbuka; jangan aktifkan worker4/5 sebelum inventaris profil
+terverifikasi.
 
 Worker `worker3-api` memakai host domain `bot.worker3.naufix.space` dan Compose
 project `tme3bot-worker-utama`. Dari Gateway gunakan SSH alias `worker3` pada
-port `19166` dengan host-key checking ketat. Registry dan route Gateway harus
-menggunakan nama FQDN kanonis dari ticket #167, tanpa alias lama.
+port `19166` dengan host-key checking ketat. Registry dan route Gateway memakai
+nama FQDN kanonis dari ticket #167, tanpa alias lama.
 
 GitHub Actions memakai `pnpm check`, `pnpm test`, dan `pnpm build` untuk Svelte,
 lalu mem-publish bundle static `web-latest`. Verifikasi rollback terakhir:
