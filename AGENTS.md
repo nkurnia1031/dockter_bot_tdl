@@ -38,44 +38,58 @@ Ticket #167 menetapkan identitas worker `bot.worker1.naufix.space`,
 `worker3-api.naufix.space`; registry identity dan `BACKUP_NODE_NAME` worker3
 tetap `bot.worker3.naufix.space`, sedangkan URL API memakai domain tunnel.
 Worker-local memakai HTTPS di `bot.utama.naufix.space`. Perbaikan allowlist
-Nginx callback worker-local sudah diterapkan. Ticket #167, #168, dan #169 sudah
-ditutup. Verifikasi #167 memastikan registry dan route memakai key kanonis
-tanpa alias lama, `BACKUP_NODE_NAME` worker3 dan worker-local kanonis, serta
-Worker1, Worker2, Worker3, dan worker-local lulus `/healthz` melalui HTTPS.
+Nginx callback worker-local sudah diterapkan. Allowlist callback internal
+Gateway berada di `/www/server/panel/vhost/nginx/ui.utama.naufix.space.conf`;
+requests worker tetap memakai HTTPS ke domain Gateway, sementara Nginx
+membatasi sumber jaringan. Pada 2026-12-01 worker4/5 awalnya menerima HTTP 403
+karena sumbernya belum masuk allowlist. Setelah aturan diperbarui,
+`nginx -t` dan reload berhasil, dan kedua worker mendapat HTTP 200 dari state
+API Gateway. Saat VPS berpindah, periksa kembali allowlist sumber tersebut;
+jangan mengganti URL koneksi domain dengan alamat IP.
+
+Ticket #167–#171 dan parent #166 sudah ditutup. Worker1, Worker2, Worker3,
+worker-local, worker4, dan worker5 terdaftar dengan identitas FQDN kanonis.
+Worker3 API tetap memakai URL tunnel `worker3-api.naufix.space`. Worker4/5
+memakai `https://bot.worker4.naufix.space` dan
+`https://bot.worker5.naufix.space`; keduanya kini `enabled=true` setelah
+verifikasi. Tidak ada job aktif pada worker4/5 saat admission diaktifkan.
+Endpoint `/healthz` melalui HTTPS memberi HTTP 200.
+
+Distribusi Vault profil `default` revision aktif ke worker4 dan worker5
+berhasil dengan target eksplisit hanya dua FQDN tersebut. Percobaan unduh
+arsip Telegram pada worker baru gagal karena belum ada sesi lokal; fallback
+HTTPS terenkripsi berhasil memvalidasi dan memasang bundle. Inventaris kedua
+worker menunjukkan identity, sesi Download (`root`), sesi Export (`user1`),
+dan lane Upload siap. `tdl-diagnostics` lulus untuk kedua sesi dan identity
+cocok dengan metadata profil. `state.json` tetap kanonis di Gateway; worker
+membacanya melalui `https://ui.utama.naufix.space`.
+
+Workspace worker3 sudah disalin ke worker4/5 melalui SSH domain. Dry-run
+checksum akhir tidak menemukan perubahan; inventaris sumber berisi 3.315
+entry dan 62.890.088 byte. Folder `kasm-vps-recovery`, `downloads`, dan root
+profil `/www/wwwroot/downloads/HasilConvert/bot/akultan` dikecualikan; staging
+sementara sudah dihapus. Sumber worker3 dipertahankan.
+
+Worker4 mempertahankan Nginx aktif. Worker5 mempertahankan proses LiteSpeed
+yang mendengarkan port 80 serta Caddy pada port 443; API worker melalui HTTPS
+sehat. Unit systemd LiteSpeed melaporkan `inactive` meskipun proses dan
+listener tetap ada; root vhost HTTP mengembalikan 404. Jangan restart atau
+mengganti pengelola LiteSpeed hanya untuk mengubah status unit tanpa
+memastikan cara aaPanel mengelolanya. aaPanel tetap merespons pada port 7800.
 
 CI untuk source `22e445a0ab7b` lulus, image Gateway/Worker tersedia, Gateway
 Full sudah berjalan pada image tersebut dan Web release dari fitur target
-selektif sudah diterbitkan ke `/www/wwwroot/ui.utama.naufix.space`. Pada
-2026-12-01, backend Gateway, UI, worker-local, worker4, dan worker5 memberi
-health HTTP 200; UI dan endpoint worker remote lulus validasi TLS. Worker4
-memakai Nginx aktif; worker5 mempertahankan proses LiteSpeed pada port 80 dan
-Caddy pada port 443. aaPanel tetap merespons pada port 7800. Worker4/5
-terdaftar memakai FQDN dan token, tetap `enabled=false`.
+selektif sudah diterbitkan ke `/www/wwwroot/ui.utama.naufix.space`. Backend
+Gateway, UI, worker-local, worker4, dan worker5 memberi health HTTP 200; UI
+dan endpoint worker remote lulus validasi TLS.
 
-Ticket #170: Workspace worker3 sudah disalin ke worker4/5 melalui SSH domain.
-Dry-run checksum akhir tidak menemukan perubahan; inventaris sumber berisi
-3.315 entry dan 62.890.088 byte. Folder `kasm-vps-recovery`, `downloads`, dan
-root profil `/www/wwwroot/downloads/HasilConvert/bot/akultan` dikecualikan;
-staging sementara sudah dihapus. Identity Worker3 cocok dengan satu profil
-aktif di Vault. Operator menetapkan `state.json` tetap kanonis di Gateway;
-worker3/4/5 memakai `BACKEND_API_URL` ke `https://ui.utama.naufix.space`, jadi
-state dibaca bersama melalui API dan tidak disalin ke masing-masing VPS.
-Pemilihan target distribusi Vault kini eksplisit dan telah dideploy, tetapi
-distribusi belum dijalankan; profil Worker3 sudah aktif di Vault sehingga
-adopsi baru tidak diperlukan. Environment Gateway belum memiliki Trusted
-Device lokal. Sebelum Vault, operator menjalankan
-`init` di Gateway, mengunggah enrollment JSON ke Pengaturan → Perangkat
-tepercaya, menyetujui fingerprint, lalu menjalankan `prepare-browser` di
-Gateway:
-
-```bash
-python3 -m tools.trusted_device init --origin https://ui.utama.naufix.space --name "Codex Gateway"
-python3 -m tools.trusted_device prepare-browser --origin https://ui.utama.naufix.space
-```
-
-Pilih hanya worker4 dan worker5 pada distribusi. Ticket #171 dan parent #166
-tetap terbuka; jangan aktifkan worker4/5 sebelum inventaris profil
-terverifikasi.
+Trusted Device Gateway sudah disetujui dan sesi browser lokal tersedia; jangan
+meminta enrollment atau persetujuan ulang. Playwright Python belum tersedia
+di host ini, jadi runner `trusted_device_browser` belum bisa membuka Chromium.
+Script same-origin sementara dipakai untuk API selama handoff ini dan tidak
+disimpan ke repo. Untuk sesi berikutnya, pasang Playwright Python lalu gunakan
+helper `tools.trusted_device_browser.open_trusted_context()`; jangan menyalin
+cookie atau storage state ke log/chat.
 
 Worker `worker3-api` memakai host domain `bot.worker3.naufix.space` dan Compose
 project `tme3bot-worker-utama`. Dari Gateway gunakan SSH alias `worker3` pada
