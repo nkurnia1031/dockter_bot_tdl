@@ -88,7 +88,7 @@ describe('ProfileVaultPage', () => {
       if (url === '/api/v1/profiles/management') return new Response(JSON.stringify({
         workers: [
           { name: 'remote-1', enabled: true, online: true, secure: true },
-          { name: 'remote-2', enabled: true, online: true, secure: true }
+          { name: 'remote-2', enabled: false, online: false, secure: true }
         ],
         items: [{ name: 'archive', active: true, status: 'stored', vault: true, desired_revision: 7, workers: [] }]
       }), { status: 200 });
@@ -109,13 +109,17 @@ describe('ProfileVaultPage', () => {
     }));
 
     render(ProfileVaultPage);
-    await fireEvent.click(await screen.findByRole('button', { name: 'Distribusikan archive revision 7 ke semua worker' }));
+    const distributeButton = await screen.findByRole('button', { name: 'Distribusikan archive revision 7 ke 0 worker' });
+    expect(distributeButton.hasAttribute('disabled')).toBe(true);
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih remote-1 sebagai target distribusi' }));
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih remote-2 sebagai target distribusi' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Distribusikan archive revision 7 ke 2 worker' }));
     expect(await screen.findByText(/Unduh arsip dari channel/)).toBeTruthy();
     expect(screen.getByText(/snapshot: remote-1, remote-2/)).toBeTruthy();
     expect(screen.getByRole('button', { name: `Retry distribusi ${operation.id} pada remote-1` })).toBeTruthy();
     const submit = requests.find((request) => request.method === 'POST' && request.url === '/api/v1/profiles/archive/distributions');
     expect(submit?.headers.get('Idempotency-Key')).toBeTruthy();
-    expect(submit?.body).toBeNull();
+    expect(JSON.parse(submit?.body || '{}').workers).toEqual(['remote-1', 'remote-2']);
     const retryButton = screen.getByRole('button', { name: `Retry distribusi ${operation.id} pada remote-1` });
     await waitFor(() => expect(retryButton.hasAttribute('disabled')).toBe(false));
     await fireEvent.click(retryButton);

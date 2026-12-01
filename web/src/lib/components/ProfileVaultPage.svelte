@@ -35,6 +35,7 @@
   let checkedAt = $state('');
   let deletingProfile = $state('');
   let distributionBusy = $state('');
+  let distributionTargets = $state<Record<string, string[]>>({});
   let distributionOperations = $state<Record<string, DistributionOperation[]>>({});
   let distributionEvents = $state<Record<string, DistributionEvents>>({});
 
@@ -83,16 +84,27 @@
       : `profile-distribution-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   }
 
+  function setDistributionTarget(profileName: string, workerName: string, checked: boolean) {
+    const selected = new Set(distributionTargets[profileName] || []);
+    if (checked) selected.add(workerName);
+    else selected.delete(workerName);
+    distributionTargets = { ...distributionTargets, [profileName]: [...selected].sort() };
+  }
+
   async function distribute(profile: Profile) {
     if (distributionBusy) return;
+    const selectedWorkers = [...(distributionTargets[profile.name] || [])].sort();
+    if (selectedWorkers.length === 0) return;
     distributionBusy = profile.name;
     failure = '';
     notice = '';
     try {
       const operation = await api<DistributionOperation>(`/profiles/${encodeURIComponent(profile.name)}/distributions`, {
-        method: 'POST', headers: { 'Idempotency-Key': idempotencyKey() }
+        method: 'POST',
+        headers: { 'Idempotency-Key': idempotencyKey() },
+        body: JSON.stringify({ workers: selectedWorkers })
       });
-      notice = `Distribusi ${profile.name} revision ${operation.revision} masuk antrean (${operation.id}).`;
+      notice = `Distribusi ${profile.name} revision ${operation.revision} ke ${selectedWorkers.join(', ')} masuk antrean (${operation.id}).`;
       await loadDistributionOperations();
     } catch (cause) {
       failure = cause instanceof Error ? cause.message : `Distribusi ${profile.name} gagal dimulai.`;
@@ -214,16 +226,45 @@
               <h3 class="font-extrabold">{profile.name}</h3>
               <div class="flex items-center gap-2">
                 <span class="badge">{statusLabel(profile.status)}</span>
-                {#if profile.desired_revision && workers.length > 0}
-                  <button class="button" onclick={() => distribute(profile)} disabled={Boolean(distributionBusy)} aria-label={`Distribusikan ${profile.name} revision ${profile.desired_revision} ke semua worker`}>
-                    <Send size={15}/>{distributionBusy === profile.name ? 'Mengantrikan...' : `Distribusikan r${profile.desired_revision}`}
-                  </button>
-                {/if}
                 <button class="button secondary" onclick={() => deleteBundle(profile)} disabled={Boolean(deletingProfile)} aria-label={`Hapus bundle ${profile.name} dari Vault`}>
                   <Trash2 size={15}/>{deletingProfile === profile.name ? 'Menghapus...' : 'Hapus dari Vault'}
                 </button>
               </div>
             </div>
+            {#if profile.desired_revision && workers.length > 0}
+              {@const selectedWorkers = distributionTargets[profile.name] || []}
+              <fieldset class="mt-4 rounded-xl border border-[var(--line)] p-3" disabled={Boolean(distributionBusy)}>
+                <legend class="px-1 text-sm font-bold">Pilih target untuk revision {profile.desired_revision}</legend>
+                <p class="muted mb-3 text-xs">Hanya worker yang dicentang akan menerima salinan sesi. Worker nonaktif tetap dapat dipilih untuk persiapan.</p>
+                <div class="grid gap-2 sm:grid-cols-2">
+                  {#each workers as worker (worker.name)}
+                    <label class="flex items-start gap-2 rounded-lg border border-[var(--line)] p-2 text-sm {worker.secure ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}">
+                      <input
+                        type="checkbox"
+                        class="mt-1"
+                        checked={selectedWorkers.includes(worker.name)}
+                        disabled={!worker.secure}
+                        onchange={(event) => setDistributionTarget(profile.name, worker.name, event.currentTarget.checked)}
+                        aria-label={`Pilih ${worker.name} sebagai target distribusi`}
+                      />
+                      <span>
+                        <b>{worker.name}</b>
+                        <span class="muted block text-xs">{worker.enabled ? 'Admission aktif' : 'Nonaktif'} · {worker.online ? 'online' : 'offline'}</span>
+                        {#if !worker.secure}<span class="block text-xs text-rose-600">Endpoint tidak memakai HTTPS</span>{/if}
+                      </span>
+                    </label>
+                  {/each}
+                </div>
+                <button
+                  class="button mt-3"
+                  onclick={() => distribute(profile)}
+                  disabled={Boolean(distributionBusy) || selectedWorkers.length === 0}
+                  aria-label={`Distribusikan ${profile.name} revision ${profile.desired_revision} ke ${selectedWorkers.length} worker`}
+                >
+                  <Send size={15}/>{distributionBusy === profile.name ? 'Mengantrikan...' : `Distribusikan r${profile.desired_revision} ke ${selectedWorkers.length} worker`}
+                </button>
+              </fieldset>
+            {/if}
             {#if profile.error}<p class="mt-2 text-sm text-rose-600">{profile.error}</p>{/if}
             {#each (distributionOperations[profile.name] || []).slice(0, 3) as operation (operation.id)}
               {@const operationEvents = distributionEvents[operation.id]}

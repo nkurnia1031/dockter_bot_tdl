@@ -3838,6 +3838,14 @@ class BackendApiTests(unittest.TestCase):
 
     def test_manual_vault_distribution_pins_workers_revision_and_accepts_durable_worker_events(self):
         headers = self.login()
+        worker4 = "bot.worker4.naufix.space"
+        worker5 = "bot.worker5.naufix.space"
+        self.workers.values[worker4] = {
+            "url": f"https://{worker4}", "token": "worker4-token-long-enough", "enabled": False,
+        }
+        self.workers.values[worker5] = {
+            "url": f"https://{worker5}", "token": "worker5-token-long-enough", "enabled": False,
+        }
         vault = ProfileProvisioningStore(self.jobs.path, Path(self.temp.name) / "vault")
         provision = vault.begin(
             profile="default", actor_user_id=42, bootstrap_worker="local",
@@ -3857,27 +3865,29 @@ class BackendApiTests(unittest.TestCase):
         response = self.client.post(
             "/api/v1/profiles/default/distributions",
             headers={**headers, "Idempotency-Key": "vault-distribution-once"},
+            json={"workers": [worker5, worker4]},
         )
         self.assertEqual(response.status_code, 202, response.text)
         operation = response.json()
         self.assertEqual(operation["revision"], 1)
-        self.assertEqual(operation["target_workers"], ["local"])
+        self.assertEqual(operation["target_workers"], [worker4, worker5])
         self.assertEqual(operation["status"], "queued")
         self.assertEqual(wake, [True])
 
         duplicate = self.client.post(
             "/api/v1/profiles/default/distributions",
             headers={**headers, "Idempotency-Key": "vault-distribution-once"},
+            json={"workers": [worker4, worker5]},
         )
         self.assertEqual(duplicate.status_code, 202, duplicate.text)
         self.assertEqual(duplicate.json()["id"], operation["id"])
-        self.assertEqual(duplicate.json()["target_workers"], ["local"])
+        self.assertEqual(duplicate.json()["target_workers"], [worker4, worker5])
         self.assertEqual(wake, [True])
 
         internal_headers = {
             "Authorization": "Bearer internal",
-            "X-Worker-Name": "local",
-            "X-Worker-Token": "secret",
+            "X-Worker-Name": worker4,
+            "X-Worker-Token": "worker4-token-long-enough",
         }
         event = {
             "profile": "default", "revision": 1, "sequence": 1,
@@ -3914,6 +3924,53 @@ class BackendApiTests(unittest.TestCase):
             ["queued", "archive_download", "session_install"],
         )
         self.assertNotIn("synthetic-session", progress.text)
+
+    def test_vault_distribution_requires_explicit_secure_registered_workers(self):
+        headers = self.login()
+        vault = ProfileProvisioningStore(self.jobs.path, Path(self.temp.name) / "vault")
+        provision = vault.begin(
+            profile="default", actor_user_id=42, bootstrap_worker="local",
+            source="adoption", target_workers=["local"],
+        )
+        bundle = build_profile_bundle({"data/session": b"synthetic-session"}, 42)
+        vault.store_bundle(provision, 42, bundle)
+        self.context.profile_provisioner = type("Provisioner", (), {"store": vault})()
+        self.context.profile_distribution_store = ProfileDistributionStore(self.jobs.path)
+
+        missing = self.client.post(
+            "/api/v1/profiles/default/distributions",
+            headers={**headers, "Idempotency-Key": "vault-distribution-missing-targets"},
+            json={},
+        )
+        self.assertEqual(missing.status_code, 422)
+        self.assertEqual(missing.json()["error"]["code"], "PROFILE_DISTRIBUTION_TARGETS_REQUIRED")
+
+        unknown = self.client.post(
+            "/api/v1/profiles/default/distributions",
+            headers={**headers, "Idempotency-Key": "vault-distribution-unknown-target"},
+            json={"workers": ["not-registered.example.test"]},
+        )
+        self.assertEqual(unknown.status_code, 422)
+        self.assertEqual(unknown.json()["error"]["code"], "PROFILE_DISTRIBUTION_TARGET_INVALID")
+
+        insecure = self.client.post(
+            "/api/v1/profiles/default/distributions",
+            headers={**headers, "Idempotency-Key": "vault-distribution-insecure-target"},
+            json={"workers": ["local"]},
+        )
+        self.assertEqual(insecure.status_code, 409)
+        self.assertEqual(insecure.json()["error"]["code"], "PROFILE_DISTRIBUTION_REQUIRES_HTTPS")
+
+        self.workers.values["untokened.example.test"] = {
+            "url": "https://untokened.example.test", "token": "", "enabled": False,
+        }
+        missing_token = self.client.post(
+            "/api/v1/profiles/default/distributions",
+            headers={**headers, "Idempotency-Key": "vault-distribution-missing-token"},
+            json={"workers": ["untokened.example.test"]},
+        )
+        self.assertEqual(missing_token.status_code, 409)
+        self.assertEqual(missing_token.json()["error"]["code"], "PROFILE_DISTRIBUTION_TARGET_UNAVAILABLE")
 
     def test_profile_management_uses_fast_worker_health_check(self):
         headers = self.login()

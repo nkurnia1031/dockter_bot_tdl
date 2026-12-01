@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import Depends, Header, Request
 
 from tme3bot.domain.models import DomainError
+from tme3bot.profile_provisioning import profile_transfer_is_secure
 from tme3bot.worker_registry import worker_names_for_config
 
 
@@ -42,6 +43,7 @@ def register_profile_distribution(
     def start_distribution(
         profile: str,
         request: Request,
+        body: dict[str, Any] = Body(default={}),
         actor=Depends(current_actor),
         idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=1, max_length=200),
     ):
@@ -66,6 +68,44 @@ def register_profile_distribution(
         )))
         if not workers:
             raise DomainError("WORKERS_UNAVAILABLE", "Tidak ada worker terdaftar untuk distribusi.", status_code=409)
+        raw_targets = body.get("workers")
+        if (
+            set(body) != {"workers"}
+            or not isinstance(raw_targets, list)
+            or not raw_targets
+            or len(raw_targets) > 64
+            or any(not isinstance(worker, str) for worker in raw_targets)
+        ):
+            raise DomainError(
+                "PROFILE_DISTRIBUTION_TARGETS_REQUIRED",
+                "Pilih setidaknya satu worker HTTPS untuk menerima profil.",
+                status_code=422,
+            )
+        selected_workers = [worker.strip().lower() for worker in raw_targets]
+        if (
+            any(not worker for worker in selected_workers)
+            or len(selected_workers) != len(set(selected_workers))
+            or any(worker not in workers for worker in selected_workers)
+        ):
+            raise DomainError(
+                "PROFILE_DISTRIBUTION_TARGET_INVALID",
+                "Target distribusi berisi worker duplikat atau tidak terdaftar.",
+                status_code=422,
+            )
+        for worker in selected_workers:
+            record = registered_workers.get(worker)
+            if record is None or not profile_transfer_is_secure(str(record.get("url") or "")):
+                raise DomainError(
+                    "PROFILE_DISTRIBUTION_REQUIRES_HTTPS",
+                    "Distribusi Vault hanya diizinkan ke worker dengan endpoint HTTPS.",
+                    status_code=409,
+                )
+            if len(str(record.get("token") or "")) < 16:
+                raise DomainError(
+                    "PROFILE_DISTRIBUTION_TARGET_UNAVAILABLE",
+                    "Worker belum memiliki credential distribusi yang valid.",
+                    status_code=409,
+                )
         if (
             int(getattr(config, "backup_channel_id", 0) or 0) == 0
             or not str(getattr(config, "backup_channel_ref", "") or "").strip()
@@ -83,7 +123,7 @@ def register_profile_distribution(
             revision=int(revision["revision"]),
             bundle_sha256=str(revision["bundle_sha256"]),
             telegram_user_id=int(revision["telegram_user_id"]),
-            target_workers=workers,
+            target_workers=sorted(selected_workers),
         )
         request.state.activity_operation_id = operation["id"]
         service = getattr(context, "profile_distribution_service", None)
