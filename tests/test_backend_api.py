@@ -1499,6 +1499,40 @@ class BackendApiTests(unittest.TestCase):
         )
         self.assertEqual(local_target.status_code, 404, local_target.text)
 
+    def test_full_hides_runtime_readiness_for_workers_removed_from_registry(self):
+        self.workers.values["bot.worker1.naufix.space"] = {
+            "url": "https://bot.worker1.naufix.space",
+            "token": "worker-token",
+            "enabled": True,
+        }
+        self.runtime_readiness_store.apply_export_scan(
+            checked_at="2026-12-01T00:00:00Z",
+            workers=[
+                {"worker": "bot.worker1.naufix.space", "status": "success"},
+                {"worker": "worker3-api.naufix.space", "status": "failed"},
+            ],
+            profiles={
+                "bot.worker1.naufix.space": [
+                    {"profile": "default", "ready": True}
+                ]
+            },
+        )
+
+        response = self.client.get(
+            "/api/v1/profiles/local", headers=self.login(42)
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        readiness = response.json()["runtime_readiness"]
+        self.assertEqual(
+            [item["name"] for item in readiness["workers"]],
+            ["bot.worker1.naufix.space"],
+        )
+        self.assertEqual(
+            {item["worker"] for item in readiness["cells"]},
+            {"bot.worker1.naufix.space"},
+        )
+
     def test_lite_tts_submit_uses_fresh_offline_probe_before_capability_probe(self):
         self.context.config.gateway_mode = "lite"
         self.control.gateway_mode = "lite"

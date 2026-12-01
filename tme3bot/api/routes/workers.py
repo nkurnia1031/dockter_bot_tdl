@@ -168,14 +168,16 @@ def _runtime_readiness_snapshot(context) -> dict:
     if not isinstance(snapshot, dict):
         return {"checked_at": "", "workers": [], "cells": []}
     config = getattr(context, "config", None)
-    if str(getattr(config, "gateway_mode", "full") or "full").strip().lower() != "lite":
-        return snapshot
+    mode = str(getattr(config, "gateway_mode", "full") or "full").strip().lower()
     registry = getattr(context, "worker_registry", None)
-    records = registry.list() if callable(getattr(registry, "list", None)) else {}
+    list_workers = getattr(registry, "list", None)
+    if not callable(list_workers):
+        return snapshot if mode != "lite" else {**snapshot, "workers": [], "cells": []}
+    records = list_workers()
     allowed = set(worker_names_for_config(
         records if isinstance(records, dict) else {},
         config,
-        gateway_mode="lite",
+        gateway_mode=mode,
     ))
     result = dict(snapshot)
     result["workers"] = [
