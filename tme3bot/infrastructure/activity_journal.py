@@ -12,12 +12,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tme3bot.domain.models import DomainError
+from tme3bot.worker_registry import valid_worker_name
 
 RETENTION_DAYS = 90
 DEFAULT_PAGE_SIZE = 100
 MAX_PAGE_SIZE = 200
 _SAFE_PROFILE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}\Z")
-_SAFE_WORKER_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}\Z")
 _SAFE_ERROR_RE = re.compile(r"[A-Z][A-Z0-9_]{0,79}\Z")
 
 
@@ -237,7 +237,9 @@ class ActivityJournalStore:
         except (TypeError, ValueError, OverflowError):
             safe_actor = None
         safe_profile = _safe_identifier(profile, _SAFE_PROFILE_RE)
-        safe_worker = _safe_identifier(worker, _SAFE_WORKER_RE)
+        safe_worker = str(worker or "").strip().lower()
+        if not valid_worker_name(safe_worker):
+            safe_worker = ""
         safe_operation = _safe_uuid(operation_id) or ""
         safe_job = _safe_uuid(job_id) or ""
         safe_activity_type = str(activity_type or "request").lower()
@@ -387,7 +389,9 @@ class ActivityJournalStore:
             clauses.append("profile = ?")
             params.append(value)
         if worker:
-            value = _safe_identifier(worker, _SAFE_WORKER_RE)
+            value = str(worker or "").strip().lower()
+            if not valid_worker_name(value):
+                value = ""
             if not value:
                 raise DomainError("ACTIVITY_FILTER_INVALID", "Filter worker tidak valid.", status_code=422)
             clauses.append("worker = ?")

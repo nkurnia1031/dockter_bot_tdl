@@ -9,8 +9,8 @@ from typing import Any
 
 from tme3bot.names import normalize_profile_name
 from tme3bot.persistence import utc_now_iso, write_json_atomic_private
+from tme3bot.worker_registry import valid_worker_name
 
-_WORKER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _RUNTIME_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 _REASON_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,79}$")
 _FINGERPRINT_RE = re.compile(r"^[a-f0-9]{64}$")
@@ -127,7 +127,7 @@ class RuntimeReadinessStore:
                     continue
                 name = str(raw.get("worker") or raw.get("name") or "").strip().lower()
                 status = str(raw.get("status") or "")
-                if not _WORKER_RE.fullmatch(name) or status not in {"success", "failed", "disabled"}:
+                if not valid_worker_name(name) or status not in {"success", "failed", "disabled"}:
                     continue
                 error_code = _reason(raw.get("error_code"), "WORKER_SCAN_FAILED")
                 worker_map[name] = {
@@ -190,7 +190,7 @@ class RuntimeReadinessStore:
             if not isinstance(raw, dict):
                 continue
             worker = str(raw.get("worker") or raw.get("name") or "").strip().lower()
-            if _WORKER_RE.fullmatch(worker) and raw.get("status") in {"success", "succeeded"}:
+            if valid_worker_name(worker) and raw.get("status") in {"success", "succeeded"}:
                 successful_workers.add(worker)
         with self._lock:
             self._load_locked()
@@ -252,7 +252,7 @@ class RuntimeReadinessStore:
         checked_at: str | None = None,
     ) -> bool:
         normalized_worker = str(worker or "").strip().lower()
-        if not _WORKER_RE.fullmatch(normalized_worker):
+        if not valid_worker_name(normalized_worker):
             return False
         with self._lock:
             self._load_locked()
@@ -283,7 +283,7 @@ class RuntimeReadinessStore:
         successful_workers = {
             str(worker or "").strip().lower()
             for worker in profiles
-            if _WORKER_RE.fullmatch(str(worker or "").strip().lower())
+            if valid_worker_name(str(worker or "").strip().lower())
         }
         with self._lock:
             self._load_locked()
@@ -346,7 +346,7 @@ class RuntimeReadinessStore:
         successful_workers = {
             str(worker or "").strip().lower()
             for worker in profiles
-            if _WORKER_RE.fullmatch(str(worker or "").strip().lower())
+            if valid_worker_name(str(worker or "").strip().lower())
         }
         with self._lock:
             self._load_locked()
@@ -488,7 +488,7 @@ class RuntimeReadinessStore:
                     continue
                 worker = str(raw.get("worker") or raw.get("name") or "").strip().lower()
                 status = str(raw.get("status") or "")
-                if not _WORKER_RE.fullmatch(worker) or status not in {"success", "failed", "disabled"}:
+                if not valid_worker_name(worker) or status not in {"success", "failed", "disabled"}:
                     continue
                 error_code = _reason(raw.get("error_code"), "WORKER_SCAN_FAILED")
                 worker_map[worker] = {
@@ -817,7 +817,7 @@ class RuntimeReadinessStore:
         """Clear observations after profile data changes without reporting failure."""
         normalized_worker = str(worker or "").strip().lower()
         normalized_profile = normalize_profile_name(str(profile or ""))
-        if not _WORKER_RE.fullmatch(normalized_worker) or not normalized_profile:
+        if not valid_worker_name(normalized_worker) or not normalized_profile:
             return False
         with self._lock:
             self._load_locked()
@@ -856,7 +856,7 @@ class RuntimeReadinessStore:
         """Invalidate cells whose pinned Upload evidence uses this profile."""
         normalized_worker = str(worker or "").strip().lower()
         normalized_sender = normalize_profile_name(str(sender_profile or ""))
-        if not _WORKER_RE.fullmatch(normalized_worker) or not normalized_sender:
+        if not valid_worker_name(normalized_worker) or not normalized_sender:
             return False
         changed = False
         with self._lock:
@@ -972,7 +972,7 @@ def _normalize_snapshot(
             continue
         name = str(raw.get("name") or "").strip().lower()
         status = str(raw.get("status") or "")
-        if not _WORKER_RE.fullmatch(name) or status not in {"success", "failed", "disabled"}:
+        if not valid_worker_name(name) or status not in {"success", "failed", "disabled"}:
             continue
         safe_workers[name] = {
             "name": name,
@@ -1049,7 +1049,7 @@ def _cell_key(
     )
     normalized_runtime = str(runtime or "").strip().lower()
     if (
-        not _WORKER_RE.fullmatch(normalized_worker)
+        not valid_worker_name(normalized_worker)
         or not _RUNTIME_RE.fullmatch(normalized_runtime)
     ):
         return None

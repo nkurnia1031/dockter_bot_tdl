@@ -80,7 +80,7 @@ from tme3bot.profile_provisioning import profile_transfer_is_secure
 from tme3bot.storage_catalog import build_storage_caption, storage_item_dict
 from tme3bot.storage_links import sign_storage_item, verify_storage_item
 from tme3bot.utility import utility_setting_specs
-from tme3bot.worker_registry import worker_names_for_config
+from tme3bot.worker_registry import valid_worker_name, worker_names_for_config
 
 LOGGER = logging.getLogger(__name__)
 bearer = HTTPBearer(auto_error=False)
@@ -362,8 +362,10 @@ def create_backend_app(context: BackendContext) -> FastAPI:
 
                 def safe_target_value(value, *, kind: str) -> str:
                     candidate = str(value or "").strip().lower()
-                    if kind in {"profile", "worker"}:
+                    if kind == "profile":
                         return candidate if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", candidate) else ""
+                    if kind == "worker":
+                        return candidate if valid_worker_name(candidate) else ""
                     try:
                         return str(uuid.UUID(candidate))
                     except (TypeError, ValueError, AttributeError):

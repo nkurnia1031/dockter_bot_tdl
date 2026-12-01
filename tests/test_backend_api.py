@@ -4677,6 +4677,36 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(ack.status_code, 200)
         self.assertEqual(ack.json()["status"], "applied")
 
+    def test_desired_worker_settings_accept_canonical_fqdn_identity(self):
+        worker = "bot.utama.naufix.space"
+        self.workers.values[worker] = {
+            "url": f"https://{worker}",
+            "token": "worker-fqdn-secret",
+            "enabled": True,
+        }
+        headers = self.login()
+        updated = self.client.put(
+            f"/api/v1/runtime/settings?scope=worker&worker={worker}",
+            headers=headers,
+            json={
+                "expected_version": 0,
+                "values": {"tts_part_retries": 4},
+            },
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["settings"]["tts_part_retries"], 4)
+
+        manifest = self.client.get(
+            f"/internal/v1/runtime/settings?worker={worker}",
+            headers={
+                "Authorization": "Bearer internal",
+                "X-Worker-Token": "worker-fqdn-secret",
+            },
+        )
+        self.assertEqual(manifest.status_code, 200, manifest.text)
+        self.assertEqual(manifest.json()["worker"], worker)
+        self.assertEqual(manifest.json()["settings"]["tts_part_retries"], 4)
+
     def test_desired_settings_api_requires_actor_and_redacts_secrets(self):
         denied = self.client.get("/api/v1/runtime/settings?scope=telegram")
         self.assertEqual(denied.status_code, 401)
@@ -5553,6 +5583,40 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(audit, (accepted.json()["id"], "default", "local"))
         self.assertIsNone(self.runtime_readiness_store.cell("local", None, "utility"))
         self.assertEqual(checker_calls, [])
+
+    def test_utility_activity_preserves_canonical_worker_fqdn(self):
+        worker = "bot.utama.naufix.space"
+        self.workers.values[worker] = {
+            "url": f"https://{worker}",
+            "token": "worker-token",
+            "enabled": True,
+        }
+        self.control.runtime_readiness_gate = RuntimeReadinessGate(
+            self.runtime_readiness_store
+        )
+        self.runtime_readiness_store.apply_export_scan(
+            checked_at="2026-11-30T10:00:00Z",
+            workers=[{"worker": worker, "status": "success"}],
+            profiles={worker: []},
+        )
+
+        accepted = self.client.post(
+            "/api/v1/utility/jobs",
+            headers=self.login(),
+            json={
+                "utility": "compress",
+                "folders": ["/workspace/archive"],
+                "worker": worker,
+            },
+        )
+
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        with sqlite3.connect(self.activity_journal.path) as db:
+            audit = db.execute(
+                "SELECT job_id, profile, worker FROM api_activity "
+                "WHERE route='/api/v1/utility/jobs' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        self.assertEqual(audit, (accepted.json()["id"], "default", worker))
 
     def test_utility_video_options_are_normalized_and_persisted_per_job(self):
         self.control.runtime_readiness_gate = RuntimeReadinessGate(

@@ -108,6 +108,21 @@ class RuntimeReadinessStoreTests(unittest.TestCase):
             self.assertNotIn("stdout", public_resolver["last_attempt"])
             self.assertNotIn("session", public_resolver["last_attempt"])
 
+    def test_worker_fqdn_is_preserved_in_runtime_readiness(self):
+        with tempfile.TemporaryDirectory() as raw:
+            store = RuntimeReadinessStore(Path(raw) / "runtime-readiness.json")
+            worker = "bot.utama.naufix.space"
+            self.assertTrue(
+                store.upsert_cell(
+                    worker=worker,
+                    profile=None,
+                    runtime="resolver",
+                    ready=True,
+                    fingerprint="a" * 64,
+                )
+            )
+            self.assertEqual(store.cell(worker, None, "resolver")["worker"], worker)
+
     def test_real_command_result_updates_only_its_cell_without_a_fingerprint(self):
         with tempfile.TemporaryDirectory() as raw:
             store = RuntimeReadinessStore(Path(raw) / "runtime-readiness.json")

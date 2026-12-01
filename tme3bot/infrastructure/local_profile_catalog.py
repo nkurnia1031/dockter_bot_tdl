@@ -11,6 +11,7 @@ from typing import Any
 
 from tme3bot.names import normalize_profile_name
 from tme3bot.persistence import write_json_atomic
+from tme3bot.worker_registry import valid_worker_name
 
 LOGGER = logging.getLogger(__name__)
 
@@ -83,7 +84,7 @@ class LocalProfileCatalog:
     ) -> dict[str, Any] | None:
         """Replace one worker's catalog snapshot while preserving every other worker."""
         selected_worker = str(worker or "").strip().lower()
-        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", selected_worker):
+        if not valid_worker_name(selected_worker):
             raise ValueError("worker name is invalid")
         if status not in {"success", "failed", "disabled"}:
             raise ValueError("worker scan status is invalid")
@@ -146,7 +147,7 @@ class LocalProfileCatalog:
         """Remove a confirmed worker-local profile and advance the scan revision."""
         selected_worker = str(worker or "").strip().lower()
         selected_profile = normalize_profile_name(str(profile or ""))
-        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", selected_worker):
+        if not valid_worker_name(selected_worker):
             raise ValueError("worker name is invalid")
         if not selected_profile:
             raise ValueError("profile name is invalid")
@@ -222,7 +223,7 @@ class LocalProfileCatalog:
             status = str(raw.get("status") or "")
             if (
                 not name
-                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", name)
+                or not valid_worker_name(name)
                 or status not in {"success", "failed", "disabled"}
             ):
                 continue

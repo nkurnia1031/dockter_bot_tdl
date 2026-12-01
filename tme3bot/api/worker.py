@@ -33,6 +33,7 @@ from tme3bot.profile_diagnostics import PROFILE_TDL_DIAGNOSTIC_CODES
 from tme3bot.profile_provisioning import MAX_PROFILE_BUNDLE_BYTES, MAX_SESSION_ARCHIVE_BYTES
 from tme3bot.rclone import RcloneError
 from tme3bot.names import normalize_profile_name
+from tme3bot.worker_registry import valid_worker_name
 
 LOGGER = logging.getLogger(__name__)
 bearer = HTTPBearer(auto_error=False)
@@ -866,7 +867,7 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
         if (
             set(body) != allowed
             or not re.fullmatch(r"[0-9a-fA-F-]{36}", operation_id)
-            or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", str(body.get("worker") or ""))
+            or not valid_worker_name(str(body.get("worker") or ""))
             or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", str(body.get("profile") or ""))
             or type(body.get("revision")) is not int or int(body["revision"]) < 1
             or type(body.get("telegram_user_id")) is not int or int(body["telegram_user_id"]) < 1
@@ -938,7 +939,7 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
         if (
             not re.fullmatch(r"[0-9a-fA-F-]{36}", operation_id)
             or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", profile)
-            or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", worker)
+            or not valid_worker_name(worker)
             or revision < 1
             or telegram_user_id < 1
             or event_sequence_start < 0
@@ -1129,12 +1130,12 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
             if isinstance(reasons, list) and str(code) in allowed_codes
         ] if isinstance(reasons, list) else []
         raw_worker_name = str(getattr(context.config, "backup_node_name", "worker") or "worker")
-        worker_name = raw_worker_name if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw_worker_name) else "worker"
+        worker_name = raw_worker_name if valid_worker_name(raw_worker_name) else "worker"
         fingerprint = str(result.get("fingerprint") or "").strip().lower()
         if not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
             fingerprint = ""
         return {
-            "worker": worker_name[:64],
+            "worker": worker_name,
             "profile": normalized,
             "checked_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             "ready": bool(result.get("ready")),

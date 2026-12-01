@@ -141,7 +141,7 @@ class ProfileDistributionTests(unittest.TestCase):
             "operation_id": "a36b11cb-2135-4fce-89c2-772b0eb25792",
             "profile": "archive",
             "revision": 7,
-            "worker": "remote-1",
+            "worker": "bot.worker1.naufix.space",
         }
         encrypted = encrypt_distribution_bundle(self.bundle, **args)
         self.assertEqual(encrypted, encrypt_distribution_bundle(self.bundle, **args))

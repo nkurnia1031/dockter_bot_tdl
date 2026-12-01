@@ -140,6 +140,10 @@ class ContainerBuildTests(unittest.TestCase):
             "WORKER_LOCAL_BACKEND_API_URL=https://ui.utama.naufix.space",
             gateway_here,
         )
+        local_worker_env = (PROJECT_ROOT / ".env.worker.local.example").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("BACKUP_NODE_NAME=bot.utama.naufix.space", local_worker_env)
         telegram_service = gateway.split("  telegram:", 1)[1].split(
             "  worker-local:", 1
         )[0]

@@ -9,8 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from tme3bot.worker_registry import valid_worker_name
 
-_WORKER_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}\Z")
 _PROFILE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}\Z")
 _LOG_RUNTIME_RE = re.compile(r"[a-z][a-z0-9_]{0,47}\Z")
 _CODE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,79}\Z")
@@ -54,7 +54,7 @@ def _safe_target(value: Any) -> dict[str, str] | None:
     worker = str(value.get("worker") or "").strip().lower()
     runtime = str(value.get("runtime") or "").strip().lower()
     kind = str(value.get("kind") or "")
-    if not _WORKER_RE.fullmatch(worker):
+    if not valid_worker_name(worker):
         return None
     if kind == "worker":
         return {"kind": kind, "worker": worker}
@@ -259,7 +259,7 @@ class ProfileScanOperationStore:
         worker_name = str(worker or "").strip().lower()
         profile_name = str(profile or "").strip().lower()
         runtime_name = str(runtime or "").strip().lower()
-        if not _WORKER_RE.fullmatch(worker_name):
+        if not valid_worker_name(worker_name):
             return None
         if profile_name and not _PROFILE_RE.fullmatch(profile_name):
             return None
@@ -322,7 +322,7 @@ class ProfileScanOperationStore:
         """Read one worker's persisted log stream after a monotonically increasing cursor."""
         operation_id = str(operation_id or "")
         worker_name = str(worker or "").strip().lower()
-        if not _WORKER_RE.fullmatch(worker_name):
+        if not valid_worker_name(worker_name):
             return None
         if isinstance(after_sequence, bool) or not isinstance(after_sequence, int):
             return None
@@ -394,7 +394,7 @@ class ProfileScanOperationStore:
         checks: dict[str, Any] | None = None,
     ) -> None:
         name = str(worker_name or "").strip().lower()
-        if not _WORKER_RE.fullmatch(name) or status not in _WORKER_STATUSES:
+        if not valid_worker_name(name) or status not in _WORKER_STATUSES:
             return
         safe_phase = phase if _PHASE_RE.fullmatch(str(phase or "")) else ""
         safe_code = error_code if _CODE_RE.fullmatch(str(error_code or "")) else ""
@@ -467,7 +467,7 @@ class ProfileScanOperationStore:
     ) -> None:
         worker = str(worker_name or "").strip().lower()
         profile = str(profile_name or "").strip().lower()
-        if not _WORKER_RE.fullmatch(worker) or not _PROFILE_RE.fullmatch(profile):
+        if not valid_worker_name(worker) or not _PROFILE_RE.fullmatch(profile):
             return
         if status not in _PROFILE_STATUSES:
             return

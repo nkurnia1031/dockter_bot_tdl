@@ -105,6 +105,28 @@ class BackupChannelDownloadTests(unittest.TestCase):
         self.assertIn("scanning", [item[0] for item in progress])
         self.assertEqual(progress[-1][0], "downloaded")
 
+    def test_backup_selection_accepts_long_canonical_worker_fqdn(self):
+        worker = f"{'a' * 63}.{'b' * 63}.naufix.space"
+        client = FakeTdlClient(messages=[{
+            "id": 88,
+            "type": "document",
+            "file_name": "backup.7z.001",
+            "caption": f"Backup node={worker} run=81a8f86e1434\nPart: backup.7z.001",
+        }])
+
+        result = download_backup_parts(
+            client,
+            channel_ref="12345",
+            node_name=worker,
+            run_id="81a8f86e1434-full-run-id",
+            parts=[{"part_name": "backup.7z.001"}],
+            destination=self.destination,
+        )
+
+        self.assertEqual(client.downloaded_ids, [88])
+        self.assertEqual([item.message_id for item in result], [88])
+        self.assertEqual(result[0].path.read_bytes(), b"part-88")
+
     def test_missing_selected_run_fails_without_download(self):
         client = FakeTdlClient(messages=[])
         with self.assertRaises(BackupChannelDownloadError) as raised:
@@ -156,6 +178,7 @@ class BackupChannelDownloadTests(unittest.TestCase):
 
     def test_profile_distribution_fetches_exact_message_and_binds_caption(self):
         operation_id = "a36b11cb-2135-4fce-89c2-772b0eb25792"
+        worker = f"{'a' * 63}.{'b' * 63}.naufix.space"
 
         class DistributionClient:
             def __init__(self, caption):
@@ -179,7 +202,7 @@ class BackupChannelDownloadTests(unittest.TestCase):
 
         caption = (
             "#profile_distribution\n"
-            f"Operation: {operation_id}\nProfile: archive\nRevision: 7\nWorker: remote-2\n"
+            f"Operation: {operation_id}\nProfile: archive\nRevision: 7\nWorker: {worker}\n"
             "Bundle-SHA256: " + "a" * 64 + "\nArchive-SHA256: " + "b" * 64
             + "\nPart-Index: 1\nPart-Total: 1\nPart: profile-artifact.enc"
         )
@@ -188,7 +211,7 @@ class BackupChannelDownloadTests(unittest.TestCase):
         artifact = download_profile_distribution_artifact(
             client,
             channel_ref="12345",
-            node_name="remote-2",
+            node_name=worker,
             operation_id=operation_id,
             profile="archive",
             revision=7,
@@ -205,7 +228,7 @@ class BackupChannelDownloadTests(unittest.TestCase):
             download_profile_distribution_artifact(
                 wrong_client,
                 channel_ref="12345",
-                node_name="remote-2",
+                node_name=worker,
                 operation_id=operation_id,
                 profile="archive",
                 revision=7,

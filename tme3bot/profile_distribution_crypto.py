@@ -7,11 +7,11 @@ import hmac
 import re
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from tme3bot.worker_registry import valid_worker_name
 
 
 _OPERATION_ID = re.compile(r"[0-9a-fA-F-]{36}\Z")
 _PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}\Z")
-_WORKER = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}\Z")
 
 
 def distribution_aad(operation_id: str, profile: str, revision: int, worker: str) -> bytes:
@@ -20,7 +20,7 @@ def distribution_aad(operation_id: str, profile: str, revision: int, worker: str
         or not _PROFILE.fullmatch(str(profile or ""))
         or type(revision) is not int
         or revision < 1
-        or not _WORKER.fullmatch(str(worker or ""))
+        or not valid_worker_name(str(worker or ""))
     ):
         raise ValueError("PROFILE_DISTRIBUTION_METADATA_INVALID")
     return f"tme3-profile-distribution-v1\0{operation_id}\0{profile}\0{revision}\0{worker}".encode("ascii")

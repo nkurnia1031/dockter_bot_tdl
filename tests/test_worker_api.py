@@ -656,6 +656,52 @@ class WorkerApiTests(unittest.TestCase):
         self.assertEqual(failed.json()["error"]["code"], "BACKUP_CHANNEL_EXPORT_FAILED")
         self.assertNotIn("private TDL details", failed.text)
 
+    def test_vault_distribution_accepts_canonical_fqdn_worker_identity(self):
+        canonical_worker = "bot.utama.naufix.space"
+        config = type(
+            "Config",
+            (),
+            {"worker_api_token": "worker-secret", "backup_node_name": canonical_worker},
+        )()
+        client = TestClient(create_worker_app(WorkerContext(config, self.executor)))
+        self.executor.distribute_profile_bundle = lambda *_args, **_kwargs: {"ready": True}
+        operation_id = "a36b11cb-2135-4fce-89c2-772b0eb25792"
+        payload = {
+            "worker": canonical_worker,
+            "profile": "archive",
+            "revision": 7,
+            "telegram_user_id": 123,
+            "message_ids": [40, 41],
+            "archive_sha256": "a" * 64,
+            "bundle_sha256": "b" * 64,
+            "channel_ref": "-100456",
+            "event_sequence_start": 0,
+        }
+        headers = {"Authorization": "Bearer worker-secret"}
+        accepted = client.post(
+            f"/internal/v1/profiles/distributions/{operation_id}",
+            headers=headers,
+            json=payload,
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+
+        artifact_headers = {
+            **headers,
+            "X-Profile-Name": "archive",
+            "X-Profile-Worker": canonical_worker,
+            "X-Profile-Revision": "7",
+            "X-Telegram-User-ID": "123",
+            "X-Archive-SHA256": "a" * 64,
+            "X-Bundle-SHA256": "b" * 64,
+            "X-Event-Sequence-Start": "0",
+        }
+        artifact = client.put(
+            f"/internal/v1/profiles/distributions/{operation_id}/artifact",
+            headers=artifact_headers,
+            content=b"encrypted-artifact",
+        )
+        self.assertEqual(artifact.status_code, 200, artifact.text)
+
     def test_vault_distribution_artifact_endpoint_accepts_only_authenticated_worker_ciphertext(self):
         captured = []
         self.executor.distribute_profile_bundle = lambda operation_id, payload, **kwargs: (
@@ -1272,6 +1318,23 @@ class WorkerApiTests(unittest.TestCase):
         self.assertEqual(malformed.status_code, 200, malformed.text)
         self.assertEqual(malformed.json()["fingerprint"], "")
         self.assertNotIn("session-material-must-not-leak", malformed.text)
+
+    def test_tdl_diagnostics_preserves_long_canonical_worker_fqdn(self):
+        worker = f"{'a' * 63}.{'b' * 63}.naufix.space"
+        config = type(
+            "Config",
+            (),
+            {"worker_api_token": "worker-secret", "backup_node_name": worker},
+        )()
+        client = TestClient(create_worker_app(WorkerContext(config, self.executor)))
+
+        response = client.get(
+            "/internal/v1/profiles/default/tdl-diagnostics",
+            headers={"Authorization": "Bearer worker-secret"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["worker"], worker)
 
     def test_shared_export_cursor_capability_is_dynamic(self):
         self.executor.shared_export_cursor_ready = lambda: True

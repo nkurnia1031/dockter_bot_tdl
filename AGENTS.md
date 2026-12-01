@@ -12,7 +12,7 @@ yang disetujui pengguna.
 
 ## Status handoff
 
-Diperbarui 2026-11-30 (UTC). Verifikasi awal setiap sesi tetap memakai `git status`,
+Diperbarui 2026-12-01 (UTC). Verifikasi awal setiap sesi tetap memakai `git status`,
 `git log`, dan source aktual. Web kembali memakai SvelteKit 5 + Svelte 5 dengan
 adapter-static. Semua 17 route diprerender, `trailingSlash` disetel `always`,
 dan fallback `200.html` tetap tersedia untuk static host. API gateway, login,
@@ -20,15 +20,27 @@ cookie, CSRF, dan kontrak endpoint tidak berubah. Tidak ada Node runtime atau
 container Web di production; bundle tetap berada di
 `/www/wwwroot/ui.utama.naufix.space`.
 
-Gateway Full production sekarang berada di `129.225.153.157`; `remote-2`
-(`aapanel2.naufix.space`) kembali menjadi worker-only. Worker `worker3-api`
-(`utama`) berjalan pada host `bot.worker3.naufix.space`, yaitu host checkout
-ini, dengan Compose project `tme3bot-worker-utama`. Dari Gateway gunakan SSH
-alias `worker3` pada port `19166` dengan host-key checking ketat. Image Gateway,
-worker3, remote-1, dan remote-2 saat ini `6e3d30a0afba`; origin Gateway sudah
-diakui worker3, remote-1, dan remote-2. Database Gateway lolos integrity check
-dan tidak memiliki job nonterminal. Snapshot migrasi tetap dipertahankan di
-Gateway sampai operator menerima migrasi.
+Gateway Full production diakses lewat SSH domain `aapanel.naufix.space` pada
+port 22; gunakan domain ini untuk operasi Gateway. Jangan gunakan
+`aapanel2.naufix.space` sebagai host Gateway. Domain HTTP aaPanel tetap
+`aapanel.naufix.space:7800`; Web UI dan Gateway API memakai
+`ui.utama.naufix.space`.
+
+Ticket #167 menetapkan identitas worker `bot.worker1.naufix.space`,
+`bot.worker2.naufix.space`, `bot.worker3.naufix.space`, dan
+`bot.utama.naufix.space`. Worker3 API tetap melewati tunnel
+`worker3-api.naufix.space`. Worker-local harus diakses sebagai worker melalui
+HTTPS di `bot.utama.naufix.space`. Perbaikan allowlist Nginx callback
+worker-local sudah diterapkan. Saat terakhir diperiksa, worker-local masih
+melaporkan `BACKUP_NODE_NAME=default`; setel ke `bot.utama.naufix.space` pada
+file env root-only sebelum deployment dan pastikan container memakai nilai itu.
+Sebelum menyatakan #167 selesai, verifikasi source `origin/main`, image yang
+sedang berjalan, registry/route FQDN, dan TLS health check.
+
+Worker `worker3-api` memakai host domain `bot.worker3.naufix.space` dan Compose
+project `tme3bot-worker-utama`. Dari Gateway gunakan SSH alias `worker3` pada
+port `19166` dengan host-key checking ketat. Registry dan route Gateway harus
+menggunakan nama FQDN kanonis dari ticket #167, tanpa alias lama.
 
 GitHub Actions memakai `pnpm check`, `pnpm test`, dan `pnpm build` untuk Svelte,
 lalu mem-publish bundle static `web-latest`. Verifikasi rollback terakhir:
@@ -362,32 +374,24 @@ gateway/worker, dan mem-publish release static Web. Deploy dilakukan dari root
 production yang benar agar Compose project dan volume yang sudah ada tetap
 digunakan.
 
-Gateway Full production berada di `129.225.153.157` (`aapanel.naufix.space`),
-dengan root `/www/wwwroot/dockter_bot_tdl` dan Compose project
-`tme3bot-gateway`. `remote-2` kini hanya menjalankan project worker
-`tme3bot-worker`. Sebelum deploy, verifikasi label Compose dan pastikan nilai
-`IMAGE_TAG` pada `.env` Gateway cocok dengan commit yang dituju; `run.py`
-membaca pin tersebut dari file env.
+Gateway Full production diakses pada domain SSH `aapanel.naufix.space`, dengan
+root `/www/wwwroot/dockter_bot_tdl` dan Compose project `tme3bot-gateway`.
+`aapanel2.naufix.space` bukan target deploy Gateway. Sebelum deploy, verifikasi
+label Compose dan pastikan `IMAGE_TAG` di `.env` Gateway cocok dengan commit
+yang dituju; jangan mencetak nilai env ke log.
 
 ```bash
-ssh -i ~/.ssh/id_ed25519_dockter_gateway -o UserKnownHostsFile=~/.ssh/known_hosts_gateway_129_225_153_157 -o StrictHostKeyChecking=yes root@129.225.153.157 'cd /www/wwwroot/dockter_bot_tdl && git pull --ff-only origin main'
-ssh -i ~/.ssh/id_ed25519_dockter_gateway -o UserKnownHostsFile=~/.ssh/known_hosts_gateway_129_225_153_157 -o StrictHostKeyChecking=yes root@129.225.153.157 'cd /www/wwwroot/dockter_bot_tdl && COMPOSE_PROJECT_NAME=tme3bot-gateway GATEWAY_MODE=full GATEWAY_LITE_LOCAL_STACK=on python3 run.py deploy gateway --pull'
-ssh -i ~/.ssh/id_ed25519_dockter_gateway -o UserKnownHostsFile=~/.ssh/known_hosts_gateway_129_225_153_157 -o StrictHostKeyChecking=yes root@129.225.153.157 'cd /www/wwwroot/dockter_bot_tdl && python3 run.py deploy web'
+ssh root@aapanel.naufix.space 'cd /www/wwwroot/dockter_bot_tdl && git pull --ff-only origin main'
+ssh root@aapanel.naufix.space 'cd /www/wwwroot/dockter_bot_tdl && COMPOSE_PROJECT_NAME=tme3bot-gateway python3 run.py deploy gateway --pull'
+ssh root@aapanel.naufix.space 'cd /www/wwwroot/dockter_bot_tdl && python3 run.py deploy web'
 ```
 
-Worker `local` berjalan sebagai project mandiri `tme3bot-worker-local` pada
-host lama, dari checkout `/www/wwwroot/dockter_bot_tdl`, Compose file
-`docker-compose.worker.yml`, service `worker`. Interpolasi Compose memakai
-`/root/.config/tme3bot/worker-local-migration/.env.compose`; env worker berada
-di file `.env.worker` pada direktori yang sama. File runtime itu root-only.
-Pastikan tidak ada job lokal aktif, lalu pull dan recreate hanya service
-`worker` dengan IMAGE_TAG commit yang dituju:
-
-```bash
-git pull --ff-only origin main
-IMAGE_TAG="$(git rev-parse --short=12 HEAD)" docker compose --env-file /root/.config/tme3bot/worker-local-migration/.env.compose -p tme3bot-worker-local -f docker-compose.worker.yml pull worker
-IMAGE_TAG="$(git rev-parse --short=12 HEAD)" docker compose --env-file /root/.config/tme3bot/worker-local-migration/.env.compose -p tme3bot-worker-local -f docker-compose.worker.yml up -d --no-deps --force-recreate worker
-```
+Worker-local yang menjadi target ticket #167 berjalan sebagai service
+`worker-local` di project Gateway `tme3bot-gateway`. Nama operasionalnya
+`bot.utama.naufix.space`, walaupun container berada satu host dengan Gateway.
+Periksa label Compose dan jumlah job aktif sebelum deploy. Ubah hanya
+`BACKUP_NODE_NAME` pada env worker root-only menjadi nama kanonis tersebut.
+Gunakan prosedur Gateway di atas; pertahankan project dan checkout yang ada.
 
 Worker `remote-1` berada di `bot.worker1.naufix.space`, root
 `/www/wwwroot/downloads/bot`, project `bot`; gunakan FQDN tersebut dengan
@@ -397,18 +401,19 @@ host-key checking ketat:
 ssh -i ~/.ssh/id_ed25519_dockter_gateway -o UserKnownHostsFile=~/.ssh/known_hosts_remote1_confirmed -o StrictHostKeyChecking=yes root@bot.worker1.naufix.space 'cd /www/wwwroot/downloads/bot && git pull --ff-only origin main && python3 run.py deploy worker --pull'
 ```
 
-Worker `worker3-api` (alias `utama`) berjalan di host `163.52.135.227`, dari
-checkout `/www/wwwroot/dockter_bot_tdl`, project `tme3bot-worker-utama`.
-Gateway memiliki alias SSH `worker3` untuk `bot.worker3.naufix.space` pada port
-`19166`; gunakan alias itu dan jangan mengasumsikan port eksternal 22. Deploy
-worker dari checkout tersebut setelah memastikan tidak ada job aktif:
+Worker `worker3-api` memakai tunnel `worker3-api.naufix.space` dan identitas
+kanonis `bot.worker3.naufix.space`, dari checkout `/www/wwwroot/dockter_bot_tdl`
+dengan project `tme3bot-worker-utama`. Gateway memiliki alias SSH `worker3`
+untuk domain `bot.worker3.naufix.space` pada port `19166`; gunakan alias itu
+dan jangan mengasumsikan port eksternal 22. Deploy worker setelah memastikan
+tidak ada job aktif:
 
 ```bash
 ssh worker3 'cd /www/wwwroot/dockter_bot_tdl && git pull --ff-only origin main && python3 run.py deploy worker --pull'
 ```
 
 Untuk perubahan worker, periksa route dan registry lalu deploy hanya project
-target yang dipilih. Gateway dan Web dideploy terpisah pada `129.225.153.157`.
+target yang dipilih. Gateway dan Web dideploy melalui `aapanel.naufix.space`.
 Sebelum setiap deploy,
 verifikasi label `project.working_dir`, `project`, dan service; gunakan root,
 env file, host key, dan project yang sudah ada. Jangan membuat clone atau
@@ -419,8 +424,8 @@ yang didukung setelah Gateway siap. Verifikasi status systemd dan heartbeat;
 deploy image saja tidak memasang supervisor.
 
 Perintah static deploy mengambil release `web-latest`, memverifikasi checksum,
-dan mengekstrak bundle ke `/www/wwwroot/ui.utama.naufix.space` pada
-`129.225.153.157`.
+dan mengekstrak bundle ke `/www/wwwroot/ui.utama.naufix.space` pada Gateway
+yang diakses melalui `aapanel.naufix.space`.
 Ia tidak menjalankan pnpm, Docker web, atau mengubah/reload Nginx. Untuk
 repository private, `WEB_RELEASE_TOKEN` adalah PAT GitHub dengan akses
 `Contents: Read` dan disimpan hanya di `.env` gateway; bukan di `.env.backend`

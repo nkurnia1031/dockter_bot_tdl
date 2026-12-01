@@ -12,16 +12,17 @@ from typing import Any, Callable
 
 from tme3bot.media import has_downloadable_media
 from tme3bot.profile_provisioning import MAX_PROFILE_BUNDLE_BYTES
+from tme3bot.worker_registry import valid_worker_name
 
 _SCAN_LAST_MESSAGES = 1000
 _SAFE_PART_NAME = re.compile(r"[A-Za-z0-9_.+-]{1,200}\Z")
 _BACKUP_IDENTITIES = (
     re.compile(
-        r"\bBackup\s+node=(?P<node>[A-Za-z0-9_.-]{1,64})\s+run=(?P<run>[A-Za-z0-9_.-]{1,128})",
+        r"\bBackup\s+node=(?P<node>[A-Za-z0-9_.-]{1,253})\s+run=(?P<run>[A-Za-z0-9_.-]{1,128})",
         re.IGNORECASE,
     ),
     re.compile(
-        r"#node_(?P<node>[A-Za-z0-9_.-]{1,64})\s+#run_(?P<run>[A-Za-z0-9_.-]{1,128})",
+        r"#node_(?P<node>[A-Za-z0-9_.-]{1,253})\s+#run_(?P<run>[A-Za-z0-9_.-]{1,128})",
         re.IGNORECASE,
     ),
 )
@@ -56,7 +57,7 @@ def download_profile_distribution_artifact(
     """Download one exact encrypted Vault artifact, bound by its channel caption."""
     if (
         not channel_ref
-        or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(node_name or ""))
+        or not valid_worker_name(str(node_name or ""))
         or not re.fullmatch(r"[0-9a-fA-F-]{36}", str(operation_id or ""))
         or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", str(profile or ""))
         or type(revision) is not int or revision < 1
@@ -190,7 +191,7 @@ def download_backup_parts(
     """
     if (
         not channel_ref
-        or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", str(node_name or ""))
+        or not valid_worker_name(str(node_name or ""))
         or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", str(run_id or ""))
         or not isinstance(parts, list)
         or len(parts) > 200
@@ -329,7 +330,10 @@ def _backup_caption_metadata(message: dict[str, Any]) -> tuple[str, str, str] | 
     part = _PART_NAME.search(caption)
     if identity is None or part is None:
         return None
-    return identity.group("node"), identity.group("run"), part.group("name")
+    node_name = identity.group("node").casefold()
+    if not valid_worker_name(node_name):
+        return None
+    return node_name, identity.group("run"), part.group("name")
 
 
 def _run_matches(caption_run_id: str, selected_run_id: str) -> bool:

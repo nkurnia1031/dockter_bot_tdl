@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from tme3bot.infrastructure.secret_store import AesGcmSecretStore
+from tme3bot.worker_registry import valid_worker_name
 
 
 class SettingsConflict(ValueError):
@@ -226,7 +227,7 @@ class SqliteSettingsStore:
     def seed_worker_once(self, worker: str, values: dict[str, Any], *, source: str) -> bool:
         """Import one online worker's local runtime JSON at most once."""
         worker = str(worker).strip().lower()
-        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", worker):
+        if not valid_worker_name(worker):
             raise SettingsScopeError("Nama worker tidak valid.")
         migration_key = f"worker-runtime-json-v1:{worker}"
         normalized = dict(values)
@@ -675,7 +676,7 @@ class SqliteSettingsStore:
             raise SettingsScopeError("Scope runtime settings tidak dikenal.")
         worker = str(worker or "").strip().lower()
         if scope == "worker":
-            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", worker):
+            if not valid_worker_name(worker):
                 raise SettingsScopeError("Nama worker tidak valid atau belum dipilih.")
         elif worker:
             raise SettingsScopeError("Parameter worker hanya berlaku untuk scope worker.")

@@ -10,6 +10,25 @@ from tme3bot.infrastructure.activity_journal import ActivityJournalStore
 
 
 class ActivityJournalTests(unittest.TestCase):
+    def test_activity_journal_preserves_canonical_worker_fqdn(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "app.db"
+            store = ActivityJournalStore(path)
+            worker = "bot.utama.naufix.space"
+            store.record(
+                occurred_at=datetime.now(timezone.utc).isoformat(),
+                request_id=str(uuid.uuid4()),
+                method="GET",
+                route="/api/v1/workers",
+                status_code=200,
+                duration_ms=1,
+                worker=worker,
+                job_id=str(uuid.uuid4()),
+            )
+            with closing(sqlite3.connect(path)) as db:
+                saved = db.execute("SELECT worker FROM api_activity").fetchone()[0]
+            self.assertEqual(saved, worker)
+
     def test_existing_request_journal_schema_migrates_for_operation_events(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "app.db"

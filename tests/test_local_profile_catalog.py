@@ -6,6 +6,22 @@ from tme3bot.infrastructure.local_profile_catalog import LocalProfileCatalog
 
 
 class LocalProfileCatalogTests(unittest.TestCase):
+    def test_catalog_accepts_canonical_fqdn_worker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            catalog = LocalProfileCatalog(Path(temp) / "catalog.json")
+            worker = "bot.utama.naufix.space"
+            snapshot = catalog.replace_scan(
+                checked_at="t1",
+                workers=[{"name": worker, "status": "success", "checked_at": "t1"}],
+                inventories=[{
+                    "worker": worker,
+                    "checked_at": "t1",
+                    "items": [{"name": "default", "ready": True}],
+                }],
+            )
+            self.assertEqual(snapshot["workers"][0]["name"], worker)
+            self.assertEqual(snapshot["inventories"][0]["worker"], worker)
+
     def test_worker_scan_replaces_only_selected_worker_snapshot(self):
         with tempfile.TemporaryDirectory() as temp:
             catalog = LocalProfileCatalog(Path(temp) / "catalog.json")

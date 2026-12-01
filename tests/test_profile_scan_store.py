@@ -6,6 +6,16 @@ from tme3bot.infrastructure.profile_scan_store import ProfileScanOperationStore
 
 
 class ProfileScanOperationStoreTests(unittest.TestCase):
+    def test_worker_scan_target_accepts_canonical_fqdn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = ProfileScanOperationStore(Path(directory) / "storage.db")
+            worker = "bot.utama.naufix.space"
+            operation, created = store.create(
+                42, target={"kind": "worker", "worker": worker}
+            )
+            self.assertTrue(created)
+            self.assertEqual(operation["target"]["worker"], worker)
+
     def test_worker_scan_persists_raw_log_events_in_order_and_can_continue_from_cursor(self):
         with tempfile.TemporaryDirectory() as directory:
             store = ProfileScanOperationStore(Path(directory) / "storage.db")

@@ -73,6 +73,16 @@ class DesiredSettingsTests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.current_version, 1)
 
+    def test_worker_scope_accepts_canonical_fqdn(self) -> None:
+        worker = "bot.utama.naufix.space"
+        snapshot = self.store.update(
+            "worker", {"tts_part_retries": 4}, expected_version=0, worker=worker
+        )
+        self.assertEqual(snapshot["settings"]["tts_part_retries"], 4)
+        self.assertEqual(
+            self.store.get_values("worker", worker=worker)["tts_part_retries"], 4
+        )
+
     def test_explicit_clear_survives_restart_and_does_not_reseed_legacy_env(self) -> None:
         old_token = "123456:legacy-bot-token-value"
         self.store.seed_once(
