@@ -12,7 +12,7 @@ yang disetujui pengguna.
 
 ## Status handoff
 
-Diperbarui 2026-12-01 (UTC). Verifikasi awal setiap sesi tetap memakai `git status`,
+Diperbarui 2026-12-02 (UTC). Verifikasi awal setiap sesi tetap memakai `git status`,
 `git log`, dan source aktual. Web kembali memakai SvelteKit 5 + Svelte 5 dengan
 adapter-static. Semua 17 route diprerender, `trailingSlash` disetel `always`,
 dan fallback `200.html` tetap tersedia untuk static host. API gateway, login,
@@ -83,19 +83,36 @@ listener tetap ada; root vhost HTTP mengembalikan 404. Jangan restart atau
 mengganti pengelola LiteSpeed hanya untuk mengubah status unit tanpa
 memastikan cara aaPanel mengelolanya. aaPanel tetap merespons pada port 7800.
 
-CI untuk source `13ed9dc` (perbaikan toleransi probe canary Download 60 detik
-dan penyaringan baris readiness worker lama yang sudah tidak terdaftar) lulus
-dan image Gateway/Worker sudah dideploy ke Gateway serta seluruh enam worker
-kanonis. Web release dari fitur target selektif tetap berada di
-`/www/wwwroot/ui.utama.naufix.space`. Konfigurasi Rclone untuk Quick
-Mode/storage pada worker4 dan worker5 sudah disinkronkan dari container worker3
-dengan permission root-only `0600`. Layanan background host yang tidak dipakai
-(`site_total`, `postfix-mta-sts-resolver`, `sendmail` beserta cron-nya,
-`tor@default` host worker2, `ModemManager`, `fwupd`, `udisks2`) sudah
-dinonaktifkan sambil mempertahankan aaPanel (`btpanel`), reverse proxy
-(`nginx`/`caddy`), dan container Docker. Verifikasi scan profil akhir
-menunjukkan seluruh 102/102 sel `ready` (0 merah), dan endpoint Gateway serta
-keenam worker memberi HTTP 200 dengan TLS valid.
+CI untuk source `adffe81` (`fix: tune Google Drive rclone uploads and classify HTTP 429 rate limits`) lulus
+dan image Gateway/Worker tag `adffe81cf388` sudah dideploy ke Gateway
+(`tme3bot-gateway`, termasuk `worker-local`) serta seluruh lima worker remote
+kanonis (`worker1`–`worker5`). Perbaikan tersebut menambahkan tuning laju dan
+chunk aman 1 GB RAM khusus backend `drive` (`--transfers 1`, `--checkers 2`,
+`--drive-chunk-size 64M`, `--tpslimit 2`, `--tpslimit-burst 2`,
+`--drive-pacer-min-sleep 100ms`, `--no-update-dir-modtime`, `--retries 2`,
+`--retries-sleep 30s`, `--low-level-retries 5`, dengan override env var
+`RCLONE_DRIVE_*` tervalidasi) serta klasifikasi `RCLONE_RATE_LIMITED` untuk
+`HTTP 429` agar tidak dianggap kerusakan kredensial (`RCLONE_ACCESS_FAILED`).
+Web release dari fitur target selektif tetap berada di
+`/www/wwwroot/ui.utama.naufix.space`.
+
+Konfigurasi Rclone untuk Quick Mode/storage pada worker4 dan worker5 sudah
+disinkronkan dari container worker3 dengan permission root-only `0600`.
+Layanan background host yang tidak dipakai (`site_total`,
+`postfix-mta-sts-resolver`, `sendmail` beserta cron-nya, `tor@default` host
+worker2, `ModemManager`, `fwupd`, `udisks2`) sudah dinonaktifkan sambil
+mempertahankan aaPanel (`btpanel`), reverse proxy (`nginx`/`caddy`), dan
+container Docker. Verifikasi scan profil akhir menunjukkan seluruh 102/102 sel
+`ready` (0 merah), dan seluruh 8 endpoint HTTPS Gateway serta worker memberi
+HTTP 200 dengan TLS valid.
+
+Kasm Workspaces 1.19.0 (`arm64`) pada Gateway juga sudah diekspos lewat
+`https://apps2.naufix.space` (DNS-only Cloudflare, sertifikat Let's Encrypt,
+vhost Nginx WebSocket ke `127.0.0.1:5801`, dan Kasm `default` zone
+`proxy_port=0`). Workspace terpasang (`Brave`, `Telegram`, `Tor-Browser`)
+seluruhnya native `arm64`, dan binary `tor-browser` pada profil persisten
+`/www/wwwroot/profil/tor/admin@kasm.local/tor-browser/tor-browser/` sudah
+diganti ke binary `aarch64` dengan data profil tetap dipertahankan.
 
 Trusted Device Gateway sudah disetujui dan sesi browser lokal tersedia; jangan
 meminta enrollment atau persetujuan ulang. Playwright Python belum tersedia
