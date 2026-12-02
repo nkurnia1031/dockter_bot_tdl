@@ -4,6 +4,7 @@ import configparser
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -31,6 +32,7 @@ _PERMANENT_DELETE_FLAGS = {
 }
 _PERMANENT_DELETE_DEFAULT_BACKENDS = frozenset({"ftp", "local", "sftp", "webdav"})
 _MAX_RCLONE_PROGRESS_INTEGER = (1 << 63) - 1
+RCLONE_RATE_LIMITED_CODE = "RCLONE_RATE_LIMITED"
 
 _RCLONE_SIZE = r"\d+(?:\.\d+)?\s*[KMGTPE]?i?B"
 _RCLONE_TRANSFER_SUMMARY = re.compile(
@@ -782,6 +784,56 @@ class RcloneRunner:
         if backend in _PERMANENT_DELETE_DEFAULT_BACKENDS:
             return []
         return None
+
+    @staticmethod
+    def _valid_drive_chunk_size(raw: str) -> bool:
+        match = re.fullmatch(r"([1-9]\d{0,4})([KkMmGg])i?", raw)
+        if match is None:
+            return False
+        unit_scale = {"k": 1024, "m": 1024**2, "g": 1024**3}[match.group(2).lower()]
+        size_bytes = int(match.group(1)) * unit_scale
+        return (
+            256 * 1024 <= size_bytes <= 1024 * 1024 * 1024
+            and (size_bytes & (size_bytes - 1)) == 0
+        )
+
+    @classmethod
+    def _drive_upload_flags(cls, destination: str, config: Path) -> list[str]:
+        """Return conservative Google Drive upload flags; empty for non-Drive remotes."""
+        if cls._remote_backend_type(destination, config) != "drive":
+            return []
+
+        def env_value(name: str, default: str, validator) -> str:
+            raw = str(os.getenv(name) or "").strip()
+            if not raw:
+                return default
+            if isinstance(validator, str):
+                return raw if re.fullmatch(validator, raw) else default
+            return raw if validator(raw) else default
+
+        def valid_tpslimit(raw: str) -> bool:
+            if not re.fullmatch(r"\d{1,4}(?:\.\d{1,4})?", raw):
+                return False
+            return 0 < float(raw) <= 1000
+
+        positive_int = r"[1-9]\d{0,3}"
+        duration = (
+            r"(?:[1-9]\d{0,4}(?:\.\d{1,3})?(?:ms|s|m)|"
+            r"0\.(?:[1-9]\d{0,2}|0[1-9]\d?|00[1-9])(?:s|m))"
+            r"(?:\d{1,4}(?:ms|s|m))*"
+        )
+        return [
+            "--transfers", env_value("RCLONE_DRIVE_TRANSFERS", "1", positive_int),
+            "--checkers", env_value("RCLONE_DRIVE_CHECKERS", "2", positive_int),
+            "--drive-chunk-size", env_value("RCLONE_DRIVE_CHUNK_SIZE", "64M", cls._valid_drive_chunk_size),
+            "--tpslimit", env_value("RCLONE_DRIVE_TPSLIMIT", "2", valid_tpslimit),
+            "--tpslimit-burst", env_value("RCLONE_DRIVE_TPSLIMIT_BURST", "2", positive_int),
+            "--drive-pacer-min-sleep", env_value("RCLONE_DRIVE_PACER_MIN_SLEEP", "100ms", duration),
+            "--no-update-dir-modtime",
+            "--retries", env_value("RCLONE_DRIVE_RETRIES", "2", positive_int),
+            "--retries-sleep", env_value("RCLONE_DRIVE_RETRIES_SLEEP", "30s", duration),
+            "--low-level-retries", env_value("RCLONE_DRIVE_LOW_LEVEL_RETRIES", "5", positive_int),
+        ]
 
     def _list_recursive_entries(
         self,
@@ -1851,6 +1903,7 @@ class RcloneRunner:
             "--files-from0", str(file_list), "--config", str(config),
             "--log-level", "INFO", "--stats", "1s",
             "--stats-log-level", "NOTICE", "--use-json-log",
+            *self._drive_upload_flags(destination, config),
         ]
         try:
             result = self.runner.run(
@@ -1872,7 +1925,7 @@ class RcloneRunner:
         except TDLCommandError as exc:
             raise RcloneError(
                 f"rclone gagal mengirim folder (exit code {exc.returncode}).",
-                code=self._access_error_code(exc) or "RCLONE_UPLOAD_FAILED",
+                code=self._upload_error_code(exc, default="RCLONE_UPLOAD_FAILED"),
             ) from exc
         except OSError as exc:
             raise RcloneError(
@@ -1882,7 +1935,7 @@ class RcloneRunner:
         if result.returncode != 0:
             raise RcloneError(
                 f"rclone gagal mengirim folder (exit code {result.returncode}).",
-                code=self._access_error_code(result) or "RCLONE_UPLOAD_FAILED",
+                code=self._upload_error_code(result, default="RCLONE_UPLOAD_FAILED"),
             )
         return transferred
 
@@ -2054,19 +2107,41 @@ class RcloneRunner:
         return "\n".join(sanitize_text(line) for line in lines)
 
     @staticmethod
-    def _access_error_code(exc: BaseException) -> str:
-        """Classify only explicit remote authentication/connectivity failures."""
-        sources = [str(exc)]
+    def _error_text(outcome: object) -> str:
+        sources = [str(outcome)]
         for name in ("stdout", "stderr"):
-            value = getattr(exc, name, None)
+            value = getattr(outcome, name, None)
             if isinstance(value, str):
                 sources.append(value)
-        text = "\n".join(sources).casefold()
+        return "\n".join(sources).casefold()
+
+    @classmethod
+    def _rate_limit_error_code(cls, outcome: object) -> str:
+        """Classify remote HTTP 429 / Drive rate-limit throttling separately from auth failures."""
+        text = cls._error_text(outcome)
         markers = (
+            "got http response code 429",
+            "error 429",
+            "429 too many requests",
+            "429: too many requests",
+            "ratelimitexceeded",
+            "userratelimitexceeded",
+            "rate limit exceeded",
+            "automated queries",
+        )
+        return RCLONE_RATE_LIMITED_CODE if any(marker in text for marker in markers) else ""
+
+    @classmethod
+    def _upload_error_code(cls, outcome: object, *, default: str = "") -> str:
+        return cls._access_error_code(outcome) or cls._rate_limit_error_code(outcome) or default
+
+    @classmethod
+    def _access_error_code(cls, outcome: object) -> str:
+        """Classify only explicit remote authentication/connectivity failures."""
+        text = cls._error_text(outcome)
+        non_403_markers = (
             "401 unauthorized",
             "401: unauthorized",
-            "403 forbidden",
-            "403: forbidden",
             "authentication failed",
             "authorization failed",
             "invalid_grant",
@@ -2083,7 +2158,13 @@ class RcloneRunner:
             "i/o timeout",
             "context deadline exceeded",
         )
-        return "RCLONE_ACCESS_FAILED" if any(marker in text for marker in markers) else ""
+        if any(marker in text for marker in non_403_markers):
+            return "RCLONE_ACCESS_FAILED"
+        if cls._rate_limit_error_code(outcome):
+            return ""
+        if "403 forbidden" in text or "403: forbidden" in text:
+            return "RCLONE_ACCESS_FAILED"
+        return ""
 
     def copy_files(
         self,
@@ -2135,6 +2216,7 @@ class RcloneRunner:
                 raise RcloneError(f"File rclone tidak ditemukan: {path.name}")
 
         uploaded: list[str] = []
+        drive_flags = self._drive_upload_flags(destination, config)
         for index, (path, remote_name) in enumerate(zip(paths, names), start=1):
             if self.cancel_check is not None and self.cancel_check():
                 raise RcloneError("Upload rclone dibatalkan oleh user.")
@@ -2165,6 +2247,7 @@ class RcloneRunner:
                 "--stats-log-level",
                 "NOTICE",
                 "--use-json-log",
+                *drive_flags,
             ]
             if ignore_existing:
                 command.extend(["--ignore-existing"])
@@ -2187,7 +2270,7 @@ class RcloneRunner:
             except TDLCommandError as exc:
                 raise RcloneError(
                     f"rclone gagal untuk {path.name} (exit code {exc.returncode}).",
-                    code=self._access_error_code(exc),
+                    code=self._upload_error_code(exc),
                 ) from exc
             except OSError as exc:
                 raise RcloneError(
@@ -2197,7 +2280,7 @@ class RcloneRunner:
             if result.returncode != 0:
                 raise RcloneError(
                     f"rclone gagal untuk {path.name} (exit code {result.returncode}).",
-                    code=self._access_error_code(result),
+                    code=self._upload_error_code(result),
                 )
             uploaded.append(normalized_name)
             if self.progress_callback is not None:

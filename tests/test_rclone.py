@@ -22,6 +22,26 @@ class FakeSubprocessRunner:
         return False
 
 
+class _StderrResultRunner(FakeSubprocessRunner):
+    def __init__(self, stderr):
+        super().__init__()
+        self.stderr = stderr
+
+    def run(self, command, **kwargs):
+        self.commands.append((command, kwargs))
+        return SimpleNamespace(returncode=1, stdout="", stderr=self.stderr)
+
+
+class _StderrRaisingRunner(FakeSubprocessRunner):
+    def __init__(self, stderr):
+        super().__init__()
+        self.stderr = stderr
+
+    def run(self, command, **kwargs):
+        del kwargs
+        raise TDLCommandError(command, 1, "", self.stderr)
+
+
 class RcloneRunnerTests(unittest.TestCase):
     def test_backend_type_is_read_from_rclone_redacted_encrypted_config_output(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1302,15 +1322,6 @@ class RcloneRunnerTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "RCLONE_ACCESS_FAILED")
 
     def test_nonzero_rclone_result_classifies_remote_access_but_not_input_permission(self):
-        class ResultRunner(FakeSubprocessRunner):
-            def __init__(self, stderr):
-                super().__init__()
-                self.stderr = stderr
-
-            def run(self, command, **kwargs):
-                self.commands.append((command, kwargs))
-                return SimpleNamespace(returncode=1, stdout="", stderr=self.stderr)
-
         with tempfile.TemporaryDirectory() as temp_dir:
             workspace = Path(temp_dir)
             config = workspace / ".config" / "rclone.conf"
@@ -1327,13 +1338,81 @@ class RcloneRunnerTests(unittest.TestCase):
                     "tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"
                 ):
                     with self.assertRaises(RcloneError) as raised:
-                        RcloneRunner(ResultRunner(detail)).copy_files(
+                        RcloneRunner(_StderrResultRunner(detail)).copy_files(
                             [archive],
                             "googledrive:backup",
                             config,
                             workspace_root=workspace,
                         )
                     self.assertEqual(raised.exception.code, expected_code)
+
+    def test_upload_http_429_and_rate_limit_errors_classify_as_rclone_rate_limited(self):
+        samples = (
+            'Failed to copyto: googleapi: got HTTP response code 429 with body: <html><title>Sorry...</title>automated queries</html>',
+            'googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded',
+            'googleapi: Error 429: Rate Limit Exceeded, rateLimitExceeded',
+            'HTTP 429: Too Many Requests',
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "source"
+            source.mkdir()
+            archive = source / "part.7z.001"
+            archive.write_bytes(b"archive")
+            files_from0 = root / "files-from0.bin"
+            files_from0.write_bytes(b"part.7z.001\0")
+            config = root / ".config" / "rclone.conf"
+            config.parent.mkdir()
+            config.write_text("[googledrive]\ntype = drive\n", encoding="utf-8")
+
+            for detail in samples:
+                for label, runner_cls in (("nonzero", _StderrResultRunner), ("exception", _StderrRaisingRunner)):
+                    with self.subTest(method="copy_files", mode=label, detail=detail[:40]), patch(
+                        "tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"
+                    ):
+                        with self.assertRaises(RcloneError) as raised:
+                            RcloneRunner(runner_cls(detail)).copy_files(
+                                [archive], "googledrive:backup", config,
+                                workspace_root=root, config_root=root,
+                            )
+                        self.assertEqual(raised.exception.code, "RCLONE_RATE_LIMITED")
+
+                    with self.subTest(method="copy_folder", mode=label, detail=detail[:40]), patch(
+                        "tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"
+                    ):
+                        with self.assertRaises(RcloneError) as raised:
+                            RcloneRunner(runner_cls(detail)).copy_folder(
+                                source, "googledrive:backup", config,
+                                workspace_root=root, config_root=root,
+                                files_from0=files_from0, expected_paths=["part.7z.001"],
+                            )
+                        self.assertEqual(raised.exception.code, "RCLONE_RATE_LIMITED")
+
+            mixed_auth_after_429 = (
+                "Attempt 1/2: googleapi: Error 429: rateLimitExceeded\n"
+                "Attempt 2/2: googleapi: Error 401: invalid_grant, token expired"
+            )
+            for label, runner_cls in (("nonzero", _StderrResultRunner), ("exception", _StderrRaisingRunner)):
+                with self.subTest(method="copy_files_auth_precedence", mode=label), patch(
+                    "tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"
+                ):
+                    with self.assertRaises(RcloneError) as raised:
+                        RcloneRunner(runner_cls(mixed_auth_after_429)).copy_files(
+                            [archive], "googledrive:backup", config,
+                            workspace_root=root, config_root=root,
+                        )
+                    self.assertEqual(raised.exception.code, "RCLONE_ACCESS_FAILED")
+
+                with self.subTest(method="copy_folder_auth_precedence", mode=label), patch(
+                    "tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"
+                ):
+                    with self.assertRaises(RcloneError) as raised:
+                        RcloneRunner(runner_cls(mixed_auth_after_429)).copy_folder(
+                            source, "googledrive:backup", config,
+                            workspace_root=root, config_root=root,
+                            files_from0=files_from0, expected_paths=["part.7z.001"],
+                        )
+                    self.assertEqual(raised.exception.code, "RCLONE_ACCESS_FAILED")
 
     def test_missing_rclone_binary_has_stable_runtime_code(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1383,6 +1462,193 @@ class RcloneRunnerTests(unittest.TestCase):
             self.assertIn("--ignore-existing", command)
             self.assertEqual(command[command.index("--config") + 1], str(config.resolve()))
             self.assertNotIn(str(thumbnail), command)
+
+    def test_drive_uploads_apply_conservative_rate_and_chunk_flags_only_for_drive_backend(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "source"
+            source.mkdir()
+            archive = source / "part.7z.001"
+            archive.write_bytes(b"archive")
+            files_from0 = root / "files-from0.bin"
+            files_from0.write_bytes(b"part.7z.001\0")
+            config = root / ".config" / "rclone.conf"
+            config.parent.mkdir()
+            config.write_text(
+                "[googledrive]\ntype = drive\n\n[utama]\ntype = ftp\n",
+                encoding="utf-8",
+            )
+
+            expected_drive_pairs = [
+                ("--transfers", "1"),
+                ("--checkers", "2"),
+                ("--drive-chunk-size", "64M"),
+                ("--tpslimit", "2"),
+                ("--tpslimit-burst", "2"),
+                ("--drive-pacer-min-sleep", "100ms"),
+                ("--retries", "2"),
+                ("--retries-sleep", "30s"),
+                ("--low-level-retries", "5"),
+            ]
+
+            drive_folder_runner = FakeSubprocessRunner()
+            ftp_folder_runner = FakeSubprocessRunner()
+            drive_files_runner = FakeSubprocessRunner()
+            ftp_files_runner = FakeSubprocessRunner()
+            drive_download_runner = FakeSubprocessRunner()
+
+            with patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"):
+                RcloneRunner(drive_folder_runner).copy_folder(
+                    source, "googledrive:backup", config,
+                    workspace_root=root, config_root=root,
+                    files_from0=files_from0, expected_paths=["part.7z.001"],
+                )
+                RcloneRunner(ftp_folder_runner).copy_folder(
+                    source, "utama:backup", config,
+                    workspace_root=root, config_root=root,
+                    files_from0=files_from0, expected_paths=["part.7z.001"],
+                )
+                RcloneRunner(drive_files_runner).copy_files(
+                    [archive], "googledrive:backup", config,
+                    workspace_root=root, config_root=root,
+                )
+                RcloneRunner(ftp_files_runner).copy_files(
+                    [archive], "utama:backup", config,
+                    workspace_root=root, config_root=root,
+                )
+                RcloneRunner(drive_download_runner).download_file(
+                    "googledrive:backup/part.7z.001", root / "dl.bin", config,
+                    config_root=root,
+                )
+
+            all_drive_flags = [flag for flag, _ in expected_drive_pairs] + ["--no-update-dir-modtime"]
+
+            for label, cmd in (
+                ("drive copy_folder", drive_folder_runner.commands[0][0]),
+                ("drive copy_files", drive_files_runner.commands[0][0]),
+            ):
+                with self.subTest(label=label):
+                    for flag, value in expected_drive_pairs:
+                        self.assertIn(flag, cmd)
+                        self.assertEqual(cmd[cmd.index(flag) + 1], value)
+                    self.assertIn("--no-update-dir-modtime", cmd)
+
+            for label, cmd in (
+                ("ftp copy_folder", ftp_folder_runner.commands[0][0]),
+                ("ftp copy_files", ftp_files_runner.commands[0][0]),
+                ("drive download_file", drive_download_runner.commands[0][0]),
+            ):
+                with self.subTest(label=label):
+                    for flag in all_drive_flags:
+                        self.assertNotIn(flag, cmd)
+
+    def test_drive_upload_flags_honor_valid_env_overrides_and_reject_invalid_values(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            archive = root / "part.7z.001"
+            archive.write_bytes(b"archive")
+            config = root / ".config" / "rclone.conf"
+            config.parent.mkdir()
+            config.write_text("[googledrive]\ntype = drive\n", encoding="utf-8")
+
+            valid_env = {
+                "RCLONE_DRIVE_TRANSFERS": "2",
+                "RCLONE_DRIVE_CHECKERS": "4",
+                "RCLONE_DRIVE_CHUNK_SIZE": "128M",
+                "RCLONE_DRIVE_TPSLIMIT": "3.5",
+                "RCLONE_DRIVE_TPSLIMIT_BURST": "4",
+                "RCLONE_DRIVE_PACER_MIN_SLEEP": "250ms",
+                "RCLONE_DRIVE_RETRIES": "3",
+                "RCLONE_DRIVE_RETRIES_SLEEP": "45s",
+                "RCLONE_DRIVE_LOW_LEVEL_RETRIES": "8",
+            }
+            valid_runner = FakeSubprocessRunner()
+            with patch.dict("os.environ", valid_env, clear=False), patch(
+                "tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"
+            ):
+                RcloneRunner(valid_runner).copy_files(
+                    [archive], "googledrive:backup", config,
+                    workspace_root=root, config_root=root,
+                )
+            cmd = valid_runner.commands[0][0]
+            for flag, expected in (
+                ("--transfers", "2"),
+                ("--checkers", "4"),
+                ("--drive-chunk-size", "128M"),
+                ("--tpslimit", "3.5"),
+                ("--tpslimit-burst", "4"),
+                ("--drive-pacer-min-sleep", "250ms"),
+                ("--retries", "3"),
+                ("--retries-sleep", "45s"),
+                ("--low-level-retries", "8"),
+            ):
+                self.assertEqual(cmd[cmd.index(flag) + 1], expected)
+
+            edge_valid_env = {
+                "RCLONE_DRIVE_CHUNK_SIZE": "32m",
+                "RCLONE_DRIVE_TPSLIMIT": "0.05",
+                "RCLONE_DRIVE_PACER_MIN_SLEEP": "1.5s",
+                "RCLONE_DRIVE_RETRIES_SLEEP": "1m30s",
+            }
+            edge_runner = FakeSubprocessRunner()
+            with patch.dict("os.environ", edge_valid_env, clear=False), patch(
+                "tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"
+            ):
+                RcloneRunner(edge_runner).copy_files(
+                    [archive], "googledrive:backup", config,
+                    workspace_root=root, config_root=root,
+                )
+            edge_cmd = edge_runner.commands[0][0]
+            self.assertEqual(edge_cmd[edge_cmd.index("--drive-chunk-size") + 1], "32m")
+            self.assertEqual(edge_cmd[edge_cmd.index("--tpslimit") + 1], "0.05")
+            self.assertEqual(edge_cmd[edge_cmd.index("--drive-pacer-min-sleep") + 1], "1.5s")
+            self.assertEqual(edge_cmd[edge_cmd.index("--retries-sleep") + 1], "1m30s")
+
+            min_chunk_env = {"RCLONE_DRIVE_CHUNK_SIZE": "256K"}
+            min_chunk_runner = FakeSubprocessRunner()
+            with patch.dict("os.environ", min_chunk_env, clear=False), patch(
+                "tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"
+            ):
+                RcloneRunner(min_chunk_runner).copy_files(
+                    [archive], "googledrive:backup", config,
+                    workspace_root=root, config_root=root,
+                )
+            min_cmd = min_chunk_runner.commands[0][0]
+            self.assertEqual(min_cmd[min_cmd.index("--drive-chunk-size") + 1], "256K")
+
+            invalid_env = {
+                "RCLONE_DRIVE_TRANSFERS": "0",
+                "RCLONE_DRIVE_CHUNK_SIZE": "64M --evil",
+                "RCLONE_DRIVE_TPSLIMIT": "-1",
+                "RCLONE_DRIVE_PACER_MIN_SLEEP": "invalid",
+                "RCLONE_DRIVE_RETRIES_SLEEP": ";rm -rf /",
+            }
+            fallback_runner = FakeSubprocessRunner()
+            with patch.dict("os.environ", invalid_env, clear=False), patch(
+                "tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"
+            ):
+                RcloneRunner(fallback_runner).copy_files(
+                    [archive], "googledrive:backup", config,
+                    workspace_root=root, config_root=root,
+                )
+            fallback_cmd = fallback_runner.commands[0][0]
+            self.assertEqual(fallback_cmd[fallback_cmd.index("--transfers") + 1], "1")
+            self.assertEqual(fallback_cmd[fallback_cmd.index("--drive-chunk-size") + 1], "64M")
+            self.assertEqual(fallback_cmd[fallback_cmd.index("--tpslimit") + 1], "2")
+            self.assertEqual(fallback_cmd[fallback_cmd.index("--drive-pacer-min-sleep") + 1], "100ms")
+            self.assertEqual(fallback_cmd[fallback_cmd.index("--retries-sleep") + 1], "30s")
+
+            for bad_chunk in ("100M", "3M", "128K", "2048G"):
+                bad_chunk_runner = FakeSubprocessRunner()
+                with self.subTest(bad_chunk=bad_chunk), patch.dict(
+                    "os.environ", {"RCLONE_DRIVE_CHUNK_SIZE": bad_chunk}, clear=False
+                ), patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"):
+                    RcloneRunner(bad_chunk_runner).copy_files(
+                        [archive], "googledrive:backup", config,
+                        workspace_root=root, config_root=root,
+                    )
+                bad_cmd = bad_chunk_runner.commands[0][0]
+                self.assertEqual(bad_cmd[bad_cmd.index("--drive-chunk-size") + 1], "64M")
 
     def test_rejects_sources_and_config_outside_workspace(self):
         with tempfile.TemporaryDirectory() as temp_dir:

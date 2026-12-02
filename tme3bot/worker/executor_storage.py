@@ -26,6 +26,7 @@ from tme3bot.tdl import (
     tdl_write_denial_code,
 )
 from tme3bot.rclone import (
+    RCLONE_RATE_LIMITED_CODE,
     RcloneError,
     RcloneRunner,
 )
@@ -2192,6 +2193,11 @@ class StorageExecutorMixin:
                         else:
                             completed_bytes = None
                     elif relative in missing_paths and prior_status not in {"succeeded"}:
+                        rate_limited = (
+                            relative in copy_candidate_paths
+                            and isinstance(copy_error, RcloneError)
+                            and copy_error.code == RCLONE_RATE_LIMITED_CODE
+                        )
                         item.update(
                             cleanup_status=(
                                 "retained_upload_failed" if transfer_mode == "move" else "not_requested"
@@ -2201,11 +2207,19 @@ class StorageExecutorMixin:
                         )
                         persist_record(
                             record, "failed", retryable=True,
-                            error_code="RCLONE_UPLOAD_NOT_PRESENT",
+                            error_code=(
+                                RCLONE_RATE_LIMITED_CODE
+                                if rate_limited
+                                else "RCLONE_UPLOAD_NOT_PRESENT"
+                            ),
                             error=(
-                                "File tidak ditemukan di tujuan setelah batch upload; file aman untuk dicoba lagi."
-                                if copy_error is None
-                                else "Upload gagal dan verifikasi akhir memastikan file tidak ada di tujuan."
+                                "Upload dibatasi Google Drive (HTTP 429) dan verifikasi akhir memastikan file belum ada di tujuan; coba lagi setelah jeda."
+                                if rate_limited
+                                else (
+                                    "File tidak ditemukan di tujuan setelah batch upload; file aman untuk dicoba lagi."
+                                    if copy_error is None
+                                    else "Upload gagal dan verifikasi akhir memastikan file tidak ada di tujuan."
+                                )
                             ),
                         )
                         failures.append(item)

@@ -192,6 +192,8 @@ class _FakeRcloneRunner:
             Path(mutate).write_text("changed during upload", encoding="utf-8")
         if self.behavior.get("ambiguous"):
             raise RuntimeError("simulated timeout after transfer started")
+        if self.behavior.get("rate_limited"):
+            raise RcloneError("simulated Google Drive HTTP 429", code="RCLONE_RATE_LIMITED")
         return copied
 
     def verify_folder_files(
@@ -726,6 +728,59 @@ class StorageUploadBatchTests(unittest.TestCase):
         self.assertEqual(item["cleanup_status"], "retained_upload_failed")
         self.assertEqual(_FakeRcloneRunner.instances[0].verifications, [])
         self.assertTrue((self.workspace / "not_started.bin").exists())
+
+    def test_rclone_rate_limited_batch_preserves_rate_limit_code_for_missing_files_and_keeps_sources(self):
+        self._add_files("ok.bin", "throttled.bin", "prior_ambiguous.bin")
+        uploader = _BatchUploader(self.workspace, self.store)
+        command = self._rclone_command(uploader, transfer_mode="move")
+        prior_path = self.workspace / "prior_ambiguous.bin"
+        self.store.record_storage_upload_item(
+            "storage-command",
+            "prior_ambiguous.bin",
+            file_name="prior_ambiguous.bin",
+            status="needs_reconciliation",
+            attempt=1,
+            result_item={
+                "path": "prior_ambiguous.bin",
+                "name": "prior_ambiguous.bin",
+                "provider": "rclone",
+                "target_path": "nested/prior_ambiguous.bin",
+                "status": "needs_reconciliation",
+                "upload_status": "needs_reconciliation",
+                "cleanup_status": "retained_ambiguous",
+                "source_identity": uploader._storage_source_identity(prior_path),
+                "transfer_mode": "move",
+                "rclone_path": "nested",
+                "preserve_structure": True,
+                "target_relative": "prior_ambiguous.bin",
+            },
+        )
+        _FakeRcloneRunner.instances = []
+        _FakeRcloneRunner.behavior = {
+            "copied_paths": {"ok.bin"},
+            "rate_limited": True,
+            "missing_paths": {"throttled.bin", "prior_ambiguous.bin"},
+        }
+        with patch("tme3bot.worker.executor_storage.RcloneRunner", _FakeRcloneRunner):
+            result = uploader._storage_upload(command)
+        by_name = {item["name"]: item for item in result["items"]}
+        self.assertEqual(by_name["ok.bin"]["status"], "succeeded")
+        self.assertFalse((self.workspace / "ok.bin").exists())
+
+        failed = by_name["throttled.bin"]
+        self.assertEqual(failed["status"], "failed")
+        self.assertTrue(failed["retryable"])
+        self.assertEqual(failed["error_code"], "RCLONE_RATE_LIMITED")
+        self.assertEqual(failed["reason_code"], "RCLONE_UPLOAD_NOT_PRESENT")
+        self.assertEqual(failed["cleanup_status"], "retained_upload_failed")
+        self.assertTrue((self.workspace / "throttled.bin").exists())
+
+        prior = by_name["prior_ambiguous.bin"]
+        self.assertEqual(prior["status"], "failed")
+        self.assertTrue(prior["retryable"])
+        self.assertEqual(prior["error_code"], "RCLONE_UPLOAD_NOT_PRESENT")
+        self.assertEqual(prior["cleanup_status"], "retained_upload_failed")
+        self.assertTrue(prior_path.exists())
 
     def test_rclone_restart_recovery_verifies_checkpoint_without_resending(self):
         self._add_files("recovered.bin")

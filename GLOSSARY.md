@@ -96,6 +96,10 @@ _Avoid_: upload paralel lintas profil, rotasi lintas batch.
 Jika nama/path file sudah ada pada folder tujuan rclone yang sama, item dilewati tanpa overwrite dan file sumber tetap disimpan pada mode Pindah. Item lain dalam batch tetap diproses.
 _Avoid_: benturan dianggap gagal, menimpa tujuan, menghapus sumber yang dilewati.
 
+**Pembatasan laju upload rclone**:
+Penolakan sementara dari penyedia cloud karena laju atau pola permintaan upload melampaui batas layanan. Kegagalan ini tidak menandakan kredensial remote rusak; file sumber tetap dipertahankan dan item yang terbukti belum ada di tujuan aman dicoba lagi setelah jeda.
+_Avoid_: kegagalan akses rclone, kredensial rclone kedaluwarsa.
+
 **Pemindahan katalog Storage**:
 Memindahkan item di antara folder katalog Telegram tanpa menghapus file sumber yang berada di worker.
 _Avoid_: mode transfer pindah.
