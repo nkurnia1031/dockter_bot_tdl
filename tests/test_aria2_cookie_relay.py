@@ -286,3 +286,18 @@ class Aria2CookieRelayTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CookieParserLenientTests(unittest.TestCase):
+    def test_unusable_rows_are_skipped_but_valid_rows_kept(self):
+        from tme3bot.worker.aria2_cookie_relay import Aria2CookieError, parse_netscape_cookie_file
+
+        data = (
+            b"# Netscape HTTP Cookie File\n"
+            b".example.com\tTRUE\t/\tFALSE\t0\t\tempty-name\n"
+            b".example.com\tTRUE\t/\tFALSE\t0\tgood\tvalue\n"
+        )
+        cookies = parse_netscape_cookie_file(data)
+        self.assertEqual([c.name for c in cookies], ["good"])
+        with self.assertRaises(Aria2CookieError):
+            parse_netscape_cookie_file(b".example.com\tTRUE\t/\tFALSE\t0\t\tx\n")

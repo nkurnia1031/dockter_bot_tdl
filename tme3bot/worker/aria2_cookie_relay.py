@@ -95,13 +95,15 @@ def parse_netscape_cookie_file(cookie_bytes: bytes) -> list[Cookie]:
             or not _COOKIE_NAME.fullmatch(name)
             or any(char in value for char in "\r\n\x00")
         ):
-            raise Aria2CookieError("Baris cookies.txt tidak valid.")
+            # Browser exports often contain a few unusable rows (empty or
+            # exotic cookie names); skip those instead of rejecting the file.
+            continue
         try:
             expires_value = int(expiry)
-        except ValueError as exc:
-            raise Aria2CookieError("Waktu kedaluwarsa cookie tidak valid.") from exc
+        except ValueError:
+            continue
         if expires_value < 0:
-            raise Aria2CookieError("Waktu kedaluwarsa cookie tidak valid.")
+            continue
 
         domain_initial_dot = domain.startswith(".")
         domain_specified = include_subdomains == "TRUE"
