@@ -524,6 +524,18 @@ openssl rand -hex 32
 Docker host. Domain worker harus diproxy aaPanel/Nginx ke
 `127.0.0.1:<WORKER_PORT>` dan meneruskan header `Authorization`.
 
+> **Catatan aaPanel Nginx (wajib untuk AriaNg):** Vhost default aaPanel
+> menyertakan blok regex statis `location ~ .*\.(gif|jpg|jpeg|png|bmp|swf)$`
+> dan `location ~ .*\.(js|css)?$`. Karena Nginx memprioritaskan regex di atas
+> prefix `location /`, kedua blok tersebut akan mencegat asset
+> `/internal/v1/aria2/ui/*.css` dan `*.js`, mengembalikan `404` -> `/404.html`,
+> membuat gateway membalas `503` dan AriaNg tampil polos tanpa CSS/JS.
+> **Hapus atau komentar kedua blok regex statis tersebut** pada vhost API
+> worker (seperti yang sudah diterapkan pada `bot.worker4.naufix.space.conf`).
+> Verifikasi cepat tanpa token:
+> `curl -sS -o /dev/null -w '%{http_code}\n' https://<domain-worker>/internal/v1/aria2/ui/css/bootstrap-3.4.1.min.css`
+> harus mengembalikan `401` (diteruskan ke FastAPI worker), **bukan** `404`.
+
 Jika image registry private, login GHCR pada VPS remote dengan permission pull.
 Addon resolver dan helper TTS sudah menjadi bagian stack worker:
 
