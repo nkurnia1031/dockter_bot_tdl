@@ -513,6 +513,11 @@ WORKER_PORT=5800
 UTILITY_WORKSPACE_HOST=/www/wwwroot/downloads
 ```
 
+> **Konvensi Path Host Standar (Gateway & Semua Worker):**
+> - **Workspace (`/workspace`)**: `UTILITY_WORKSPACE_HOST=/www/wwwroot/downloads` pada `.env` root project di Gateway dan seluruh VPS worker (`worker1`–`worker5`).
+> - **Data Worker (`/data`)**: `LOCAL_WORKER_DATA_ROOT=/www/wwwroot/downloads/HasilConvert/bot/akultan` pada `.env` Gateway, dan `PROFILE_ROOT=/www/wwwroot/downloads/HasilConvert/bot/akultan` pada `.env.worker` setiap worker, sehingga `/data` container tetap dapat diakses langsung lewat `/www/wwwroot/downloads/HasilConvert/bot/akultan` di host.
+> - **Interpolasi Compose**: `UTILITY_WORKSPACE_HOST` dibaca dari `.env`, sedangkan `PROFILE_ROOT` dibaca `run.py` dari `.env.worker`. Gunakan `python3 run.py stop` / `python3 run.py deploy worker --pull` (jangan `docker compose` polos tanpa `--env-file`).
+
 Buat token worker unik, lalu simpan nilainya hanya di `.env.worker` dan gunakan
 nilai yang sama ketika menjalankan perintah registrasi pada gateway:
 
