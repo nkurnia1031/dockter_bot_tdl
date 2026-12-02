@@ -439,7 +439,7 @@ class SqliteAuthRepository:
             )
             return cursor.rowcount > 0
 
-    def create_single_session(
+    def create_web_session(
         self,
         telegram_user_id: int,
         refresh_token_hash: str,
@@ -449,13 +449,6 @@ class SqliteAuthRepository:
         session_id = str(uuid.uuid4())
         now = _now().isoformat()
         with self._db() as db:
-            db.execute(
-                """
-                UPDATE auth_sessions SET revoked_at = ?
-                WHERE telegram_user_id = ? AND session_kind = 'telegram' AND revoked_at IS NULL
-                """,
-                (now, int(telegram_user_id)),
-            )
             db.execute(
                 """
                 INSERT INTO auth_sessions(
@@ -711,7 +704,7 @@ class BotAuthService:
             if remember_me
             else now + timedelta(days=self.refresh_days)
         )
-        session_id = self.repository.create_single_session(
+        session_id = self.repository.create_web_session(
             telegram_user_id,
             _hash_secret(refresh),
             expires_at,

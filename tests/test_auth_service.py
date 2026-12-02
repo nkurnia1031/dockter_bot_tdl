@@ -46,7 +46,7 @@ class AuthServiceTests(unittest.TestCase):
             with self.assertRaises(DomainError):
                 service.refresh(pair.refresh_token)
 
-    def test_new_login_revokes_previous_web_session(self) -> None:
+    def test_new_login_keeps_previous_web_session_active(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             service = self.make_service(Path(temp_dir) / "auth.db")
 
@@ -60,16 +60,27 @@ class AuthServiceTests(unittest.TestCase):
 
             first = login()
             second = login()
-            with self.assertRaises(DomainError):
-                service.refresh(first.refresh_token)
-            with self.assertRaises(DomainError) as revoked:
-                service.decode_access(first.access_token)
-            self.assertEqual(revoked.exception.code, "SESSION_REVOKED")
+            self.assertEqual(
+                service.decode_access(first.access_token)["telegram_user_id"],
+                42,
+            )
             self.assertEqual(
                 service.decode_access(second.access_token)["telegram_user_id"],
                 42,
             )
-            self.assertIsNotNone(service.refresh(second.refresh_token))
+            first_refreshed = service.refresh(first.refresh_token)
+            second_refreshed = service.refresh(second.refresh_token)
+            self.assertIsNotNone(first_refreshed)
+            self.assertIsNotNone(second_refreshed)
+
+            self.assertTrue(service.logout(first_refreshed.refresh_token))
+            with self.assertRaises(DomainError) as revoked:
+                service.decode_access(first_refreshed.access_token)
+            self.assertEqual(revoked.exception.code, "SESSION_REVOKED")
+            self.assertEqual(
+                service.decode_access(second_refreshed.access_token)["telegram_user_id"],
+                42,
+            )
 
     def test_remember_me_session_survives_expiry_until_logout(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -79,8 +79,7 @@ class DeviceAuthTests(unittest.TestCase):
         self.assertEqual(self.auth.decode_access(second_device.access_token)["telegram_user_id"], 42)
 
         next_telegram = self.auth._new_web_session(42)
-        with self.assertRaises(DomainError):
-            self.auth.refresh(telegram.refresh_token)
+        self.assertEqual(self.auth.decode_access(self.auth.refresh(telegram.refresh_token).access_token)["telegram_user_id"], 42)
         self.assertEqual(self.auth.decode_access(next_telegram.access_token)["telegram_user_id"], 42)
         self.assertEqual(self.auth.decode_access(second_device.access_token)["device_id"], second_id)
 
