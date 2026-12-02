@@ -131,6 +131,7 @@ def main() -> int:
             run_compose(["build"], env)
             run_compose(["up", "-d", "--remove-orphans"], env)
             run_compose(["ps"], env)
+            cleanup_old_local_images(env)
             return 0
         if action == "deploy":
             if len(sys.argv) > 2 and sys.argv[2].strip().lower() == "web":
@@ -591,6 +592,7 @@ def deploy_all(env: dict[str, str], arguments: list[str]) -> None:
         compose_env_values["COMPOSE_FILE"] = compose_files_for_target(target)
         run_compose(["up", "-d", "--remove-orphans"], compose_env_values)
         run_compose(["ps"], compose_env_values)
+        cleanup_old_local_images(compose_env_values)
 
 
 def require_env_file() -> None:
@@ -1453,6 +1455,13 @@ def deploy_application(
         return
     run_compose(["up", "-d", "--remove-orphans"], deploy_env)
     run_compose(["ps"], deploy_env)
+    cleanup_old_local_images(deploy_env)
+
+
+def cleanup_old_local_images(env: dict[str, str]) -> None:
+    """Remove unused local Docker images after deploy to reclaim disk space."""
+    print("Membersihkan image Docker lokal lama yang tidak terpakai...", flush=True)
+    run_docker(["image", "prune", "--all", "--force"], env)
 
 
 def _github_repository(env: dict[str, str]) -> str:

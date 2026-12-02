@@ -18,6 +18,12 @@ static dan tidak membutuhkan Node.js atau container web di VPS target.
 | Setiap VPS worker remote | `worker` | `python3 run.py deploy worker --pull` |
 | aaPanel UI | Svelte static di document root | `python3 run.py deploy web` |
 
+> **Rule Pembersihan Image Saat Deploy:** Setiap selesai menjalankan
+> `python3 run.py deploy` / `python3 run.py update` (setelah `up -d --remove-orphans`),
+> `run.py` otomatis menjalankan `docker image prune --all --force` untuk menghapus
+> image Docker lokal lama yang tidak lagi dipakai container aktif agar ruang disk
+> tetap lega.
+
 Full tetap menjalankan frontend Telegram lengkap. Lite menjalankan bot minimal
 yang hanya menyetujui challenge login Web; kedua poller memakai bot token yang
 sama dan tidak boleh berjalan bersamaan. Lite tidak menjalankan `worker-local`,

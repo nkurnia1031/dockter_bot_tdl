@@ -744,6 +744,7 @@ class RunScriptTests(unittest.TestCase):
                 patch.object(run, "ensure_database_root") as ensure_db_root,
                 patch.object(run, "prepare_tdl_build_asset") as prepare_tdl,
                 patch.object(run, "run_compose") as run_compose,
+                patch.object(run, "run_docker") as run_docker,
             ):
                 run.deploy_application(env, ["gateway"])
 
@@ -756,6 +757,11 @@ class RunScriptTests(unittest.TestCase):
             ["up", "-d", "--remove-orphans"],
             ["ps"],
         ])
+        run_docker.assert_called_once()
+        self.assertEqual(
+            run_docker.call_args.args[0],
+            ["image", "prune", "--all", "--force"],
+        )
         self.assertEqual(
             run_compose.call_args_list[0].args[1]["COMPOSE_FILE"],
             run.compose_files_for_target("gateway"),
@@ -917,6 +923,7 @@ class RunScriptTests(unittest.TestCase):
             patch.object(run, "ensure_base_image_available"),
             patch.object(run, "prepare_tdl_build_asset") as prepare_tdl,
             patch.object(run, "run_compose") as run_compose,
+            patch.object(run, "run_docker") as run_docker,
         ):
             self.assertEqual(run.main(), 0)
 
@@ -929,6 +936,7 @@ class RunScriptTests(unittest.TestCase):
                 call(["ps"], env),
             ],
         )
+        run_docker.assert_called_once_with(["image", "prune", "--all", "--force"], env)
 
     def test_gateway_uses_local_worker_data_root_and_split_service_names(self):
         env = {
