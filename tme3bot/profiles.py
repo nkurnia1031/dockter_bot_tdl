@@ -731,12 +731,7 @@ def build_profile_config(base_config: AppConfig, profile_name: str) -> AppConfig
     export_root = root / "exports"
     download_home = root / "root"
     export_home = root / "user1"
-    download_mode = get_profile_download_mode(base_config, normalized)
-    download_root = (
-        root / "download"
-        if download_mode == DOWNLOAD_MODE_ISOLATED
-        else base_config.download_root
-    )
+    download_root = base_config.download_root
     return replace(
         base_config,
         profile_root=str(root),

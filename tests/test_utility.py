@@ -302,5 +302,42 @@ class UtilitySummaryTests(unittest.TestCase):
         self.assertEqual(values[-1]["name"], "group-1")
 
 
+class ProtectedWorkspaceTests(unittest.TestCase):
+    def test_default_utility_folders_and_tme3bot_protection(self) -> None:
+        from types import SimpleNamespace
+        from tme3bot.utility import DEFAULT_UTILITY_FOLDERS, UtilityFolderStore, UtilityPathError
+        from tme3bot.worker.executor_workspace import WorkspaceExecutorMixin
+
+        self.assertEqual(
+            DEFAULT_UTILITY_FOLDERS,
+            ("/workspace/biasa", "/workspace/berlabel", "/workspace/aria2"),
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ws = Path(temp_dir)
+            (ws / "tme3bot" / "profiles").mkdir(parents=True)
+            (ws / "berlabel").mkdir()
+            (ws / "biasa").mkdir()
+
+            store = UtilityFolderStore(ws / "store.json", ws)
+            self.assertEqual(store.validate(str(ws / "berlabel")), (ws / "berlabel").resolve())
+            with self.assertRaises(UtilityPathError):
+                store.validate(str(ws / "tme3bot"))
+            with self.assertRaises(UtilityPathError):
+                store.validate(str(ws / "tme3bot" / "profiles"))
+
+            class _Dummy(WorkspaceExecutorMixin):
+                def __init__(self, root: Path) -> None:
+                    self.config = SimpleNamespace(utility_workspace_root=root)
+
+            dummy = _Dummy(ws)
+            tree = dummy.workspace_tree(str(ws))
+            names = [item["name"] for item in tree["items"]]
+            self.assertNotIn("tme3bot", names)
+            self.assertIn("berlabel", names)
+            self.assertIn("biasa", names)
+            with self.assertRaises(ValueError):
+                dummy._workspace_path(str(ws / "tme3bot"))
+
+
 if __name__ == "__main__":
     unittest.main()

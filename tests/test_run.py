@@ -995,7 +995,8 @@ class RunScriptTests(unittest.TestCase):
         command = run_compose.call_args.args[0]
         self.assertNotIn("/data/root/.tdl", command[-1])
         self.assertNotIn("/data/user1/.tdl", command[-1])
-        self.assertIn("/data/download", command[-1])
+        self.assertIn("/workspace/berlabel", command[-1])
+        self.assertIn("/workspace/biasa", command[-1])
         self.assertNotIn("chown", command[-1])
         self.assertNotIn("runuser", command[-1])
 

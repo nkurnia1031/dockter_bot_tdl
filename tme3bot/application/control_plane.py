@@ -2094,6 +2094,7 @@ class ControlPlane:
                 not destination.is_absolute()
                 or len(destination.parts) < 2
                 or destination.parts[1] != "workspace"
+                or (len(destination.parts) >= 3 and destination.parts[2] == "tme3bot")
                 or ".." in destination.parts
                 or "\\" in destination_raw
                 or any(ord(char) < 32 for char in destination_raw)
@@ -2210,7 +2211,9 @@ class ControlPlane:
                 if (
                     not raw_path or len(raw_path) > 2048
                     or not path.is_absolute() or len(path.parts) < 2
-                    or path.parts[1] != "workspace" or ".." in path.parts
+                    or path.parts[1] != "workspace"
+                    or (len(path.parts) >= 3 and path.parts[2] == "tme3bot")
+                    or ".." in path.parts
                     or "\\" in raw_path or any(ord(char) < 32 for char in raw_path)
                 ):
                     raise DomainError("CHAT_SEND_FOLDER_INVALID", "Folder harus berupa path absolut di dalam /workspace.", status_code=422)
@@ -2333,7 +2336,7 @@ class ControlPlane:
             normalized_folders = []
             for value in folders:
                 path = PurePosixPath(str(value or ""))
-                if not path.is_absolute() or not path.parts or path.parts[0] != "/" or len(path.parts) < 2 or path.parts[1] != "workspace" or ".." in path.parts:
+                if not path.is_absolute() or not path.parts or path.parts[0] != "/" or len(path.parts) < 2 or path.parts[1] != "workspace" or (len(path.parts) >= 3 and path.parts[2] == "tme3bot") or ".." in path.parts:
                     raise DomainError("UTILITY_PATH_INVALID", "Folder utility harus berada di dalam /workspace.", status_code=422)
                 normalized_folders.append(str(path))
             password = payload.get("password")
@@ -2421,7 +2424,7 @@ class ControlPlane:
         if kind == "storage_upload":
             folder_path = str(payload.get("folder_path") or "").strip()
             source_path = PurePosixPath(folder_path)
-            if not source_path.is_absolute() or len(source_path.parts) < 2 or source_path.parts[1] != "workspace" or ".." in source_path.parts:
+            if not source_path.is_absolute() or len(source_path.parts) < 2 or source_path.parts[1] != "workspace" or (len(source_path.parts) >= 3 and source_path.parts[2] == "tme3bot") or ".." in source_path.parts:
                 raise DomainError("STORAGE_SOURCE_INVALID", "Folder sumber harus berada di dalam /workspace.", status_code=422)
             destination_id = payload.get("destination_folder_id")
             if destination_id is not None and (type(destination_id) is not int or destination_id < 1):

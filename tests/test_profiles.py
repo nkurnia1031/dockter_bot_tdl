@@ -256,7 +256,7 @@ class ProfileTests(unittest.TestCase):
                 root / "database" / "tdl" / "bot-01" / "export" / ".tdl",
             )
 
-    def test_named_profile_can_use_isolated_download_root(self) -> None:
+    def test_named_profile_shares_workspace_download_root_even_in_isolated_mode(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = self.make_config(root)
@@ -264,9 +264,7 @@ class ProfileTests(unittest.TestCase):
 
             profile_config = build_profile_config(config, "Bot 01")
 
-            self.assertEqual(
-                profile_config.download_root, root / "profiles" / "bot-01" / "download"
-            )
+            self.assertEqual(profile_config.download_root, config.download_root)
 
     def test_normalize_profile_name(self) -> None:
         self.assertEqual(normalize_profile_name(" Bot 01!! "), "bot-01")

@@ -883,7 +883,7 @@ def ensure_database_root(env: dict[str, str], *, role: str | None = None) -> Pat
 
 def ensure_host_subdirs(profile_root: Path, env: dict[str, str]) -> None:
     for key, default in {
-        "DOWNLOAD_ROOT": "/data/download",
+        "DOWNLOAD_ROOT": "/workspace",
         "PROFILES_ROOT": "/data/profiles",
         "EXPORT_ROOT": "/data/exports",
         "TEMP_ROOT": "/data/tmp",
@@ -897,6 +897,12 @@ def ensure_host_subdirs(profile_root: Path, env: dict[str, str]) -> None:
             if key == "DOWNLOAD_ROOT":
                 (host_path / "berlabel").mkdir(parents=True, exist_ok=True)
                 (host_path / "biasa").mkdir(parents=True, exist_ok=True)
+    workspace_host = env.get("UTILITY_WORKSPACE_HOST", "").strip()
+    if workspace_host:
+        ws_path = Path(workspace_host).expanduser()
+        if ws_path.is_dir():
+            (ws_path / "berlabel").mkdir(parents=True, exist_ok=True)
+            (ws_path / "biasa").mkdir(parents=True, exist_ok=True)
     rclone_config = map_data_path(
         profile_root,
         env.get("RCLONE_CONFIG_PATH", "/data/.config/rclone.conf").strip()
@@ -1966,15 +1972,13 @@ def ensure_container_profile_dirs(env: dict[str, str], profile: str) -> None:
     )
     if profile == default_profile:
         command = (
-            "mkdir -p /data/.config /data/download /data/download/berlabel /data/download/biasa "
+            "mkdir -p /data/.config /workspace/berlabel /workspace/biasa "
             "/data/exports/pending /data/exports/processing /data/exports/done "
             "/data/exports/failed /data/tmp"
         )
     else:
         command = (
-            f"mkdir -p /data/profiles/{profile}/download "
-            f"/data/profiles/{profile}/download/berlabel "
-            f"/data/profiles/{profile}/download/biasa "
+            "mkdir -p /workspace/berlabel /workspace/biasa "
             f"/data/profiles/{profile}/exports/pending "
             f"/data/profiles/{profile}/exports/processing "
             f"/data/profiles/{profile}/exports/done "

@@ -7,6 +7,9 @@ from typing import (
     Any,
 )
 
+from tme3bot.utility import PROTECTED_WORKSPACE_DIRS, is_protected_workspace_path
+
+
 class WorkspaceExecutorMixin:
 
     def _workspace_path(self, raw: str, *, require_absolute: bool = False) -> Path:
@@ -21,6 +24,8 @@ class WorkspaceExecutorMixin:
             resolved.relative_to(root)
         except ValueError as exc:
             raise ValueError("Path harus berada di dalam workspace.") from exc
+        if is_protected_workspace_path(resolved, root):
+            raise ValueError("Folder sistem /workspace/tme3bot tidak dapat diakses dari workspace.")
         return resolved
 
     def workspace_tree(self, raw: str = "/workspace") -> dict[str, Any]:
@@ -34,6 +39,8 @@ class WorkspaceExecutorMixin:
         items: list[dict[str, Any]] = []
         for entry in sorted(current.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower())):
             if entry.is_symlink():
+                continue
+            if not relative.parts and entry.name in PROTECTED_WORKSPACE_DIRS:
                 continue
             item_path = display_path.rstrip("/") + "/" + entry.name
             if entry.is_dir():

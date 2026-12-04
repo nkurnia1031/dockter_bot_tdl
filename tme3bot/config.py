@@ -214,7 +214,7 @@ class AppConfig:
         profiles_root = Path(os.getenv("PROFILES_ROOT", "/data/profiles"))
         default_profile = os.getenv("DEFAULT_PROFILE", "default").strip() or "default"
         tme3_host = os.getenv("TME3_HOST", "t.me3").strip() or "t.me3"
-        download_root = Path(os.getenv("DOWNLOAD_ROOT", "/data/download"))
+        download_root = Path(os.getenv("DOWNLOAD_ROOT", "/workspace"))
         export_root = Path(os.getenv("EXPORT_ROOT", "/data/exports"))
 
         export_pending_dir = Path(

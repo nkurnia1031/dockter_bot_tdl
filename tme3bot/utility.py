@@ -46,7 +46,16 @@ UTILITY_NAMES = (
     "extract", "compress", "export", "pindah", "flatten",
     "video_convert", "image_compress", "media_pipeline",
 )
-DEFAULT_UTILITY_FOLDERS = ("/workspace/biasa", "/workspace/pilihan", "/workspace/downloads")
+DEFAULT_UTILITY_FOLDERS = ("/workspace/biasa", "/workspace/berlabel", "/workspace/aria2")
+PROTECTED_WORKSPACE_DIRS = frozenset({"tme3bot"})
+
+
+def is_protected_workspace_path(path: Path, workspace: Path) -> bool:
+    try:
+        relative = path.resolve().relative_to(workspace.resolve())
+    except ValueError:
+        return False
+    return bool(relative.parts) and relative.parts[0] in PROTECTED_WORKSPACE_DIRS
 DEFAULT_UTILITY_SETTINGS = {
     "move_size": "4g",
     "compress_size": "4g",
@@ -409,6 +418,8 @@ class UtilityFolderStore:
             resolved.relative_to(self.workspace)
         except ValueError as exc:
             raise UtilityPathError("Folder harus berada di dalam workspace /workspace.") from exc
+        if is_protected_workspace_path(resolved, self.workspace):
+            raise UtilityPathError("Folder sistem /workspace/tme3bot tidak dapat diakses dari workspace.")
         if not resolved.exists() or not resolved.is_dir():
             raise UtilityPathError(f"Folder tidak ditemukan: {resolved}")
         return resolved

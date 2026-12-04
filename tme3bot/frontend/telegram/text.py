@@ -22,7 +22,7 @@ def help_text(host: str) -> str:
         "- Referensi source mengikuti format TDL: @username, username, ID numeric, link publik t.me, atau nomor telepon internasional.\n"
         "- Menu source bisa export tanpa copy-paste URL, dengan label terakhir, label global tersimpan, label custom, atau tanpa label.\n"
         "- Tombol Pengaturan download mengatur apakah profile aktif memakai download utama atau folder profile sendiri.\n"
-        "- Output download dipisah ke download/berlabel/<nama-json>/ dan download/biasa/<nama-json>/.\n"
+        "- Output download dipisah ke /workspace/berlabel/<nama-json>/ dan /workspace/biasa/<nama-json>/.\n"
         "- /download untuk membuka panel download realtime dan memproses JSON pending.\n"
         "- Download profile berbeda berjalan paralel; job dalam profile yang sama tetap antre serial agar database tdl aman.\n"
         "- /download_status untuk membuka snapshot status download.\n"

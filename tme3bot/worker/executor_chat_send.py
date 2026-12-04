@@ -493,7 +493,10 @@ class ChatSendExecutorMixin:
             for current, directories, names in os.walk(root, followlinks=False):
                 current_path = Path(current)
                 directories[:] = sorted(
-                    name for name in directories if not (current_path / name).is_symlink()
+                    name
+                    for name in directories
+                    if not (current_path / name).is_symlink()
+                    and not (current_path == workspace_root and name == "tme3bot")
                 )
                 for name in sorted(names):
                     path = current_path / name
@@ -514,10 +517,13 @@ class ChatSendExecutorMixin:
         if path.is_symlink() or not path.is_file():
             raise OSError("File sumber berubah sebelum dikirim.")
         resolved = path.resolve(strict=True)
+        workspace_root = Path(self.config.utility_workspace_root).resolve()
         try:
-            resolved.relative_to(Path(self.config.utility_workspace_root).resolve())
+            relative = resolved.relative_to(workspace_root)
         except ValueError as exc:
             raise OSError("File sumber keluar dari Workspace.") from exc
+        if relative.parts and relative.parts[0] == "tme3bot":
+            raise OSError("Folder sistem /workspace/tme3bot tidak dapat diakses dari Workspace.")
         metadata = resolved.stat()
         return (
             int(metadata.st_dev), int(metadata.st_ino), int(metadata.st_size), int(metadata.st_mtime_ns),
