@@ -202,7 +202,25 @@ def _hide_internal_job_payload(value: Any) -> Any:
     return value
 
 
-def job_dict(job: Job) -> dict[str, Any]:
+def _compact_job_result(job: Job, result: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(result, dict):
+        return result
+    keep_items = job.kind == "storage_download" and not job.status.terminal
+    stripped_keys = {"archive_results", "details", "output_tail"}
+    if not keep_items:
+        stripped_keys.add("items")
+
+    def _strip(obj: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in obj.items() if k not in stripped_keys}
+
+    compact = _strip(result)
+    inner = compact.get("value")
+    if isinstance(inner, dict):
+        compact["value"] = _strip(inner)
+    return compact
+
+
+def job_dict(job: Job, *, compact: bool = False) -> dict[str, Any]:
     retry_meta = job.payload.get("quick_retry")
     if not isinstance(retry_meta, dict):
         retry_meta = job.payload.get("export_retry")
@@ -217,6 +235,10 @@ def job_dict(job: Job) -> dict[str, Any]:
         isinstance(item, dict)
         and item.get("status") in {"failed", "pending"}
         and item.get("retryable") is True
+        for item in storage_items
+    )
+    storage_needs_reconciliation = any(
+        isinstance(item, dict) and item.get("status") == "needs_reconciliation"
         for item in storage_items
     )
     chat_send_retryable = job.kind == "chat_send" and job.status.terminal and any(
@@ -250,6 +272,9 @@ def job_dict(job: Job) -> dict[str, Any]:
     finished_at = job.progress.get("finished_at")
     if not finished_at and job.status.terminal:
         finished_at = job.updated_at.isoformat()
+    sanitized_result = _hide_worker_file_identity(job.result)
+    if compact:
+        sanitized_result = _compact_job_result(job, sanitized_result)
     return {
         "id": job.id,
         "kind": job.kind,
@@ -260,11 +285,12 @@ def job_dict(job: Job) -> dict[str, Any]:
         "status": job.status.value,
         "payload": _hide_internal_job_payload(job.payload),
         "progress": job.progress,
-        "result": _hide_worker_file_identity(job.result),
+        "result": sanitized_result,
         "error": job.error,
         "archived_at": job.archived_at.isoformat() if job.archived_at else None,
         "queue_position": job.progress.get("position"),
         "retryable": (job.kind == "export" and job.status.terminal) or storage_retryable or chat_send_retryable,
+        "storage_needs_reconciliation": storage_needs_reconciliation,
         "retry_of": retry_meta.get("retry_of"),
         "retry_phase": retry_meta.get("retry_phase"),
         "export_start_id": export_start_id,

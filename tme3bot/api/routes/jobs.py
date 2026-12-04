@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import time
 from typing import Any
 
-from fastapi import Depends, Query, Request
+from fastapi import Depends, Query, Request, Response
 from tme3bot.api.activity import track_activity_jobs
 from tme3bot.api.schemas import JobEventListResponse, JobListResponse, JobResponse, ObjectResponse, WorkerEventRequest
 from tme3bot.chat_refs import normalize_tdl_chat_ref
@@ -21,16 +23,34 @@ def _worker_names_for_context(context, selected=None):
     return worker_names_for_config(records, context.config, gateway_mode=mode)
 
 
+def _etag_matches(header_value: str | None, etag: str) -> bool:
+    if not header_value:
+        return False
+    for raw in header_value.split(","):
+        token = raw.strip()
+        if token == "*" or token == etag or token.removeprefix("W/") == etag.removeprefix("W/"):
+            return True
+    return False
+
+
+def _weak_etag(seed: str) -> str:
+    return f'W/"{hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]}"'
+
+
 def register_jobs(app, context, *, _newest_first_log_response, _owned_job, current_actor, event_dict, job_dict, require_internal, require_service):
 
     @app.get("/api/v1/jobs", response_model=JobListResponse)
     def list_jobs(
+        request: Request,
+        response: Response,
         kind: str | None = None,
+        ids: str | None = None,
         status: str | None = None,
         worker: str | None = None,
         profile: str | None = None,
         quick_mode: bool | None = None,
         scope: str = Query("current", pattern="^(current|global)$"),
+        view: str = Query("full", pattern="^(full|summary)$"),
         archived: bool | None = False,
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
@@ -39,56 +59,77 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
         selected_profile = None if scope == "global" else context.control_plane.require_profile(actor, profile)
         if profile and scope == "global":
             selected_profile = context.control_plane.require_profile(actor, profile)
+        kind_values = tuple(
+            dict.fromkeys(
+                value.strip()
+                for value in str(kind or "").split(",")
+                if value.strip()
+            )
+        )
+        id_values = tuple(
+            dict.fromkeys(
+                value.strip()
+                for value in str(ids or "").split(",")
+                if value.strip()
+            )
+        )[:50]
         # The monitor needs one request for all active lifecycle states while
         # the repository intentionally keeps its indexed status filter scalar.
         # Accepting a comma-separated value here keeps the public API backward
         # compatible with the existing single-status query.
-        status_values = [
-            value.strip().lower()
-            for value in str(status or "").split(",")
-            if value.strip()
-        ]
-        if len(status_values) <= 1:
-            items = context.control_plane.jobs.list(
-                profile=selected_profile,
-                kind=kind,
-                status=status_values[0] if status_values else None,
-                worker=worker,
-                quick_mode=quick_mode,
-                archived=archived,
-                offset=offset,
-                limit=limit,
+        status_values = tuple(
+            dict.fromkeys(
+                value.strip().lower()
+                for value in str(status or "").split(",")
+                if value.strip()
             )
-            total = context.control_plane.jobs.count(
-                profile=selected_profile,
-                kind=kind,
-                status=status_values[0] if status_values else None,
-                worker=worker,
-                quick_mode=quick_mode,
-                archived=archived,
-            )
+        )
+        filter_kwargs: dict[str, Any] = {
+            "profile": selected_profile,
+            "worker": worker,
+            "quick_mode": quick_mode,
+            "archived": archived,
+        }
+        if len(kind_values) == 1:
+            filter_kwargs["kind"] = kind_values[0]
+        elif len(kind_values) > 1:
+            filter_kwargs["kinds"] = kind_values
         else:
-            statuses = tuple(dict.fromkeys(status_values))
-            items = context.control_plane.jobs.list(
-                profile=selected_profile,
-                kind=kind,
-                statuses=statuses,
-                worker=worker,
-                quick_mode=quick_mode,
-                archived=archived,
-                offset=offset,
-                limit=limit,
+            filter_kwargs["kind"] = None
+        if len(status_values) == 1:
+            filter_kwargs["status"] = status_values[0]
+        elif len(status_values) > 1:
+            filter_kwargs["statuses"] = status_values
+        else:
+            filter_kwargs["status"] = None
+        if ids is not None:
+            filter_kwargs["job_ids"] = id_values
+            filter_kwargs["actor_user_id"] = actor.telegram_user_id
+
+        watermark_fn = getattr(context.control_plane.jobs, "jobs_watermark", None)
+        if callable(watermark_fn):
+            watermark = watermark_fn(**filter_kwargs)
+            etag = _weak_etag(
+                f"jobs|{watermark}|{view}|{offset}|{limit}|{selected_profile}|{kind_values}|{status_values}|{worker}|{quick_mode}|{archived}|{id_values}"
             )
-            total = context.control_plane.jobs.count(
-                profile=selected_profile,
-                kind=kind,
-                statuses=statuses,
-                worker=worker,
-                quick_mode=quick_mode,
-                archived=archived,
-            )
+            if _etag_matches(request.headers.get("if-none-match"), etag):
+                return Response(
+                    status_code=304,
+                    headers={"ETag": etag, "Cache-Control": "no-cache"},
+                )
+            response.headers["ETag"] = etag
+            response.headers["Cache-Control"] = "no-cache"
+
+        items = context.control_plane.jobs.list(
+            **filter_kwargs,
+            offset=offset,
+            limit=limit,
+        )
+        count_kwargs = dict(filter_kwargs)
+        total = context.control_plane.jobs.count(**count_kwargs)
+        compact = view == "summary"
         return {
-            "items": [job_dict(item) for item in items],
+            "items": [job_dict(item, compact=compact) for item in items],
             "total": total,
             "next_offset": offset + len(items) if offset + len(items) < total else None,
         }
@@ -103,6 +144,8 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
 
     @app.get("/api/v1/jobs/metrics", response_model=ObjectResponse)
     def job_metrics(
+        request: Request,
+        response: Response,
         scope: str = Query("current", pattern="^(current|global)$"),
         profile: str | None = None,
         worker: str | None = None,
@@ -119,6 +162,27 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
         worker_names = sorted(_worker_names_for_context(context))
         if worker:
             worker_names = [name for name in worker_names if name == worker]
+
+        metrics_wm_fn = getattr(context.control_plane.jobs, "metrics_watermark", None)
+        if callable(metrics_wm_fn):
+            wm, active_jobs_count = metrics_wm_fn(profile=selected_profile, worker=worker)
+            health_monitor = getattr(context, "worker_health_monitor", None)
+            worker_state_sig = "|".join(
+                f"{name}:{bool((registry.get(name) if registry is not None else {}).get('enabled', True))}:{(health_monitor.snapshot(name) if health_monitor is not None else {}).get('status', '')}"
+                for name in worker_names
+            )
+            time_bucket = int(time.time() // 3) if active_jobs_count > 0 else 0
+            etag = _weak_etag(
+                f"metrics|{wm}|{selected_profile}|{worker}|{worker_state_sig}|{time_bucket}"
+            )
+            if _etag_matches(request.headers.get("if-none-match"), etag):
+                return Response(
+                    status_code=304,
+                    headers={"ETag": etag, "Cache-Control": "no-cache"},
+                )
+            response.headers["ETag"] = etag
+            response.headers["Cache-Control"] = "no-cache"
+
         snapshot = context.control_plane.jobs.monitor_metrics(
             profile=selected_profile,
             worker=worker,

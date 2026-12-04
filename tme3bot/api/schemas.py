@@ -118,6 +118,7 @@ class JobResponse(ApiResponse):
     archived_at: datetime | None = None
     queue_position: int | None = None
     retryable: bool = False
+    storage_needs_reconciliation: bool = False
     retry_of: str | None = None
     retry_phase: str | None = None
     export_start_id: int | None = None

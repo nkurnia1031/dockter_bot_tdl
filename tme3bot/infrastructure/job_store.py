@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import copy
 import json
 import secrets
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -47,6 +49,33 @@ def _quick_mode_sql(quick_mode: bool | None) -> tuple[str, list[object]]:
     return "", []
 
 
+def _append_column_values_filter(
+    clauses: list[str],
+    values: list[object],
+    column: str,
+    *,
+    single: str | None = None,
+    multiple: tuple[str, ...] | None = None,
+) -> None:
+    if multiple is None:
+        if single:
+            clauses.append(f"{column} = ?")
+            values.append(single)
+        return
+
+    selected = tuple(dict.fromkeys(value for value in multiple if value))
+    if not selected:
+        return
+    if len(selected) == 1:
+        clauses.append(f"{column} = ?")
+        values.append(selected[0])
+        return
+
+    placeholders = ", ".join("?" for _ in selected)
+    clauses.append(f"{column} IN ({placeholders})")
+    values.extend(selected)
+
+
 def _append_status_filter(
     clauses: list[str],
     values: list[object],
@@ -54,23 +83,9 @@ def _append_status_filter(
     status: str | None,
     statuses: tuple[str, ...] | None,
 ) -> None:
-    if statuses is None:
-        if status:
-            clauses.append("status = ?")
-            values.append(status)
-        return
-
-    selected = tuple(dict.fromkeys(value for value in statuses if value))
-    if not selected:
-        return
-    if len(selected) == 1:
-        clauses.append("status = ?")
-        values.append(selected[0])
-        return
-
-    placeholders = ", ".join("?" for _ in selected)
-    clauses.append(f"status IN ({placeholders})")
-    values.extend(selected)
+    _append_column_values_filter(
+        clauses, values, "status", single=status, multiple=statuses
+    )
 
 
 def _elapsed_between(started_at: str, finished_at: str) -> float:
@@ -91,6 +106,8 @@ class SqliteJobRepository:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._metrics_cache_lock = threading.Lock()
+        self._metrics_cache: dict[tuple[str | None, str | None], tuple[str, float, dict[str, Any]]] = {}
         self._compaction_connection_lock = threading.Lock()
         self._compaction_connection: sqlite3.Connection | None = None
         self._initialize()
@@ -1829,6 +1846,41 @@ class SqliteJobRepository:
                 (_dump(progress), datetime.now(timezone.utc).isoformat(), job_id),
             )
 
+    def metrics_watermark(
+        self,
+        *,
+        profile: str | None = None,
+        worker: str | None = None,
+    ) -> tuple[str, int]:
+        """Return a cheap cross-process watermark and active count for metrics caching."""
+        clauses: list[str] = []
+        values: list[object] = []
+        if profile:
+            clauses.append("profile = ?")
+            values.append(str(profile))
+        if worker:
+            clauses.append("worker = ?")
+            values.append(str(worker))
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._db() as db:
+            row = db.execute(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), "
+                "COALESCE(SUM(CASE WHEN status IN ('queued','dispatched','running','paused') THEN 1 ELSE 0 END), 0) "
+                f"FROM jobs{where}",
+                values,
+            ).fetchone()
+            limit_rows = db.execute(
+                "SELECT worker, max_concurrent FROM quickmode_worker_limits ORDER BY worker"
+            ).fetchall()
+            slot_count = int(
+                db.execute("SELECT COUNT(*) FROM job_quickmode_slots").fetchone()[0] or 0
+            )
+        total = int(row[0] or 0)
+        max_updated = str(row[1] or "")
+        active_count = int(row[2] or 0)
+        limits_sig = ",".join(f"{r[0]}={r[1]}" for r in limit_rows)
+        return f"{total}:{max_updated}:{active_count}:{slot_count}:{limits_sig}", active_count
+
     def monitor_metrics(
         self,
         *,
@@ -1837,6 +1889,16 @@ class SqliteJobRepository:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """Aggregate queue, phase, and worker event metrics for the monitor."""
+        cache_key = (profile, worker)
+        watermark = ""
+        if now is None:
+            watermark, _ = self.metrics_watermark(profile=profile, worker=worker)
+            now_mono = time.monotonic()
+            with self._metrics_cache_lock:
+                cached = self._metrics_cache.get(cache_key)
+                if cached and cached[0] == watermark and (now_mono - cached[1]) < 3.0:
+                    return copy.deepcopy(cached[2])
+
         current_time = now or datetime.now(timezone.utc)
         window_start = (current_time - timedelta(hours=24)).isoformat()
         active_states = ("queued", "dispatched", "running", "paused")
@@ -1969,7 +2031,7 @@ class SqliteJobRepository:
                 for phase, seconds in metrics["phase_seconds"].items()
             }
 
-        return {
+        result = {
             "measured_at": current_time.isoformat(),
             "window_hours": 24,
             "queued_jobs": sum(item["queued_jobs"] for item in workers.values()),
@@ -1990,35 +2052,46 @@ class SqliteJobRepository:
             },
             "workers": [workers[name] for name in sorted(workers)],
         }
+        if now is None:
+            with self._metrics_cache_lock:
+                if len(self._metrics_cache) > 64:
+                    self._metrics_cache.clear()
+                self._metrics_cache[cache_key] = (watermark, time.monotonic(), copy.deepcopy(result))
+        return result
 
-    def list(
+    def _job_filter_sql(
         self,
         *,
         actor_user_id: int | None = None,
         profile: str | None = None,
         kind: str | None = None,
+        kinds: tuple[str, ...] | None = None,
         status: str | None = None,
         statuses: tuple[str, ...] | None = None,
         worker: str | None = None,
         quick_mode: bool | None = None,
         archived: bool | None = None,
-        offset: int = 0,
-        limit: int = 50,
-    ) -> list[Job]:
-        clauses, values = [], []
+        job_ids: tuple[str, ...] | None = None,
+    ) -> tuple[str, list[object]]:
+        clauses: list[str] = []
+        values: list[object] = []
         if actor_user_id is not None:
             clauses.append("actor_user_id = ?")
             values.append(int(actor_user_id))
         if profile is not None:
             clauses.append("profile = ?")
             values.append(profile)
-        if kind:
-            clauses.append("kind = ?")
-            values.append(kind)
+        _append_column_values_filter(clauses, values, "kind", single=kind, multiple=kinds)
         _append_status_filter(clauses, values, status=status, statuses=statuses)
         if worker:
             clauses.append("worker = ?")
             values.append(worker)
+        if job_ids is not None:
+            selected_ids = tuple(dict.fromkeys(str(item).strip() for item in job_ids if str(item).strip()))
+            if not selected_ids:
+                clauses.append("1 = 0")
+            else:
+                _append_column_values_filter(clauses, values, "id", multiple=selected_ids)
         quick_clause, quick_values = _quick_mode_sql(quick_mode)
         if quick_clause:
             clauses.append(quick_clause)
@@ -2028,6 +2101,74 @@ class SqliteJobRepository:
         elif archived is False:
             clauses.append("archived_at IS NULL")
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        return where, values
+
+    def jobs_watermark(
+        self,
+        *,
+        actor_user_id: int | None = None,
+        profile: str | None = None,
+        kind: str | None = None,
+        kinds: tuple[str, ...] | None = None,
+        status: str | None = None,
+        statuses: tuple[str, ...] | None = None,
+        worker: str | None = None,
+        quick_mode: bool | None = None,
+        archived: bool | None = None,
+        job_ids: tuple[str, ...] | None = None,
+    ) -> str:
+        where, values = self._job_filter_sql(
+            actor_user_id=actor_user_id,
+            profile=profile,
+            kind=kind,
+            kinds=kinds,
+            status=status,
+            statuses=statuses,
+            worker=worker,
+            quick_mode=quick_mode,
+            archived=archived,
+            job_ids=job_ids,
+        )
+        with self._db() as db:
+            row = db.execute(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(MAX(id), ''), "
+                "COALESCE(SUM(CASE status "
+                "WHEN 'queued' THEN 1 WHEN 'dispatched' THEN 2 WHEN 'running' THEN 3 "
+                "WHEN 'paused' THEN 4 WHEN 'succeeded' THEN 5 WHEN 'failed' THEN 6 "
+                "WHEN 'cancelled' THEN 7 ELSE 0 END), 0) "
+                f"FROM jobs{where}",
+                values,
+            ).fetchone()
+        return f"{int(row[0] or 0)}:{row[1] or ''}:{row[2] or ''}:{int(row[3] or 0)}"
+
+    def list(
+        self,
+        *,
+        actor_user_id: int | None = None,
+        profile: str | None = None,
+        kind: str | None = None,
+        kinds: tuple[str, ...] | None = None,
+        status: str | None = None,
+        statuses: tuple[str, ...] | None = None,
+        worker: str | None = None,
+        quick_mode: bool | None = None,
+        archived: bool | None = None,
+        job_ids: tuple[str, ...] | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> list[Job]:
+        where, values = self._job_filter_sql(
+            actor_user_id=actor_user_id,
+            profile=profile,
+            kind=kind,
+            kinds=kinds,
+            status=status,
+            statuses=statuses,
+            worker=worker,
+            quick_mode=quick_mode,
+            archived=archived,
+            job_ids=job_ids,
+        )
         values.append(max(1, min(int(limit), 200)))
         values.append(max(0, int(offset)))
         with self._db() as db:
@@ -2082,32 +2223,29 @@ class SqliteJobRepository:
     def count(
         self,
         *,
+        actor_user_id: int | None = None,
         profile: str | None = None,
         kind: str | None = None,
+        kinds: tuple[str, ...] | None = None,
         status: str | None = None,
         statuses: tuple[str, ...] | None = None,
         worker: str | None = None,
         quick_mode: bool | None = None,
         archived: bool | None = None,
+        job_ids: tuple[str, ...] | None = None,
     ) -> int:
-        clauses, values = [], []
-        for column, value in (("profile", profile), ("kind", kind)):
-            if value:
-                clauses.append(f"{column} = ?")
-                values.append(value)
-        _append_status_filter(clauses, values, status=status, statuses=statuses)
-        if worker:
-            clauses.append("worker = ?")
-            values.append(worker)
-        quick_clause, quick_values = _quick_mode_sql(quick_mode)
-        if quick_clause:
-            clauses.append(quick_clause)
-            values.extend(quick_values)
-        if archived is True:
-            clauses.append("archived_at IS NOT NULL")
-        elif archived is False:
-            clauses.append("archived_at IS NULL")
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        where, values = self._job_filter_sql(
+            actor_user_id=actor_user_id,
+            profile=profile,
+            kind=kind,
+            kinds=kinds,
+            status=status,
+            statuses=statuses,
+            worker=worker,
+            quick_mode=quick_mode,
+            archived=archived,
+            job_ids=job_ids,
+        )
         with self._db() as db:
             return int(db.execute(f"SELECT COUNT(*) FROM jobs{where}", values).fetchone()[0])
 

@@ -160,7 +160,8 @@ describe('JobTable', () => {
       calls.push({ url, method: init?.method });
       if (url.includes('/jobs?')) {
         const query = new URL(url, 'http://localhost').searchParams;
-        return new Response(JSON.stringify({ items: query.get('kind') === 'storage_upload' ? [job] : [] }), { status: 200 });
+        const kinds = (query.get('kind') || '').split(',');
+        return new Response(JSON.stringify({ items: kinds.includes('storage_upload') ? [job] : [] }), { status: 200 });
       }
       if (url.endsWith('/jobs/storage-1')) return new Response(JSON.stringify(job), { status: 200 });
       if (url.endsWith('/events?after_sequence=0') || url.endsWith('/log-snapshot')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
@@ -215,11 +216,10 @@ describe('JobTable', () => {
       calls.push({ url, method: init?.method });
       if (url.includes('/jobs?')) {
         const query = new URL(url, 'http://localhost').searchParams;
-        const items = query.get('kind') === 'storage_upload'
-          ? [source]
-          : query.get('kind') === 'storage_reconcile' && activeReconciliation
-            ? [activeReconciliation]
-            : [];
+        const kinds = (query.get('kind') || '').split(',');
+        const items: Record<string, any>[] = [];
+        if (kinds.includes('storage_upload')) items.push(source);
+        if (kinds.includes('storage_reconcile') && activeReconciliation) items.push(activeReconciliation);
         return new Response(JSON.stringify({ items }), { status: 200 });
       }
       if (url.endsWith('/jobs/storage-item-actions')) return new Response(JSON.stringify(source), { status: 200 });
@@ -514,7 +514,8 @@ describe('JobTable', () => {
       const url = String(input);
       if (url.includes('/jobs?')) {
         const query = new URL(url, 'http://localhost').searchParams;
-        return new Response(JSON.stringify({ items: query.get('kind') === 'storage_reconcile' ? [reconciliation] : [] }), { status: 200 });
+        const kinds = (query.get('kind') || '').split(',');
+        return new Response(JSON.stringify({ items: kinds.includes('storage_reconcile') ? [reconciliation] : [] }), { status: 200 });
       }
       if (url.endsWith('/jobs/reconcile-1')) return new Response(JSON.stringify(reconciliation), { status: 200 });
       if (url.includes('/events') || url.includes('/log-snapshot')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
@@ -723,9 +724,9 @@ describe('JobTable', () => {
 
     render(JobTable, { title: 'Daftar aktivitas', pollingMode: 'activity' });
     await flushPromises();
-    expect(screen.getByText('Live · 2,5 dtk aktif / 10 dtk idle')).toBeTruthy();
+    expect(screen.getByText('Live · 2 dtk aktif / 10–30 dtk idle')).toBeTruthy();
 
-    await vi.advanceTimersByTimeAsync(2499);
+    await vi.advanceTimersByTimeAsync(1999);
     expect(jobRequests).toBe(1);
     await vi.advanceTimersByTimeAsync(1);
     await flushPromises();
@@ -736,6 +737,18 @@ describe('JobTable', () => {
     await vi.advanceTimersByTimeAsync(1);
     await flushPromises();
     expect(jobRequests).toBe(3);
+
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(jobRequests).toBe(3);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushPromises();
+    expect(jobRequests).toBe(4);
+
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(jobRequests).toBe(4);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushPromises();
+    expect(jobRequests).toBe(5);
   });
 
   it('pauses the Activity monitor while its tab is hidden and refreshes when visible', async () => {
@@ -854,7 +867,8 @@ describe('JobTable', () => {
       calls.push(url);
       if (url.includes('/jobs?')) {
         const query = new URL(url, 'http://localhost').searchParams;
-        return new Response(JSON.stringify({ items: query.get('kind') === 'storage_upload' ? [job] : [] }), { status: 200 });
+        const kinds = (query.get('kind') || '').split(',');
+        return new Response(JSON.stringify({ items: kinds.includes('storage_upload') ? [job] : [] }), { status: 200 });
       }
       if (url.endsWith('/jobs/lite-storage-report')) return new Response(JSON.stringify(job), { status: 200 });
       return new Response(JSON.stringify({ items: [] }), { status: 200 });
@@ -958,5 +972,45 @@ describe('JobTable', () => {
     expect(refreshCalls).toBe(1);
     expect(listCalls).toBe(2);
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/events') || String(url).includes('/log-snapshot'))).toBe(false);
+  });
+
+  it('coalesces metrics across multiple JobTable instances and queries multi-kind summary in one request', async () => {
+    const jobUrls: string[] = [];
+    const metricsUrls: string[] = [];
+    const summaryUpload = {
+      id: 'storage-summary-1',
+      kind: 'storage_upload',
+      status: 'failed',
+      profile: 'default',
+      worker: 'local',
+      retryable: true,
+      storage_needs_reconciliation: true,
+      result: { value: { outcome: 'partial_failure' } }
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.includes('/jobs/metrics?')) {
+        metricsUrls.push(url);
+        return new Response(JSON.stringify({ active_jobs: 0, queued_jobs: 0, workers: [] }), { status: 200, headers: { ETag: 'W/"m1"' } });
+      }
+      if (url.includes('/jobs?')) {
+        jobUrls.push(url);
+        const query = new URL(url, 'http://localhost').searchParams;
+        const kinds = (query.get('kind') || '').split(',');
+        return new Response(JSON.stringify({ items: kinds.includes('storage_upload') ? [summaryUpload] : [] }), { status: 200, headers: { ETag: 'W/"j1"' } });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    render(JobTable, { kind: 'storage_download', title: 'Unduhan Storage' });
+    render(JobTable, { kind: 'storage_upload', title: 'Transfer upload', retryable: true });
+    render(JobTable, { kind: 'storage_sync', title: 'Sinkronisasi katalog Telegram' });
+
+    expect(await screen.findByRole('button', { name: 'Rekonsiliasi' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Retry file aman' })).toBeTruthy();
+    expect(metricsUrls).toHaveLength(1);
+    expect(jobUrls.every((url) => url.includes('view=summary'))).toBe(true);
+    const uploadQueries = jobUrls.filter((url) => decodeURIComponent(url).includes('kind=storage_upload,storage_reconcile'));
+    expect(uploadQueries).toHaveLength(1);
   });
 });

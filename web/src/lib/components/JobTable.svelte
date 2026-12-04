@@ -5,6 +5,7 @@
   import { AlertTriangle, ClipboardList, Copy, Download, FileText, RefreshCw, SquareTerminal, XCircle } from '@lucide/svelte';
   import { api, post } from '$lib/api';
   import { gatewayMode } from '$lib/gateway-mode.svelte';
+  import { computePollDelayMs, jobMonitor } from '$lib/job-monitor.svelte';
   import { formatBytes, formatDate, jobMessage, resultEntries, textValue } from '$lib/presentation';
   import { formatDuration, isMediaUtilityJob, normalizeJobProgress, phaseLabel } from '$lib/job-progress';
   import { operatorTdlLogText } from '$lib/tdl-lanes';
@@ -40,6 +41,8 @@
   let loadGeneration = 0;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let hasLoaded = false;
+  let idleStreak = 0;
+  let lastJobSignature = '';
   const isLite = $derived($gatewayMode === 'lite');
 
   const activeStates = ['queued', 'dispatched', 'running', 'paused'];
@@ -221,25 +224,35 @@
       && selected?.kind === 'storage_upload'
       && Boolean(activeStorageReconciliation(selected) || storageItemRetryInProgress(selected));
     const liteReportActive = isLite && reportOpen && Boolean(selected && active(selected));
-    if (!mounted || (view === 'history' && !reportHasActiveStorageAction && !liteReportActive)) return;
-    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-    const delay = isLite
-      ? activeJobs.length || liteReportActive ? 10_000 : undefined
-      : reportHasActiveStorageAction
-      ? 2500
-      : pollingMode === 'activity'
-      ? activeJobs.length ? 2500 : 10_000
-      : activeJobs.length ? 2500 : undefined;
+    if (!mounted) return;
+    const visible = typeof document === 'undefined' || document.visibilityState === 'visible';
+    const delay = computePollDelayMs({
+      isLite,
+      pollingMode,
+      view,
+      visible,
+      hasActive: activeJobs.length > 0,
+      idleStreak,
+      reportHasActiveStorageAction,
+      liteReportActive
+    });
     if (delay === undefined) return;
     pollTimer = setTimeout(() => { void load({ scheduled: true }); }, delay);
   }
 
-  async function load({ scheduled = false }: { scheduled?: boolean } = {}) {
-    if (!scheduled) stopPolling();
+  function jobListSignature(items: Job[]): string {
+    return items.map((item) => `${item.id}:${item.status}:${item.updated_at || ''}`).join('|');
+  }
+
+  async function load({ scheduled = false, manual = false }: { scheduled?: boolean; manual?: boolean } = {}) {
+    if (!scheduled) {
+      stopPolling();
+      idleStreak = 0;
+    }
     const request = ++loadGeneration;
     const previousActiveIds = new Set(jobs.filter(active).map((job) => String(job.id)));
     try {
-      const params = new URLSearchParams({ limit: '30', scope });
+      const params = new URLSearchParams({ limit: '30', scope, view: 'summary' });
       if (profile) params.set('profile', profile);
       if (worker) params.set('worker', worker);
       if (view === 'active') {
@@ -250,46 +263,82 @@
         params.set('status', status);
       }
       if (quickMode) params.set('quick_mode', 'true');
-      const kinds = kind === 'storage_upload' ? ['storage_upload', 'storage_reconcile'] : kind ? [kind] : [''];
-      const jobRequests = kinds.map((selectedKind) => {
-        const selectedParams = new URLSearchParams(params);
-        if (view === 'history' && selectedKind === 'storage_reconcile') {
-          // Keep active per-file verification visible while a historical
-          // upload report is open, even though the source list is terminal.
-          selectedParams.delete('status');
+      const queryPaths: string[] = [];
+      if (kind === 'storage_upload') {
+        const storageParams = new URLSearchParams(params);
+        storageParams.set('kind', 'storage_upload,storage_reconcile');
+        queryPaths.push(`/jobs?${storageParams.toString()}`);
+        if (view === 'history' && reportOpen && selected?.kind === 'storage_upload') {
+          const activeReconcileParams = new URLSearchParams({
+            limit: '10',
+            scope,
+            kind: 'storage_reconcile',
+            status: 'queued,dispatched,running,paused',
+            view: 'summary'
+          });
+          if (profile) activeReconcileParams.set('profile', profile);
+          if (worker) activeReconcileParams.set('worker', worker);
+          queryPaths.push(`/jobs?${activeReconcileParams.toString()}`);
         }
-        if (selectedKind) selectedParams.set('kind', selectedKind);
-        return api<{items:Job[]}>(`/jobs?${selectedParams.toString()}`);
-      });
-      const selectedReportId = reportOpen && selected?.kind === 'storage_upload'
+      } else {
+        if (kind) params.set('kind', kind);
+        queryPaths.push(`/jobs?${params.toString()}`);
+      }
+      const selectedReportId = reportOpen && selected && (selected.kind === 'storage_upload' || active(selected))
         ? String(selected.id)
         : '';
       const selectedReportRequest = selectedReportId
-        ? api<Job>(`/jobs/${encodeURIComponent(selectedReportId)}`).catch(() => null)
+        ? api<Job>(`/jobs/${encodeURIComponent(selectedReportId)}`, { quiet: scheduled }).catch(() => null)
         : Promise.resolve(null);
       const metricsParams = new URLSearchParams({ scope });
       if (profile) metricsParams.set('profile', profile);
       if (worker) metricsParams.set('worker', worker);
       const shouldRefreshMetrics = !isLite && view !== 'history' && (!scheduled || pollingMode === 'activity');
       const [jobResponses, nextMetrics, selectedReport] = await Promise.all([
-        Promise.all(jobRequests),
+        Promise.all(queryPaths.map((path) => jobMonitor.fetchJobs(path, { quiet: scheduled }))),
         !shouldRefreshMetrics
           ? Promise.resolve(undefined)
-          : api<Record<string, any>>(`/jobs/metrics?${metricsParams.toString()}`).catch(() => null),
+          : jobMonitor.fetchMetrics(`/jobs/metrics?${metricsParams.toString()}`, { quiet: scheduled, force: manual }).catch(() => null),
         selectedReportRequest,
       ]);
-      let next = jobResponses.flatMap((response) => response.items || [])
+      const allNotModified = jobResponses.every((response) => response.notModified);
+      const seenIds = new Set<string>();
+      let next = jobResponses
+        .flatMap((response) => response.items || [])
+        .filter((item) => {
+          const id = String(item?.id || '');
+          if (!id || seenIds.has(id)) return false;
+          seenIds.add(id);
+          return true;
+        })
         .sort((left, right) => Date.parse(String(right.created_at || '')) - Date.parse(String(left.created_at || '')))
         .slice(0, 30);
       if (request !== loadGeneration) return;
       if (selectedReport && selected?.id === selectedReportId) {
         next = next.map((job) => job.id === selectedReport.id ? selectedReport : job);
       }
-      jobs = next;
+      const nextSignature = jobListSignature(next);
+      const nextHasActive = (isLite ? next.filter((job) => job.kind !== 'backup_node') : next).some(active);
+      if (nextHasActive || !scheduled || (!allNotModified && nextSignature !== lastJobSignature)) {
+        idleStreak = 0;
+      } else {
+        idleStreak = Math.min(idleStreak + 1, 2);
+      }
+      lastJobSignature = nextSignature;
+      if (!allNotModified || !hasLoaded || Boolean(selectedReport)) {
+        jobs = next;
+      }
       if (nextMetrics !== undefined) monitorMetrics = nextMetrics;
       lastRefreshed = new Date();
       if (selectedReport && selected?.id === selectedReportId) selected = selectedReport;
-      else if (selected) selected = next.find((job) => job.id === selected?.id) || selected;
+      else if (selected) {
+        const match = next.find((job) => job.id === selected?.id);
+        if (match) {
+          selected = (reportOpen || logOpen)
+            ? { ...match, result: selected.result ?? match.result }
+            : match;
+        }
+      }
       if (view === 'active' && hasLoaded) {
         const currentActiveIds = new Set(next.filter(active).map((job) => String(job.id)));
         const finished = [...previousActiveIds].filter((id) => !currentActiveIds.has(id));
@@ -308,14 +357,15 @@
   }
   async function refreshActivity() {
     if (!canRefreshLiteProgress) {
-      await load();
+      await load({ manual: true });
       return;
     }
     refreshingLiteProgress = true;
     error = '';
     try {
       await api('/jobs/refresh-active', { method: 'POST', body: JSON.stringify({}) });
-      await load();
+      jobMonitor.invalidate();
+      await load({ manual: true });
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Tidak dapat menyegarkan progres worker.';
     } finally {
@@ -360,6 +410,7 @@
   async function openLog(job: Job) { selected = job; events = []; liveLog = null; logOpen = true; await loadEvents(); }
   function requestTerminate(target: 'one'|'all', job?: Job) { if (job) selected = job; confirmTarget = target; confirmOpen = true; }
   function hasAmbiguousStorageFiles(job: Job): boolean {
+    if (job.storage_needs_reconciliation) return true;
     const items = job.result?.value?.items || job.result?.items;
     return Array.isArray(items) && items.some((item) => item?.status === 'needs_reconciliation');
   }
@@ -527,9 +578,17 @@
   ]);
   onMount(() => {
     mounted = true;
-    const refresh = () => { if (view !== 'history') load(); };
-    const jobFinished = () => { if (view === 'history') load(); };
+    const unregisterSubscriber = jobMonitor.registerSubscriber();
+    const refresh = () => {
+      jobMonitor.invalidate();
+      if (view !== 'history') void load();
+    };
+    const jobFinished = () => {
+      jobMonitor.invalidate();
+      if (view === 'history') void load();
+    };
     const contextRefresh = () => {
+      jobMonitor.invalidate();
       loadGeneration += 1;
       jobs = [];
       monitorMetrics = null;
@@ -538,6 +597,8 @@
       liveLog = null;
       reportOpen = false;
       logOpen = false;
+      idleStreak = 0;
+      lastJobSignature = '';
       void load();
     };
     const visibilityChanged = () => {
@@ -559,6 +620,7 @@
     return () => {
       mounted = false;
       stopPolling();
+      unregisterSubscriber();
       window.removeEventListener('tme3:data-mutated', refresh);
       window.removeEventListener('tme3:context-changed', contextRefresh);
       window.removeEventListener('tme3:job-finished', jobFinished);
@@ -578,7 +640,7 @@
       {:else if isLite}
         <span class="muted text-xs">Lite · refresh manual saat idle</span>
       {:else if pollingMode === 'activity'}
-        <span class="badge running">Live · 2,5 dtk aktif / 10 dtk idle</span>
+        <span class="badge running">Live · 2 dtk aktif / 10–30 dtk idle</span>
       {:else if activeJobs.length}
         <span class="badge running">Progress otomatis · job aktif</span>
       {:else}

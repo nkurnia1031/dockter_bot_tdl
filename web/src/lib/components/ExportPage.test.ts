@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import ExportPage from './ExportPage.svelte';
+import ExportNoticeViewport from './ExportNoticeViewport.svelte';
+import { exportNotices } from '$lib/export-notices.svelte';
 import { setGatewayMode } from '$lib/gateway-mode.svelte';
 import { session } from '$lib/session.svelte';
 
@@ -35,7 +37,7 @@ const localProfileCatalogResponse = () => new Response(JSON.stringify({ profiles
 
 describe('ExportPage labels', () => {
   beforeEach(() => setGatewayMode('full'));
-  afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); sessionStorage.clear(); setGatewayMode(null); });
+  afterEach(() => { cleanup(); exportNotices.reset(); vi.useRealTimers(); vi.unstubAllGlobals(); sessionStorage.clear(); setGatewayMode(null); });
 
   it('renders label DTO text instead of object coercion', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: string) => {
@@ -54,11 +56,12 @@ describe('ExportPage labels', () => {
     sessionStorage.setItem('tme3-export-notices', JSON.stringify(['stale-job']));
     vi.stubGlobal('fetch', vi.fn(async (input: string) => {
       if (input.includes('/profiles/local')) return localProfileCatalogResponse();
-      if (input.includes('/jobs/stale-job')) return new Response(JSON.stringify({items: []}), { status: 200 });
+      if (input.includes('ids=stale-job')) return new Response(JSON.stringify({ items: [{ bad: true }] }), { status: 200 });
       if (input.includes('/sources') || input.includes('/labels')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
       return new Response(JSON.stringify({ items: [] }), { status: 200 });
     }));
     await restoreFullSessionForPage();
+    render(ExportNoticeViewport);
     render(ExportPage);
     await screen.findByText('Export baru');
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -105,10 +108,11 @@ describe('ExportPage labels', () => {
       if (url.includes('/sources') || url.includes('/labels')) {
         return new Response(JSON.stringify({items:[]}), {status:200});
       }
-      if (url.includes('/jobs/export-1')) {
-        return new Response(JSON.stringify(status === 'succeeded'
+      if (url.includes('ids=export-1')) {
+        const job = status === 'succeeded'
           ? {id:'export-1',status,result:{value:{chat_ref:'@example',exported_count:12,message_count:12,media_count:7,photo_count:4,video_count:3}}}
-          : {id:'export-1',status,progress:{message:'Menunggu worker'}}), {status:200});
+          : {id:'export-1',status,progress:{message:'Menunggu worker'}};
+        return new Response(JSON.stringify({ items: [job] }), {status:200});
       }
       if (url.endsWith('/exports') && init?.method === 'POST') {
         return new Response(JSON.stringify({id:'export-1',status:'queued',progress:{message:'Menunggu worker'}}), {status:200});
@@ -116,6 +120,7 @@ describe('ExportPage labels', () => {
       return new Response(JSON.stringify({items:[]}), {status:200});
     }));
     await restoreFullSessionForPage();
+    render(ExportNoticeViewport);
     render(ExportPage);
     await screen.findByText('Export baru');
     await screen.findByText(/Export siap/);
@@ -124,7 +129,8 @@ describe('ExportPage labels', () => {
     await fireEvent.click(screen.getByRole('button', {name:'Mulai export'}));
     expect(await screen.findByText('Export masuk antrean')).toBeTruthy();
     status='succeeded';
-    expect(await screen.findByText('12 pesan · 7 media · 4 foto · 3 video', {}, {timeout:2500})).toBeTruthy();
+    expect(await screen.findByText('12 pesan · 7 media · 4 foto · 3 video', {}, {timeout:3500})).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Buka Download/ })).toBeTruthy();
   });
 
   it('only sends a manual start ID when overwrite is enabled', async () => {
@@ -180,15 +186,15 @@ describe('ExportPage labels', () => {
       return new Response(JSON.stringify({items:[]}), {status:200});
     }));
     await restoreFullSessionForPage();
-    render(ExportPage);
+    render(ExportNoticeViewport);
+    const { container } = render(ExportPage);
     await screen.findByText(/Export siap/);
     await fireEvent.input(screen.getByLabelText('Referensi chat'), {target:{value:'example'}});
     await fireEvent.click(screen.getByRole('button', {name:'Mulai export'}));
 
     const lockedButton=await screen.findByRole('button', {name:'Tunggu sebentar...'});
     expect((lockedButton as HTMLButtonElement).disabled).toBe(true);
-    const noticeViewport=screen.getByRole('alert').parentElement?.parentElement;
-    expect(noticeViewport).not.toBe(document.body);
+    expect(container.querySelector('.export-notice-viewport')).toBeNull();
     expect(screen.getByRole('alert').parentElement?.className).toContain('export-notice-viewport');
 
     await fireEvent.click(lockedButton);
@@ -217,6 +223,7 @@ describe('ExportPage labels', () => {
       return new Response(JSON.stringify({items:[]}), {status:200});
     }));
     await restoreFullSessionForPage();
+    render(ExportNoticeViewport);
     render(ExportPage);
     await screen.findByText(/Export siap/);
     await fireEvent.input(screen.getByLabelText('Referensi chat'), {target:{value:'example'}});
@@ -227,6 +234,7 @@ describe('ExportPage labels', () => {
     expect(requests[0].body).toMatchObject({chat_ref:'example',quick_mode:true});
     expect(await screen.findByText(/ModeCepat\/2026/)).toBeTruthy();
     expect(await screen.findByText(/thumbnail sebagai foto/)).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Buka Quick Mode/ })).toBeTruthy();
   });
 
   it('applies the same 500ms cooldown to Quick Mode without waiting for JSON milestone', async () => {

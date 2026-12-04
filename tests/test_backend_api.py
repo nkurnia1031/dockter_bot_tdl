@@ -7811,5 +7811,162 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(logs.json()["items"][0]["worker"], "local")
         self.assertEqual(logs.json()["items"][0]["event"], "worker_health_check")
 
+    def test_jobs_list_supports_multi_kind_batch_ids_summary_view_and_etag_304(self):
+        headers_42 = self.login(42)
+        headers_43 = self.login(43)
+        now = datetime.now(timezone.utc) - timedelta(seconds=10)
+        upload_job = Job(
+            id="upload-summary-1",
+            kind="storage_upload",
+            profile="default",
+            actor_user_id=42,
+            worker="local",
+            status=JobStatus.FAILED,
+            payload={"provider": "telegram"},
+            result={
+                "value": {
+                    "outcome": "partial_failure",
+                    "items": [
+                        {"path": "a.zip", "status": "failed", "retryable": True},
+                        {"path": "b.zip", "status": "needs_reconciliation", "retryable": False},
+                    ],
+                }
+            },
+            created_at=now,
+            updated_at=now,
+        )
+        reconcile_job = Job(
+            id="reconcile-summary-1",
+            kind="storage_reconcile",
+            profile="default",
+            actor_user_id=42,
+            worker="local",
+            status=JobStatus.RUNNING,
+            payload={"source_job_id": "upload-summary-1"},
+            result={"value": {"items": [{"name": "b.zip", "status": "succeeded"}]}},
+            created_at=now + timedelta(seconds=1),
+            updated_at=now + timedelta(seconds=1),
+        )
+        active_download = Job(
+            id="storage-dl-active-1",
+            kind="storage_download",
+            profile="default",
+            actor_user_id=42,
+            worker="local",
+            status=JobStatus.RUNNING,
+            payload={},
+            result={
+                "value": {
+                    "items": [{"name": "ready.mp4", "public_url": "https://example.test/ready.mp4"}]
+                }
+            },
+            created_at=now + timedelta(seconds=2),
+            updated_at=now + timedelta(seconds=2),
+        )
+        other_user_export = Job(
+            id="export-other-actor-1",
+            kind="export",
+            profile="default",
+            actor_user_id=43,
+            worker="local",
+            status=JobStatus.SUCCEEDED,
+            payload={"chat_ref": "@secret"},
+            result={"value": {"message_count": 5, "media_count": 2}},
+            created_at=now + timedelta(seconds=3),
+            updated_at=now + timedelta(seconds=3),
+        )
+        for job in (upload_job, reconcile_job, active_download, other_user_export):
+            self.control.jobs.create(job)
+
+        # 1. Multi-kind + view=summary returns both storage_upload and storage_reconcile in 1 call,
+        #    stripping result.items while preserving retryable and storage_needs_reconciliation.
+        combined = self.client.get(
+            "/api/v1/jobs?kind=storage_upload,storage_reconcile&view=summary",
+            headers=headers_42,
+        )
+        self.assertEqual(combined.status_code, 200, combined.text)
+        etag = combined.headers.get("etag")
+        self.assertTrue(etag)
+        by_id = {item["id"]: item for item in combined.json()["items"]}
+        self.assertEqual(set(by_id), {"upload-summary-1", "reconcile-summary-1"})
+        self.assertNotIn("items", by_id["upload-summary-1"]["result"]["value"])
+        self.assertTrue(by_id["upload-summary-1"]["retryable"])
+        self.assertTrue(by_id["upload-summary-1"]["storage_needs_reconciliation"])
+        self.assertNotIn("items", by_id["reconcile-summary-1"]["result"]["value"])
+
+        # 2. Full detail endpoint still returns full items list.
+        full_detail = self.client.get("/api/v1/jobs/upload-summary-1", headers=headers_42)
+        self.assertEqual(full_detail.status_code, 200, full_detail.text)
+        self.assertEqual(len(full_detail.json()["result"]["value"]["items"]), 2)
+
+        # 3. Active storage_download keeps items even in view=summary so live download links stay visible.
+        active_dl = self.client.get(
+            "/api/v1/jobs?kind=storage_download&view=summary",
+            headers=headers_42,
+        )
+        self.assertEqual(active_dl.status_code, 200, active_dl.text)
+        self.assertEqual(
+            active_dl.json()["items"][0]["result"]["value"]["items"][0]["public_url"],
+            "https://example.test/ready.mp4",
+        )
+
+        # 4. ETag / If-None-Match returns 304 Not Modified until a job mutates.
+        not_modified = self.client.get(
+            "/api/v1/jobs?kind=storage_upload,storage_reconcile&view=summary",
+            headers={**headers_42, "If-None-Match": etag},
+        )
+        self.assertEqual(not_modified.status_code, 304)
+
+        self.control.jobs.append_event(
+            JobEvent(
+                reconcile_job.id,
+                1,
+                JobStatus.SUCCEEDED,
+                "completed",
+                progress={"message": "updated"},
+            )
+        )
+        refreshed = self.client.get(
+            "/api/v1/jobs?kind=storage_upload,storage_reconcile&view=summary",
+            headers={**headers_42, "If-None-Match": etag},
+        )
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        self.assertNotEqual(refreshed.headers.get("etag"), etag)
+
+        # 5. Batch ids query is strictly actor-scoped.
+        batch_42 = self.client.get(
+            "/api/v1/jobs?ids=upload-summary-1,export-other-actor-1&scope=global&view=summary",
+            headers=headers_42,
+        )
+        self.assertEqual(batch_42.status_code, 200, batch_42.text)
+        self.assertEqual([item["id"] for item in batch_42.json()["items"]], ["upload-summary-1"])
+        batch_43 = self.client.get(
+            "/api/v1/jobs?ids=upload-summary-1,export-other-actor-1&scope=global&view=summary",
+            headers=headers_43,
+        )
+        self.assertEqual(batch_43.status_code, 200, batch_43.text)
+        self.assertEqual([item["id"] for item in batch_43.json()["items"]], ["export-other-actor-1"])
+
+    def test_jobs_metrics_supports_etag_304_and_invalidates_on_state_change(self):
+        headers = self.login(42)
+        first = self.client.get("/api/v1/jobs/metrics?scope=global", headers=headers)
+        self.assertEqual(first.status_code, 200, first.text)
+        etag = first.headers.get("etag")
+        self.assertTrue(etag)
+
+        cached = self.client.get(
+            "/api/v1/jobs/metrics?scope=global",
+            headers={**headers, "If-None-Match": etag},
+        )
+        self.assertEqual(cached.status_code, 304)
+
+        self.control.jobs.set_quickmode_limit("local", 4)
+        after_limit_change = self.client.get(
+            "/api/v1/jobs/metrics?scope=global",
+            headers={**headers, "If-None-Match": etag},
+        )
+        self.assertEqual(after_limit_change.status_code, 200, after_limit_change.text)
+        self.assertNotEqual(after_limit_change.headers.get("etag"), etag)
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@
   import { profileOptionLabel } from '$lib/profile-catalog';
   import Login from './Login.svelte';
   import RequestIndicator from './RequestIndicator.svelte';
+  import ExportNoticeViewport from './ExportNoticeViewport.svelte';
   import {
     Activity, Archive, Boxes, ChevronLeft, ChevronRight, Code2, Download, FileDown,
     HardDrive, KeyRound, LayoutDashboard, LogOut, Menu, MessageCircle, Moon,
@@ -307,6 +308,8 @@
       </section>
     </div>
   </div>
+
+  <ExportNoticeViewport />
 
   {#if mobileOpen}
     <div class="mobile-overlay" role="presentation" onclick={(event) => { if (event.target === event.currentTarget) void closeMobileNav(); }} transition:fade={{ duration: motionDuration }}>

@@ -14,27 +14,32 @@ const mocks = vi.hoisted(() => ({
   }
 }));
 const mockApi = vi.hoisted(() => vi.fn());
+const mockApiConditional = vi.hoisted(() => vi.fn());
 
 vi.mock('$app/state', () => ({ page: { url: { pathname: '/' } } }));
 vi.mock('$lib/session.svelte', () => ({ session: mocks.session }));
-vi.mock('$lib/api', () => ({ api: mockApi }));
+vi.mock('$lib/api', () => ({ api: mockApi, apiConditional: mockApiConditional }));
 vi.mock('./Login.svelte', () => ({ default: () => null }));
 vi.mock('./RequestIndicator.svelte', () => ({ default: () => null }));
 
 import Shell from './Shell.svelte';
+import { exportNotices } from '$lib/export-notices.svelte';
 import { getGatewayMode, setGatewayMode } from '$lib/gateway-mode.svelte';
 
 describe('Shell operations layout', () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
+    exportNotices.reset();
     setGatewayMode('full');
     mockApi.mockReset().mockResolvedValue({ mode: 'full' });
+    mockApiConditional.mockReset().mockResolvedValue({ notModified: false, data: { items: [] }, etag: null });
     document.documentElement.classList.remove('dark');
     document.documentElement.removeAttribute('data-theme');
     mocks.session.restore.mockReset();
   });
 
-  afterEach(() => { cleanup(); setGatewayMode('full'); });
+  afterEach(() => { cleanup(); exportNotices.reset(); sessionStorage.clear(); setGatewayMode('full'); });
 
   it('groups all primary destinations into the approved navigation sections', () => {
     render(Shell);
@@ -95,5 +100,26 @@ describe('Shell operations layout', () => {
 
     expect(await screen.findByRole('link', { name: 'Storage' })).toBeTruthy();
     expect(getGatewayMode()).toBe('lite');
+  });
+
+  it('mounts the global ExportNoticeViewport outside .route-transition so toasts stay anchored to the window', async () => {
+    const { container } = render(Shell);
+
+    exportNotices.remember({
+      id: 'global-export-1',
+      status: 'succeeded',
+      result: { value: { chat_ref: '@demo', message_count: 15, media_count: 6, photo_count: 4, video_count: 2 } }
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Export selesai');
+    expect(alert.textContent).toContain('15 pesan · 6 media · 4 foto · 2 video');
+    expect(screen.getByRole('link', { name: /Buka Download/ })).toBeTruthy();
+
+    const viewport = container.querySelector('.export-notice-viewport');
+    const routeTransition = container.querySelector('.route-transition');
+    expect(viewport).toBeTruthy();
+    expect(routeTransition).toBeTruthy();
+    expect(routeTransition?.contains(viewport)).toBe(false);
   });
 });

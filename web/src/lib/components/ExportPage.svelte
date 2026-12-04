@@ -1,18 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, post, remove } from '$lib/api';
-  import { session } from '$lib/session.svelte';
   import { normalizeTdlChatRef } from '$lib/chatRef';
+  import { exportNotices, isExportJob } from '$lib/export-notices.svelte';
   import type { LabelItem } from '$lib/presentation';
   import JobTable from './JobTable.svelte';
   import TargetPicker from './TargetPicker.svelte';
-  import { CheckCircle2, CircleAlert, Clock3, FileDown, ListFilter, LoaderCircle, Plus, Trash2, X } from '@lucide/svelte';
-
-  type ExportJob = {
-    id:string; status:string; progress?:Record<string,any>; result?:{value?:Record<string,any>};
-    error?:{message?:string}|null
-  };
-  type ExportNotice = { job:ExportJob; announcedTerminal:boolean };
+  import { FileDown, ListFilter, Plus, Trash2 } from '@lucide/svelte';
 
   let sources = $state<any[]>([]);
   let labels = $state<LabelItem[]>([]);
@@ -26,17 +20,12 @@
   let message = $state('');
   let submitting = $state(false);
   let exportCooldown = $state(false);
-  let notices = $state<ExportNotice[]>([]);
-  let pollTimer:ReturnType<typeof setTimeout>|undefined;
-  let exportCooldownTimer:ReturnType<typeof setTimeout>|undefined;
-  let mounted=false;
+  let exportCooldownTimer: ReturnType<typeof setTimeout> | undefined;
   let targetProfile = $state('');
   let targetWorker = $state('');
   let lastTargetProfile = '';
 
-  const EXPORT_COOLDOWN_MS=500;
-  const activeStatuses=['queued','dispatched','running'];
-  const activeNotice=$derived(notices.some(item => activeStatuses.includes(item.job.status)));
+  const EXPORT_COOLDOWN_MS = 500;
 
   function clearExportCooldown() {
     if (exportCooldownTimer !== undefined) clearTimeout(exportCooldownTimer);
@@ -53,90 +42,7 @@
     }, EXPORT_COOLDOWN_MS);
   }
 
-  function isExportJob(value: unknown): value is ExportJob {
-    if (!value || typeof value !== 'object') return false;
-    const job = value as Partial<ExportJob>;
-    return typeof job.id === 'string' && Boolean(job.id) && typeof job.status === 'string';
-  }
-
-  function savedNoticeIds(): string[] {
-    try {
-      const saved = JSON.parse(sessionStorage.getItem('tme3-export-notices') || '[]');
-      return Array.isArray(saved)
-        ? saved.filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))
-        : [];
-    } catch {
-      return [];
-    }
-  }
-
-  function persistNotices() {
-    sessionStorage.setItem('tme3-export-notices', JSON.stringify(notices.map(item => item.job.id)));
-  }
-  function remember(job:ExportJob) {
-    const current=notices.find(item => item.job.id===job.id);
-    if (current) current.job=job;
-    else notices=[{job,announcedTerminal:false},...notices].slice(0,4);
-    notices=[...notices];
-    persistNotices();
-  }
-  function dismiss(jobId:string) {
-    notices=notices.filter(item => item.job.id!==jobId);
-    persistNotices();
-  }
-  function resultValue(job:ExportJob) { return job.result?.value || {}; }
-  function isNumericChatRef(value:string) { return /^-?\d+$/.test(value.trim()); }
-  function completionText(job:ExportJob) {
-    const value=resultValue(job);
-    const messages=value.message_count ?? value.exported_count ?? 0;
-    if (value.artifact_deleted) return `${messages} pesan · 0 media · JSON dihapus otomatis`;
-    const media=value.media_count;
-    const mediaText=typeof media==='number' ? `${media} media` : value.has_media ? 'media tersedia' : '0 media';
-    const details=[
-      typeof value.photo_count==='number' ? `${value.photo_count} foto` : '',
-      typeof value.video_count==='number' ? `${value.video_count} video` : ''
-    ].filter(Boolean).join(' · ');
-    return `${messages} pesan · ${mediaText}${details ? ` · ${details}` : ''}`;
-  }
-  function quickCompletionDetails(value: Record<string, any>) {
-    if (!value.quick_mode) return '';
-    const archiveCount=Array.isArray(value.archive_names) ? value.archive_names.length : 0;
-    const parts=['Quick Mode'];
-    if (archiveCount) parts.push(`${archiveCount} arsip`);
-    if (value.thumbnail_name) parts.push(`thumbnail ${value.thumbnail_name}`);
-    if (value.thumbnail_uploaded_as_photo) parts.push('thumbnail sebagai foto');
-    if (value.storage_folder) parts.push(String(value.storage_folder));
-    if (value.rclone_uploaded_count) parts.push(`${value.rclone_uploaded_count} arsip ke ${value.rclone_destination || 'Google Drive'}`);
-    return parts.join(' / ');
-  }
-  function schedulePoll() {
-    if (pollTimer) clearTimeout(pollTimer);
-    if (!mounted || !activeNotice) return;
-    pollTimer=setTimeout(pollNotices,1000);
-  }
-  async function pollNotices() {
-    const active=notices.filter(item => activeStatuses.includes(item.job.status));
-    if (!active.length) return;
-    const updates=await Promise.all(active.map(async item => {
-      try {
-        const job = await api<unknown>(`/jobs/${item.job.id}`);
-        return isExportJob(job) ? job : item.job;
-      }
-      catch { return item.job; }
-    }));
-    let completed=false;
-    for (const job of updates) {
-      const index=notices.findIndex(item => item.job.id===job.id);
-      if (index>=0) {
-        if (activeStatuses.includes(notices[index].job.status) && !activeStatuses.includes(job.status)) completed=true;
-        notices[index]={...notices[index],job};
-      }
-    }
-    notices=[...notices];
-    persistNotices();
-    if (completed) await load();
-    schedulePoll();
-  }
+  function isNumericChatRef(value: string) { return /^-?\d+$/.test(value.trim()); }
 
   async function load(profile = targetProfile) {
     const sourcePath = profile ? `/sources?profile=${encodeURIComponent(profile)}` : '/sources';
@@ -211,9 +117,8 @@
       const response=await post<unknown>('/exports', payload);
       if (!isExportJob(response)) throw new Error('Respons export dari backend tidak valid.');
       const job=response;
-      remember(job);
+      exportNotices.remember(job, { chatRef: normalizedChatRef, quickMode });
       message='';
-      schedulePoll();
       startExportCooldown();
       // Do not let the secondary source refresh consume the short visual
       // cooldown. The button should show that the enqueue request succeeded
@@ -239,43 +144,17 @@
     }
   });
   onMount(() => {
-    mounted=true;
-    const saved=savedNoticeIds();
-    if (saved.length) {
-      Promise.all(saved.slice(0,4).map(id => api<unknown>(`/jobs/${id}`).catch(() => null)))
-        .then(jobs => { notices=jobs.filter(isExportJob).map(job => ({job,announcedTerminal:false})); schedulePoll(); });
-    }
-    load(targetProfile);
-    return () => { mounted=false;if(pollTimer)clearTimeout(pollTimer);clearExportCooldown(); };
+    const handleExportCompleted = () => {
+      void load(targetProfile).catch(() => {});
+    };
+    window.addEventListener('tme3:export-completed', handleExportCompleted);
+    void load(targetProfile);
+    return () => {
+      window.removeEventListener('tme3:export-completed', handleExportCompleted);
+      clearExportCooldown();
+    };
   });
 </script>
-
-<div class="export-notice-viewport pointer-events-none flex flex-col items-end gap-3 pr-1" aria-live="polite" aria-atomic="false">
-  {#each notices as notice (notice.job.id)}
-    {@const value=resultValue(notice.job)}
-    <section class={`pointer-events-auto w-full overflow-hidden rounded-2xl border bg-[var(--panel)] shadow-2xl transition ${notice.job.status==='succeeded'?'border-emerald-300 dark:border-emerald-800':notice.job.status==='failed'?'border-rose-300 dark:border-rose-800':'border-violet-300 dark:border-violet-800'}`} role="alert">
-      <div class="flex items-start gap-3 p-4">
-        <div class={`grid size-10 shrink-0 place-items-center rounded-xl ${notice.job.status==='succeeded'?'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300':notice.job.status==='failed'?'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300':'bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-300'}`}>
-          {#if notice.job.status==='succeeded'}<CheckCircle2 size={21}/>{:else if notice.job.status==='failed'}<CircleAlert size={21}/>{:else}<LoaderCircle size={21}/>{/if}
-        </div>
-        <div class="min-w-0 flex-1">
-          <div class="flex items-center justify-between gap-2"><b>{notice.job.status==='succeeded'?'Export selesai':notice.job.status==='failed'?'Export gagal':'Export masuk antrean'}</b><button class="rounded-lg p-1 text-[var(--muted)] hover:bg-[var(--brand-soft)]" onclick={() => dismiss(notice.job.id)} aria-label="Tutup notifikasi export"><X size={16}/></button></div>
-          {#if notice.job.status==='succeeded'}
-            <p class="mt-1 text-sm font-semibold">{completionText(notice.job)}</p>
-            {#if quickCompletionDetails(value)}<p class="muted mt-1 text-xs">{quickCompletionDetails(value)}</p>{/if}
-            <p class="muted mt-1 truncate text-xs">{value.chat_ref || chatRef}{value.requested_label ? ` · ${value.requested_label}` : ''}</p>
-          {:else if notice.job.status==='failed'}
-            <p class="mt-1 text-sm text-rose-600 dark:text-rose-300">{notice.job.error?.message || 'Worker tidak dapat menyelesaikan export.'}</p>
-          {:else}
-            <p class="muted mt-1 text-sm">{notice.job.progress?.message || 'Menunggu worker yang dipilih.'}</p>
-            <p class="muted mt-2 flex items-center gap-1 font-mono text-[11px]"><Clock3 size={12}/>{notice.job.id.substring(0,12)}</p>
-          {/if}
-        </div>
-      </div>
-      {#if activeStatuses.includes(notice.job.status)}<div class="h-1 bg-violet-100 dark:bg-violet-950"><div class="h-full w-1/2 rounded-full bg-violet-600"></div></div>{/if}
-    </section>
-  {/each}
-</div>
 
 <header class="flex flex-wrap items-end justify-between gap-4"><div><p class="eyebrow">EXPORT</p><h1 class="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Source & pembuatan export</h1><p class="muted mt-2">Pilih source tersimpan atau masukkan @username, ID, link publik t.me, atau nomor telepon.</p></div><div class="hidden rounded-2xl bg-violet-50 p-3 text-violet-700 sm:block dark:bg-violet-950 dark:text-violet-200"><FileDown size={24}/></div></header>
 
@@ -297,27 +176,3 @@
   </section>
 </div>
 <JobTable kind="export" title="Riwayat export" retryable={true} />
-
-<style>
-  /* Keep the notice container fixed to the browser viewport.  It intentionally
-     stays in the Svelte tree so route changes can destroy the page normally. */
-  .export-notice-viewport {
-    position: fixed;
-    inset-inline-start: 1rem;
-    inset-inline-end: 1rem;
-    bottom: max(1rem, env(safe-area-inset-bottom));
-    z-index: 2147483647;
-    width: min(390px, calc(100vw - 2rem));
-    max-height: calc(100vh - 2rem);
-    max-height: calc(100dvh - 2rem);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
-
-  @media (min-width: 640px) {
-    .export-notice-viewport {
-      inset-inline-start: auto;
-      inset-inline-end: max(1rem, env(safe-area-inset-right));
-    }
-  }
-</style>
