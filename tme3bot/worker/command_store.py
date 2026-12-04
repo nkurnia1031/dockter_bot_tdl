@@ -507,6 +507,26 @@ class WorkerCommandStore:
             return self._public(row)
         return self._public_tombstone(tombstone) if tombstone is not None else None
 
+    def active_job_ids(self) -> set[str]:
+        """Return job IDs that still have a non-terminal or unreported recovery command."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT DISTINCT job_id FROM worker_commands "
+                "WHERE job_id IS NOT NULL AND job_id != '' AND ("
+                "status IN ('accepted', 'claimed', 'queued', 'running', 'cancelling') "
+                "OR (status = 'needs_reconciliation' AND phase = 'needs_reconciliation'))"
+            ).fetchall()
+        return {str(row["job_id"]) for row in rows if row["job_id"]}
+
+    def pending_outbox_job_ids(self) -> set[str]:
+        """Return job IDs with undelivered events still queued in the worker outbox."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT DISTINCT job_id FROM worker_event_outbox "
+                "WHERE job_id IS NOT NULL AND job_id != '' AND status IN ('pending', 'sending')"
+            ).fetchall()
+        return {str(row["job_id"]) for row in rows if row["job_id"]}
+
     def progress_snapshots_for_jobs(self, job_ids: list[str]) -> list[dict[str, Any]]:
         """Return the latest persisted progress checkpoint for each requested job."""
         selected: list[str] = []

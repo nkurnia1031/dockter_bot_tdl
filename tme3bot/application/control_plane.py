@@ -101,6 +101,8 @@ class ControlPlane:
         tdl_access_target_resolver=None,
         job_stall_timeout_seconds: int = 600,
         job_cancel_grace_seconds: int = 30,
+        job_absence_check_after_seconds: float = 45.0,
+        job_absence_confirm_seconds: float = 15.0,
         gateway_mode: str = "full",
         gateway_lite_local_stack_enabled: bool = False,
         worker_health_cache=None,
@@ -134,12 +136,20 @@ class ControlPlane:
         self._clock = utc_now
         self.job_stall_timeout_seconds = max(0, int(job_stall_timeout_seconds))
         self.job_cancel_grace_seconds = max(0, int(job_cancel_grace_seconds))
+        self.job_absence_check_after_seconds = max(
+            0.0, float(job_absence_check_after_seconds)
+        )
+        self.job_absence_confirm_seconds = max(
+            0.0, float(job_absence_confirm_seconds)
+        )
         self._event_observers: list[Callable[[JobEvent], None]] = []
         self._scheduler_stop = threading.Event()
         self._scheduler_wake = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
         self._stale_cancel_requested: dict[str, Any] = {}
         self._stale_worker_probe_results: dict[str, tuple[Any, bool]] = {}
+        self._worker_active_snapshot_cache: dict[str, tuple[Any, dict[str, Any] | None]] = {}
+        self._absent_job_checks: dict[str, dict[str, Any]] = {}
         self._stale_job_lock = threading.RLock()
         self._high_latency_cancel_attempts: dict[str, dict[str, Any]] = {}
         self._unresponsive_workers: dict[str, str] = {}
@@ -4120,20 +4130,154 @@ class ControlPlane:
             self._stale_worker_probe_results[name] = (now, responds)
         return responds
 
-    def _recover_stale_jobs(self, *, now=None) -> None:
-        """Keep stale jobs active until worker stop is confirmed by its supervisor.
+    def _worker_active_jobs_snapshot(
+        self, worker: str, *, now
+    ) -> tuple[Any, dict[str, Any]] | None:
+        """Fetch an authoritative active/outbox job set from a reachable worker."""
+        name = str(worker or "").strip().lower()
+        if not name:
+            return None
+        reader = getattr(self.dispatcher, "active_jobs_snapshot", None)
+        if not callable(reader):
+            return None
+        cooldown_seconds = (
+            max(5.0, min(30.0, self.job_absence_confirm_seconds))
+            if self.job_absence_confirm_seconds > 0
+            else 0.0
+        )
+        with self._stale_job_lock:
+            cached = self._worker_active_snapshot_cache.get(name)
+            if cached is not None:
+                checked_at, snapshot = cached
+                if (now - checked_at).total_seconds() < cooldown_seconds:
+                    return (checked_at, snapshot) if snapshot is not None else None
+        try:
+            raw = reader(name)
+        except Exception:
+            with self._stale_job_lock:
+                self._worker_active_snapshot_cache[name] = (now, None)
+            return None
+        if (
+            not isinstance(raw, dict)
+            or raw.get("authoritative") is not True
+            or not isinstance(raw.get("active_job_ids"), list)
+            or not isinstance(raw.get("pending_outbox_job_ids"), list)
+        ):
+            with self._stale_job_lock:
+                self._worker_active_snapshot_cache[name] = (now, None)
+            return None
+        present_ids = frozenset(
+            str(item)
+            for item in (*raw["active_job_ids"], *raw["pending_outbox_job_ids"])
+            if str(item)
+        )
+        snapshot = {
+            "authoritative": True,
+            "boot_id": str(raw.get("boot_id") or ""),
+            "started_at": str(raw.get("started_at") or ""),
+            "present_ids": present_ids,
+        }
+        with self._stale_job_lock:
+            self._worker_active_snapshot_cache[name] = (now, snapshot)
+        return now, snapshot
 
-        Event delivery latency is telemetry, not proof that the worker stopped
-        responding. A stale progress timestamp may update worker reachability,
-        but it never cancels a job or releases its resource lease. The explicit
-        restart flow terminalizes jobs only after Docker confirms the container
-        stopped.
+    def _cancel_absent_worker_job(
+        self,
+        job: Job,
+        *,
+        now,
+        age_seconds: float,
+        boot_id: str,
+        started_at: str,
+    ) -> bool:
+        with self._stale_job_lock:
+            current = self.jobs.get(job.id)
+            if current is None or current.status.terminal:
+                self._absent_job_checks.pop(job.id, None)
+                return False
+            if (
+                current.status == JobStatus.PAUSED
+                and str((current.progress or {}).get("pause_kind") or "") != "worker"
+            ):
+                self._absent_job_checks.pop(current.id, None)
+                return False
+            updated_at = current.updated_at or current.created_at
+            current_age = (now - updated_at).total_seconds()
+            if current_age < self.job_absence_check_after_seconds:
+                self._absent_job_checks.pop(current.id, None)
+                return False
+            self._absent_job_checks.pop(current.id, None)
+            self._stale_cancel_requested.pop(current.id, None)
+            progress = (
+                dict(current.progress)
+                if isinstance(current.progress, dict)
+                else {}
+            )
+            progress.pop("backend_telemetry", None)
+            progress.update(
+                {
+                    "phase": "cancelled",
+                    "terminal_phase": "cancelled",
+                    "finished_at": now.isoformat(),
+                    "stale_seconds": round(max(age_seconds, current_age), 1),
+                    "worker_confirmation": "absent_on_worker",
+                    "worker_confirmed_absent": True,
+                }
+            )
+            if boot_id:
+                progress["worker_boot_id"] = boot_id[:64]
+            if started_at:
+                progress["worker_started_at"] = started_at[:64]
+            if current.kind in {"storage_upload", "chat_send"}:
+                progress["outcome_uncertain"] = True
+                progress["reconciliation_required"] = True
+            terminal = self.append_worker_event(
+                JobEvent(
+                    job_id=current.id,
+                    sequence=self._next_job_event_sequence(
+                        current.id, fallback=current
+                    ),
+                    status=JobStatus.CANCELLED,
+                    event_type="worker_job_absent",
+                    progress=progress,
+                    error={
+                        "code": "WORKER_JOB_NOT_ACTIVE",
+                        "message": (
+                            "Job sudah tidak aktif di worker (kemungkinan worker "
+                            "restart atau proses terhenti). Gateway menandai job "
+                            "sebagai dibatalkan."
+                        ),
+                    },
+                ),
+                dispatch_pending=False,
+            )
+            if terminal.status == JobStatus.CANCELLED:
+                if current.kind == "tts":
+                    self._cancel_tts_deliveries(current.id)
+                self._refresh_worker_unresponsive_state(current.worker)
+                return True
+            return False
+
+    def _recover_stale_jobs(self, *, now=None) -> None:
+        """Reconcile dispatched/running jobs against authoritative worker state.
+
+        When a worker is unreachable or offline, active jobs and leases are
+        preserved until worker stop is confirmed (preventing network hiccups
+        from cancelling live work). When a worker IS reachable and confirms
+        authoritatively across two checks that a silent job is neither active
+        nor flushing in its outbox, Gateway marks that job CANCELLED and
+        releases its leases.
         """
         current_time = now or utc_now()
-        active_statuses = (JobStatus.DISPATCHED.value, JobStatus.RUNNING.value)
+        active_statuses = (
+            JobStatus.DISPATCHED.value,
+            JobStatus.RUNNING.value,
+            JobStatus.PAUSED.value,
+        )
         active_ids: set[str] = set()
         forced = False
         worker_probe_results: dict[str, bool | None] = {}
+        worker_active_snapshots: dict[str, tuple[Any, dict[str, Any]] | None] = {}
         for status in active_statuses:
             for job in self.jobs.list(
                 status=status,
@@ -4141,9 +4285,19 @@ class ControlPlane:
                 offset=0,
                 limit=1000,
             ):
+                if (
+                    status == JobStatus.PAUSED.value
+                    and str((job.progress or {}).get("pause_kind") or "") != "worker"
+                ):
+                    continue
                 active_ids.add(job.id)
                 latest = self.jobs.get(job.id)
                 if latest is None or latest.status.terminal:
+                    continue
+                if (
+                    latest.status == JobStatus.PAUSED
+                    and str((latest.progress or {}).get("pause_kind") or "") != "worker"
+                ):
                     continue
                 latency_ms = self._job_event_latency_ms(latest)
                 with self._stale_job_lock:
@@ -4215,19 +4369,74 @@ class ControlPlane:
                             )
                             forced = forced or latest.status == JobStatus.CANCELLED
                     continue
-                if self.job_stall_timeout_seconds <= 0:
-                    continue
                 with self._stale_job_lock:
                     latest = self.jobs.get(job.id)
                     if latest is None or latest.status.terminal:
                         self._stale_cancel_requested.pop(job.id, None)
+                        self._absent_job_checks.pop(job.id, None)
                         continue
                     updated_at = latest.updated_at or latest.created_at
                     age = (current_time - updated_at).total_seconds()
-                    if age <= self.job_stall_timeout_seconds:
-                        self._stale_cancel_requested.pop(job.id, None)
-                        continue
+                    if age < self.job_absence_check_after_seconds:
+                        self._absent_job_checks.pop(job.id, None)
                 worker = str(latest.worker or "").strip().lower()
+                if (
+                    self.job_absence_check_after_seconds > 0
+                    and age >= self.job_absence_check_after_seconds
+                ):
+                    if worker not in worker_active_snapshots:
+                        worker_active_snapshots[worker] = (
+                            self._worker_active_jobs_snapshot(
+                                worker, now=current_time
+                            )
+                        )
+                    worker_snapshot = worker_active_snapshots[worker]
+                    if worker_snapshot is not None:
+                        checked_at, snapshot = worker_snapshot
+                        if latest.id in snapshot["present_ids"]:
+                            with self._stale_job_lock:
+                                self._absent_job_checks.pop(latest.id, None)
+                                self._stale_cancel_requested.pop(latest.id, None)
+                            continue
+                        should_cancel = False
+                        with self._stale_job_lock:
+                            record = self._absent_job_checks.get(latest.id)
+                            if record is None:
+                                self._absent_job_checks[latest.id] = {
+                                    "first_checked_at": checked_at,
+                                    "last_checked_at": checked_at,
+                                    "boot_id": snapshot["boot_id"],
+                                }
+                                if self.job_absence_confirm_seconds <= 0:
+                                    should_cancel = True
+                            else:
+                                first_checked_at = record["first_checked_at"]
+                                if (
+                                    checked_at > first_checked_at
+                                    and (checked_at - first_checked_at).total_seconds()
+                                    >= self.job_absence_confirm_seconds
+                                ):
+                                    should_cancel = True
+                                else:
+                                    record["last_checked_at"] = checked_at
+                        if should_cancel:
+                            cancelled = self._cancel_absent_worker_job(
+                                latest,
+                                now=current_time,
+                                age_seconds=age,
+                                boot_id=snapshot["boot_id"],
+                                started_at=snapshot["started_at"],
+                            )
+                            forced = forced or cancelled
+                        continue
+                if latest.status == JobStatus.PAUSED:
+                    continue
+                if self.job_stall_timeout_seconds <= 0:
+                    continue
+                if age <= self.job_stall_timeout_seconds:
+                    with self._stale_job_lock:
+                        self._stale_cancel_requested.pop(job.id, None)
+                    continue
                 if worker not in worker_probe_results:
                     worker_probe_results[worker] = self._stale_worker_responds(
                         worker, now=current_time
@@ -4249,6 +4458,9 @@ class ControlPlane:
             for job_id in tuple(self._stale_cancel_requested):
                 if job_id not in active_ids:
                     self._stale_cancel_requested.pop(job_id, None)
+            for job_id in tuple(self._absent_job_checks):
+                if job_id not in active_ids:
+                    self._absent_job_checks.pop(job_id, None)
         if forced:
             self._dispatch_pending_jobs()
 

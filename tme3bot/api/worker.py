@@ -1254,6 +1254,20 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
             payload.pop("worker", None)
         return {"position": context.executor.enqueue(payload), "job_id": body.job_id}
 
+    @app.get(
+        "/internal/v1/jobs/active",
+        dependencies=[Depends(authorize)],
+    )
+    def active_jobs():
+        snapshot = getattr(context.executor, "active_jobs_snapshot", None)
+        if not callable(snapshot):
+            raise DomainError(
+                "WORKER_UPDATE_REQUIRED",
+                "Worker belum mendukung daftar job aktif.",
+                status_code=404,
+            )
+        return snapshot()
+
     @app.post(
         "/internal/v1/jobs/progress-snapshots",
         dependencies=[Depends(authorize)],

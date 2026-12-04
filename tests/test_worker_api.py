@@ -1352,6 +1352,34 @@ class WorkerApiTests(unittest.TestCase):
         )
         self.assertNotIn(CAP_SHARED_EXPORT_CURSOR, unavailable.json()["capabilities"])
 
+    def test_active_jobs_endpoint_requires_auth_and_returns_authoritative_snapshot(self):
+        self.executor.active_jobs_snapshot = lambda: {
+            "authoritative": True,
+            "boot_id": "boot-123",
+            "started_at": "2026-12-04T10:01:00+00:00",
+            "active_job_ids": ["job-running-1"],
+            "pending_outbox_job_ids": ["job-flushing-2"],
+        }
+
+        unauthorized = self.client.get("/internal/v1/jobs/active")
+        self.assertEqual(unauthorized.status_code, 401)
+
+        response = self.client.get(
+            "/internal/v1/jobs/active",
+            headers={"Authorization": "Bearer worker-secret"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            response.json(),
+            {
+                "authoritative": True,
+                "boot_id": "boot-123",
+                "started_at": "2026-12-04T10:01:00+00:00",
+                "active_job_ids": ["job-running-1"],
+                "pending_outbox_job_ids": ["job-flushing-2"],
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1415,6 +1415,29 @@ class WorkerCommandStoreTests(unittest.TestCase):
         finally:
             runner.stop()
 
+    def test_active_and_pending_outbox_job_ids_track_live_commands_and_unsent_events(self):
+        self.store.accept(job_envelope(command_id="cmd-active", job_id="job-active"))
+        self.store.accept(job_envelope(command_id="cmd-done", job_id="job-done"))
+        self.store.mark_running("cmd-done")
+        self.store.finish("cmd-done", "succeeded")
+
+        self.assertEqual(self.store.active_job_ids(), {"job-active"})
+        self.assertEqual(self.store.pending_outbox_job_ids(), set())
+
+        self.store.append_event(
+            "job-done",
+            {"status": "succeeded", "event_type": "completed"},
+            transient=False,
+        )
+        self.assertEqual(self.store.pending_outbox_job_ids(), {"job-done"})
+
+        claimed = self.store.claim_event()
+        self.assertIsNotNone(claimed)
+        event_id, _job_id, _seq, _payload, lease_token = claimed
+        self.assertEqual(self.store.pending_outbox_job_ids(), {"job-done"})
+        self.store.acknowledge_event(event_id, lease_token, accepted=True)
+        self.assertEqual(self.store.pending_outbox_job_ids(), set())
+
 
 if __name__ == "__main__":
     unittest.main()

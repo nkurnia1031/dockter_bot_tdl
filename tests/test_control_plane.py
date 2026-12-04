@@ -2733,9 +2733,13 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertEqual(self.dispatcher.cancelled_jobs, [])
         self.assertEqual(self.dispatcher.health_checks, [])
 
-    def _create_stale_running_job(self, job_id, *, worker="local", now=None):
+    def _create_stale_running_job(self, job_id, *, worker="local", now=None, age_seconds=None):
         created_at = (now or utc_now()) - timedelta(
-            seconds=self.control.job_stall_timeout_seconds + 1
+            seconds=(
+                self.control.job_stall_timeout_seconds + 1
+                if age_seconds is None
+                else age_seconds
+            )
         )
         job = Job(
             id=job_id,
@@ -4527,6 +4531,133 @@ class ControlPlaneTests(unittest.TestCase):
             [event.event_type for event in source_events],
             ["storage.reconciliation_applied"],
         )
+
+    def test_absent_job_on_live_worker_is_cancelled_after_two_confirmed_checks(self):
+        base = utc_now()
+        running = self._create_stale_running_job("vanished-utility-1", now=base, age_seconds=60)
+        queued = self.control.submit_job(
+            self.actor,
+            "utility",
+            {"utility": "media_pipeline", "folders": ["/workspace/RealGirls"]},
+        )
+        # Ensure our vanished job simulates an older running utility job on the same worker.
+        snapshot_calls = []
+
+        def fake_active_snapshot(worker):
+            snapshot_calls.append(worker)
+            return {
+                "authoritative": True,
+                "boot_id": "boot-after-restart",
+                "started_at": base.isoformat(),
+                "active_job_ids": [queued.id],
+                "pending_outbox_job_ids": [],
+            }
+
+        self.dispatcher.active_jobs_snapshot = fake_active_snapshot
+
+        # First authoritative check records absence without cancelling yet.
+        self.control._recover_stale_jobs(now=base)
+        self.assertEqual(len(snapshot_calls), 1)
+        self.assertEqual(self.jobs.get(running.id).status, JobStatus.RUNNING)
+
+        # Within cooldown (< 15s), no extra HTTP call is made and job stays running.
+        self.control._recover_stale_jobs(now=base + timedelta(seconds=5))
+        self.assertEqual(len(snapshot_calls), 1)
+        self.assertEqual(self.jobs.get(running.id).status, JobStatus.RUNNING)
+
+        # Second fresh authoritative check (>= 15s later) confirms absence -> CANCELLED.
+        self.control._recover_stale_jobs(now=base + timedelta(seconds=16))
+        self.assertEqual(len(snapshot_calls), 2)
+        cancelled = self.jobs.get(running.id)
+        self.assertEqual(cancelled.status, JobStatus.CANCELLED)
+        self.assertEqual(cancelled.error["code"], "WORKER_JOB_NOT_ACTIVE")
+        self.assertTrue(cancelled.progress["worker_confirmed_absent"])
+        self.assertEqual(cancelled.progress["worker_boot_id"], "boot-after-restart")
+        self.assertIn(
+            "worker_job_absent",
+            [event.event_type for event in self.jobs.events(running.id)],
+        )
+
+    def test_active_or_outbox_job_on_live_worker_is_never_cancelled_by_absence(self):
+        base = utc_now()
+        live_job = self._create_stale_running_job("live-slow-job", now=base, age_seconds=700)
+        flushing_job = self._create_stale_running_job("flushing-outbox-job", now=base, age_seconds=700)
+        self.dispatcher.active_jobs_snapshot = lambda _worker: {
+            "authoritative": True,
+            "boot_id": "boot-same",
+            "started_at": (base - timedelta(hours=2)).isoformat(),
+            "active_job_ids": [live_job.id],
+            "pending_outbox_job_ids": [flushing_job.id],
+        }
+
+        self.control._recover_stale_jobs(now=base)
+        self.control._recover_stale_jobs(now=base + timedelta(seconds=30))
+
+        self.assertEqual(self.jobs.get(live_job.id).status, JobStatus.RUNNING)
+        self.assertEqual(self.jobs.get(flushing_job.id).status, JobStatus.RUNNING)
+
+    def test_unreachable_or_legacy_worker_never_cancels_by_absence(self):
+        base = utc_now()
+        job = self._create_stale_running_job("offline-worker-job", now=base, age_seconds=120)
+
+        def fail_snapshot(_worker):
+            raise TimeoutError("worker unreachable")
+
+        self.dispatcher.active_jobs_snapshot = fail_snapshot
+        self.control._recover_stale_jobs(now=base)
+        self.control._recover_stale_jobs(now=base + timedelta(seconds=30))
+        self.assertEqual(self.jobs.get(job.id).status, JobStatus.RUNNING)
+
+        # Older worker returning 404 (None) also never cancels.
+        self.dispatcher.active_jobs_snapshot = lambda _worker: None
+        self.control._recover_stale_jobs(now=base + timedelta(seconds=60))
+        self.control._recover_stale_jobs(now=base + timedelta(seconds=90))
+        self.assertEqual(self.jobs.get(job.id).status, JobStatus.RUNNING)
+
+    def test_worker_paused_job_absent_is_cancelled_while_queued_paused_is_preserved(self):
+        base = utc_now()
+        stale_at = base - timedelta(seconds=90)
+        worker_paused = Job(
+            id="paused-on-worker-1",
+            kind="tts",
+            profile="default",
+            actor_user_id=self.actor.telegram_user_id,
+            worker="local",
+            status=JobStatus.PAUSED,
+            payload={},
+            progress={"pause_kind": "worker", "phase": "synthesizing"},
+            created_at=stale_at,
+            updated_at=stale_at,
+        )
+        queued_paused = Job(
+            id="paused-in-queue-1",
+            kind="tts",
+            profile="default",
+            actor_user_id=self.actor.telegram_user_id,
+            worker="local",
+            status=JobStatus.PAUSED,
+            payload={},
+            progress={"pause_kind": "queued", "phase": "queued"},
+            created_at=stale_at,
+            updated_at=stale_at,
+        )
+        self.jobs.create_with_private_values(worker_paused, {})
+        self.jobs.create_with_private_values(queued_paused, {})
+        self.dispatcher.active_jobs_snapshot = lambda _worker: {
+            "authoritative": True,
+            "boot_id": "boot-fresh",
+            "started_at": base.isoformat(),
+            "active_job_ids": [],
+            "pending_outbox_job_ids": [],
+        }
+
+        self.control._recover_stale_jobs(now=base)
+        self.assertEqual(self.jobs.get(worker_paused.id).status, JobStatus.PAUSED)
+        self.control._recover_stale_jobs(now=base + timedelta(seconds=16))
+
+        self.assertEqual(self.jobs.get(worker_paused.id).status, JobStatus.CANCELLED)
+        self.assertEqual(self.jobs.get(worker_paused.id).error["code"], "WORKER_JOB_NOT_ACTIVE")
+        self.assertEqual(self.jobs.get(queued_paused.id).status, JobStatus.PAUSED)
 
 
 if __name__ == "__main__":

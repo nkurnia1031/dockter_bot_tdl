@@ -181,6 +181,21 @@ class ResourceAwareQueue(Generic[JobT]):
         with self._condition:
             return str(job_id) in self._active_jobs
 
+    def known_job_ids(self) -> set[str]:
+        with self._condition:
+            ids = {str(job_id) for job_id in self._active_jobs if str(job_id)}
+            ids.update(str(job_id) for job_id in self._paused_pending if str(job_id))
+            for item in self._pending:
+                candidate = item[2]
+                candidate_id = str(
+                    getattr(candidate, "get", lambda _key, _default=None: _default)(
+                        "job_id", ""
+                    )
+                )
+                if candidate_id:
+                    ids.add(candidate_id)
+            return ids
+
     def cancel_pending(self, job_id: str) -> bool:
         """Remove a queued command without interrupting an active thread."""
         target = str(job_id)

@@ -528,6 +528,39 @@ class WorkerHttpDispatcher:
             )
         return {**receipt, "accepted": True}
 
+    def active_jobs_snapshot(self, worker: str) -> dict[str, Any] | None:
+        """Query the worker's authoritative set of active and outbox-flushing jobs."""
+        record = self.worker_registry.get(worker)
+        if not record:
+            return None
+        base_url = str(record["url"])
+        token = str(record["token"])
+        try:
+            response = request_json(
+                base_url,
+                token,
+                "GET",
+                "/internal/v1/jobs/active",
+                timeout=6,
+            )
+        except JsonHttpError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        if not isinstance(response, dict) or response.get("authoritative") is not True:
+            return None
+        active = response.get("active_job_ids")
+        outbox = response.get("pending_outbox_job_ids")
+        if not isinstance(active, list) or not isinstance(outbox, list):
+            return None
+        return {
+            "authoritative": True,
+            "boot_id": str(response.get("boot_id") or ""),
+            "started_at": str(response.get("started_at") or ""),
+            "active_job_ids": [str(item) for item in active if str(item)],
+            "pending_outbox_job_ids": [str(item) for item in outbox if str(item)],
+        }
+
     def job_progress_snapshots(
         self, worker: str, job_ids: list[str]
     ) -> list[dict[str, Any]]:

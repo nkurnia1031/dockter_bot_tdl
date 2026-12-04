@@ -221,6 +221,8 @@ class WorkerJobExecutor(
             },
         )
         self._active: dict[str, tuple[str, str]] = {}
+        self.boot_id = str(uuid.uuid4())
+        self.started_at = utc_now().isoformat()
         self._active_commands: dict[str, dict[str, Any]] = {}
         self._utility_runners: dict[str, UtilityRunner] = {}
         self._rclone_runners: dict[str, RcloneRunner] = {}
@@ -764,6 +766,42 @@ class WorkerJobExecutor(
                 status_code=503,
             )
         return self.command_store.progress_snapshots_for_jobs(job_ids)
+
+    def active_jobs_snapshot(self) -> dict[str, Any]:
+        """Return an authoritative snapshot of jobs still active or flushing on this worker."""
+        command_store = getattr(self, "command_store", None)
+        admission_lock = getattr(self, "_durable_admission_lock", None)
+        guard = admission_lock if admission_lock is not None else threading.RLock()
+        active_ids: set[str] = set()
+        with guard:
+            if command_store is not None:
+                list_active = getattr(command_store, "active_job_ids", None)
+                if callable(list_active):
+                    active_ids.update(list_active())
+            with self._lock:
+                active_ids.update(str(job_id) for job_id in self._active)
+                active_ids.update(str(job_id) for job_id in self._known)
+                active_ids.update(str(job_id) for job_id in self._finalizing)
+                active_ids.update(str(job_id) for job_id in self._paused_pending_ids)
+                active_ids.update(str(job_id) for job_id in self._quick_active)
+            queue = getattr(self, "_jobs", None)
+            queue_ids = getattr(queue, "known_job_ids", None) if queue is not None else None
+            if callable(queue_ids):
+                active_ids.update(queue_ids())
+        pending_outbox_ids: set[str] = set()
+        if command_store is not None:
+            list_outbox = getattr(command_store, "pending_outbox_job_ids", None)
+            if callable(list_outbox):
+                pending_outbox_ids.update(list_outbox())
+        return {
+            "authoritative": True,
+            "boot_id": self.boot_id,
+            "started_at": self.started_at,
+            "active_job_ids": sorted(job_id for job_id in active_ids if job_id),
+            "pending_outbox_job_ids": sorted(
+                job_id for job_id in pending_outbox_ids if job_id
+            ),
+        }
 
     def _recover_legacy_quick_stages(self) -> None:
         """Make pre-manager Quick Mode staging visible after worker restart."""
