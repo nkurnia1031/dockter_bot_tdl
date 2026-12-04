@@ -36,7 +36,11 @@ const localProfileCatalogResponse = () => new Response(JSON.stringify({ profiles
 } }), { status: 200 });
 
 describe('ExportPage labels', () => {
-  beforeEach(() => setGatewayMode('full'));
+  beforeEach(() => {
+    exportNotices.reset();
+    sessionStorage.clear();
+    setGatewayMode('full');
+  });
   afterEach(() => { cleanup(); exportNotices.reset(); vi.useRealTimers(); vi.unstubAllGlobals(); sessionStorage.clear(); setGatewayMode(null); });
 
   it('renders label DTO text instead of object coercion', async () => {
@@ -95,6 +99,7 @@ describe('ExportPage labels', () => {
 
     expect(requests.some((item) => item.url.includes('/context/verify'))).toBe(false);
     expect(requests.some((item) => item.url.endsWith('/exports') && item.method === 'POST')).toBe(true);
+    await waitFor(() => expect(exportNotices.items.some((item) => item.job.id === 'export-ready')).toBe(true));
   });
 
   it('keeps queue and completion alerts visible with media totals', async () => {
@@ -168,6 +173,7 @@ describe('ExportPage labels', () => {
     await waitFor(() => expect((screen.getByRole('button', {name:'Mulai export'}) as HTMLButtonElement).disabled).toBe(false), {timeout:1500});
     await fireEvent.click(screen.getByRole('button', {name:'Mulai export'}));
     expect(requests[1]).toMatchObject({chat_ref:'example',start_id:12,use_url_message_id:true});
+    await waitFor(() => expect(exportNotices.items.some((item) => item.job.id === 'export-2')).toBe(true));
   });
 
   it('releases export after 500ms without waiting for JSON milestone and prevents duplicate clicks', async () => {
