@@ -69,6 +69,44 @@ describe('PikpakPage', () => {
           ],
         });
       }
+      if (path === '/workers') {
+        return Promise.resolve({
+          items: [
+            { name: 'bot.worker1.naufix.space', enabled: true },
+            { name: 'bot.worker2.naufix.space', enabled: false },
+          ],
+        });
+      }
+      if (path.startsWith('/utility/tree')) {
+        return Promise.resolve({
+          path: '/workspace',
+          parent: null,
+          folders: [{ path: '/workspace/aria2', name: 'aria2', directories: 0, files: 0 }],
+        });
+      }
+      if (path.startsWith('/pikpak/workers/') && path.endsWith('/tasks')) {
+        return Promise.resolve({
+          items: [
+            {
+              task_key: 'pk-1',
+              gid: '0000000000000001',
+              account_id: 'pp-user-1',
+              file_id: 'file-t1',
+              file_name: 'ActiveTask.mkv',
+              relative_dir: '',
+              destination: '/workspace/aria2/ActiveTask.mkv',
+              expected_size: 4096,
+              status: 'active',
+              reason_code: '',
+              reason_message: '',
+              captcha_url: '',
+              completed_length: 2048,
+              total_length: 4096,
+              download_speed: 512,
+            },
+          ],
+        });
+      }
       return Promise.resolve({ account_id: 'pp-user-2', parent_id: '', items: [] });
     });
   });
@@ -210,5 +248,36 @@ describe('PikpakPage', () => {
 
     await fireEvent.click(screen.getByRole('button', { name: 'Root' }));
     expect(await screen.findByText('Alpha.mkv')).toBeTruthy();
+  });
+
+  it('opens Worker + folder dialog for single-file download and shows worker task progress', async () => {
+    postMock.mockResolvedValue({
+      worker: 'bot.worker1.naufix.space',
+      account_id: 'pp-user-1',
+      items: [{ task_key: 'pk-2', gid: '0000000000000002', file_name: 'Beta.mkv', status: 'active' }],
+    });
+    render(PikpakPage);
+    expect(await screen.findByText('Beta.mkv')).toBeTruthy();
+    // Task panel shows active task progress
+    expect(await screen.findByText('50%')).toBeTruthy();
+
+    // Click download on single file Beta.mkv
+    await fireEvent.click(screen.getByRole('button', { name: 'Unduh Beta.mkv' }));
+    const workerSelect = (await screen.findByLabelText('Worker tujuan')) as HTMLSelectElement;
+    expect(workerSelect.value).toBe('bot.worker1.naufix.space');
+    // Disabled worker option must be disabled
+    const disabledOpt = Array.from(workerSelect.options).find(
+      (opt) => opt.value === 'bot.worker2.naufix.space'
+    );
+    expect(disabledOpt?.disabled).toBe(true);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Mulai unduhan' }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1/downloads', {
+        worker: 'bot.worker1.naufix.space',
+        directory: '/workspace/aria2',
+        items: [{ id: 'file-b', kind: 'drive#file', name: 'Beta.mkv', size: 1024 }],
+      })
+    );
   });
 });

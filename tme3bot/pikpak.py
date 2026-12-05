@@ -377,6 +377,140 @@ class PikpakAccountService:
             "items": items,
         }
 
+    def mint_download_link(self, account_id: str, file_id: str) -> dict[str, Any]:
+        clean_account = str(account_id or "").strip()
+        clean_file = str(file_id or "").strip()
+        if not clean_file:
+            raise DomainError(
+                "PIKPAK_FILE_INVALID", "ID file PikPak wajib diisi.", status_code=422
+            )
+        token, device_id = self._require_credentials(clean_account)
+        result = self.client.get(
+            f"/drive/v1/files/{urllib.parse.quote(clean_file, safe='')}",
+            token,
+            device_id,
+            usage="FETCH",
+            thumbnail_size="SIZE_SMALL",
+        )
+        self._raise_for_failure(result, clean_account)
+        url = extract_download_url(result.body)
+        if not url:
+            raise DomainError(
+                "PIKPAK_LINK_UNAVAILABLE",
+                "PikPak tidak mengembalikan link unduh untuk file ini.",
+                status_code=502,
+            )
+        expire = ""
+        links = result.body.get("links")
+        if isinstance(links, dict) and isinstance(links.get("application/octet-stream"), dict):
+            expire = str(links["application/octet-stream"].get("expire") or "")
+        return {
+            "url": url,
+            "file_name": str(result.body.get("name") or ""),
+            "size": self._parse_int(result.body.get("size")),
+            "expire": expire,
+            "user_agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "headers": {"Referer": "https://mypikpak.com/"},
+        }
+
+    def build_download_manifest(
+        self,
+        account_id: str,
+        items: list[dict[str, Any]],
+        *,
+        max_files: int = 2000,
+        max_depth: int = 32,
+    ) -> dict[str, Any]:
+        from tme3bot.worker.aria2_pikpak import sanitize_pikpak_component
+
+        clean_account = str(account_id or "").strip()
+        # Validate account & credentials up front before walking or dispatching.
+        self._require_credentials(clean_account)
+        if not items:
+            raise DomainError(
+                "PIKPAK_ITEMS_REQUIRED",
+                "Pilih minimal satu file atau folder PikPak untuk diunduh.",
+                status_code=422,
+            )
+
+        manifest_files: list[dict[str, Any]] = []
+        empty_dirs: list[str] = []
+        visited_folders: set[str] = set()
+
+        def walk_folder(folder_id: str, rel_parts: list[str], depth: int) -> None:
+            if depth > max_depth or folder_id in visited_folders:
+                return
+            visited_folders.add(folder_id)
+            listing = self.list_files(clean_account, parent_id=folder_id)
+            children = listing.get("items") or []
+            if not children:
+                if rel_parts:
+                    empty_dirs.append("/".join(rel_parts))
+                return
+            for child in children:
+                if len(manifest_files) >= max_files:
+                    raise DomainError(
+                        "PIKPAK_MANIFEST_TOO_LARGE",
+                        f"Jumlah file melebihi batas {max_files} file per permintaan.",
+                        status_code=422,
+                    )
+                child_kind = str(child.get("kind") or "")
+                child_name = sanitize_pikpak_component(
+                    str(child.get("name") or ""),
+                    fallback="folder" if child_kind == "drive#folder" else "download",
+                )
+                if child_kind == "drive#folder":
+                    walk_folder(str(child["id"]), [*rel_parts, child_name], depth + 1)
+                elif child_kind == "drive#file":
+                    manifest_files.append(
+                        {
+                            "file_id": str(child["id"]),
+                            "file_name": child_name,
+                            "relative_dir": "/".join(rel_parts),
+                            "size": self._parse_int(child.get("size")),
+                        }
+                    )
+
+        for raw in items:
+            item_id = str(raw.get("id") or "").strip()
+            kind = str(raw.get("kind") or "").strip()
+            raw_name = str(raw.get("name") or "").strip()
+            if not item_id or kind not in {"drive#file", "drive#folder"} or not raw_name:
+                raise DomainError(
+                    "PIKPAK_ITEM_INVALID",
+                    "Item pilihan Unduhan PikPak tidak valid.",
+                    status_code=422,
+                )
+            safe_name = sanitize_pikpak_component(
+                raw_name, fallback="folder" if kind == "drive#folder" else "download"
+            )
+            if kind == "drive#file":
+                manifest_files.append(
+                    {
+                        "file_id": item_id,
+                        "file_name": safe_name,
+                        "relative_dir": "",
+                        "size": self._parse_int(raw.get("size")),
+                    }
+                )
+            else:
+                walk_folder(item_id, [safe_name], 1)
+
+        if not manifest_files and not empty_dirs:
+            raise DomainError(
+                "PIKPAK_NO_DOWNLOADABLE_FILES",
+                "Tidak ada file selesai yang siap diunduh pada pilihan tersebut.",
+                status_code=422,
+            )
+        return {
+            "account_id": clean_account,
+            "items": manifest_files,
+            "empty_dirs": empty_dirs,
+        }
+
     def _check_link(self, listing: dict[str, Any], token: str, device_id: str) -> dict[str, Any]:
         files = [
             f
@@ -406,11 +540,15 @@ class PikpakAccountService:
                 status_code=422,
             )
         if result.outcome == "captcha":
+            captcha_url = str(
+                result.body.get("url") or result.body.get("error_url") or ""
+            ).strip()
             raise DomainError(
                 "PIKPAK_CAPTCHA_REQUIRED",
                 "PikPak meminta verifikasi captcha untuk akun ini; coba lagi nanti "
                 "atau selesaikan verifikasi di aplikasi/web PikPak.",
                 status_code=409,
+                details={"captcha_url": captcha_url} if captcha_url else None,
             )
         raise DomainError(
             "PIKPAK_UNAVAILABLE",

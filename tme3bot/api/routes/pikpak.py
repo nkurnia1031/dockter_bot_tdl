@@ -6,8 +6,10 @@ from tme3bot.api.schemas import (
     PikpakAccountCreateRequest,
     PikpakAccountRenameRequest,
     PikpakAccountTokenReplaceRequest,
+    PikpakDownloadCreateRequest,
 )
 from tme3bot.domain.models import DomainError
+from tme3bot.infrastructure.http_client import JsonHttpError
 
 
 def _service(context):
@@ -21,7 +23,56 @@ def _service(context):
     return service
 
 
-def register_pikpak(app, context, *, current_actor) -> None:
+def _dispatch_worker_pikpak(context, worker: str, method_name: str, *args, require_enabled: bool = True):
+    registry = getattr(context, "worker_registry", None)
+    record = registry.get(worker) if registry is not None else None
+    if record is None:
+        raise DomainError("WORKER_NOT_FOUND", "Worker tidak ditemukan.", status_code=404)
+    if require_enabled and not bool(record.get("enabled", True)):
+        raise DomainError("WORKER_DISABLED", "Worker sedang nonaktif.", status_code=409)
+    dispatcher = getattr(context, "worker_dispatcher", None)
+    call = getattr(dispatcher, method_name, None) if dispatcher is not None else None
+    if not callable(call):
+        raise DomainError(
+            "WORKER_UPDATE_REQUIRED",
+            "Worker belum mendukung Unduhan PikPak.",
+            status_code=409,
+        )
+    try:
+        result = call(worker, *args)
+    except JsonHttpError as exc:
+        if exc.status in {400, 404, 409, 422}:
+            detail = exc.payload.get("error") if isinstance(exc.payload, dict) else None
+            if not isinstance(detail, dict):
+                detail = exc.payload.get("detail") if isinstance(exc.payload, dict) else None
+            code = detail.get("code") if isinstance(detail, dict) else None
+            message = detail.get("message") if isinstance(detail, dict) else None
+            raise DomainError(
+                str(code or "PIKPAK_DOWNLOAD_INVALID"),
+                str(message or "Worker menolak permintaan Unduhan PikPak.")[:240],
+                status_code=exc.status,
+            ) from None
+        raise DomainError(
+            "ARIA2_WORKER_UNAVAILABLE",
+            "Worker Unduhan PikPak tidak dapat dihubungi.",
+            status_code=503,
+        ) from None
+    except Exception:
+        raise DomainError(
+            "ARIA2_WORKER_UNAVAILABLE",
+            "Worker Unduhan PikPak tidak dapat dihubungi.",
+            status_code=503,
+        ) from None
+    if not isinstance(result, dict):
+        raise DomainError(
+            "PIKPAK_DOWNLOAD_RESPONSE_INVALID",
+            "Worker memberikan respons Unduhan PikPak yang tidak valid.",
+            status_code=502,
+        )
+    return result
+
+
+def register_pikpak(app, context, *, current_actor, require_internal=None) -> None:
     @app.get("/api/v1/pikpak/accounts")
     def list_pikpak_accounts(actor=Depends(current_actor)):
         del actor
@@ -79,3 +130,89 @@ def register_pikpak(app, context, *, current_actor) -> None:
     ):
         del actor
         return _service(context).list_files(account_id, parent_id=parent_id)
+
+    @app.post("/api/v1/pikpak/accounts/{account_id}/downloads")
+    def start_pikpak_downloads(
+        account_id: str,
+        body: PikpakDownloadCreateRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        worker_name = str(body.worker).strip()
+        registry = getattr(context, "worker_registry", None)
+        record = registry.get(worker_name) if registry is not None else None
+        if record is None:
+            raise DomainError("WORKER_NOT_FOUND", "Worker tidak ditemukan.", status_code=404)
+        if not bool(record.get("enabled", True)):
+            raise DomainError("WORKER_DISABLED", "Worker sedang nonaktif.", status_code=409)
+        manifest = _service(context).build_download_manifest(
+            account_id,
+            [
+                {
+                    "id": item.id,
+                    "kind": item.kind,
+                    "name": item.name,
+                    "size": item.size,
+                }
+                for item in body.items
+            ],
+        )
+        worker_result = _dispatch_worker_pikpak(
+            context,
+            worker_name,
+            "aria2_pikpak_enqueue",
+            {
+                "account_id": manifest["account_id"],
+                "directory": str(body.directory).strip(),
+                "items": manifest["items"],
+                "empty_dirs": manifest["empty_dirs"],
+            },
+            require_enabled=True,
+        )
+        return {
+            "worker": worker_name,
+            "account_id": manifest["account_id"],
+            "items": worker_result.get("items") or [],
+        }
+
+    @app.get("/api/v1/pikpak/workers/{name}/tasks")
+    def list_pikpak_worker_tasks(name: str, actor=Depends(current_actor)):
+        del actor
+        return _dispatch_worker_pikpak(
+            context,
+            name,
+            "aria2_pikpak_tasks",
+            require_enabled=False,
+        )
+
+    @app.post("/api/v1/pikpak/workers/{name}/tasks/{task_key}/{action}")
+    def control_pikpak_worker_task(
+        name: str,
+        task_key: str,
+        action: str,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        if action not in {"pause", "resume", "cancel"}:
+            raise DomainError(
+                "PIKPAK_TASK_ACTION_INVALID",
+                "Aksi task PikPak tidak dikenal.",
+                status_code=404,
+            )
+        return _dispatch_worker_pikpak(
+            context,
+            name,
+            "aria2_pikpak_task_control",
+            task_key,
+            action,
+            require_enabled=False,
+        )
+
+    if require_internal is not None:
+        @app.post(
+            "/internal/v1/pikpak/accounts/{account_id}/files/{file_id}/link",
+            include_in_schema=False,
+            dependencies=[Depends(require_internal)],
+        )
+        def internal_mint_pikpak_download_link(account_id: str, file_id: str):
+            return _service(context).mint_download_link(account_id, file_id)

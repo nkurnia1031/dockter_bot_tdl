@@ -355,6 +355,29 @@ class FakeDispatcher:
         self.aria2_links_calls.append((action, worker, gid, dict(payload)))
         return {"gid": gid, "route": payload.get("route", "tor"), "status": "paused"}
 
+    def aria2_pikpak_enqueue(self, worker, payload):
+        self.aria2_links_calls.append(("pikpak_enqueue", worker, dict(payload)))
+        return {
+            "items": [
+                {
+                    "task_key": "pk-1",
+                    "gid": "0000000000000009",
+                    "file_name": item["file_name"],
+                    "relative_dir": item.get("relative_dir", ""),
+                    "status": "active",
+                }
+                for item in payload.get("items") or []
+            ]
+        }
+
+    def aria2_pikpak_tasks(self, worker):
+        self.aria2_links_calls.append(("pikpak_tasks", worker))
+        return {"items": [{"task_key": "pk-1", "gid": "0000000000000009", "file_name": "Clip.mp4", "status": "active"}]}
+
+    def aria2_pikpak_task_control(self, worker, task_key, action):
+        self.aria2_links_calls.append(("pikpak_" + action, worker, task_key))
+        return {"item": {"task_key": task_key, "status": "paused" if action == "pause" else "cancelled"}}
+
     def aria2_ui_asset(self, worker, asset_path):
         self.aria2_asset_calls.append((worker, asset_path))
         return b"<html><head></head><body>AriaNg</body></html>", "text/html; charset=utf-8"
@@ -3658,6 +3681,69 @@ class BackendApiTests(unittest.TestCase):
         payload = resp.json()
         self.assertEqual(payload["parent_id"], "")
         self.assertEqual([item["id"] for item in payload["items"]], ["d1", "f1"])
+
+    def test_pikpak_download_submit_internal_link_and_disabled_worker_guard(self):
+        client = TestClient(create_backend_app(self.context))
+        auth = self.login(42)
+        token = make_jwt("pp-dl1")
+        self.assertEqual(
+            client.post("/api/v1/pikpak/accounts", headers=auth, json={"token": token, "label": "DL"}).status_code,
+            201,
+        )
+        # Internal link endpoint requires internal worker auth and never leaks personal token
+        unauth = client.post("/internal/v1/pikpak/accounts/pp-dl1/files/f1/link")
+        self.assertEqual(unauth.status_code, 401)
+        self.fake_pikpak.file_details["f1"] = (
+            200,
+            {
+                "id": "f1",
+                "name": "Clip.mp4",
+                "size": "4096",
+                "links": {"application/octet-stream": {"url": "https://dl.example.test/raw/Clip.mp4?sign=s1", "expire": "2026-12-06T00:00:00Z"}},
+            },
+        )
+        minted = client.post(
+            "/internal/v1/pikpak/accounts/pp-dl1/files/f1/link",
+            headers={"Authorization": f"Bearer {self.context.config.backend_internal_token}"},
+        )
+        self.assertEqual(minted.status_code, 200, minted.text)
+        self.assertEqual(minted.json()["url"], "https://dl.example.test/raw/Clip.mp4?sign=s1")
+        self.assertNotIn(token, minted.text)
+
+        # Submit single file download to active worker — no token sent to worker
+        submitted = client.post(
+            "/api/v1/pikpak/accounts/pp-dl1/downloads",
+            headers=auth,
+            json={
+                "worker": "local",
+                "directory": "/workspace/aria2",
+                "items": [{"id": "f1", "kind": "drive#file", "name": "Clip.mp4", "size": 4096}],
+            },
+        )
+        self.assertEqual(submitted.status_code, 200, submitted.text)
+        self.assertEqual(submitted.json()["items"][0]["status"], "active")
+        enqueue_calls = [c for c in self.dispatcher.aria2_links_calls if c[0] == "pikpak_enqueue"]
+        self.assertEqual(len(enqueue_calls), 1)
+        self.assertNotIn(token, repr(enqueue_calls[0]))
+
+        # Tasks proxy works
+        tasks = client.get("/api/v1/pikpak/workers/local/tasks", headers=auth)
+        self.assertEqual(tasks.status_code, 200)
+        self.assertEqual(tasks.json()["items"][0]["task_key"], "pk-1")
+
+        # Disabled worker must be rejected with 409 WORKER_DISABLED
+        self.context.worker_registry.set_enabled("local", False)
+        blocked = client.post(
+            "/api/v1/pikpak/accounts/pp-dl1/downloads",
+            headers=auth,
+            json={
+                "worker": "local",
+                "directory": "/workspace/aria2",
+                "items": [{"id": "f1", "kind": "drive#file", "name": "Clip.mp4", "size": 4096}],
+            },
+        )
+        self.assertEqual(blocked.status_code, 409)
+        self.assertEqual(blocked.json()["error"]["code"], "WORKER_DISABLED")
 
     def test_decrypt_history_rejects_oversized_result_without_echoing_it(self):
         oversized = "private-" + ("x" * 65536)

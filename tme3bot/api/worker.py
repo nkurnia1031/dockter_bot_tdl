@@ -714,6 +714,39 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
         except Exception:
             raise DomainError("ARIA2_TASK_ACTION_FAILED", "Aksi task Aria2 gagal.", status_code=502) from None
 
+    @app.post("/internal/v1/aria2/pikpak/enqueue", dependencies=[Depends(authorize)])
+    def aria2_pikpak_enqueue(body: dict[str, Any]):
+        call = getattr(context.executor, "aria2_pikpak_enqueue", None)
+        if not callable(call):
+            raise DomainError("WORKER_UPDATE_REQUIRED", "Worker belum mendukung Unduhan PikPak.", status_code=404)
+        try:
+            return call(body)
+        except ValueError as exc:
+            raise DomainError("PIKPAK_DOWNLOAD_INVALID", str(exc)[:240], status_code=422) from exc
+        except Exception:
+            raise DomainError("PIKPAK_DOWNLOAD_FAILED", "Task Unduhan PikPak tidak dapat dibuat.", status_code=502) from None
+
+    @app.get("/internal/v1/aria2/pikpak/tasks", dependencies=[Depends(authorize)])
+    def aria2_pikpak_tasks():
+        call = getattr(context.executor, "aria2_pikpak_tasks", None)
+        if not callable(call):
+            raise DomainError("WORKER_UPDATE_REQUIRED", "Worker belum mendukung daftar task PikPak.", status_code=404)
+        return call()
+
+    @app.post("/internal/v1/aria2/pikpak/tasks/{task_key}/{action}", dependencies=[Depends(authorize)])
+    def aria2_pikpak_task_control(task_key: str, action: str):
+        if action not in {"pause", "resume", "cancel"}:
+            raise DomainError("PIKPAK_TASK_ACTION_INVALID", "Aksi task PikPak tidak dikenal.", status_code=404)
+        call = getattr(context.executor, "aria2_pikpak_task_control", None)
+        if not callable(call):
+            raise DomainError("WORKER_UPDATE_REQUIRED", "Worker belum mendukung kontrol task PikPak.", status_code=404)
+        try:
+            return call(task_key, action)
+        except ValueError as exc:
+            raise DomainError("PIKPAK_TASK_ACTION_INVALID", str(exc)[:240], status_code=422) from exc
+        except Exception:
+            raise DomainError("PIKPAK_TASK_ACTION_FAILED", "Aksi task PikPak gagal.", status_code=502) from None
+
     @app.get("/internal/v1/aria2/ui/{asset_path:path}", dependencies=[Depends(authorize)])
     def aria2_ui_asset(asset_path: str):
         lookup = getattr(context.executor, "aria2_ui_asset_path", None)

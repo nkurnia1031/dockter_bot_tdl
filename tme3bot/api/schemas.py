@@ -664,6 +664,19 @@ class PikpakAccountTokenReplaceRequest(BaseModel):
     token: str
 
 
+class PikpakDownloadItemRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=200)
+    kind: Literal["drive#file", "drive#folder"]
+    name: str = Field(min_length=1, max_length=300)
+    size: int = Field(default=0, ge=0)
+
+
+class PikpakDownloadCreateRequest(BaseModel):
+    worker: str = Field(min_length=1, max_length=120)
+    directory: str = Field(min_length=1, max_length=500)
+    items: list[PikpakDownloadItemRequest] = Field(min_length=1, max_length=500)
+
+
 class WorkerEventRequest(BaseModel):
     sequence: int
     status: str

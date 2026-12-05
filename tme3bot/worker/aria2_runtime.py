@@ -34,6 +34,7 @@ from tme3bot.worker.aria2_cookie_relay import (
     Aria2CookieTaskStore,
     redact_cookie_task_urls,
 )
+from tme3bot.worker.aria2_pikpak import Aria2PikpakDownloads
 from tme3bot.worker.aria2_recovery import (
     Aria2RecoveryCoordinator,
     Aria2RecoveryStateStore,
@@ -86,6 +87,7 @@ class Aria2Runtime:
         hook_script_path: Path | str = DEFAULT_HOOK_PATH,
         rpc_url: str = DEFAULT_RPC_URL,
         cookie_relay_url: str | None = None,
+        pikpak_link_provider: Any = None,
     ) -> None:
         self.state_root = Path(state_root)
         self.workspace_root = Path(workspace_root)
@@ -115,6 +117,12 @@ class Aria2Runtime:
             state_root=self.state_root,
             rpc=self._bunkr_rpc,
             tor_proxy_url=self._tor_proxy_url,
+        )
+        self.pikpak_downloads = Aria2PikpakDownloads(
+            workspace_root=self.workspace_root,
+            state_root=self.state_root,
+            rpc=self._bunkr_rpc,
+            link_provider=pikpak_link_provider,
         )
         self._settings_lock = threading.Lock()
 
@@ -214,7 +222,10 @@ class Aria2Runtime:
             call,
             self.recovery_store,
             workspace_root=self.workspace_root,
-            ignore_error_gid=self.bunkr_links.is_bunkr_task,
+            ignore_error_gid=lambda gid: (
+                self.bunkr_links.is_bunkr_task(gid)
+                or self.pikpak_downloads.is_pikpak_task(gid)
+            ),
         )
         stopping = threading.Event()
         previous_handlers = {}
@@ -574,11 +585,23 @@ class Aria2Runtime:
             return self.bunkr_links.set_route(gid, route)
         raise ValueError("Aria2 task action is unsupported.")
 
+    def pikpak_downloads_enqueue(self, payload: object) -> dict[str, Any]:
+        return self.pikpak_downloads.enqueue(payload)
+
+    def pikpak_downloads_tasks(self) -> dict[str, Any]:
+        return self.pikpak_downloads.tasks()
+
+    def pikpak_download_control(self, task_key: str, action: str) -> dict[str, Any]:
+        return self.pikpak_downloads.control(task_key, action)
+
     def _bunkr_rpc(self, method: str, *params: object) -> object:
         secret = self.secret_file.read_text(encoding="utf-8").strip()
         if not secret:
             raise RuntimeError("Aria2 RPC is not configured.")
         return self._internal_rpc(secret, method, *params)
+
+    def _is_managed_gid(self, gid: str) -> bool:
+        return self.bunkr_links.store.contains(gid) or self.pikpak_downloads.is_pikpak_task(gid)
 
     def _redact_managed_result(
         self, method: str, params: list[Any], response: dict[str, Any]
@@ -590,9 +613,9 @@ class Aria2Runtime:
         elif method in {"aria2.tellActive", "aria2.tellWaiting", "aria2.tellStopped"}:
             if isinstance(result, list):
                 gids.update(str(item.get("gid")) for item in result if isinstance(item, dict))
-        if not gids or not any(self.bunkr_links.store.contains(gid) for gid in gids):
+        if not gids or not any(self._is_managed_gid(gid) for gid in gids):
             return response
-        managed = {gid for gid in gids if self.bunkr_links.store.contains(gid)}
+        managed = {gid for gid in gids if self._is_managed_gid(gid)}
         if method in {"aria2.getUris", "aria2.getFiles", "aria2.getOption", "aria2.tellStatus", "aria2.getStatus"} and managed:
             response["result"] = redact_aria2_response(result)
             return response

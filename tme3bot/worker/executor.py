@@ -266,7 +266,10 @@ class WorkerJobExecutor(
             state_root=database_paths.aria2_directory(),
             workspace_root=Path(getattr(config, "utility_workspace_root", "/workspace")),
             rpc_url=str(getattr(config, "aria2_rpc_url", "http://aria2:6800/jsonrpc")),
+            pikpak_link_provider=self._fetch_pikpak_download_link,
         )
+        self._pikpak_stop = threading.Event()
+        self._pikpak_thread: threading.Thread | None = None
 
         self.command_runner = WorkerCommandRunner(self.command_store, self)
         self.profile_distribution_events = ProfileDistributionEventReporter(
@@ -286,6 +289,58 @@ class WorkerJobExecutor(
             error_handler=self._unhandled_resource,
             thread_name_prefix="tme3-domain-worker",
         )
+
+    def _fetch_pikpak_download_link(self, account_id: str, file_id: str) -> dict[str, Any]:
+        from urllib.parse import quote
+        from tme3bot.worker.aria2_pikpak import (
+            PikpakLinkBlockedError,
+            PikpakLinkRejectedError,
+            PikpakLinkTransientError,
+        )
+
+        backend_url = str(
+            getattr(self.config, "live_backend_origin", "")
+            or getattr(self.config, "backend_api_url", "")
+            or ""
+        ).strip()
+        internal_token = str(getattr(self.config, "backend_internal_token", "") or "").strip()
+        if not backend_url or not internal_token:
+            raise PikpakLinkTransientError("Gateway internal API belum dikonfigurasi pada worker.")
+        path = (
+            f"/internal/v1/pikpak/accounts/{quote(str(account_id), safe='')}"
+            f"/files/{quote(str(file_id), safe='')}/link"
+        )
+        try:
+            return request_json(backend_url, internal_token, "POST", path, {}, timeout=30)
+        except JsonHttpError as exc:
+            error = exc.payload.get("error") if isinstance(exc.payload, dict) else None
+            code = str(error.get("code") or "") if isinstance(error, dict) else ""
+            message = str(error.get("message") or "") if isinstance(error, dict) else ""
+            details = error.get("details") if isinstance(error, dict) else None
+            if code == "PIKPAK_CAPTCHA_REQUIRED":
+                captcha_url = str(details.get("captcha_url") or "") if isinstance(details, dict) else ""
+                raise PikpakLinkBlockedError(
+                    message or "PikPak meminta verifikasi captcha.",
+                    captcha_url=captcha_url,
+                ) from None
+            if code in {"PIKPAK_TOKEN_REJECTED", "PIKPAK_ACCOUNT_NOT_FOUND"}:
+                raise PikpakLinkRejectedError(
+                    message or "Token akun PikPak tidak valid."
+                ) from None
+            raise PikpakLinkTransientError(
+                message or "Gagal sementara meminta link PikPak dari Gateway."
+            ) from None
+        except Exception as exc:
+            raise PikpakLinkTransientError(
+                "Gateway tidak dapat dihubungi untuk membuat link PikPak."
+            ) from exc
+
+    def _pikpak_tick_loop(self) -> None:
+        while not self._pikpak_stop.wait(2.0):
+            try:
+                self.aria2_runtime.pikpak_downloads.tick()
+            except Exception:
+                LOGGER.warning("PikPak Aria2 scheduler tick failed")
 
     def create_storage_download_link(
         self, file_path: str, *, public_base_url: str, job_id: str, provider: str
@@ -337,6 +392,15 @@ class WorkerJobExecutor(
     ) -> dict[str, Any]:
         return self.aria2_runtime.bunkr_link_task_control(gid, action, payload)
 
+    def aria2_pikpak_enqueue(self, payload: object) -> dict[str, Any]:
+        return self.aria2_runtime.pikpak_downloads_enqueue(payload)
+
+    def aria2_pikpak_tasks(self) -> dict[str, Any]:
+        return self.aria2_runtime.pikpak_downloads_tasks()
+
+    def aria2_pikpak_task_control(self, task_key: str, action: str) -> dict[str, Any]:
+        return self.aria2_runtime.pikpak_download_control(task_key, action)
+
     def storage_download_links(self) -> list[dict[str, str]]:
         return self.public_download_links.active_links()
 
@@ -356,6 +420,14 @@ class WorkerJobExecutor(
         self._jobs.start()
         self.publisher.start_sender()
         self.command_runner.start()
+        if self._pikpak_thread is None or not self._pikpak_thread.is_alive():
+            self._pikpak_stop.clear()
+            self._pikpak_thread = threading.Thread(
+                target=self._pikpak_tick_loop,
+                daemon=True,
+                name="tme3-pikpak-aria2",
+            )
+            self._pikpak_thread.start()
         self._publish_storage_upload_recoveries()
         self._publish_command_recoveries()
 

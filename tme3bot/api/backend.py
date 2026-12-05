@@ -1297,7 +1297,7 @@ def create_backend_app(context: BackendContext) -> FastAPI:
 
 
     from tme3bot.api.routes.pikpak import register_pikpak
-    register_pikpak(app, context, current_actor=current_actor)
+    register_pikpak(app, context, current_actor=current_actor, require_internal=require_internal)
 
     from tme3bot.api.routes.workers import register_workers
     register_workers(

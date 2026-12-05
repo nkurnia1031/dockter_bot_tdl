@@ -1085,6 +1085,38 @@ class WorkerHttpDispatcher:
             payload or {}, timeout=20,
         )
 
+    def aria2_pikpak_enqueue(self, worker: str, payload: dict[str, Any]) -> dict[str, Any]:
+        record = self.worker_registry.get(worker)
+        if not record:
+            raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
+        return request_json(
+            str(record["url"]), str(record["token"]), "POST",
+            "/internal/v1/aria2/pikpak/enqueue", payload, timeout=120,
+        )
+
+    def aria2_pikpak_tasks(self, worker: str) -> dict[str, Any]:
+        record = self.worker_registry.get(worker)
+        if not record:
+            raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
+        return request_json(
+            str(record["url"]), str(record["token"]), "GET",
+            "/internal/v1/aria2/pikpak/tasks", timeout=20,
+        )
+
+    def aria2_pikpak_task_control(
+        self, worker: str, task_key: str, action: str
+    ) -> dict[str, Any]:
+        if action not in {"pause", "resume", "cancel"}:
+            raise ValueError("Aksi task PikPak tidak valid.")
+        record = self.worker_registry.get(worker)
+        if not record:
+            raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
+        return request_json(
+            str(record["url"]), str(record["token"]), "POST",
+            f"/internal/v1/aria2/pikpak/tasks/{quote(str(task_key), safe='')}/{action}",
+            {}, timeout=20,
+        )
+
     def aria2_ui_asset(self, worker: str, asset_path: str) -> tuple[bytes, str]:
         record = self.worker_registry.get(worker)
         if not record:

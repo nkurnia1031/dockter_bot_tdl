@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import {
     Check,
     Cloud,
+    Download,
     FileText,
     Folder,
     KeyRound,
@@ -10,8 +11,10 @@
     RefreshCw,
     Save,
     Trash2,
+    X,
   } from '@lucide/svelte';
   import { api, patch, post, put, remove } from '$lib/api';
+  import WorkspaceExplorer from '$lib/components/WorkspaceExplorer.svelte';
 
   type Account = {
     id: string;
@@ -41,11 +44,35 @@
     phase?: string;
   };
 
+  type WorkerInfo = {
+    name: string;
+    enabled?: boolean;
+  };
+
+  type PikpakTask = {
+    task_key: string;
+    gid: string;
+    account_id: string;
+    file_id: string;
+    file_name: string;
+    relative_dir: string;
+    destination: string;
+    expected_size: number;
+    status: string;
+    reason_code: string;
+    reason_message: string;
+    captcha_url?: string;
+    completed_length: number;
+    total_length: number;
+    download_speed: number;
+  };
+
   type Crumb = { id: string; name: string };
   type SortMode = 'name_asc' | 'name_desc' | 'size_desc' | 'size_asc';
 
   const COOKIE_GUIDANCE =
     'File cookie Netscape tidak didukung oleh PikPak karena web PikPak menyimpan sesi di localStorage, bukan HTTP Cookie. Buat Token pribadi PikPak di pengaturan akun web mypikpak.com lalu tempel di sini.';
+  const ACTIVE_TASK_STATUSES = new Set(['pending', 'queued', 'active', 'refreshing']);
 
   let accounts = $state<Account[]>([]);
   let activeAccountId = $state<string | null>(null);
@@ -70,8 +97,28 @@
   let sortMode = $state<SortMode>('name_asc');
   let explorerSeq = 0;
 
+  // Workers & download dialog state
+  let workers = $state<WorkerInfo[]>([]);
+  let downloadDialogOpen = $state(false);
+  let downloadTargets = $state<DriveEntry[]>([]);
+  let downloadWorker = $state('');
+  let downloadFolders = $state<string[]>(['/workspace/aria2']);
+  let downloadSubmitting = $state(false);
+  let downloadError = $state('');
+
+  // Task panel state (per worker)
+  let taskWorker = $state('');
+  let tasks = $state<PikpakTask[]>([]);
+  let loadingTasks = $state(false);
+  let tasksError = $state('');
+  let taskPollTimer: ReturnType<typeof setInterval> | null = null;
+
   let activeAccount = $derived(accounts.find((a) => a.id === activeAccountId) ?? null);
   let currentFolder = $derived(breadcrumbs[breadcrumbs.length - 1] ?? { id: '', name: 'Root' });
+  let selectedDirectory = $derived(downloadFolders[0] || '/workspace/aria2');
+  let downloadWorkerEnabled = $derived(
+    workers.find((w) => w.name === downloadWorker)?.enabled !== false
+  );
 
   let visibleEntries = $derived.by(() => {
     const query = filterText.trim().toLowerCase();
@@ -83,8 +130,10 @@
       const bFolder = b.kind === 'drive#folder' ? 0 : 1;
       if (aFolder !== bFolder) return aFolder - bFolder;
       if (sortMode === 'name_desc') return b.name.localeCompare(a.name);
-      if (sortMode === 'size_desc') return (b.size || 0) - (a.size || 0) || a.name.localeCompare(b.name);
-      if (sortMode === 'size_asc') return (a.size || 0) - (b.size || 0) || a.name.localeCompare(b.name);
+      if (sortMode === 'size_desc')
+        return (b.size || 0) - (a.size || 0) || a.name.localeCompare(b.name);
+      if (sortMode === 'size_asc')
+        return (a.size || 0) - (b.size || 0) || a.name.localeCompare(b.name);
       return a.name.localeCompare(b.name);
     });
   });
@@ -126,6 +175,144 @@
       unit += 1;
     }
     return `${size >= 10 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
+  }
+
+  function progressPercent(task: PikpakTask): number {
+    if (task.status === 'complete') return 100;
+    const total = Number(task.total_length || task.expected_size || 0);
+    if (!total) return 0;
+    return Math.min(100, Math.round((Number(task.completed_length || 0) / total) * 100));
+  }
+
+  function taskStatusLabel(status: string): string {
+    const labels: Record<string, string> = {
+      pending: 'Menunggu slot',
+      queued: 'Antre di Aria2',
+      active: 'Mengunduh',
+      paused: 'Dijeda',
+      refreshing: 'Menyegarkan link',
+      captcha_blocked: 'Tertahan captcha',
+      complete: 'Selesai',
+      skipped: 'Dilewati',
+      cancelled: 'Dibatalkan',
+      error: 'Gagal',
+    };
+    return labels[status] || status;
+  }
+
+  function stopTaskPolling() {
+    if (taskPollTimer !== null) {
+      clearInterval(taskPollTimer);
+      taskPollTimer = null;
+    }
+  }
+
+  function syncTaskPolling() {
+    const hasActive = tasks.some((t) => ACTIVE_TASK_STATUSES.has(t.status));
+    if (hasActive && taskWorker && taskPollTimer === null) {
+      taskPollTimer = setInterval(() => {
+        void loadTasks(taskWorker, true);
+      }, 3000);
+    } else if (!hasActive) {
+      stopTaskPolling();
+    }
+  }
+
+  async function loadWorkers() {
+    try {
+      const data = await api<{ items?: WorkerInfo[]; workers?: WorkerInfo[] }>('/workers');
+      const list = data.items || data.workers || [];
+      workers = list;
+      const firstEnabled = list.find((w) => w.enabled !== false)?.name || list[0]?.name || '';
+      if (!downloadWorker && firstEnabled) downloadWorker = firstEnabled;
+      if (!taskWorker && firstEnabled) {
+        taskWorker = firstEnabled;
+        await loadTasks(taskWorker);
+      }
+    } catch {
+      workers = [];
+    }
+  }
+
+  async function loadTasks(workerName: string, quiet = false) {
+    if (!workerName) {
+      tasks = [];
+      stopTaskPolling();
+      return;
+    }
+    if (!quiet) loadingTasks = true;
+    tasksError = '';
+    try {
+      const data = await api<{ items: PikpakTask[] }>(
+        `/pikpak/workers/${encodeURIComponent(workerName)}/tasks`,
+        { quiet }
+      );
+      if (workerName !== taskWorker) return;
+      tasks = data.items || [];
+      syncTaskPolling();
+    } catch (cause) {
+      if (workerName !== taskWorker) return;
+      tasksError = cause instanceof Error ? cause.message : 'Daftar tugas PikPak tidak dapat dimuat.';
+      stopTaskPolling();
+    } finally {
+      if (!quiet) loadingTasks = false;
+    }
+  }
+
+  function openDownloadDialog(items: DriveEntry[]) {
+    if (!items.length || !activeAccountId) return;
+    downloadTargets = items;
+    downloadError = '';
+    const firstEnabled = workers.find((w) => w.enabled !== false)?.name || '';
+    if (!downloadWorker || workers.find((w) => w.name === downloadWorker)?.enabled === false) {
+      downloadWorker = firstEnabled;
+    }
+    downloadFolders = ['/workspace/aria2'];
+    downloadDialogOpen = true;
+  }
+
+  function closeDownloadDialog() {
+    if (downloadSubmitting) return;
+    downloadDialogOpen = false;
+    downloadTargets = [];
+    downloadError = '';
+  }
+
+  async function confirmDownload() {
+    if (downloadSubmitting || !activeAccountId || !downloadWorker || !downloadWorkerEnabled) return;
+    downloadSubmitting = true;
+    downloadError = '';
+    error = '';
+    notice = '';
+    try {
+      const res = await post<{
+        worker: string;
+        account_id: string;
+        items: Array<{ file_name: string; status: string; reason_code?: string }>;
+      }>(`/pikpak/accounts/${encodeURIComponent(activeAccountId)}/downloads`, {
+        worker: downloadWorker,
+        directory: selectedDirectory,
+        items: downloadTargets.map((item) => ({
+          id: item.id,
+          kind: item.kind,
+          name: item.name,
+          size: item.size || 0,
+        })),
+      });
+      const count = res.items?.length || 0;
+      const skipped = (res.items || []).filter((i) => i.status === 'skipped').length;
+      notice = `Unduhan PikPak dikirim ke ${res.worker}: ${count} item` +
+        (skipped ? ` (${skipped} dilewati karena sudah ada).` : '.');
+      downloadDialogOpen = false;
+      downloadTargets = [];
+      taskWorker = res.worker;
+      await loadTasks(taskWorker);
+    } catch (cause) {
+      downloadError =
+        cause instanceof Error ? cause.message : 'Unduhan PikPak gagal dikirim ke Worker.';
+    } finally {
+      downloadSubmitting = false;
+    }
   }
 
   async function loadFolder(accountId: string | null, folderId: string) {
@@ -357,6 +544,11 @@
 
   onMount(() => {
     void load(true);
+    void loadWorkers();
+  });
+
+  onDestroy(() => {
+    stopTaskPolling();
   });
 </script>
 
@@ -698,7 +890,8 @@
             <tr>
               <th class="py-2 pr-3">Nama</th>
               <th class="py-2 pr-3">Ukuran</th>
-              <th class="py-2">Diperbarui</th>
+              <th class="py-2 pr-3">Diperbarui</th>
+              <th class="py-2 text-right">Aksi</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-[var(--line)]">
@@ -725,8 +918,20 @@
                 <td class="muted py-2.5 pr-3 text-xs">
                   {entry.kind === 'drive#folder' ? 'Folder' : formatBytes(entry.size)}
                 </td>
-                <td class="muted py-2.5 text-xs">
+                <td class="muted py-2.5 pr-3 text-xs">
                   {entry.modified_time ? new Date(entry.modified_time).toLocaleString() : '-'}
+                </td>
+                <td class="py-2.5 text-right">
+                  {#if entry.kind === 'drive#file'}
+                    <button
+                      type="button"
+                      class="button text-xs"
+                      aria-label="Unduh {entry.name}"
+                      onclick={() => openDownloadDialog([entry])}
+                    >
+                      <Download size={14} /> Download
+                    </button>
+                  {/if}
                 </td>
               </tr>
             {/each}
@@ -735,4 +940,169 @@
       </div>
     {/if}
   </section>
+
+  <section
+    class="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 sm:p-5"
+  >
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h2 class="text-lg font-extrabold">Tugas Unduhan PikPak</h2>
+        <p class="muted text-xs">
+          Maks 2 file aktif per akun (split 8) untuk menjaga batas koneksi CDN PikPak. Task yang
+          sama juga muncul di tab AriaNg.
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <select
+          class="field w-56 text-xs"
+          aria-label="Worker tugas PikPak"
+          bind:value={taskWorker}
+          onchange={() => void loadTasks(taskWorker)}
+        >
+          {#each workers as w (w.name)}
+            <option value={w.name}>
+              {w.name}{w.enabled === false ? ' (nonaktif)' : ''}
+            </option>
+          {/each}
+        </select>
+        <button
+          type="button"
+          class="button text-xs"
+          disabled={!taskWorker || loadingTasks}
+          onclick={() => void loadTasks(taskWorker)}
+        >
+          <RefreshCw size={14} /> Muat ulang
+        </button>
+      </div>
+    </div>
+
+    {#if tasksError}
+      <p
+        role="alert"
+        class="rounded-xl bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200"
+      >
+        {tasksError}
+      </p>
+    {/if}
+
+    {#if loadingTasks}
+      <p class="muted text-sm">Memuat tugas unduhan…</p>
+    {:else if !tasks.length}
+      <p class="muted text-sm">Belum ada tugas Unduhan PikPak pada worker ini.</p>
+    {:else}
+      <ul class="space-y-2">
+        {#each tasks as task (task.task_key)}
+          {@const pct = progressPercent(task)}
+          <li class="space-y-1.5 rounded-xl border border-[var(--line)] p-3 text-sm">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0">
+                <b class="break-all">{task.relative_dir ? `${task.relative_dir}/` : ''}{task.file_name}</b>
+                <span class="muted ml-2 text-xs">{taskStatusLabel(task.status)}</span>
+              </div>
+              <span class="text-xs font-bold">{pct}%</span>
+            </div>
+            <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel)]">
+              <div class="h-full bg-sky-500 transition-all" style="width: {pct}%"></div>
+            </div>
+            <div class="muted flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span>
+                {formatBytes(task.completed_length)} / {formatBytes(task.total_length || task.expected_size)}
+                {#if task.download_speed > 0}
+                  · {formatBytes(task.download_speed)}/s
+                {/if}
+              </span>
+              <span class="break-all font-mono">{task.destination}</span>
+            </div>
+            {#if task.reason_message}
+              <p class="text-xs text-amber-700 dark:text-amber-300">{task.reason_message}</p>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
 </div>
+
+{#if downloadDialogOpen}
+  <div
+    class="fixed inset-0 z-[100] flex items-center justify-center overflow-y-auto bg-black/55 p-3 sm:p-5"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="pikpak-download-title"
+  >
+    <section
+      class="max-h-[92vh] w-full max-w-xl space-y-4 overflow-y-auto rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4 shadow-2xl sm:p-5"
+    >
+      <header class="flex items-start justify-between gap-3">
+        <div>
+          <h2 id="pikpak-download-title" class="text-lg font-extrabold">Unduh ke Worker (Aria2)</h2>
+          <p class="muted mt-1 text-xs">
+            {downloadTargets.length === 1
+              ? `Item: ${downloadTargets[0].name}`
+              : `${downloadTargets.length} item dipilih`}
+          </p>
+        </div>
+        <button
+          type="button"
+          class="button secondary !p-2"
+          aria-label="Tutup dialog unduhan"
+          onclick={closeDownloadDialog}
+        >
+          <X size={16} />
+        </button>
+      </header>
+
+      <div class="space-y-1.5">
+        <label class="block text-sm font-bold" for="pikpak-download-worker">Worker tujuan</label>
+        <select
+          id="pikpak-download-worker"
+          class="field"
+          bind:value={downloadWorker}
+          disabled={downloadSubmitting}
+        >
+          {#each workers as w (w.name)}
+            <option value={w.name} disabled={w.enabled === false}>
+              {w.name}{w.enabled === false ? ' (nonaktif)' : ''}
+            </option>
+          {/each}
+        </select>
+      </div>
+
+      <div class="space-y-1.5">
+        <p class="text-sm font-bold">Folder tujuan di Workspace</p>
+        <p class="muted break-all font-mono text-xs">{selectedDirectory}</p>
+        {#if downloadWorker}
+          <WorkspaceExplorer bind:selected={downloadFolders} single worker={downloadWorker} />
+        {/if}
+      </div>
+
+      {#if downloadError}
+        <p
+          role="alert"
+          class="rounded-xl bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200"
+        >
+          {downloadError}
+        </p>
+      {/if}
+
+      <footer class="flex justify-end gap-2">
+        <button
+          type="button"
+          class="button secondary"
+          disabled={downloadSubmitting}
+          onclick={closeDownloadDialog}
+        >
+          Batal
+        </button>
+        <button
+          type="button"
+          class="button primary"
+          disabled={downloadSubmitting || !downloadWorker || !downloadWorkerEnabled}
+          onclick={() => void confirmDownload()}
+        >
+          {downloadSubmitting ? 'Mengirim…' : 'Mulai unduhan'}
+        </button>
+      </footer>
+    </section>
+  </div>
+{/if}
