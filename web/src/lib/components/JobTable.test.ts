@@ -1013,4 +1013,49 @@ describe('JobTable', () => {
     const uploadQueries = jobUrls.filter((url) => decodeURIComponent(url).includes('kind=storage_upload,storage_reconcile'));
     expect(uploadQueries).toHaveLength(1);
   });
+
+  it('shows Hemat or Agresif Mode CPU badge on media conversion jobs only', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.includes('/jobs/metrics?')) {
+        return new Response(JSON.stringify({ active_jobs: 2, queued_jobs: 0, workers: [] }), { status: 200 });
+      }
+      if (url.includes('/jobs?')) {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'vid-agg-1',
+              kind: 'utility',
+              status: 'running',
+              profile: 'default',
+              worker: 'worker-5',
+              payload: { utility: 'video_convert', folders: ['/workspace/a'], video_options: { codec: 'h265', cpu_mode: 'aggressive' } }
+            },
+            {
+              id: 'vid-safe-1',
+              kind: 'utility',
+              status: 'queued',
+              profile: 'default',
+              worker: 'worker-5',
+              payload: { utility: 'media_pipeline', folders: ['/workspace/b'], video_options: { codec: 'h265' } }
+            },
+            {
+              id: 'ext-1',
+              kind: 'utility',
+              status: 'running',
+              profile: 'default',
+              worker: 'worker-5',
+              payload: { utility: 'extract', folders: ['/workspace/c'] }
+            }
+          ]
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    render(JobTable, { kind: 'utility', title: 'Utility jobs' });
+    expect(await screen.findByText('Agresif')).toBeTruthy();
+    expect(screen.getByText('Hemat')).toBeTruthy();
+    expect(screen.getAllByTitle('Mode CPU')).toHaveLength(2);
+  });
 });

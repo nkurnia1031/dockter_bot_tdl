@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { api, post, remove } from '$lib/api';
+  import type { VideoCpuMode } from '$lib/job-progress';
   import WorkspaceExplorer from './WorkspaceExplorer.svelte';
   import TargetPicker from './TargetPicker.svelte';
   import JobTable from './JobTable.svelte';
@@ -46,6 +47,7 @@
   let videoResolution = $state<'720p' | '1080p' | 'original'>('720p');
   let videoQuality = $state(21);
   let videoSpeed = $state('veryfast');
+  let videoCpuMode = $state<VideoCpuMode>('safe');
   let flattenPreview = $state<FlattenPreviewState | null>(null);
   let pageDisposed = false;
 
@@ -179,7 +181,8 @@
             codec: videoCodec,
             resolution: videoResolution,
             crf: 51 - videoQuality,
-            speed: videoSpeed
+            speed: videoSpeed,
+            cpu_mode: videoCpuMode
           }
         } : {})
       });
@@ -245,7 +248,18 @@
               <option value="ultrafast">ultrafast</option><option value="superfast">superfast</option><option value="veryfast">veryfast</option><option value="faster">faster</option><option value="fast">fast</option><option value="medium">medium</option><option value="slow">slow</option><option value="slower">slower</option><option value="veryslow">veryslow</option>
             </select>
           </label>
+          <label class="block text-sm font-semibold">Mode CPU
+            <select class="field mt-1" aria-label="Mode CPU" bind:value={videoCpuMode}>
+              <option value="safe">Hemat</option>
+              <option value="aggressive">Agresif</option>
+            </select>
+          </label>
         </div>
+        {#if videoCpuMode === 'aggressive'}
+          <p role="note" aria-label="Peringatan Mode Agresif" class="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-900 dark:text-amber-200">
+            Mode Agresif memakai seluruh CPU yang dibutuhkan dan dapat memperlambat download, TTS, atau panel di worker yang sama. Maksimal 1 job Agresif aktif per worker.
+          </p>
+        {/if}
         <p class="muted mt-3 text-xs">Default H.265 mengikuti convert.py dan H.264 mengikuti convert3.py. Resolusi mempertahankan rasio aspek dan tidak memperbesar video sumber.</p>
       </section>
     {/if}

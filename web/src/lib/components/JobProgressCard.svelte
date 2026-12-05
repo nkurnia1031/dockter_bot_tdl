@@ -1,6 +1,6 @@
 <script lang="ts">
   import { formatBytes, formatDate } from '$lib/presentation';
-  import { formatDuration, isMediaUtilityJob, normalizeJobProgress, phaseLabel } from '$lib/job-progress';
+  import { formatDuration, isMediaUtilityJob, normalizeJobProgress, phaseLabel, utilityCpuMode, utilityCpuModeBadgeClass, utilityCpuModeLabel } from '$lib/job-progress';
   import { ChevronDown, Clock3, FileText, Gauge, Pause, Play, SquareTerminal, Timer, XCircle } from '@lucide/svelte';
   import MediaProgressSummary from './MediaProgressSummary.svelte';
 
@@ -43,6 +43,7 @@
   );
   const eventLatency = $derived(observability.event_latency?.average_ms);
   const stageId = $derived(job.payload?.quick_retry?.stage_job_id || (job.payload?.quick_mode ? job.id : null));
+  const cpuMode = $derived(utilityCpuMode(job));
   const storageDownloadResult = $derived(job.result?.value || job.result || {});
   const storageDownloadItems = $derived(
     job.kind === 'storage_download' && Array.isArray(storageDownloadResult.items)
@@ -89,7 +90,10 @@
         <span class={`badge ${job.status === 'paused' ? 'paused' : 'running'} shrink-0`}>{liteStatus}</span>
         <div class="min-w-0">
           <b class="block truncate text-sm font-extrabold text-[var(--ink)]">{liteTitle}</b>
-          <span class="muted text-xs">{job.profile || '—'} · {job.worker || '—'}</span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#if cpuMode}<span class={utilityCpuModeBadgeClass(cpuMode)} title="Mode CPU">{utilityCpuModeLabel(cpuMode)}</span>{/if}
+            <span class="muted text-xs">{job.profile || '—'} · {job.worker || '—'}</span>
+          </div>
         </div>
       </div>
       <div class="flex items-center gap-2">
@@ -135,6 +139,7 @@
             <span class="font-mono text-xs font-semibold text-slate-500" title="Job ID: {job.id}">#{job.id.slice(0, 8)}</span>
           {/if}
           <span class={`badge ${job.status === 'paused' ? 'paused' : 'running'} shrink-0`}>{job.status === 'paused' ? 'Dijeda' : phaseLabel(progress.phase)}</span>
+          {#if cpuMode}<span class={`${utilityCpuModeBadgeClass(cpuMode)} shrink-0`} title="Mode CPU">{utilityCpuModeLabel(cpuMode)}</span>{/if}
           {#if cancelRequest?.status === 'accepted' && ['dispatched','running','paused'].includes(job.status)}
             <span class="rounded bg-amber-100 px-2 py-1 text-xs font-semibold text-amber-900 dark:bg-amber-950 dark:text-amber-200" role="status">
               Permintaan berhenti diterima; menunggu konfirmasi worker

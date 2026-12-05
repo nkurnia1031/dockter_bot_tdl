@@ -1,9 +1,27 @@
 export type JobLike = Record<string, any>;
 
 const MEDIA_UTILITIES = new Set(['video_convert', 'image_compress', 'media_pipeline']);
+const VIDEO_UTILITIES = new Set(['video_convert', 'media_pipeline']);
+
+export type VideoCpuMode = 'safe' | 'aggressive';
 
 export function isMediaUtilityJob(job: JobLike): boolean {
   return job.kind === 'utility' && MEDIA_UTILITIES.has(String(job.payload?.utility || ''));
+}
+
+export function utilityCpuMode(job: JobLike): VideoCpuMode | null {
+  if (job.kind !== 'utility' || !VIDEO_UTILITIES.has(String(job.payload?.utility || ''))) {
+    return null;
+  }
+  return job.payload?.video_options?.cpu_mode === 'aggressive' ? 'aggressive' : 'safe';
+}
+
+export function utilityCpuModeLabel(mode: VideoCpuMode): string {
+  return mode === 'aggressive' ? 'Agresif' : 'Hemat';
+}
+
+export function utilityCpuModeBadgeClass(mode: VideoCpuMode): string {
+  return mode === 'aggressive' ? 'badge paused' : 'badge queued';
 }
 
 export type MediaTypeProgress = {

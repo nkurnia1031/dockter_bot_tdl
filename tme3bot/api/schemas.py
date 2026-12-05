@@ -370,6 +370,7 @@ class UtilityVideoOptionsRequest(BaseModel):
     crf: int | None = Field(default=None, strict=True)
     speed: str | None = Field(default=None, strict=True)
     preset: str | None = Field(default=None, strict=True)
+    cpu_mode: str | None = Field(default=None, strict=True)
 
 
 class UtilityJobRequest(BaseModel):

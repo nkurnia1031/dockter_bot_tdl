@@ -524,11 +524,11 @@ class UtilityMediaJobTests(unittest.TestCase):
     def test_codec_defaults_match_the_existing_conversion_profiles(self):
         self.assertEqual(
             default_video_options("h265").to_payload(),
-            {"codec": "h265", "resolution": "720p", "crf": 30, "speed": "veryfast"},
+            {"codec": "h265", "resolution": "720p", "crf": 30, "speed": "veryfast", "cpu_mode": "safe"},
         )
         self.assertEqual(
             default_video_options("h264").to_payload(),
-            {"codec": "h264", "resolution": "1080p", "crf": 18, "speed": "veryfast"},
+            {"codec": "h264", "resolution": "1080p", "crf": 18, "speed": "veryfast", "cpu_mode": "safe"},
         )
         normalized_preset = normalize_video_options({
             "codec": None,
@@ -979,6 +979,90 @@ class UtilityMediaJobTests(unittest.TestCase):
             self.assertTrue(source.exists())
             self.assertFalse((folder / "images.zip").exists())
             self.assertFalse(list(folder.glob(".tme3-media-*")))
+
+    def test_video_options_cpu_mode_defaults_to_safe_and_validates_values(self):
+        self.assertEqual(default_video_options("h265").cpu_mode, "safe")
+        self.assertEqual(default_video_options("h264").cpu_mode, "safe")
+        self.assertEqual(normalize_video_options(None).cpu_mode, "safe")
+        self.assertEqual(normalize_video_options({"codec": "h265"}).to_payload()["cpu_mode"], "safe")
+
+        aggressive = normalize_video_options({"codec": "h265", "cpu_mode": "aggressive"})
+        self.assertEqual(aggressive.cpu_mode, "aggressive")
+        self.assertEqual(aggressive.to_payload()["cpu_mode"], "aggressive")
+
+        for invalid in ("turbo", "fast", "", 123):
+            with self.assertRaises(ValueError):
+                normalize_video_options({"codec": "h265", "cpu_mode": invalid})
+
+    def test_video_cpu_mode_controls_ffmpeg_threads_quota_and_priority_across_stages(self):
+        for cpu_mode in ("safe", "aggressive"):
+            with self.subTest(cpu_mode=cpu_mode), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                workspace = root / "workspace"
+                folder = workspace / "videos"
+                folder.mkdir(parents=True)
+                source = folder / "clip.mkv"
+                source.write_bytes(b"0" * 500_000)
+
+                recorded: list[tuple[str, list[str], dict[str, object]]] = []
+
+                def fake_command_runner(command, cwd, prefix, **kwargs):
+                    recorded.append((prefix, list(command), dict(kwargs)))
+                    if prefix == "utility-video-probe":
+                        return {"stdout": "10.0\n"}
+                    if prefix == "utility-video-verify-probe":
+                        return {"stdout": "video\n"}
+                    if prefix == "utility-video-preflight":
+                        Path(command[-1]).write_bytes(b"x" * 1000)
+                        return None
+                    if prefix == "utility-video-encode":
+                        Path(command[-1]).write_bytes(b"x" * 100000)
+                        return None
+                    return None
+
+                processor = UtilityMediaProcessor(
+                    workspace=workspace,
+                    command_runner=fake_command_runner,
+                    progress_callback=None,
+                    cancel_check=lambda: None,
+                )
+                result = processor.run(
+                    "video_convert",
+                    [folder],
+                    video_options={"codec": "h265", "cpu_mode": cpu_mode},
+                )
+                self.assertEqual(result["outcome"], "succeeded")
+
+                preflight_calls = [item for item in recorded if item[0] == "utility-video-preflight"]
+                encode_calls = [item for item in recorded if item[0] == "utility-video-encode"]
+                verify_calls = [item for item in recorded if item[0] == "utility-video-verify-decode"]
+                self.assertTrue(preflight_calls)
+                self.assertEqual(len(encode_calls), 1)
+                self.assertEqual(len(verify_calls), 1)
+
+                if cpu_mode == "safe":
+                    for _, cmd, kwargs in preflight_calls + encode_calls:
+                        self.assertIn("-threads", cmd)
+                        self.assertEqual(cmd[cmd.index("-threads") + 1], "1")
+                        self.assertIn("pools=1:frame-threads=1:log-level=error", cmd)
+                        self.assertEqual(kwargs.get("cpu_quota_percent"), 80)
+                        self.assertEqual(kwargs.get("cpu_threads"), 1)
+                        self.assertTrue(kwargs.get("lower_priority"))
+                    _, verify_cmd, verify_kwargs = verify_calls[0]
+                    self.assertIn("-threads", verify_cmd)
+                    self.assertEqual(verify_cmd[verify_cmd.index("-threads") + 1], "1")
+                    self.assertTrue(verify_kwargs.get("lower_priority"))
+                else:
+                    for _, cmd, kwargs in preflight_calls + encode_calls:
+                        self.assertNotIn("-threads", cmd)
+                        x265_idx = cmd.index("-x265-params")
+                        self.assertEqual(cmd[x265_idx + 1], "log-level=error")
+                        self.assertIsNone(kwargs.get("cpu_quota_percent"))
+                        self.assertFalse(kwargs.get("lower_priority"))
+                    _, verify_cmd, verify_kwargs = verify_calls[0]
+                    self.assertNotIn("-threads", verify_cmd)
+                    self.assertIsNone(verify_kwargs.get("cpu_quota_percent"))
+                    self.assertFalse(verify_kwargs.get("lower_priority"))
 
 
 if __name__ == "__main__":

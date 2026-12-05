@@ -258,6 +258,18 @@ _Avoid_: keluar dari root pilihan, menimpa file berbeda ukuran.
 Job Utility untuk memproses video dan gambar dari folder Workspace terpilih. Activity merangkum jumlah video dan gambar yang berjalan, berhasil, atau gagal serta alasan file dilewati. Sumber dipertahankan jika estimasi penghematan video tidak melewati ambang atau hasil `_recode` sudah tersedia; selain itu sumber dihapus setelah hasil terverifikasi. Pembatalan mempertahankan sumber untuk file aktif dan belum diproses.
 _Avoid_: proses konversi shell yang tidak tercatat sebagai job aplikasi.
 
+**Mode CPU**:
+Pilihan per **Job konversi media** yang menentukan seberapa besar CPU worker boleh dipakai untuk tahap video; ditetapkan saat job dibuat dan tidak berubah selama job hidup. Nilainya **Mode Hemat** atau **Mode Agresif**.
+_Avoid_: safe mode, performance mode, preset (sudah dipakai untuk kecepatan encoder).
+
+**Mode Hemat**:
+**Mode CPU** bawaan yang membatasi konversi video agar worker tetap leluasa menjalankan job lain.
+_Avoid_: safe mode, mode lambat.
+
+**Mode Agresif**:
+**Mode CPU** yang memakai CPU worker sebanyak yang dibutuhkan konversi video. Satu worker hanya menjalankan satu **Job konversi media** Agresif pada satu waktu; job Agresif lain menunggu giliran.
+_Avoid_: aggressive mode, mode maksimal, turbo.
+
 ## Gateway
 
 **Gateway Normal**:

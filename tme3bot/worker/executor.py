@@ -2649,6 +2649,11 @@ class WorkerJobExecutor(
                 keys.add(
                     f"worker:{worker}:workspace"
                 )
+            from tme3bot.application.job_scheduler import utility_aggressive_resource_key
+
+            aggressive_key = utility_aggressive_resource_key(worker, payload)
+            if aggressive_key:
+                keys.add(aggressive_key)
         elif kind.startswith("artifact_"):
             payload = command.get("payload") or {}
             artifact_ids = (

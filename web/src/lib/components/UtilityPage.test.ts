@@ -136,7 +136,7 @@ describe('UtilityPage access controls', () => {
       utility: 'video_convert',
       folders: ['/workspace/video'],
       worker: 'local',
-      video_options: { codec: 'h264', resolution: 'original', crf: 18, speed: 'slow' }
+      video_options: { codec: 'h264', resolution: 'original', crf: 18, speed: 'slow', cpu_mode: 'safe' }
     });
   });
 
@@ -215,5 +215,57 @@ describe('UtilityPage access controls', () => {
     expect(applyRequest?.body?.flatten_fingerprints).toEqual({ '/workspace/demo': 'a'.repeat(64) });
     expect(confirm).toHaveBeenCalledOnce();
     expect(await screen.findByText('Flatten selesai.')).toBeTruthy();
+  });
+
+  it('supports Mode CPU (Hemat default, Agresif with warning) for video_convert and media_pipeline', async () => {
+    const requests: Array<{ url: string; method: string; body: any }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method || 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ url, method, body });
+      if (url.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true,
+        actor: { telegram_user_id: 42, profile: 'default', worker_route: 'local' },
+        profiles: ['default']
+      }), { status: 200 });
+      if (url.endsWith('/workers')) return new Response(JSON.stringify({ items: [
+        { name: 'local', url: 'http://worker-local', enabled: true }
+      ] }), { status: 200 });
+      if (url.endsWith('/profiles/local')) return readinessResponse();
+      if (url.endsWith('/utility/folders')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      if (url.includes('/utility/tree')) return new Response(JSON.stringify({ path: '/workspace', items: [
+        { name: 'videos', path: '/workspace/videos', kind: 'directory', files: 2, directories: 0, has_children: false }
+      ] }), { status: 200 });
+      if (url.endsWith('/utility/jobs') && method === 'POST') {
+        return new Response(JSON.stringify({ id: 'conv-1', kind: 'utility', status: 'queued' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    await session.restore();
+    render(UtilityPage);
+    await fireEvent.click(await screen.findByRole('checkbox', { name: 'Pilih videos' }));
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Jenis operasi' }), {
+      target: { value: 'video_convert' }
+    });
+
+    const cpuModeSelect = screen.getByRole('combobox', { name: 'Mode CPU' }) as HTMLSelectElement;
+    expect(cpuModeSelect.value).toBe('safe');
+    expect(screen.queryByRole('note', { name: 'Peringatan Mode Agresif' })).toBeNull();
+
+    await fireEvent.change(cpuModeSelect, { target: { value: 'aggressive' } });
+    expect(screen.getByRole('note', { name: 'Peringatan Mode Agresif' })).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Jalankan utility' }));
+    await waitFor(() => expect(requests.some((r) => r.url.endsWith('/utility/jobs') && r.method === 'POST')).toBe(true));
+    const videoReq = requests.find((r) => r.url.endsWith('/utility/jobs') && r.method === 'POST');
+    expect(videoReq?.body?.video_options?.cpu_mode).toBe('aggressive');
+
+    // Also appears for media_pipeline (Video + gambar)
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Jenis operasi' }), {
+      target: { value: 'media_pipeline' }
+    });
+    expect(screen.getByRole('combobox', { name: 'Mode CPU' })).toBeTruthy();
   });
 });

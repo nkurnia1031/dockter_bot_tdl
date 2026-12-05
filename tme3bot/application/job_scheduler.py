@@ -1,9 +1,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from tme3bot.chat_refs import normalize_peer_identity
+
+
+def utility_aggressive_resource_key(worker: str, payload: Mapping[str, Any]) -> str | None:
+    """Return the per-worker exclusive lease key for Aggressive video conversion jobs."""
+    utility_name = str(payload.get("utility") or "").strip().lower()
+    video_options = payload.get("video_options")
+    if (
+        utility_name in {"video_convert", "media_pipeline"}
+        and isinstance(video_options, Mapping)
+        and str(video_options.get("cpu_mode") or "safe").strip().lower() == "aggressive"
+    ):
+        return f"worker:{worker}:utility:video_aggressive"
+    return None
 
 
 @dataclass(frozen=True)
@@ -289,6 +302,9 @@ def build_execution_plan(
                     )
         else:
             keys.add(f"worker:{worker}:workspace")
+        aggressive_key = utility_aggressive_resource_key(worker, payload)
+        if aggressive_key:
+            keys.add(aggressive_key)
     elif kind.startswith("artifact_"):
         lane = "artifact"
         artifact_lock = f"worker:{worker}:artifact-files"

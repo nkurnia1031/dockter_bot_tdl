@@ -7,7 +7,7 @@
   import { gatewayMode } from '$lib/gateway-mode.svelte';
   import { computePollDelayMs, jobMonitor } from '$lib/job-monitor.svelte';
   import { formatBytes, formatDate, jobMessage, resultEntries, textValue } from '$lib/presentation';
-  import { formatDuration, isMediaUtilityJob, normalizeJobProgress, phaseLabel } from '$lib/job-progress';
+  import { formatDuration, isMediaUtilityJob, normalizeJobProgress, phaseLabel, utilityCpuMode, utilityCpuModeBadgeClass, utilityCpuModeLabel } from '$lib/job-progress';
   import { operatorTdlLogText } from '$lib/tdl-lanes';
   import JobProgressCard from './JobProgressCard.svelte';
   import MediaProgressSummary from './MediaProgressSummary.svelte';
@@ -691,6 +691,7 @@
     {#each (view === 'active' ? [] : historyJobs) as job (job.id)}
       {@const stageId = job.payload?.quick_retry?.stage_job_id || (job.payload?.quick_mode ? job.id : null)}
       {@const mediaSummary = isMediaUtilityJob(job) ? normalizeJobProgress(job).media : undefined}
+      {@const cpuMode = utilityCpuMode(job)}
       <article class="grid gap-3 py-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
         <div class="min-w-0">
           {#if job.kind === 'tts'}
@@ -701,6 +702,7 @@
               <span class="font-mono text-xs font-semibold text-slate-500" title="Job ID: {job.id}">#{job.id.slice(0, 8)}</span>
             {/if}
             <b class="capitalize">{job.kind === 'tts' ? 'TTS' : job.kind === 'utility' ? utilityOperationLabel(job) : job.kind === 'storage_reconcile' ? 'Storage reconcile' : job.kind === 'storage_rclone_manage' ? `Rclone ${job.payload?.action || 'manage'}` : job.kind.replaceAll('_',' ')}</b>
+            {#if cpuMode}<span class={utilityCpuModeBadgeClass(cpuMode)} title="Mode CPU">{utilityCpuModeLabel(cpuMode)}</span>{/if}
             {#if job.payload?.quick_mode}<span class="badge running">Quick Mode</span>{/if}
             {#if stageId}
               <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300" title="Staging folder: {stageId}">📁 {String(stageId).slice(0, 8)}</span>
@@ -761,8 +763,12 @@
         {@const utilityResult = selected.result?.value || selected.result || {}}
         {#if selected.kind === 'utility'}
           {@const folders = utilityFolders(selected)}
+          {@const selectedCpuMode = utilityCpuMode(selected)}
           <section class="record-card mb-4" aria-label="Ringkasan Utility">
-            <h3 class="font-bold">{utilityOperationLabel(selected)}</h3>
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="font-bold">{utilityOperationLabel(selected)}</h3>
+              {#if selectedCpuMode}<span class={utilityCpuModeBadgeClass(selectedCpuMode)} title="Mode CPU">{utilityCpuModeLabel(selectedCpuMode)}</span>{/if}
+            </div>
             <p class="muted mt-1 text-sm">{utilityHistorySummary(selected)}</p>
             {#if folders.length}
               <div class="mt-3">

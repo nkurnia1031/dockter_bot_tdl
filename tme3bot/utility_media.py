@@ -27,6 +27,11 @@ class VideoOptions:
     resolution: str
     crf: int
     speed: str
+    cpu_mode: str = "safe"
+
+    @property
+    def is_aggressive(self) -> bool:
+        return self.cpu_mode == "aggressive"
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -34,6 +39,7 @@ class VideoOptions:
             "resolution": self.resolution,
             "crf": self.crf,
             "speed": self.speed,
+            "cpu_mode": self.cpu_mode,
         }
 
 VIDEO_PRESETS = (
@@ -48,6 +54,7 @@ VIDEO_PRESETS = (
     "veryslow",
 )
 VIDEO_RESOLUTIONS = frozenset({"720p", "1080p", "original"})
+VIDEO_CPU_MODES = frozenset({"safe", "aggressive"})
 VIDEO_CODEC_DEFAULTS: dict[str, VideoOptions] = {
     "h265": VideoOptions("h265", "720p", 30, "veryfast"),
     "h264": VideoOptions("h264", "1080p", 18, "veryfast"),
@@ -97,7 +104,7 @@ def normalize_video_options(value: object | None) -> VideoOptions:
         value = {}
     if not isinstance(value, dict):
         raise ValueError("Pengaturan konversi video tidak valid.")
-    unknown = set(value) - {"codec", "resolution", "crf", "speed", "preset"}
+    unknown = set(value) - {"codec", "resolution", "crf", "speed", "preset", "cpu_mode"}
     if unknown:
         raise ValueError("Pengaturan konversi video memuat opsi yang tidak dikenal.")
     selected = str(value.get("codec") or "h265").strip().lower()
@@ -114,7 +121,14 @@ def normalize_video_options(value: object | None) -> VideoOptions:
     speed = value.get("speed") or value.get("preset") or options.speed
     if not isinstance(speed, str) or speed not in VIDEO_PRESETS:
         raise ValueError("Kecepatan encoder video tidak valid.")
-    return VideoOptions(selected, resolution, crf, speed)
+    raw_cpu_mode = value.get("cpu_mode")
+    if raw_cpu_mode is None:
+        cpu_mode = options.cpu_mode
+    elif not isinstance(raw_cpu_mode, str) or raw_cpu_mode not in VIDEO_CPU_MODES:
+        raise ValueError("Mode CPU konversi video harus safe (Hemat) atau aggressive (Agresif).")
+    else:
+        cpu_mode = raw_cpu_mode
+    return VideoOptions(selected, resolution, crf, speed, cpu_mode)
 
 
 class UtilityMediaProcessor:
@@ -428,7 +442,8 @@ class UtilityMediaProcessor:
             command = [
                 "ffmpeg", "-hide_banner", "-nostdin", "-y",
                 "-progress", "pipe:1", "-nostats", "-fflags", "+genpts",
-                "-threads", "1", "-i", str(source),
+                *self._ffmpeg_thread_args(options),
+                "-i", str(source),
             ]
             command.extend(self._video_encoder_args(options))
             command.append(str(stage_path))
@@ -446,15 +461,13 @@ class UtilityMediaProcessor:
                 source.parent,
                 "utility-video-encode",
                 line_progress=progress_parser,
-                cpu_quota_percent=80,
-                cpu_threads=1,
-                lower_priority=True,
+                **self._video_runner_cpu_kwargs(options, use_quota=True),
             )
             self.cancel_check()
             if not stage_path.is_file() or stage_path.stat().st_size == 0:
                 raise RuntimeError("FFmpeg tidak menghasilkan video.")
             self._item_progress("item_verifying", source, index, stage="verify")
-            self._verify_video(stage_path, source.parent)
+            self._verify_video(stage_path, source.parent, options)
             self.cancel_check()
             if self._identity(source) != source_identity:
                 raise RuntimeError("Sumber berubah selama konversi; sumber dipertahankan.")
@@ -521,7 +534,8 @@ class UtilityMediaProcessor:
                 command = [
                     "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                     "-fflags", "+genpts",
-                    "-threads", "1", "-ss", self._format_seconds(start),
+                    *self._ffmpeg_thread_args(options),
+                    "-ss", self._format_seconds(start),
                     "-i", str(source), "-t", self._format_seconds(sample_duration),
                 ]
                 command.extend(self._video_encoder_args(options))
@@ -530,9 +544,7 @@ class UtilityMediaProcessor:
                     command,
                     source.parent,
                     "utility-video-preflight",
-                    cpu_quota_percent=80,
-                    cpu_threads=1,
-                    lower_priority=True,
+                    **self._video_runner_cpu_kwargs(options, use_quota=True),
                 )
                 self.cancel_check()
                 if not sample_path.is_file() or sample_path.stat().st_size <= 0:
@@ -565,6 +577,20 @@ class UtilityMediaProcessor:
         return f"{value:.3f}".rstrip("0").rstrip(".") or "0"
 
     @staticmethod
+    def _ffmpeg_thread_args(options: VideoOptions) -> list[str]:
+        return [] if options.is_aggressive else ["-threads", "1"]
+
+    @staticmethod
+    def _video_runner_cpu_kwargs(options: VideoOptions, *, use_quota: bool) -> dict[str, object]:
+        if options.is_aggressive:
+            return {"cpu_quota_percent": None, "lower_priority": False}
+        kwargs: dict[str, object] = {"lower_priority": True}
+        if use_quota:
+            kwargs["cpu_quota_percent"] = 80
+            kwargs["cpu_threads"] = 1
+        return kwargs
+
+    @staticmethod
     def _video_encoder_args(options: VideoOptions) -> list[str]:
         encoder = "libx265" if options.codec == "h265" else "libx264"
         command = ["-c:v", encoder, "-preset", options.speed]
@@ -573,8 +599,13 @@ class UtilityMediaProcessor:
             command.extend(["-vf", f"scale=-2:min({maximum_height}\\,ih)"])
         command.extend(["-crf", str(options.crf)])
         if options.codec == "h265":
+            x265_params = (
+                "log-level=error"
+                if options.is_aggressive
+                else "pools=1:frame-threads=1:log-level=error"
+            )
             command.extend([
-                "-x265-params", "pools=1:frame-threads=1:log-level=error",
+                "-x265-params", x265_params,
                 "-c:a", "aac",
             ])
         else:
@@ -604,7 +635,7 @@ class UtilityMediaProcessor:
             raise RuntimeError("Durasi video tidak valid.")
         return duration
 
-    def _verify_video(self, output: Path, cwd: Path) -> None:
+    def _verify_video(self, output: Path, cwd: Path, options: VideoOptions) -> None:
         probe = self.command_runner(
             [
                 "ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -615,18 +646,20 @@ class UtilityMediaProcessor:
             capture_output=True,
             capture_log=True,
             capture_job_log=False,
-            lower_priority=True,
+            lower_priority=not options.is_aggressive,
         )
         if not isinstance(probe, dict) or "video" not in str(probe.get("stdout") or "").splitlines():
             raise RuntimeError("Verifikasi gagal: stream video tidak ditemukan.")
+        decode_cmd = [
+            "ffmpeg", "-v", "error", "-xerror", "-nostdin",
+            *self._ffmpeg_thread_args(options),
+            "-i", str(output), "-f", "null", "-",
+        ]
         self.command_runner(
-            [
-                "ffmpeg", "-v", "error", "-xerror", "-nostdin", "-threads", "1",
-                "-i", str(output), "-f", "null", "-",
-            ],
+            decode_cmd,
             cwd,
             "utility-video-verify-decode",
-            lower_priority=True,
+            **self._video_runner_cpu_kwargs(options, use_quota=False),
         )
 
     def _ffmpeg_progress(
