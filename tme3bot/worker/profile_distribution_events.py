@@ -12,7 +12,7 @@ from typing import Any, Callable
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from tme3bot.infrastructure.http_client import WORKER_CLIENT_USER_AGENT
+from tme3bot.infrastructure.http_client import WORKER_CLIENT_USER_AGENT, gateway_https_handlers
 from tme3bot.names import normalize_profile_name
 from tme3bot.persistence import write_json_atomic_private
 
@@ -178,7 +178,7 @@ class ProfileDistributionEventReporter:
             headers["Content-Type"] = "application/json"
         request = Request(base_url + path, data=data, headers=headers, method=method)
         try:
-            opener = build_opener(ProxyHandler({}), _RejectRedirects())
+            opener = build_opener(ProxyHandler({}), _RejectRedirects(), *gateway_https_handlers())
             with opener.open(request, timeout=timeout) as response:
                 return response.read(1024 * 1024), response.headers
         except urllib.error.HTTPError as exc:

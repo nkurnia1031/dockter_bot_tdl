@@ -471,8 +471,10 @@ class SupervisorApiClient:
                 **({"Content-Type": "application/json"} if body is not None else {}),
             },
         )
+        from tme3bot.infrastructure.http_client import gateway_client_ssl_context
+
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(request, timeout=self.timeout, context=gateway_client_ssl_context()) as response:
                 raw = response.read(64 * 1024 + 1)
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"Gateway supervisor endpoint returned HTTP {exc.code}.") from None

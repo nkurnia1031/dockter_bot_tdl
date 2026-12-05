@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import ssl
 import threading
 import urllib.error
 import urllib.request
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tme3bot.chat_refs import canonical_chat_key
-from tme3bot.infrastructure.http_client import WORKER_CLIENT_USER_AGENT
+from tme3bot.infrastructure.http_client import WORKER_CLIENT_USER_AGENT, gateway_client_ssl_context
 from tme3bot.persistence import utc_now_iso, write_json_atomic
 
 
@@ -378,12 +379,12 @@ class HttpStateStore:
                 "User-Agent": WORKER_CLIENT_USER_AGENT,
             })
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with urllib.request.urlopen(request, timeout=30, context=gateway_client_ssl_context()) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             raise StateApiError(
                 f"Backend state API mengembalikan HTTP {int(exc.code)}.",
                 status_code=int(exc.code),
             ) from None
-        except (urllib.error.URLError, json.JSONDecodeError):
+        except (urllib.error.URLError, ssl.SSLError, json.JSONDecodeError):
             raise StateApiError("Backend state API tidak dapat dijangkau atau memberi respons tidak valid.") from None

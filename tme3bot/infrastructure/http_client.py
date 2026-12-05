@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.request
 from typing import Any
 from urllib.parse import quote
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener, urlopen
 
 from tme3bot.domain.worker_contract import (
     CAP_DURABLE_COMMANDS_V1,
@@ -34,6 +36,25 @@ from tme3bot.profile_provisioning import profile_transfer_is_secure
 
 # Cloudflare rejects urllib's generic Python-urllib value on worker hostnames.
 WORKER_CLIENT_USER_AGENT = "tme3bot-worker-client/1"
+
+
+def gateway_client_ssl_context() -> ssl.SSLContext | None:
+    """Return an SSLContext with mTLS client cert/key when configured via env."""
+    cert_path = os.environ.get("GATEWAY_CLIENT_CERT", "").strip()
+    key_path = os.environ.get("GATEWAY_CLIENT_KEY", "").strip()
+    ca_path = os.environ.get("GATEWAY_CA_CERT", "").strip()
+    if not cert_path and not key_path and not ca_path:
+        return None
+    context = ssl.create_default_context(cafile=ca_path or None)
+    if cert_path and key_path:
+        context.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    return context
+
+
+def gateway_https_handlers() -> list[HTTPSHandler]:
+    """Return urllib HTTPSHandler list configured for Gateway mTLS, if enabled."""
+    context = gateway_client_ssl_context()
+    return [HTTPSHandler(context=context)] if context is not None else []
 
 
 class JsonHttpError(RuntimeError):
@@ -75,7 +96,7 @@ def request_worker_bytes(
         },
         method="GET",
     )
-    opener = build_opener(ProxyHandler({}), _RejectRedirects())
+    opener = build_opener(ProxyHandler({}), _RejectRedirects(), *gateway_https_handlers())
     try:
         with opener.open(request, timeout=timeout) as response:
             return response.read(), str(response.headers.get("Content-Type") or "application/octet-stream")
@@ -90,7 +111,7 @@ def request_worker_bytes(
             else body.get("detail")
         ) or "Worker request failed."
         raise JsonHttpError(exc.code, str(message), body) from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (urllib.error.URLError, ssl.SSLError, TimeoutError) as exc:
         raise JsonHttpError(503, "Worker request failed.") from exc
 
 
@@ -116,7 +137,7 @@ def request_json(
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout, context=gateway_client_ssl_context()) as response:
             raw = response.read()
             return json.loads(raw.decode("utf-8")) if raw else {}
     except urllib.error.HTTPError as exc:
@@ -130,8 +151,8 @@ def request_json(
             else body.get("detail")
         ) or str(exc)
         raise JsonHttpError(exc.code, str(message), body, kind="response") from exc
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+    except (urllib.error.URLError, ssl.SSLError) as exc:
+        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (TimeoutError, socket.timeout)):
             raise JsonHttpError(
                 504, "API tidak dapat dihubungi.", kind="timeout"
             ) from exc
@@ -178,7 +199,7 @@ class WorkerHttpDispatcher:
         try:
             # Session archives and worker bearer tokens must not follow an
             # unexpected redirect, especially an HTTPS-to-HTTP downgrade.
-            opener = build_opener(ProxyHandler({}), _RejectRedirects())
+            opener = build_opener(ProxyHandler({}), _RejectRedirects(), *gateway_https_handlers())
             with opener.open(request, timeout=timeout) as response:
                 return response.read(), response.headers
         except urllib.error.HTTPError as exc:
@@ -312,7 +333,7 @@ class WorkerHttpDispatcher:
             method="GET",
         )
         try:
-            opener = build_opener(ProxyHandler({}), _RejectRedirects())
+            opener = build_opener(ProxyHandler({}), _RejectRedirects(), *gateway_https_handlers())
             with opener.open(request, timeout=timeout) as response:
                 result = json.loads(response.read().decode("utf-8"))
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError) as exc:
