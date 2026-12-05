@@ -122,4 +122,60 @@ describe('Shell operations layout', () => {
     expect(routeTransition).toBeTruthy();
     expect(routeTransition?.contains(viewport)).toBe(false);
   });
+
+  it('shows a bottom-left floating Workspace disk button that fetches on click and renders per-worker space & warnings', async () => {
+    const GiB = 1024 ** 3;
+    mockApi.mockImplementation((path: string) => {
+      if (path === '/gateway/mode') return Promise.resolve({ mode: 'full' });
+      if (path === '/workers/workspace-disk') {
+        return Promise.resolve({
+          items: [
+            {
+              worker: 'bot.worker5.naufix.space',
+              reachable: true,
+              path: '/workspace',
+              total_bytes: 30 * GiB,
+              used_bytes: 5 * GiB,
+              free_bytes: 25 * GiB,
+              used_percent: 16.7,
+            },
+            {
+              worker: 'bot.worker4.naufix.space',
+              reachable: true,
+              path: '/workspace',
+              total_bytes: 20 * GiB,
+              used_bytes: 18.5 * GiB,
+              free_bytes: 1.5 * GiB,
+              used_percent: 92.5,
+            },
+            {
+              worker: 'bot.worker2.naufix.space',
+              reachable: false,
+              error: 'Tidak terjangkau',
+            },
+          ],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    render(Shell);
+    const fab = await screen.findByRole('button', { name: 'Ruang disk Workspace' });
+    // Idle: no workspace-disk request fired yet
+    expect(mockApi).not.toHaveBeenCalledWith('/workers/workspace-disk');
+
+    await fireEvent.click(fab);
+    expect(await screen.findByText('bot.worker5.naufix.space')).toBeTruthy();
+    expect(screen.getByText('bot.worker4.naufix.space')).toBeTruthy();
+    expect(screen.getByText('bot.worker2.naufix.space')).toBeTruthy();
+    expect(screen.getByText('Tidak terjangkau')).toBeTruthy();
+    expect(screen.getByText(/Ruang menipis/)).toBeTruthy();
+
+    // Refresh button re-fetches
+    await fireEvent.click(screen.getByRole('button', { name: 'Muat ulang ruang disk' }));
+    await waitFor(() => {
+      const diskCalls = mockApi.mock.calls.filter(([p]) => p === '/workers/workspace-disk');
+      expect(diskCalls.length).toBe(2);
+    });
+  });
 });

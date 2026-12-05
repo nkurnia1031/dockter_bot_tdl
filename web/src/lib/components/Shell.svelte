@@ -9,6 +9,7 @@
   import Login from './Login.svelte';
   import RequestIndicator from './RequestIndicator.svelte';
   import ExportNoticeViewport from './ExportNoticeViewport.svelte';
+  import WorkspaceDiskWidget from './WorkspaceDiskWidget.svelte';
   import {
     Activity, Archive, Boxes, ChevronLeft, ChevronRight, Code2, Download, FileDown,
     HardDrive, KeyRound, LayoutDashboard, LogOut, Menu, MessageCircle, Moon,
@@ -311,6 +312,7 @@
   </div>
 
   <ExportNoticeViewport />
+  <WorkspaceDiskWidget />
 
   {#if mobileOpen}
     <div class="mobile-overlay" role="presentation" onclick={(event) => { if (event.target === event.currentTarget) void closeMobileNav(); }} transition:fade={{ duration: motionDuration }}>

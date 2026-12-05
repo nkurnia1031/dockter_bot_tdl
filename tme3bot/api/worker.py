@@ -1222,6 +1222,10 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
     def workspace_tree(path: str = Query("/workspace", min_length=1, max_length=4096)):
         return context.executor.workspace_tree(path)
 
+    @app.get("/internal/v1/workspace/disk", dependencies=[Depends(authorize)])
+    def workspace_disk():
+        return context.executor.workspace_disk()
+
     @app.get("/internal/v1/quickmode/scan", dependencies=[Depends(authorize)])
     def quickmode_scan():
         return context.executor.quickmode_scan()

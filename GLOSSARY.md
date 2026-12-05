@@ -272,6 +272,10 @@ _Avoid_: password bersama lintas folder, password yang ditampilkan di laporan.
 Simulasi lengkap perubahan susunan folder pilihan sampai tidak ada tindakan lanjutan. Preview menjadi dasar konfirmasi; perubahan pada salah satu folder membatalkan seluruh batch apply.
 _Avoid_: daftar tindakan parsial, apply atas preview yang sudah stale.
 
+**Ruang disk Workspace**:
+Ukuran total, ruang terpakai, dan sisa ruang kosong pada filesystem tempat folder `/workspace` milik satu Worker berada; dibaca langsung dari Worker saat diminta operator.
+_Avoid_: Ringkasan folder Storage, ukuran direktori rekursif.
+
 **Pra-estimasi penghematan video**:
 Perkiraan apakah konversi video berpotensi memenuhi target penghematan ukuran sebelum konversi penuh; hasilnya bukan jaminan ukuran akhir.
 _Avoid_: jaminan kompresi, pengukuran ukuran hasil.

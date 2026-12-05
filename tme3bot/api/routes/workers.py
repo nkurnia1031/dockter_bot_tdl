@@ -2396,6 +2396,59 @@ def register_workers(app, context, *, current_actor):
             )
         return {"items": items}
 
+    @app.get("/api/v1/workers/workspace-disk")
+    def workers_workspace_disk(actor=Depends(current_actor)):
+        del actor
+        registered_workers = context.worker_registry.list()
+        gateway_mode = getattr(context.config, "gateway_mode", "full")
+        enabled_names = [
+            name
+            for name in worker_names_for_config(
+                registered_workers,
+                context.config,
+                gateway_mode=gateway_mode,
+            )
+            if bool(registered_workers.get(name, {}).get("enabled", True))
+        ]
+        checked_at = datetime.now(timezone.utc).isoformat()
+        if not enabled_names:
+            return {"items": [], "checked_at": checked_at}
+
+        def _probe(worker_name: str) -> dict:
+            try:
+                payload = context.dispatcher.workspace_disk(worker_name, timeout=5.0)
+                if not isinstance(payload, dict):
+                    raise ValueError("Invalid workspace disk payload")
+                return {
+                    "worker": worker_name,
+                    "reachable": True,
+                    "path": str(payload.get("path") or "/workspace"),
+                    "total_bytes": int(payload.get("total_bytes") or 0),
+                    "used_bytes": int(payload.get("used_bytes") or 0),
+                    "free_bytes": int(payload.get("free_bytes") or 0),
+                    "used_percent": float(payload.get("used_percent") or 0.0),
+                    "checked_at": checked_at,
+                }
+            except Exception:
+                return {
+                    "worker": worker_name,
+                    "reachable": False,
+                    "error": "Tidak terjangkau",
+                    "checked_at": checked_at,
+                }
+
+        results_by_worker: dict[str, dict] = {}
+        with ThreadPoolExecutor(max_workers=min(8, len(enabled_names))) as pool:
+            futures = {pool.submit(_probe, name): name for name in enabled_names}
+            for future in as_completed(futures):
+                name = futures[future]
+                results_by_worker[name] = future.result()
+
+        return {
+            "items": [results_by_worker[name] for name in enabled_names],
+            "checked_at": checked_at,
+        }
+
     def _worker_restart_service():
         service = getattr(context, "worker_restart_service", None)
         if service is None:

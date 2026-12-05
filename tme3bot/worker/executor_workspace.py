@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 from pathlib import (
     Path,
 )
@@ -27,6 +28,22 @@ class WorkspaceExecutorMixin:
         if is_protected_workspace_path(resolved, root):
             raise ValueError("Folder sistem /workspace/tme3bot tidak dapat diakses dari workspace.")
         return resolved
+
+    def workspace_disk(self) -> dict[str, Any]:
+        """Return total, used, and free bytes on the workspace filesystem."""
+        root = Path(self.config.utility_workspace_root).resolve()
+        usage = shutil.disk_usage(root)
+        total = max(0, int(usage.total))
+        used = max(0, int(usage.used))
+        free = max(0, int(usage.free))
+        used_percent = round((used / total) * 100.0, 1) if total > 0 else 0.0
+        return {
+            "path": "/workspace",
+            "total_bytes": total,
+            "used_bytes": used,
+            "free_bytes": free,
+            "used_percent": used_percent,
+        }
 
     def workspace_tree(self, raw: str = "/workspace") -> dict[str, Any]:
         """Return a safe, shallow directory listing for the active workspace."""
