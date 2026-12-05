@@ -98,7 +98,7 @@ class WorkspaceDiskApiTests(unittest.TestCase):
         context = SimpleNamespace(
             config=SimpleNamespace(gateway_mode="full"),
             worker_registry=_FakeRegistry(),
-            dispatcher=_FakeDispatcher(),
+            worker_dispatcher=_FakeDispatcher(),
         )
         # Verify route via app routes directly using a minimal FastAPI app
         from fastapi import FastAPI

@@ -2416,7 +2416,7 @@ def register_workers(app, context, *, current_actor):
 
         def _probe(worker_name: str) -> dict:
             try:
-                payload = context.dispatcher.workspace_disk(worker_name, timeout=5.0)
+                payload = context.worker_dispatcher.workspace_disk(worker_name, timeout=5.0)
                 if not isinstance(payload, dict):
                     raise ValueError("Invalid workspace disk payload")
                 return {

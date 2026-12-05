@@ -123,7 +123,7 @@ describe('Shell operations layout', () => {
     expect(routeTransition?.contains(viewport)).toBe(false);
   });
 
-  it('shows a bottom-left floating Workspace disk button that fetches on click and renders per-worker space & warnings', async () => {
+  it('shows a bottom-right floating Workspace disk button that fetches on click and renders per-worker space & warnings', async () => {
     const GiB = 1024 ** 3;
     mockApi.mockImplementation((path: string) => {
       if (path === '/gateway/mode') return Promise.resolve({ mode: 'full' });

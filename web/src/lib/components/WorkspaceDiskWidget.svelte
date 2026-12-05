@@ -75,7 +75,7 @@
 <div class="workspace-disk-widget">
   {#if open}
     <div
-      class="fixed bottom-16 left-4 z-[85] w-[min(92vw,24rem)] space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 shadow-2xl"
+      class="fixed bottom-16 right-4 z-[85] w-[min(92vw,24rem)] space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 shadow-2xl"
       role="dialog"
       aria-label="Panel ruang disk Workspace"
     >
@@ -162,7 +162,7 @@
 
   <button
     type="button"
-    class="fixed bottom-4 left-4 z-[85] flex h-11 w-11 items-center justify-center rounded-full border border-[var(--line)] bg-[var(--panel-strong)] text-[var(--ink)] shadow-lg transition hover:scale-105 hover:border-sky-500/60"
+    class="fixed bottom-4 right-4 z-[85] flex h-11 w-11 items-center justify-center rounded-full border border-[var(--line)] bg-[var(--panel-strong)] text-[var(--ink)] shadow-lg transition hover:scale-105 hover:border-sky-500/60"
     aria-label="Ruang disk Workspace"
     aria-expanded={open}
     title="Ruang disk Workspace"
