@@ -1,8 +1,20 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { apiMock, postMock } = vi.hoisted(() => ({ apiMock: vi.fn(), postMock: vi.fn() }));
-vi.mock('$lib/api', () => ({ api: apiMock, post: postMock }));
+const { apiMock, postMock, patchMock, putMock, removeMock } = vi.hoisted(() => ({
+  apiMock: vi.fn(),
+  postMock: vi.fn(),
+  patchMock: vi.fn(),
+  putMock: vi.fn(),
+  removeMock: vi.fn(),
+}));
+vi.mock('$lib/api', () => ({
+  api: apiMock,
+  post: postMock,
+  patch: patchMock,
+  put: putMock,
+  remove: removeMock,
+}));
 
 import PikpakPage from './PikpakPage.svelte';
 
@@ -17,10 +29,23 @@ const account = {
   link_check: { ok: true, reason: '' },
 };
 
+const secondAccount = {
+  id: 'pp-user-2',
+  label: 'Cadangan',
+  status: 'needs_new_token',
+  scope: ['files:read'],
+  expires_at: 1900000000,
+  user_type: 3,
+  quota: { limit: '1000', usage: '20' },
+};
+
 describe('PikpakPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    apiMock.mockResolvedValue({ items: [{ ...account, link_check: undefined }] });
+    apiMock.mockResolvedValue({
+      items: [{ ...account, link_check: undefined }, secondAccount],
+      active_account_id: 'pp-user-1',
+    });
   });
   afterEach(() => cleanup());
 
@@ -32,32 +57,105 @@ describe('PikpakPage', () => {
   });
 
   it('submits token and label, shows validation result and clears the token', async () => {
-    postMock.mockResolvedValue({ item: { ...account, id: 'pp-user-2', label: 'Kedua' } });
+    postMock.mockResolvedValue({
+      item: { ...account, id: 'pp-user-3', label: 'Ketiga' },
+      active_account_id: 'pp-user-1',
+    });
     render(PikpakPage);
     await screen.findByText('Utama');
     const token = screen.getByLabelText('Token pribadi PikPak') as HTMLTextAreaElement;
     await fireEvent.input(token, { target: { value: 'secret.jwt.value' } });
-    await fireEvent.input(screen.getByLabelText('Label'), { target: { value: 'Kedua' } });
+    await fireEvent.input(screen.getByLabelText('Label'), { target: { value: 'Ketiga' } });
     await fireEvent.click(screen.getByRole('button', { name: /Simpan & validasi/ }));
-    await waitFor(() => expect(postMock).toHaveBeenCalledWith('/pikpak/accounts', { token: 'secret.jwt.value', label: 'Kedua' }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith('/pikpak/accounts', {
+        token: 'secret.jwt.value',
+        label: 'Ketiga',
+      })
+    );
     expect(await screen.findByText(/Link unduh berhasil dibuat/)).toBeTruthy();
     expect(token.value).toBe('');
     expect(document.body.textContent).not.toContain('secret.jwt.value');
   });
 
   it('shows the API error message (e.g. captcha block) without keeping the token', async () => {
-    postMock.mockRejectedValue(Object.assign(new Error('PikPak meminta verifikasi captcha'), { code: 'PIKPAK_CAPTCHA_REQUIRED' }));
+    postMock.mockRejectedValue(
+      Object.assign(new Error('PikPak meminta verifikasi captcha'), {
+        code: 'PIKPAK_CAPTCHA_REQUIRED',
+      })
+    );
     render(PikpakPage);
     await screen.findByText('Utama');
-    await fireEvent.input(screen.getByLabelText('Token pribadi PikPak'), { target: { value: 'a.b.c' } });
+    await fireEvent.input(screen.getByLabelText('Token pribadi PikPak'), {
+      target: { value: 'a.b.c' },
+    });
     await fireEvent.input(screen.getByLabelText('Label'), { target: { value: 'X' } });
     await fireEvent.click(screen.getByRole('button', { name: /Simpan & validasi/ }));
     expect((await screen.findByRole('alert')).textContent).toContain('captcha');
   });
 
   it('flags accounts that need a new token', async () => {
-    apiMock.mockResolvedValue({ items: [{ ...account, status: 'needs_new_token' }] });
     render(PikpakPage);
     expect(await screen.findByText('Perlu token baru')).toBeTruthy();
+  });
+
+  it('switches active account, renames label, replaces token, and deletes account', async () => {
+    postMock.mockResolvedValue({ item: secondAccount, active_account_id: 'pp-user-2' });
+    patchMock.mockResolvedValue({ item: { ...account, label: 'Utama Baru' } });
+    putMock.mockResolvedValue({ item: { ...secondAccount, status: 'valid' } });
+    removeMock.mockResolvedValue({ deleted: true, id: 'pp-user-2', active_account_id: 'pp-user-1' });
+
+    render(PikpakPage);
+    await screen.findByText('Cadangan');
+
+    // Switch active account
+    await fireEvent.click(screen.getByRole('button', { name: 'Gunakan Cadangan' }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-2/activate')
+    );
+
+    // Rename label
+    await fireEvent.click(screen.getByRole('button', { name: 'Ubah label Utama' }));
+    const renameInput = screen.getByLabelText('Label baru Utama') as HTMLInputElement;
+    await fireEvent.input(renameInput, { target: { value: 'Utama Baru' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Simpan label' }));
+    await waitFor(() =>
+      expect(patchMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1', { label: 'Utama Baru' })
+    );
+
+    // Replace token
+    await fireEvent.click(screen.getByRole('button', { name: 'Ganti token Cadangan' }));
+    const replaceInput = screen.getByLabelText('Token baru Cadangan') as HTMLTextAreaElement;
+    await fireEvent.input(replaceInput, { target: { value: 'fresh.jwt.token' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Simpan token baru' }));
+    await waitFor(() =>
+      expect(putMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-2/token', {
+        token: 'fresh.jwt.token',
+      })
+    );
+    expect(document.body.textContent).not.toContain('fresh.jwt.token');
+
+    // Delete account
+    await fireEvent.click(screen.getByRole('button', { name: 'Hapus Cadangan' }));
+    await waitFor(() => expect(removeMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-2'));
+  });
+
+  it('rejects uploaded Netscape HTTP Cookie File with guidance and never sends it', async () => {
+    render(PikpakPage);
+    await screen.findByText('Utama');
+    const fileInput = screen.getByLabelText('Unggah file cookie (.txt)') as HTMLInputElement;
+    const cookieFile = new File(
+      [
+        '# Netscape HTTP Cookie File\n.mypikpak.com\tTRUE\t/\tTRUE\t1900000000\tsid\tsecret-cookie-val\n',
+      ],
+      'cookies.txt',
+      { type: 'text/plain' }
+    );
+    Object.defineProperty(fileInput, 'files', { value: [cookieFile], configurable: true });
+    await fireEvent.change(fileInput);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Token pribadi PikPak');
+    expect(alert.textContent).not.toContain('secret-cookie-val');
+    expect(postMock).not.toHaveBeenCalled();
   });
 });

@@ -655,6 +655,15 @@ class PikpakAccountCreateRequest(BaseModel):
     label: str
 
 
+class PikpakAccountRenameRequest(BaseModel):
+    label: str
+
+
+class PikpakAccountTokenReplaceRequest(BaseModel):
+    # Validated in the service so validation errors never echo a token.
+    token: str
+
+
 class WorkerEventRequest(BaseModel):
     sequence: int
     status: str

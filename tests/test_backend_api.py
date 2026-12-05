@@ -3588,6 +3588,45 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(invalid.status_code, 422)
         self.assertNotIn("garbage-secret", invalid.text)
 
+    def test_pikpak_accounts_switch_rename_replace_delete_and_cookie_reject(self):
+        client = TestClient(create_backend_app(self.context))
+        auth = self.login(42)
+        t1 = make_jwt("pp-m1")
+        t2 = make_jwt("pp-m2")
+        self.assertEqual(
+            client.post("/api/v1/pikpak/accounts", headers=auth, json={"token": t1, "label": "Satu"}).status_code,
+            201,
+        )
+        self.assertEqual(
+            client.post("/api/v1/pikpak/accounts", headers=auth, json={"token": t2, "label": "Dua"}).status_code,
+            201,
+        )
+        switched = client.post("/api/v1/pikpak/accounts/pp-m2/activate", headers=auth)
+        self.assertEqual(switched.status_code, 200)
+        self.assertEqual(switched.json()["active_account_id"], "pp-m2")
+
+        renamed = client.patch("/api/v1/pikpak/accounts/pp-m1", headers=auth, json={"label": "Utama"})
+        self.assertEqual(renamed.status_code, 200)
+        self.assertEqual(renamed.json()["item"]["label"], "Utama")
+
+        fresh = make_jwt("pp-m2", exp_in=172800)
+        replaced = client.put("/api/v1/pikpak/accounts/pp-m2/token", headers=auth, json={"token": fresh})
+        self.assertEqual(replaced.status_code, 200)
+        self.assertNotIn(fresh, replaced.text)
+
+        cookie_resp = client.post(
+            "/api/v1/pikpak/accounts",
+            headers=auth,
+            json={"token": "# Netscape HTTP Cookie File\n.mypikpak.com\tTRUE\t/\tTRUE\t1900000000\ta\tsecret-c\n", "label": "C"},
+        )
+        self.assertEqual(cookie_resp.status_code, 422)
+        self.assertEqual(cookie_resp.json()["error"]["code"], "PIKPAK_COOKIE_NOT_SUPPORTED")
+        self.assertNotIn("secret-c", cookie_resp.text)
+
+        deleted = client.delete("/api/v1/pikpak/accounts/pp-m2", headers=auth)
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(deleted.json()["active_account_id"], "pp-m1")
+
     def test_decrypt_history_rejects_oversized_result_without_echoing_it(self):
         oversized = "private-" + ("x" * 65536)
         response = self.client.post(

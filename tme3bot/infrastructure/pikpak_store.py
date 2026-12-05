@@ -87,6 +87,10 @@ class SqlitePikpakAccountStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS pikpak_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
 
@@ -97,6 +101,22 @@ class SqlitePikpakAccountStore:
     @staticmethod
     def _now() -> str:
         return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "label": str(row["label"]),
+            "scope": str(row["scope"]).split(),
+            "expires_at": row["expires_at"],
+            "status": str(row["status"]),
+            "user_type": row["user_type"],
+            "quota": json.loads(row["quota_json"] or "{}"),
+            "last_error_code": str(row["last_error_code"]),
+            "last_validated_at": row["last_validated_at"],
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
 
     def upsert(
         self,
@@ -141,6 +161,21 @@ class SqlitePikpakAccountStore:
                     now,
                 ),
             )
+            current = db.execute(
+                "SELECT value FROM pikpak_settings WHERE key='active_account_id'"
+            ).fetchone()
+            has_valid_active = False
+            if current is not None and str(current["value"]):
+                exists = db.execute(
+                    "SELECT 1 FROM pikpak_accounts WHERE id=?", (str(current["value"]),)
+                ).fetchone()
+                has_valid_active = exists is not None
+            if not has_valid_active:
+                db.execute(
+                    "INSERT INTO pikpak_settings(key, value) VALUES('active_account_id', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (account_id,),
+                )
 
     def mark_needs_new_token(self, account_id: str, code: str) -> None:
         with self._db() as db:
@@ -166,6 +201,80 @@ class SqlitePikpakAccountStore:
             ).fetchone()
         return str(row["device_id"]) if row else None
 
+    def get_account(self, account_id: str) -> dict[str, Any] | None:
+        with self._db() as db:
+            row = db.execute(
+                "SELECT id,label,scope,expires_at,status,user_type,quota_json,"
+                "last_error_code,last_validated_at,created_at,updated_at "
+                "FROM pikpak_accounts WHERE id=?",
+                (account_id,),
+            ).fetchone()
+        return self._row_to_dict(row) if row else None
+
+    def get_active_account_id(self) -> str | None:
+        with self._db() as db:
+            row = db.execute(
+                "SELECT value FROM pikpak_settings WHERE key='active_account_id'"
+            ).fetchone()
+            if row is not None and str(row["value"]):
+                active_id = str(row["value"])
+                exists = db.execute(
+                    "SELECT 1 FROM pikpak_accounts WHERE id=?", (active_id,)
+                ).fetchone()
+                if exists is not None:
+                    return active_id
+            fallback = db.execute(
+                "SELECT id FROM pikpak_accounts ORDER BY created_at,id LIMIT 1"
+            ).fetchone()
+            return str(fallback["id"]) if fallback else None
+
+    def set_active_account_id(self, account_id: str) -> bool:
+        with self._db() as db:
+            exists = db.execute(
+                "SELECT 1 FROM pikpak_accounts WHERE id=?", (account_id,)
+            ).fetchone()
+            if exists is None:
+                return False
+            db.execute(
+                "INSERT INTO pikpak_settings(key, value) VALUES('active_account_id', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (account_id,),
+            )
+            return True
+
+    def rename(self, account_id: str, label: str) -> bool:
+        with self._db() as db:
+            cursor = db.execute(
+                "UPDATE pikpak_accounts SET label=?, updated_at=? WHERE id=?",
+                (label, self._now(), account_id),
+            )
+            return cursor.rowcount > 0
+
+    def delete(self, account_id: str) -> bool:
+        with self._db() as db:
+            cursor = db.execute(
+                "DELETE FROM pikpak_accounts WHERE id=?", (account_id,)
+            )
+            if cursor.rowcount == 0:
+                return False
+            active = db.execute(
+                "SELECT value FROM pikpak_settings WHERE key='active_account_id'"
+            ).fetchone()
+            if active is not None and str(active["value"]) == account_id:
+                replacement = db.execute(
+                    "SELECT id FROM pikpak_accounts ORDER BY created_at,id LIMIT 1"
+                ).fetchone()
+                if replacement is not None:
+                    db.execute(
+                        "UPDATE pikpak_settings SET value=? WHERE key='active_account_id'",
+                        (str(replacement["id"]),),
+                    )
+                else:
+                    db.execute(
+                        "DELETE FROM pikpak_settings WHERE key='active_account_id'"
+                    )
+            return True
+
     def list_accounts(self) -> list[dict[str, Any]]:
         with self._db() as db:
             rows = db.execute(
@@ -173,19 +282,4 @@ class SqlitePikpakAccountStore:
                 "last_error_code,last_validated_at,created_at,updated_at "
                 "FROM pikpak_accounts ORDER BY created_at,id"
             ).fetchall()
-        return [
-            {
-                "id": str(row["id"]),
-                "label": str(row["label"]),
-                "scope": str(row["scope"]).split(),
-                "expires_at": row["expires_at"],
-                "status": str(row["status"]),
-                "user_type": row["user_type"],
-                "quota": json.loads(row["quota_json"] or "{}"),
-                "last_error_code": str(row["last_error_code"]),
-                "last_validated_at": row["last_validated_at"],
-                "created_at": str(row["created_at"]),
-                "updated_at": str(row["updated_at"]),
-            }
-            for row in rows
-        ]
+        return [self._row_to_dict(row) for row in rows]

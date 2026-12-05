@@ -153,6 +153,92 @@ class PikpakAccountServiceTests(unittest.TestCase):
         account = self.service.add_account(make_jwt("pp-user-1"), "Utama")
         self.assertTrue(account["link_check"]["ok"])
 
+    def test_switch_active_account_and_fallback_on_delete(self):
+        self.service.add_account(make_jwt("pp-user-1"), "Satu")
+        self.service.add_account(make_jwt("pp-user-2"), "Dua")
+        self.assertEqual(self.service.active_account_id(), "pp-user-1")
+
+        activated = self.service.activate_account("pp-user-2")
+        self.assertEqual(activated["id"], "pp-user-2")
+        self.assertEqual(self.service.active_account_id(), "pp-user-2")
+
+        self.service.delete_account("pp-user-2")
+        self.assertEqual([a["id"] for a in self.service.list_accounts()], ["pp-user-1"])
+        self.assertEqual(self.service.active_account_id(), "pp-user-1")
+
+        self.service.delete_account("pp-user-1")
+        self.assertIsNone(self.service.active_account_id())
+
+    def test_rename_account_label_updates_label_and_validates_bounds(self):
+        self.service.add_account(make_jwt("pp-user-1"), "Lama")
+        updated = self.service.rename_account("pp-user-1", "Baru Banget")
+        self.assertEqual(updated["label"], "Baru Banget")
+        self.assertEqual(self.service.list_accounts()[0]["label"], "Baru Banget")
+
+        with self.assertRaises(DomainError) as empty:
+            self.service.rename_account("pp-user-1", "   ")
+        self.assertEqual(empty.exception.code, "PIKPAK_LABEL_INVALID")
+
+        with self.assertRaises(DomainError) as missing:
+            self.service.rename_account("pp-unknown", "Valid")
+        self.assertEqual(missing.exception.code, "PIKPAK_ACCOUNT_NOT_FOUND")
+        self.assertEqual(missing.exception.status_code, 404)
+
+    def test_replace_token_enforces_matching_user_and_preserves_label(self):
+        self.service.add_account(make_jwt("pp-user-1"), "Drive Utama")
+        # Mark needs_new_token first via definitive rejection on replace
+        self.server.about_response = (401, {"error_code": 16, "error": "unauthenticated"})
+        with self.assertRaises(DomainError) as rejected:
+            self.service.replace_token("pp-user-1", make_jwt("pp-user-1"))
+        self.assertEqual(rejected.exception.code, "PIKPAK_TOKEN_REJECTED")
+        saved = self.service.list_accounts()[0]
+        self.assertEqual(saved["status"], "needs_new_token")
+        self.assertEqual(saved["label"], "Drive Utama")
+
+        # Mismatched user id must be rejected without touching the account
+        self.server.about_response = (
+            200,
+            {"kind": "drive#about", "user_type": 3, "quota": {"limit": "1000", "usage": "10"}},
+        )
+        with self.assertRaises(DomainError) as mismatch:
+            self.service.replace_token("pp-user-1", make_jwt("pp-user-other"))
+        self.assertEqual(mismatch.exception.code, "PIKPAK_ACCOUNT_MISMATCH")
+        self.assertEqual(self.service.list_accounts()[0]["status"], "needs_new_token")
+
+        # Valid matching token restores status to valid and keeps label
+        fresh = make_jwt("pp-user-1", exp_in=172800)
+        restored = self.service.replace_token("pp-user-1", fresh)
+        self.assertEqual(restored["status"], "valid")
+        self.assertEqual(restored["label"], "Drive Utama")
+        self.assertEqual(self.store.get_token("pp-user-1"), fresh)
+
+        # Transient error during replace_token must NOT mark account needs_new_token
+        self.server.about_response = (429, {"error": "rate_limited"})
+        with self.assertRaises(DomainError) as busy:
+            self.service.replace_token("pp-user-1", make_jwt("pp-user-1"))
+        self.assertEqual(busy.exception.code, "PIKPAK_UNAVAILABLE")
+        self.assertEqual(self.service.list_accounts()[0]["status"], "valid")
+
+    def test_netscape_cookie_file_is_rejected_with_guidance_and_no_echo(self):
+        cookie_text = (
+            "# Netscape HTTP Cookie File\n"
+            ".mypikpak.com\tTRUE\t/\tTRUE\t1900000000\tsession_secret\tsuper-secret-cookie\n"
+        )
+        with self.assertRaises(DomainError) as ctx:
+            self.service.add_account(cookie_text, "Cookie")
+        self.assertEqual(ctx.exception.code, "PIKPAK_COOKIE_NOT_SUPPORTED")
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertIn("Token pribadi PikPak", str(ctx.exception))
+        self.assertNotIn("super-secret-cookie", str(ctx.exception))
+        self.assertEqual(self.server.requests, [])
+
+        # Also rejected when replacing token on existing account
+        self.service.add_account(make_jwt("pp-user-1"), "Utama")
+        with self.assertRaises(DomainError) as ctx2:
+            self.service.replace_token("pp-user-1", cookie_text)
+        self.assertEqual(ctx2.exception.code, "PIKPAK_COOKIE_NOT_SUPPORTED")
+        self.assertNotIn("super-secret-cookie", str(ctx2.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

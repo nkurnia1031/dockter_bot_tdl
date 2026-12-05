@@ -108,17 +108,54 @@ def extract_download_url(detail: dict[str, Any]) -> str:
     return str(detail.get("web_content_link") or "").strip()
 
 
+def looks_like_netscape_cookie(raw: str) -> bool:
+    text = str(raw or "")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        lower = stripped.lower()
+        if (
+            lower.startswith("# netscape http cookie file")
+            or lower.startswith("# http cookie file")
+            or lower.startswith("#httponly_")
+        ):
+            return True
+        if not stripped.startswith("#"):
+            parts = stripped.split("\t")
+            if (
+                len(parts) >= 7
+                and parts[1].upper() in {"TRUE", "FALSE"}
+                and parts[3].upper() in {"TRUE", "FALSE"}
+            ):
+                return True
+    return False
+
+
 class PikpakAccountService:
     def __init__(self, store, client: PikpakClient) -> None:
         self.store = store
         self.client = client
 
-    def add_account(self, token: str, label: str) -> dict[str, Any]:
-        token = str(token or "").strip()
-        label = str(label or "").strip()
-        if not 1 <= len(label) <= 80:
+    @staticmethod
+    def _validate_label(label: str) -> str:
+        clean = str(label or "").strip()
+        if not 1 <= len(clean) <= 80:
             raise DomainError(
                 "PIKPAK_LABEL_INVALID", "Label akun PikPak wajib 1-80 karakter.", status_code=422
+            )
+        return clean
+
+    @staticmethod
+    def _parse_personal_token(raw_token: str) -> tuple[str, str, list[str], int]:
+        token = str(raw_token or "").strip()
+        if looks_like_netscape_cookie(token):
+            raise DomainError(
+                "PIKPAK_COOKIE_NOT_SUPPORTED",
+                "File cookie Netscape tidak didukung oleh PikPak karena web PikPak "
+                "menyimpan sesi di localStorage, bukan HTTP Cookie. Buat Token pribadi "
+                "PikPak di pengaturan akun web mypikpak.com lalu tempel di sini.",
+                status_code=422,
             )
         try:
             claims = decode_token_claims(token)
@@ -131,8 +168,18 @@ class PikpakAccountService:
             )
         account_id = str(claims["sub"]).strip()
         scope = str(claims.get("scope") or "").split()
-        device_id = self.store.get_device_id(account_id) or uuid.uuid4().hex
+        return token, account_id, scope, expires_at
 
+    def _validate_and_save(
+        self,
+        *,
+        account_id: str,
+        label: str,
+        token: str,
+        scope: list[str],
+        expires_at: int,
+    ) -> dict[str, Any]:
+        device_id = self.store.get_device_id(account_id) or uuid.uuid4().hex
         about = self.client.get("/drive/v1/about", token, device_id)
         self._raise_for_failure(about, account_id)
         listing = self.client.get(
@@ -162,14 +209,86 @@ class PikpakAccountService:
         account["link_check"] = link_check
         return account
 
+    def add_account(self, token: str, label: str) -> dict[str, Any]:
+        clean_label = self._validate_label(label)
+        clean_token, account_id, scope, expires_at = self._parse_personal_token(token)
+        return self._validate_and_save(
+            account_id=account_id,
+            label=clean_label,
+            token=clean_token,
+            scope=scope,
+            expires_at=expires_at,
+        )
+
+    def _format_account(self, account: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
+        current_now = time.time() if now is None else now
+        item = dict(account)
+        expires_at = item.get("expires_at")
+        if item["status"] == "valid" and expires_at is not None and expires_at <= current_now:
+            item["status"] = "needs_new_token"
+        return item
+
     def list_accounts(self) -> list[dict[str, Any]]:
         now = time.time()
-        accounts = self.store.list_accounts()
-        for account in accounts:
-            expires_at = account.get("expires_at")
-            if account["status"] == "valid" and expires_at is not None and expires_at <= now:
-                account["status"] = "needs_new_token"
-        return accounts
+        return [self._format_account(account, now=now) for account in self.store.list_accounts()]
+
+    def active_account_id(self) -> str | None:
+        return self.store.get_active_account_id()
+
+    def activate_account(self, account_id: str) -> dict[str, Any]:
+        clean_id = str(account_id or "").strip()
+        if not self.store.set_active_account_id(clean_id):
+            raise DomainError(
+                "PIKPAK_ACCOUNT_NOT_FOUND", "Akun PikPak tidak ditemukan.", status_code=404
+            )
+        account = self.store.get_account(clean_id)
+        assert account is not None
+        return self._format_account(account)
+
+    def rename_account(self, account_id: str, label: str) -> dict[str, Any]:
+        clean_id = str(account_id or "").strip()
+        clean_label = self._validate_label(label)
+        if not self.store.rename(clean_id, clean_label):
+            raise DomainError(
+                "PIKPAK_ACCOUNT_NOT_FOUND", "Akun PikPak tidak ditemukan.", status_code=404
+            )
+        account = self.store.get_account(clean_id)
+        assert account is not None
+        return self._format_account(account)
+
+    def delete_account(self, account_id: str) -> dict[str, Any]:
+        clean_id = str(account_id or "").strip()
+        if not self.store.delete(clean_id):
+            raise DomainError(
+                "PIKPAK_ACCOUNT_NOT_FOUND", "Akun PikPak tidak ditemukan.", status_code=404
+            )
+        return {
+            "deleted": True,
+            "id": clean_id,
+            "active_account_id": self.store.get_active_account_id(),
+        }
+
+    def replace_token(self, account_id: str, token: str) -> dict[str, Any]:
+        clean_id = str(account_id or "").strip()
+        existing = self.store.get_account(clean_id)
+        if existing is None:
+            raise DomainError(
+                "PIKPAK_ACCOUNT_NOT_FOUND", "Akun PikPak tidak ditemukan.", status_code=404
+            )
+        clean_token, token_account_id, scope, expires_at = self._parse_personal_token(token)
+        if token_account_id != clean_id:
+            raise DomainError(
+                "PIKPAK_ACCOUNT_MISMATCH",
+                "Token baru berasal dari akun PikPak yang berbeda. Akun lama tidak diubah.",
+                status_code=422,
+            )
+        return self._validate_and_save(
+            account_id=clean_id,
+            label=str(existing["label"]),
+            token=clean_token,
+            scope=scope,
+            expires_at=expires_at,
+        )
 
     def _check_link(self, listing: dict[str, Any], token: str, device_id: str) -> dict[str, Any]:
         files = [
