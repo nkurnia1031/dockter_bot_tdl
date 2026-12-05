@@ -12,13 +12,27 @@ yang disetujui pengguna.
 
 ## Status handoff
 
-Diperbarui 2026-12-02 (UTC). Verifikasi awal setiap sesi tetap memakai `git status`,
-`git log`, dan source aktual. Web kembali memakai SvelteKit 5 + Svelte 5 dengan
+Diperbarui 2026-12-05 (UTC). Verifikasi awal setiap sesi tetap memakai `git status`,
+`git log`, dan source aktual. Web memakai SvelteKit 5 + Svelte 5 dengan
 adapter-static. Semua 17 route diprerender, `trailingSlash` disetel `always`,
-dan fallback `200.html` tetap tersedia untuk static host. API gateway, login,
-cookie, CSRF, dan kontrak endpoint tidak berubah. Tidak ada Node runtime atau
-container Web di production; bundle tetap berada di
-`/www/wwwroot/ui.utama.naufix.space`.
+dan fallback `200.html` tetap tersedia untuk static host. Tidak ada Node runtime atau
+container Web di production; bundle berada di `/www/wwwroot/ui.utama.naufix.space`.
+
+**Release production aktif (`af537f3265fd`, `main`)**:
+- Gateway (`tme3bot-gateway`, termasuk `worker-local`), Web UI statis (`/www/wwwroot/ui.utama.naufix.space`), dan seluruh 5 worker remote (`worker1`–`worker5`) sudah berada di build `af537f3265fd` dan terverifikasi sehat.
+- **Autentikasi `/internal/v1/` sekarang mTLS-only (tanpa allowlist IP)**:
+  - `/www/server/panel/vhost/nginx/ui.utama.naufix.space.conf` memasang `ssl_client_certificate /www/server/panel/vhost/cert/ui.utama.naufix.space/worker-ca.crt;` dan `ssl_verify_client optional;` (IPv4 & IPv6), serta `if ($ssl_client_verify != SUCCESS) { return 403; }` di `location ^~ /internal/v1/`. Semua aturan `allow <IP>` sudah dihapus sehingga perubahan IP dinamis VPS/EC2 tidak menyebabkan 403 lagi.
+  - Private CA (ECDSA P-256) tersimpan di `/etc/tme3bot/mtls-ca/ca.{key,crt}` di Gateway; setiap worker memiliki sertifikat klien unik di `<db_dir>/mtls/client.{crt,key}` (`0644`/`0600`) dengan env `GATEWAY_CLIENT_CERT=/database/mtls/client.crt` dan `GATEWAY_CLIENT_KEY=/database/mtls/client.key` di `.env.worker` (`.env.worker.local` untuk `worker-local`). Jika menambah worker baru, cukup terbitkan sertifikat klien baru dari CA tersebut tanpa menyentuh Nginx.
+- **Catatan operasional per node**:
+  - `worker1` (`bot.worker1.naufix.space`): Nginx mem-proxy ke `127.0.0.1:8081`; pastikan `WORKER_PORT=8081` tetap ada di `/www/wwwroot/downloads/bot/.env` dan `.env.worker`.
+  - `worker5` (`bot.worker5.naufix.space`): sudah dimigrasi ke root volume UEFI/GPT `20 GiB` (`vol-0c80e54cff5c24804`) + volume data terpisah `30 GiB` ext4 (`vol-03ac5ff7417862af4`, label `DOWNLOADS`) di-mount permanen ke `/www/wwwroot/downloads` (`nofail`). Host key SSH terbaru di `/root/.ssh/known_hosts_remote5_confirmed` adalah `SHA256:qT6Ba0CaNDMzLXJPURffXFPjwJvma+Ox4zw9n9VzyXQ`.
+  - Akses SSH dari Gateway ke `worker1`, `worker2`, `worker4`, `worker5` memakai key `/root/.ssh/id_ed25519_aapanel_terminal`; `worker3` memakai default `/root/.ssh/id_ed25519`.
+- **Fitur terbaru yang sudah live & tiket ditutup**:
+  - Migrasi `/data` worker ke `/workspace/tme3bot` dan hasil download ke `/workspace/{berlabel,biasa}` (`8eb0cb2`).
+  - Optimasi Job Monitor (`ETag`/`304`, multi-`kind`, `view=summary`, store bersama) & Global Export Toast di `Shell.svelte` (`#172`–`#176`, `6555219`/`b139ce3`).
+  - Rekonsiliasi aktif-job otoritatif: Gateway otomatis membatalkan (`cancelled`) job stale yang terkonfirmasi absen di worker (`74ec6e7`).
+  - **Mode CPU (`Hemat` / `Agresif`)** per **Job konversi media** (`#177`–`#180`, `ff59f6b`/`5586919`): default `Hemat`, `Agresif` memakai penuh CPU di semua tahap video dengan batas maks 1 job Agresif per worker, peringatan UI, dan badge `Hemat`/`Agresif`.
+  - Dukungan mTLS client cert di HTTP client worker (`9c7dee0`/`af537f3`).
 
 Gateway Full production diakses lewat SSH domain `aapanel.naufix.space` pada
 port 22. SSH config lokal yang terverifikasi mengarah ke domain ini dengan
@@ -347,7 +361,7 @@ Profile default memakai `/data`; profile tambahan memakai `/data/profiles/<name>
 - Download: artifact global dikelompokkan berdasarkan `(profile, worker)`;
   profile-worker berbeda paralel, origin yang sama serial melalui
   `SerialPerKeyQueue`.
-- Utility: folder berbeda paralel, folder sama serial.
+- Utility: folder berbeda paralel, folder sama serial. Khusus **Job konversi media** (`video_convert` / `media_pipeline`) dengan **Mode Agresif** (`cpu_mode="aggressive"`), berlaku lease eksklusif per worker (`worker:<worker>:utility:video_aggressive`, maks 1 job Agresif aktif/paused per worker); job **Mode Hemat** di folder berbeda tetap boleh berjalan paralel.
 - Export: serial per profile-worker export lane.
 - Storage upload: serialize within each destination lane (TDL or rclone). Copy
   holds a shared lock on the selected Workspace tree, so Telegram and rclone
