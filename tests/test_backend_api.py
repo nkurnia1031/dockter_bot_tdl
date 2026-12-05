@@ -5814,7 +5814,7 @@ class BackendApiTests(unittest.TestCase):
         worker_payload = self.dispatcher.commands[-1][1]["payload"]
         self.assertEqual(
             worker_payload["video_options"],
-            {"codec": "h264", "resolution": "720p", "crf": 24, "speed": "slow"},
+            {"codec": "h264", "resolution": "720p", "crf": 24, "speed": "slow", "cpu_mode": "safe"},
         )
 
         invalid = self.client.post(
@@ -5829,6 +5829,19 @@ class BackendApiTests(unittest.TestCase):
         )
         self.assertEqual(invalid.status_code, 422, invalid.text)
         self.assertEqual(invalid.json()["error"]["code"], "UTILITY_VIDEO_OPTIONS_INVALID")
+
+        invalid_cpu = self.client.post(
+            "/api/v1/utility/jobs",
+            headers=headers,
+            json={
+                "utility": "video_convert",
+                "folders": ["/workspace/video"],
+                "worker": "local",
+                "video_options": {"codec": "h265", "cpu_mode": "turbo"},
+            },
+        )
+        self.assertEqual(invalid_cpu.status_code, 422, invalid_cpu.text)
+        self.assertEqual(invalid_cpu.json()["error"]["code"], "UTILITY_VIDEO_OPTIONS_INVALID")
 
     def test_context_checker_does_not_use_catalog_as_a_profile_worker_gate(self):
         headers = self.login()
