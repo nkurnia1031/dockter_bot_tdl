@@ -265,11 +265,24 @@ class PikpakTaskStore:
         return self._row_to_dict(row) if row else None
 
     def list_tasks(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        # Unfinished tasks are always returned in full: a large pending backlog
+        # must never push the running tasks (older rows) out of the window.
+        terminal = ("complete", "error", "cancelled")
+        placeholders = ",".join("?" for _ in terminal)
         with self._db() as db:
-            rows = db.execute(
-                "SELECT * FROM aria2_pikpak_tasks ORDER BY created_at DESC LIMIT ?",
-                (max(1, min(int(limit), 500)),),
+            live_rows = db.execute(
+                "SELECT * FROM aria2_pikpak_tasks "
+                f"WHERE status NOT IN ({placeholders}) ORDER BY created_at DESC",
+                terminal,
             ).fetchall()
+            done_rows = db.execute(
+                "SELECT * FROM aria2_pikpak_tasks "
+                f"WHERE status IN ({placeholders}) ORDER BY created_at DESC LIMIT ?",
+                (*terminal, max(1, min(int(limit), 500))),
+            ).fetchall()
+        rows = sorted(
+            [*live_rows, *done_rows], key=lambda row: row["created_at"], reverse=True
+        )
         return [self._row_to_dict(row) for row in rows]
 
     def list_by_status(self, statuses: tuple[str, ...]) -> list[dict[str, Any]]:

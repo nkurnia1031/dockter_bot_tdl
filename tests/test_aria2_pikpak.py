@@ -136,6 +136,40 @@ class Aria2PikpakSingleFileTests(unittest.TestCase):
         self.assertEqual(task["download_speed"], 512)
         self.assertNotIn("secret-sig", repr(listed))
 
+    def test_task_list_keeps_running_tasks_behind_large_pending_backlog(self):
+        store = self.manager.store
+        running = store.insert(
+            {
+                "account_id": "acc-1",
+                "file_id": "running",
+                "file_name": "running.bin",
+                "relative_dir": "",
+                "destination": str(self.target / "running.bin"),
+                "expected_size": 1,
+                "status": "pending",
+                "total_length": 1,
+                "created_at": 1.0,
+            }
+        )
+        store.update(running["task_key"], status="active", gid="a" * 16)
+        for index in range(210):
+            store.insert(
+                {
+                    "account_id": "acc-1",
+                    "file_id": f"pending-{index}",
+                    "file_name": f"pending-{index}.bin",
+                    "relative_dir": "",
+                    "destination": str(self.target / f"pending-{index}.bin"),
+                    "expected_size": 1,
+                    "status": "pending",
+                    "total_length": 1,
+                    "created_at": 100.0 + index,
+                }
+            )
+        keys = {row["task_key"] for row in store.list_tasks()}
+        self.assertIn(running["task_key"], keys)
+        self.assertEqual(len(keys), 211)
+
     def test_existing_file_is_skipped_without_overwriting(self):
         existing = self.target / "Already.mkv"
         existing.write_bytes(b"keep-me")
