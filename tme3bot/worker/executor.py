@@ -420,14 +420,17 @@ class WorkerJobExecutor(
         self._jobs.start()
         self.publisher.start_sender()
         self.command_runner.start()
-        if self._pikpak_thread is None or not self._pikpak_thread.is_alive():
-            self._pikpak_stop.clear()
-            self._pikpak_thread = threading.Thread(
-                target=self._pikpak_tick_loop,
-                daemon=True,
-                name="tme3-pikpak-aria2",
-            )
-            self._pikpak_thread.start()
+        pikpak_stop = getattr(self, "_pikpak_stop", None)
+        if pikpak_stop is not None and getattr(self, "aria2_runtime", None) is not None:
+            pikpak_thread = getattr(self, "_pikpak_thread", None)
+            if pikpak_thread is None or not pikpak_thread.is_alive():
+                pikpak_stop.clear()
+                self._pikpak_thread = threading.Thread(
+                    target=self._pikpak_tick_loop,
+                    daemon=True,
+                    name="tme3-pikpak-aria2",
+                )
+                self._pikpak_thread.start()
         self._publish_storage_upload_recoveries()
         self._publish_command_recoveries()
 
