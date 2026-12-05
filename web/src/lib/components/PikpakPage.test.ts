@@ -280,4 +280,34 @@ describe('PikpakPage', () => {
       })
     );
   });
+
+  it('supports downloading a folder directly and multi-selecting files + folders together', async () => {
+    postMock.mockResolvedValue({
+      worker: 'bot.worker1.naufix.space',
+      account_id: 'pp-user-1',
+      items: [
+        { task_key: 'pk-10', gid: '0000000000000010', file_name: 'SubEpisode.mp4', relative_dir: 'Koleksi', status: 'active' },
+        { task_key: 'pk-11', gid: '0000000000000011', file_name: 'Beta.mkv', relative_dir: '', status: 'active' },
+      ],
+    });
+    render(PikpakPage);
+    expect(await screen.findByText('Koleksi')).toBeTruthy();
+
+    // Multi-select folder Koleksi + file Beta.mkv
+    await fireEvent.click(screen.getByLabelText('Pilih Koleksi'));
+    await fireEvent.click(screen.getByLabelText('Pilih Beta.mkv'));
+    const batchBtn = screen.getByRole('button', { name: /Unduh terpilih \(2\)/ });
+    await fireEvent.click(batchBtn);
+    await fireEvent.click(screen.getByRole('button', { name: 'Mulai unduhan' }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1/downloads', {
+        worker: 'bot.worker1.naufix.space',
+        directory: '/workspace/aria2',
+        items: [
+          { id: 'dir-1', kind: 'drive#folder', name: 'Koleksi', size: 0 },
+          { id: 'file-b', kind: 'drive#file', name: 'Beta.mkv', size: 1024 },
+        ],
+      })
+    );
+  });
 });

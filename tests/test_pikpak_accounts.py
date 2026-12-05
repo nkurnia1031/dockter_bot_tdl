@@ -326,6 +326,54 @@ class PikpakAccountServiceTests(unittest.TestCase):
         self.assertEqual(self.service.list_accounts()[0]["status"], "needs_new_token")
         self.assertEqual(self.service.list_accounts()[0]["label"], "Utama")
 
+    def test_build_download_manifest_walks_nested_folders_handles_cycles_and_skips_incomplete(self):
+        self.service.add_account(make_jwt("pp-user-1"), "Utama")
+        self.server.files_pages[("dir-show", "")] = (
+            200,
+            {
+                "files": [
+                    {"id": "dir-s1", "kind": "drive#folder", "name": "Season 01", "size": "0"},
+                    {"id": "dir-empty", "kind": "drive#folder", "name": "EmptySub", "size": "0"},
+                    {"id": "f-pending", "kind": "drive#file", "name": "NotReady.mkv", "size": "99", "phase": "PHASE_TYPE_RUNNING"},
+                    {"id": "f-trash", "kind": "drive#file", "name": "Trash.mkv", "size": "99", "trashed": True},
+                ]
+            },
+        )
+        self.server.files_pages[("dir-s1", "")] = (
+            200,
+            {
+                "files": [
+                    {"id": "f-ep1", "kind": "drive#file", "name": "Ep01.mkv", "size": "2048", "phase": "PHASE_TYPE_COMPLETE"},
+                    {"id": "dir-show", "kind": "drive#folder", "name": "LoopBack", "size": "0"},
+                    {"id": "dir-evil", "kind": "drive#folder", "name": "../../Extras", "size": "0"},
+                ]
+            },
+        )
+        self.server.files_pages[("dir-evil", "")] = (
+            200,
+            {
+                "files": [
+                    {"id": "f-bonus", "kind": "drive#file", "name": "Bonus.mp4", "size": "512", "phase": "PHASE_TYPE_COMPLETE"},
+                ]
+            },
+        )
+        self.server.files_pages[("dir-empty", "")] = (200, {"files": []})
+
+        manifest = self.service.build_download_manifest(
+            "pp-user-1",
+            [
+                {"id": "dir-show", "kind": "drive#folder", "name": "Show Name", "size": 0},
+                {"id": "f-root", "kind": "drive#file", "name": "README.txt", "size": 10},
+            ],
+        )
+        self.assertEqual(manifest["empty_dirs"], ["Show Name/EmptySub"])
+        by_id = {item["file_id"]: item for item in manifest["items"]}
+        self.assertEqual(set(by_id), {"f-ep1", "f-bonus", "f-root"})
+        self.assertEqual(by_id["f-ep1"]["relative_dir"], "Show Name/Season 01")
+        self.assertEqual(by_id["f-root"]["relative_dir"], "")
+        self.assertNotIn("..", by_id["f-bonus"]["relative_dir"])
+        self.assertTrue(by_id["f-bonus"]["relative_dir"].startswith("Show Name/Season 01/"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -61,7 +61,8 @@ class PikpakLinkTransientError(RuntimeError):
 
 
 def sanitize_pikpak_component(name: str, fallback: str = "download") -> str:
-    cleaned = _UNSAFE_CHARS.sub("_", str(name or "")).strip(" .")
+    cleaned = _UNSAFE_CHARS.sub("_", str(name or ""))
+    cleaned = re.sub(r"\.{2,}", "_", cleaned).strip(" .")
     if not cleaned or cleaned in {".", ".."}:
         return fallback
     return cleaned[:240]

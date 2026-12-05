@@ -91,6 +91,7 @@
   // Explorer state
   let breadcrumbs = $state<Crumb[]>([{ id: '', name: 'Root' }]);
   let entries = $state<DriveEntry[]>([]);
+  let selectedIds = $state<string[]>([]);
   let loadingFiles = $state(false);
   let filesError = $state('');
   let filterText = $state('');
@@ -119,6 +120,7 @@
   let downloadWorkerEnabled = $derived(
     workers.find((w) => w.name === downloadWorker)?.enabled !== false
   );
+  let selectedEntries = $derived(entries.filter((item) => selectedIds.includes(item.id)));
 
   let visibleEntries = $derived.by(() => {
     const query = filterText.trim().toLowerCase();
@@ -137,6 +139,26 @@
       return a.name.localeCompare(b.name);
     });
   });
+
+  let allVisibleSelected = $derived(
+    visibleEntries.length > 0 && visibleEntries.every((item) => selectedIds.includes(item.id))
+  );
+
+  function toggleSelect(id: string) {
+    selectedIds = selectedIds.includes(id)
+      ? selectedIds.filter((item) => item !== id)
+      : [...selectedIds, id];
+  }
+
+  function toggleSelectAllVisible() {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(visibleEntries.map((item) => item.id));
+      selectedIds = selectedIds.filter((id) => !visibleSet.has(id));
+      return;
+    }
+    const merged = new Set([...selectedIds, ...visibleEntries.map((item) => item.id)]);
+    selectedIds = [...merged];
+  }
 
   function looksLikeNetscapeCookie(raw: string): boolean {
     for (const line of raw.split(/\r?\n/)) {
@@ -305,6 +327,7 @@
         (skipped ? ` (${skipped} dilewati karena sudah ada).` : '.');
       downloadDialogOpen = false;
       downloadTargets = [];
+      selectedIds = [];
       taskWorker = res.worker;
       await loadTasks(taskWorker);
     } catch (cause) {
@@ -318,6 +341,7 @@
   async function loadFolder(accountId: string | null, folderId: string) {
     const seq = ++explorerSeq;
     filesError = '';
+    selectedIds = [];
     if (!accountId) {
       entries = [];
       loadingFiles = false;
@@ -875,6 +899,32 @@
       </p>
     {/if}
 
+    {#if selectedEntries.length > 0}
+      <div
+        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50/60 px-3 py-2 text-xs dark:border-sky-800 dark:bg-sky-950/30"
+      >
+        <span class="font-bold">{selectedEntries.length} item dipilih</span>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="button primary text-xs"
+            onclick={() => openDownloadDialog(selectedEntries)}
+          >
+            <Download size={14} /> Unduh terpilih ({selectedEntries.length})
+          </button>
+          <button
+            type="button"
+            class="button text-xs"
+            onclick={() => {
+              selectedIds = [];
+            }}
+          >
+            Bersihkan pilihan
+          </button>
+        </div>
+      </div>
+    {/if}
+
     {#if !activeAccountId}
       <p class="muted text-sm">Belum ada akun PikPak aktif.</p>
     {:else if loadingFiles}
@@ -888,6 +938,14 @@
         <table class="w-full text-left text-sm">
           <thead class="muted border-b border-[var(--line)] text-xs">
             <tr>
+              <th class="w-8 py-2 pr-2">
+                <input
+                  type="checkbox"
+                  aria-label="Pilih semua item"
+                  checked={allVisibleSelected}
+                  onchange={toggleSelectAllVisible}
+                />
+              </th>
               <th class="py-2 pr-3">Nama</th>
               <th class="py-2 pr-3">Ukuran</th>
               <th class="py-2 pr-3">Diperbarui</th>
@@ -897,6 +955,14 @@
           <tbody class="divide-y divide-[var(--line)]">
             {#each visibleEntries as entry (entry.id)}
               <tr>
+                <td class="py-2.5 pr-2">
+                  <input
+                    type="checkbox"
+                    aria-label="Pilih {entry.name}"
+                    checked={selectedIds.includes(entry.id)}
+                    onchange={() => toggleSelect(entry.id)}
+                  />
+                </td>
                 <td class="py-2.5 pr-3">
                   {#if entry.kind === 'drive#folder'}
                     <button
@@ -922,16 +988,14 @@
                   {entry.modified_time ? new Date(entry.modified_time).toLocaleString() : '-'}
                 </td>
                 <td class="py-2.5 text-right">
-                  {#if entry.kind === 'drive#file'}
-                    <button
-                      type="button"
-                      class="button text-xs"
-                      aria-label="Unduh {entry.name}"
-                      onclick={() => openDownloadDialog([entry])}
-                    >
-                      <Download size={14} /> Download
-                    </button>
-                  {/if}
+                  <button
+                    type="button"
+                    class="button text-xs"
+                    aria-label="Unduh {entry.name}"
+                    onclick={() => openDownloadDialog([entry])}
+                  >
+                    <Download size={14} /> Download
+                  </button>
                 </td>
               </tr>
             {/each}
