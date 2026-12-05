@@ -136,8 +136,12 @@ def request_json(
             "User-Agent": WORKER_CLIENT_USER_AGENT,
         },
     )
+    ssl_context = gateway_client_ssl_context()
+    urlopen_kwargs: dict[str, Any] = {"timeout": timeout}
+    if ssl_context is not None:
+        urlopen_kwargs["context"] = ssl_context
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=gateway_client_ssl_context()) as response:
+        with urllib.request.urlopen(request, **urlopen_kwargs) as response:
             raw = response.read()
             return json.loads(raw.decode("utf-8")) if raw else {}
     except urllib.error.HTTPError as exc:

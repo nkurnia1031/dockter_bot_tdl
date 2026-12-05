@@ -473,8 +473,12 @@ class SupervisorApiClient:
         )
         from tme3bot.infrastructure.http_client import gateway_client_ssl_context
 
+        ssl_context = gateway_client_ssl_context()
+        urlopen_kwargs: dict[str, Any] = {"timeout": self.timeout}
+        if ssl_context is not None:
+            urlopen_kwargs["context"] = ssl_context
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout, context=gateway_client_ssl_context()) as response:
+            with urllib.request.urlopen(request, **urlopen_kwargs) as response:
                 raw = response.read(64 * 1024 + 1)
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"Gateway supervisor endpoint returned HTTP {exc.code}.") from None

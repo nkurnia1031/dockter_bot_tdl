@@ -378,8 +378,12 @@ class HttpStateStore:
                 "Content-Type": "application/json",
                 "User-Agent": WORKER_CLIENT_USER_AGENT,
             })
+        ssl_context = gateway_client_ssl_context()
+        urlopen_kwargs: dict[str, Any] = {"timeout": 30}
+        if ssl_context is not None:
+            urlopen_kwargs["context"] = ssl_context
         try:
-            with urllib.request.urlopen(request, timeout=30, context=gateway_client_ssl_context()) as response:
+            with urllib.request.urlopen(request, **urlopen_kwargs) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             raise StateApiError(
