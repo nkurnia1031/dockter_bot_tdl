@@ -298,8 +298,10 @@ class WorkerJobExecutor(
             PikpakLinkTransientError,
         )
 
+        live_origin = getattr(self.config, "live_backend_origin", None)
+        resolved_origin = live_origin() if callable(live_origin) else live_origin
         backend_url = str(
-            getattr(self.config, "live_backend_origin", "")
+            resolved_origin
             or getattr(self.config, "backend_api_url", "")
             or ""
         ).strip()

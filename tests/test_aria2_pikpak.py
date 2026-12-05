@@ -435,6 +435,41 @@ class Aria2PikpakSingleFileTests(unittest.TestCase):
         self.assertEqual(len(res["created_dirs"]), 1)
         self.assertTrue((self.target / "EmptyOnly" / "Nested").is_dir())
 
+    def test_executor_fetch_pikpak_link_calls_live_backend_origin_method(self):
+        from unittest.mock import patch
+        from tme3bot.worker.executor import WorkerJobExecutor
+
+        class _ConfigWithMethod:
+            backend_api_url = "https://ui.utama.naufix.space"
+            backend_internal_token = "tok-secret"
+
+            def live_backend_origin(self) -> str:
+                return "https://ui.utama.naufix.space"
+
+        executor = object.__new__(WorkerJobExecutor)
+        executor.config = _ConfigWithMethod()
+        captured: list[tuple[str, str, str, str]] = []
+
+        def fake_request_json(base_url, token, method, path, payload=None, *, timeout=30):
+            captured.append((base_url, token, method, path))
+            return {"url": "https://cdn.example/file.jpg", "filename": "file.jpg"}
+
+        with patch("tme3bot.worker.executor.request_json", side_effect=fake_request_json):
+            result = executor._fetch_pikpak_download_link("acc-1", "file-1")
+
+        self.assertEqual(result["url"], "https://cdn.example/file.jpg")
+        self.assertEqual(
+            captured,
+            [
+                (
+                    "https://ui.utama.naufix.space",
+                    "tok-secret",
+                    "POST",
+                    "/internal/v1/pikpak/accounts/acc-1/files/file-1/link",
+                )
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
