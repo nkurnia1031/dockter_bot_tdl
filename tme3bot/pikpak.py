@@ -8,7 +8,10 @@ ask through the drive API). Tokens are never logged, echoed or returned.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -20,9 +23,59 @@ from typing import Any
 from tme3bot.domain.models import DomainError
 
 PIKPAK_DRIVE_BASE_URL = "https://api-drive.mypikpak.com"
+PIKPAK_AUTH_BASE_URL = "https://user.mypikpak.com"
 PIKPAK_CLIENT_ID = "YUMx5nI8ZU8Ap8pm"
+PIKPAK_CLIENT_VERSION = "2.0.0"
+PIKPAK_PACKAGE_NAME = "mypikpak.com"
+PIKPAK_DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+PIKPAK_TASK_ACTIONS = frozenset({"pause", "resume", "cancel"})
+PIKPAK_WEB_CAPTCHA_SALTS: tuple[str, ...] = (
+    "C9qPpZLN8ucRTaTiUMWYS9cQvWOE",
+    "+r6CQVxjzJV6LCV",
+    "F",
+    "pFJRC",
+    "9WXYIDGrwTCz2OiVlgZa90qpECPD6olt",
+    "/750aCr4lm/Sly/c",
+    "RB+DT/gZCrbV",
+    "",
+    "CyLsf7hdkIRxRm215hl",
+    "7xHvLi2tOYP0Y92b",
+    "ZGTXXxu8E/MIWaEDB+Sm/",
+    "1UI3",
+    "E7fP5Pfijd+7K+t6Tg/NhuLq0eEUVChpJSkrKxpO",
+    "ihtqpG6FMt65+Xk+tWUH2",
+    "NhXXU9rg4XXdzo7u5o",
+)
 CAPTCHA_ERROR_CODE = 9
 UNAUTHENTICATED_ERROR_CODE = 16
+_UNSAFE_PATH_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def sanitize_pikpak_component(name: str, fallback: str = "download") -> str:
+    cleaned = _UNSAFE_PATH_CHARS.sub("_", str(name or ""))
+    cleaned = re.sub(r"\.{2,}", "_", cleaned).strip(" .")
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned[:240]
+
+
+def compute_captcha_sign(
+    device_id: str,
+    *,
+    timestamp_ms: str | None = None,
+    client_id: str = PIKPAK_CLIENT_ID,
+    client_version: str = PIKPAK_CLIENT_VERSION,
+    package_name: str = PIKPAK_PACKAGE_NAME,
+    salts: tuple[str, ...] = PIKPAK_WEB_CAPTCHA_SALTS,
+) -> tuple[str, str]:
+    ts = str(timestamp_ms or int(time.time() * 1000))
+    digest = f"{client_id}{client_version}{package_name}{device_id}{ts}"
+    for salt in salts:
+        digest = hashlib.md5((digest + salt).encode("utf-8")).hexdigest()
+    return f"1.{digest}", ts
 
 
 class PikpakTokenError(ValueError):
@@ -56,23 +109,121 @@ class ProbeResult:
 
 
 class PikpakClient:
-    def __init__(self, base_url: str = PIKPAK_DRIVE_BASE_URL, timeout: float = 15) -> None:
+    def __init__(
+        self,
+        base_url: str = PIKPAK_DRIVE_BASE_URL,
+        timeout: float = 15,
+        *,
+        auth_base_url: str | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
+        self.auth_base_url = (
+            auth_base_url.rstrip("/")
+            if auth_base_url
+            else (PIKPAK_AUTH_BASE_URL if self.base_url == PIKPAK_DRIVE_BASE_URL else self.base_url)
+        )
         self.timeout = timeout
+        self._captcha_lock = threading.Lock()
+        self._captcha_cache: dict[str, tuple[str, float]] = {}
 
-    def get(self, path: str, token: str, device_id: str, **query: str) -> ProbeResult:
+    def _cached_captcha(self, account_id: str) -> str:
+        if not account_id:
+            return ""
+        with self._captcha_lock:
+            entry = self._captcha_cache.get(account_id)
+            if entry and entry[1] > time.time():
+                return entry[0]
+            return ""
+
+    def _init_captcha(
+        self,
+        *,
+        account_id: str,
+        device_id: str,
+        action: str,
+        previous_token: str,
+    ) -> tuple[str, str]:
+        """Single-flight /v1/shield/captcha/init. Returns (captcha_token, interactive_url)."""
+        with self._captcha_lock:
+            current = self._captcha_cache.get(account_id)
+            if current and current[1] > time.time() and current[0] != previous_token:
+                return current[0], ""
+            sign, ts = compute_captcha_sign(device_id)
+            payload = {
+                "action": action,
+                "captcha_token": previous_token,
+                "client_id": PIKPAK_CLIENT_ID,
+                "device_id": device_id,
+                "meta": {
+                    "captcha_sign": sign,
+                    "client_version": PIKPAK_CLIENT_VERSION,
+                    "package_name": PIKPAK_PACKAGE_NAME,
+                    "timestamp": ts,
+                    "user_id": account_id,
+                },
+            }
+            url = (
+                f"{self.auth_base_url}/v1/shield/captcha/init"
+                f"?client_id={urllib.parse.quote(PIKPAK_CLIENT_ID, safe='')}"
+            )
+            request = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "X-Device-Id": device_id,
+                    "X-Client-Id": PIKPAK_CLIENT_ID,
+                    "X-Client-Version": PIKPAK_CLIENT_VERSION,
+                    "User-Agent": PIKPAK_DEFAULT_UA,
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    raw = response.read(256_000)
+            except urllib.error.HTTPError as exc:
+                raw = exc.read(256_000)
+            except (urllib.error.URLError, OSError, ValueError):
+                return "", ""
+            try:
+                body = json.loads(raw or b"{}")
+            except ValueError:
+                body = {}
+            if not isinstance(body, dict):
+                return "", ""
+            captcha_token = str(body.get("captcha_token") or "").strip()
+            interactive_url = str(body.get("url") or body.get("error_url") or "").strip()
+            if captcha_token and not interactive_url:
+                ttl = int(body.get("expires_in") or 300)
+                if account_id:
+                    self._captcha_cache[account_id] = (captcha_token, time.time() + max(30, ttl - 15))
+                return captcha_token, ""
+            return "", interactive_url
+
+    def _raw_get(
+        self,
+        path: str,
+        token: str,
+        device_id: str,
+        *,
+        captcha_token: str = "",
+        query: dict[str, str],
+    ) -> ProbeResult:
         url = self.base_url + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
-        request = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "X-Device-Id": device_id,
-                "X-Client-Id": PIKPAK_CLIENT_ID,
-                "Accept": "application/json",
-            },
-        )
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-Device-Id": device_id,
+            "X-Client-Id": PIKPAK_CLIENT_ID,
+            "X-Client-Version": PIKPAK_CLIENT_VERSION,
+            "User-Agent": PIKPAK_DEFAULT_UA,
+            "Accept": "application/json",
+        }
+        if captcha_token:
+            headers["X-Captcha-Token"] = captcha_token
+        request = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 status, raw = response.status, response.read(1_000_000)
@@ -95,6 +246,36 @@ class PikpakClient:
         if status == 401 or code == UNAUTHENTICATED_ERROR_CODE:
             return ProbeResult("rejected", status, body)
         return ProbeResult("transient", status, body)
+
+    def get(
+        self,
+        path: str,
+        token: str,
+        device_id: str,
+        *,
+        account_id: str = "",
+        **query: str,
+    ) -> ProbeResult:
+        used_captcha = self._cached_captcha(account_id)
+        result = self._raw_get(path, token, device_id, captcha_token=used_captcha, query=query)
+        if result.outcome != "captcha":
+            return result
+        # Lazy captcha/init retry: if server issues a non-interactive captcha_token, retry once.
+        # If server demands human verification (url non-empty), surface the block without bypassing.
+        action_path = "/drive/v1/files" if path.startswith("/drive/v1/files/") else path
+        fresh_token, interactive_url = self._init_captcha(
+            account_id=account_id,
+            device_id=device_id,
+            action=f"GET:{action_path}",
+            previous_token=used_captcha,
+        )
+        if fresh_token:
+            return self._raw_get(path, token, device_id, captcha_token=fresh_token, query=query)
+        if interactive_url:
+            merged = dict(result.body)
+            merged.setdefault("url", interactive_url)
+            return ProbeResult("captcha", result.status, merged)
+        return result
 
 
 def extract_download_url(detail: dict[str, Any]) -> str:
@@ -180,18 +361,20 @@ class PikpakAccountService:
         expires_at: int,
     ) -> dict[str, Any]:
         device_id = self.store.get_device_id(account_id) or uuid.uuid4().hex
-        about = self.client.get("/drive/v1/about", token, device_id)
-        self._raise_for_failure(about, account_id)
+        about = self.client.get("/drive/v1/about", token, device_id, account_id=account_id)
+        # Candidate token rejection must not invalidate an already-saved valid account.
+        self._raise_for_failure(about, account_id, mark_account_on_reject=False)
         listing = self.client.get(
             "/drive/v1/files",
             token,
             device_id,
+            account_id=account_id,
             parent_id="",
             limit="10",
             filters='{"trashed":{"eq":false}}',
         )
-        self._raise_for_failure(listing, account_id)
-        link_check = self._check_link(listing.body, token, device_id)
+        self._raise_for_failure(listing, account_id, mark_account_on_reject=False)
+        link_check = self._check_link(listing.body, token, device_id, account_id=account_id)
 
         quota = about.body.get("quota")
         user_type = about.body.get("user_type")
@@ -334,7 +517,9 @@ class PikpakAccountService:
             }
             if page_token:
                 query["page_token"] = page_token
-            result = self.client.get("/drive/v1/files", token, device_id, **query)
+            result = self.client.get(
+                "/drive/v1/files", token, device_id, account_id=clean_id, **query
+            )
             self._raise_for_failure(result, clean_id)
             for entry in result.body.get("files") or []:
                 if not isinstance(entry, dict):
@@ -389,6 +574,7 @@ class PikpakAccountService:
             f"/drive/v1/files/{urllib.parse.quote(clean_file, safe='')}",
             token,
             device_id,
+            account_id=clean_account,
             usage="FETCH",
             thumbnail_size="SIZE_SMALL",
         )
@@ -409,10 +595,7 @@ class PikpakAccountService:
             "file_name": str(result.body.get("name") or ""),
             "size": self._parse_int(result.body.get("size")),
             "expire": expire,
-            "user_agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
+            "user_agent": PIKPAK_DEFAULT_UA,
             "headers": {"Referer": "https://mypikpak.com/"},
         }
 
@@ -424,8 +607,6 @@ class PikpakAccountService:
         max_files: int = 2000,
         max_depth: int = 32,
     ) -> dict[str, Any]:
-        from tme3bot.worker.aria2_pikpak import sanitize_pikpak_component
-
         clean_account = str(account_id or "").strip()
         # Validate account & credentials up front before walking or dispatching.
         self._require_credentials(clean_account)
@@ -511,7 +692,14 @@ class PikpakAccountService:
             "empty_dirs": empty_dirs,
         }
 
-    def _check_link(self, listing: dict[str, Any], token: str, device_id: str) -> dict[str, Any]:
+    def _check_link(
+        self,
+        listing: dict[str, Any],
+        token: str,
+        device_id: str,
+        *,
+        account_id: str = "",
+    ) -> dict[str, Any]:
         files = [
             f
             for f in listing.get("files") or []
@@ -523,17 +711,25 @@ class PikpakAccountService:
             f"/drive/v1/files/{urllib.parse.quote(str(files[0]['id']), safe='')}",
             token,
             device_id,
+            account_id=account_id,
             usage="FETCH",
         )
         ok = result.outcome == "ok" and bool(extract_download_url(result.body))
         return {"ok": ok, "reason": "" if ok else result.outcome}
 
-    def _raise_for_failure(self, result: ProbeResult, account_id: str) -> None:
+    def _raise_for_failure(
+        self,
+        result: ProbeResult,
+        account_id: str,
+        *,
+        mark_account_on_reject: bool = True,
+    ) -> None:
         if result.outcome == "ok":
             return
         if result.outcome == "rejected":
-            # Only a definitive rejection invalidates an already saved account.
-            self.store.mark_needs_new_token(account_id, "PIKPAK_TOKEN_REJECTED")
+            if mark_account_on_reject:
+                # Only a definitive rejection of the stored token invalidates the saved account.
+                self.store.mark_needs_new_token(account_id, "PIKPAK_TOKEN_REJECTED")
             raise DomainError(
                 "PIKPAK_TOKEN_REJECTED",
                 "PikPak menolak token ini (dicabut atau tidak valid). Buat token baru.",

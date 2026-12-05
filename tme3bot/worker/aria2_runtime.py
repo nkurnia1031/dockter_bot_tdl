@@ -115,13 +115,13 @@ class Aria2Runtime:
         self.bunkr_links = Aria2BunkrLinks(
             workspace_root=self.workspace_root,
             state_root=self.state_root,
-            rpc=self._bunkr_rpc,
+            rpc=self._managed_rpc,
             tor_proxy_url=self._tor_proxy_url,
         )
         self.pikpak_downloads = Aria2PikpakDownloads(
             workspace_root=self.workspace_root,
             state_root=self.state_root,
-            rpc=self._bunkr_rpc,
+            rpc=self._managed_rpc,
             link_provider=pikpak_link_provider,
         )
         self._settings_lock = threading.Lock()
@@ -594,7 +594,7 @@ class Aria2Runtime:
     def pikpak_download_control(self, task_key: str, action: str) -> dict[str, Any]:
         return self.pikpak_downloads.control(task_key, action)
 
-    def _bunkr_rpc(self, method: str, *params: object) -> object:
+    def _managed_rpc(self, method: str, *params: object) -> object:
         secret = self.secret_file.read_text(encoding="utf-8").strip()
         if not secret:
             raise RuntimeError("Aria2 RPC is not configured.")

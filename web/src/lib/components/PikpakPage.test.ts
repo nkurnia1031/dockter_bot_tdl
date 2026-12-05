@@ -24,7 +24,7 @@ const account = {
   status: 'valid',
   scope: ['files:read'],
   expires_at: 1900000000,
-  user_type: 3,
+  user_type: 1,
   quota: { limit: '1000', usage: '10' },
   link_check: { ok: true, reason: '' },
 };
@@ -112,10 +112,10 @@ describe('PikpakPage', () => {
   });
   afterEach(() => cleanup());
 
-  it('lists saved accounts without any token field', async () => {
+  it('lists saved accounts with VIP tier and without any token field', async () => {
     render(PikpakPage);
     expect(await screen.findByText('pp-user-1')).toBeTruthy();
-    expect(screen.getByText('pp-user-1')).toBeTruthy();
+    expect(screen.getByText('VIP')).toBeTruthy();
     expect(apiMock).toHaveBeenCalledWith('/pikpak/accounts');
   });
 
@@ -206,7 +206,7 @@ describe('PikpakPage', () => {
   it('rejects uploaded Netscape HTTP Cookie File with guidance and never sends it', async () => {
     render(PikpakPage);
     await screen.findByText('pp-user-1');
-    const fileInput = screen.getByLabelText('Unggah file cookie (.txt)') as HTMLInputElement;
+    const fileInput = screen.getByLabelText('Cek unggahan berkas teks (.txt)') as HTMLInputElement;
     const cookieFile = new File(
       [
         '# Netscape HTTP Cookie File\n.mypikpak.com\tTRUE\t/\tTRUE\t1900000000\tsid\tsecret-cookie-val\n',
@@ -234,8 +234,14 @@ describe('PikpakPage', () => {
     expect(screen.queryByText('Beta.mkv')).toBeNull();
     expect(apiMock.mock.calls.length).toBe(callsBeforeFilter);
 
-    // Clear filter and sort by size descending
+    // Filter by size locally without server calls
     await fireEvent.input(screen.getByLabelText('Filter nama'), { target: { value: '' } });
+    await fireEvent.change(screen.getByLabelText('Filter ukuran'), { target: { value: 'large' } });
+    expect(screen.queryByText('Alpha.mkv')).toBeNull();
+    expect(apiMock.mock.calls.length).toBe(callsBeforeFilter);
+    await fireEvent.change(screen.getByLabelText('Filter ukuran'), { target: { value: 'all' } });
+
+    // Sort by size descending
     await fireEvent.change(screen.getByLabelText('Urutkan'), { target: { value: 'size_desc' } });
     expect(apiMock.mock.calls.length).toBe(callsBeforeFilter);
     const rowNames = screen.getAllByTestId('pikpak-entry-name').map((el) => el.textContent?.trim());

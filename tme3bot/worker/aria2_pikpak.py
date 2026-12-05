@@ -21,18 +21,19 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from tme3bot.pikpak import (
+    PIKPAK_DEFAULT_UA,
+    PIKPAK_TASK_ACTIONS,
+    sanitize_pikpak_component,
+)
+
 LOGGER = logging.getLogger(__name__)
 
 PIKPAK_MAX_ACTIVE_PER_ACCOUNT = 2
 PIKPAK_SPLIT = 8
 PIKPAK_MAX_CONN_PER_SERVER = 8
 PIKPAK_MIN_SPLIT_SIZE = "4M"
-PIKPAK_DEFAULT_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
 
-_UNSAFE_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _GID = re.compile(r"^[0-9a-fA-F]{16}$")
 _EXPIRED_LINK_ERR = re.compile(r"\b(401|403)\b|status=40[13]|forbidden|unauthorized", re.I)
 
@@ -58,14 +59,6 @@ class PikpakLinkRejectedError(RuntimeError):
 
 class PikpakLinkTransientError(RuntimeError):
     """Temporary Gateway/PikPak failure while minting a link (safe to retry)."""
-
-
-def sanitize_pikpak_component(name: str, fallback: str = "download") -> str:
-    cleaned = _UNSAFE_CHARS.sub("_", str(name or ""))
-    cleaned = re.sub(r"\.{2,}", "_", cleaned).strip(" .")
-    if not cleaned or cleaned in {".", ".."}:
-        return fallback
-    return cleaned[:240]
 
 
 def sanitize_relative_dir(relative_dir: str) -> list[str]:
@@ -362,6 +355,48 @@ class Aria2PikpakDownloads:
             current = resolved
         return current, "/".join(segments)
 
+    def _insert_skipped(
+        self,
+        *,
+        account_id: str,
+        file_id: str,
+        file_name: str,
+        relative_dir: str,
+        destination: Path,
+        size: int,
+    ) -> dict[str, Any]:
+        record = self.store.insert(
+            {
+                "account_id": account_id,
+                "file_id": file_id,
+                "file_name": file_name,
+                "relative_dir": relative_dir,
+                "destination": str(destination),
+                "expected_size": size,
+                "status": "skipped",
+                "reason_code": "FILE_EXISTS",
+                "reason_message": "File tujuan sudah ada; dilewati tanpa menimpa.",
+                "total_length": size,
+                "created_at": self.clock(),
+            }
+        )
+        return self._public_task(record)
+
+    def _schedule_transient_retry(
+        self, task: dict[str, Any], *, is_refresh: bool, message: str
+    ) -> None:
+        attempts = int(task["refresh_attempts"]) + 1
+        delay = min(300.0, float(5 * (2 ** min(attempts - 1, 6))))
+        self.store.update(
+            task["task_key"],
+            status="refreshing" if is_refresh else "pending",
+            reason_code="PIKPAK_LINK_RETRYING",
+            reason_message=message,
+            refresh_attempts=attempts,
+            next_refresh_at=self.clock() + delay,
+            download_speed=0,
+        )
+
     def enqueue(self, payload: object) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise PikpakDownloadError("Format permintaan Unduhan PikPak tidak valid.")
@@ -369,14 +404,23 @@ class Aria2PikpakDownloads:
         if not account_id:
             raise PikpakDownloadError("ID akun PikPak wajib diisi.")
         items = payload.get("items")
-        if not isinstance(items, list) or not items:
+        if items is None:
+            items = []
+        if not isinstance(items, list):
+            raise PikpakDownloadError("Daftar item Unduhan PikPak tidak valid.")
+        raw_empty_dirs = payload.get("empty_dirs") or []
+        if not isinstance(raw_empty_dirs, list):
+            raise PikpakDownloadError("Daftar folder kosong tidak valid.")
+        clean_empty_dirs = [str(d).strip() for d in raw_empty_dirs if isinstance(d, str) and d.strip()]
+        if not items and not clean_empty_dirs:
             raise PikpakDownloadError("Minimal satu item wajib dipilih untuk diunduh.")
         base_dir = self._workspace_base_dir(payload.get("directory"))
 
         # Create explicit empty directories from recursive folder walk if supplied.
-        for empty_rel in payload.get("empty_dirs") or []:
-            if isinstance(empty_rel, str) and empty_rel.strip():
-                self._resolve_target_subdir(base_dir, empty_rel)
+        created_dirs: list[str] = []
+        for empty_rel in clean_empty_dirs:
+            created_path, _ = self._resolve_target_subdir(base_dir, empty_rel)
+            created_dirs.append(str(created_path))
 
         enqueued_keys: list[str] = []
         results: list[dict[str, Any]] = []
@@ -398,22 +442,16 @@ class Aria2PikpakDownloads:
                     raise PikpakDownloadError("Nama file tujuan tidak valid.")
 
                 if destination.exists() or destination.is_symlink() or self.store.has_active_destination(str(destination)):
-                    record = self.store.insert(
-                        {
-                            "account_id": account_id,
-                            "file_id": file_id,
-                            "file_name": file_name,
-                            "relative_dir": clean_rel,
-                            "destination": str(destination),
-                            "expected_size": size,
-                            "status": "skipped",
-                            "reason_code": "FILE_EXISTS",
-                            "reason_message": "File tujuan sudah ada; dilewati tanpa menimpa.",
-                            "total_length": size,
-                            "created_at": self.clock(),
-                        }
+                    results.append(
+                        self._insert_skipped(
+                            account_id=account_id,
+                            file_id=file_id,
+                            file_name=file_name,
+                            relative_dir=clean_rel,
+                            destination=destination,
+                            size=size,
+                        )
                     )
-                    results.append(self._public_task(record))
                     continue
 
                 if size == 0:
@@ -421,22 +459,16 @@ class Aria2PikpakDownloads:
                         with open(destination, "xb"):
                             pass
                     except FileExistsError:
-                        record = self.store.insert(
-                            {
-                                "account_id": account_id,
-                                "file_id": file_id,
-                                "file_name": file_name,
-                                "relative_dir": clean_rel,
-                                "destination": str(destination),
-                                "expected_size": 0,
-                                "status": "skipped",
-                                "reason_code": "FILE_EXISTS",
-                                "reason_message": "File tujuan sudah ada; dilewati tanpa menimpa.",
-                                "total_length": 0,
-                                "created_at": self.clock(),
-                            }
+                        results.append(
+                            self._insert_skipped(
+                                account_id=account_id,
+                                file_id=file_id,
+                                file_name=file_name,
+                                relative_dir=clean_rel,
+                                destination=destination,
+                                size=0,
+                            )
                         )
-                        results.append(self._public_task(record))
                         continue
                     record = self.store.insert(
                         {
@@ -473,13 +505,14 @@ class Aria2PikpakDownloads:
                 enqueued_keys.append(record["task_key"])
 
             # Immediately dispatch up to the per-account concurrency ceiling.
-            self.tick()
+            if enqueued_keys:
+                self.tick()
 
         for task_key in enqueued_keys:
             refreshed = self.store.get(task_key)
             if refreshed is not None:
                 results.append(self._public_task(refreshed))
-        return {"items": results}
+        return {"items": results, "created_dirs": created_dirs}
 
     def tick(self) -> None:
         with self._tick_lock:
@@ -565,7 +598,7 @@ class Aria2PikpakDownloads:
                         total_length=total,
                         download_speed=0,
                         reason_code=f"ARIA2_ERROR_{error_code}" if error_code else "ARIA2_ERROR",
-                        reason_message="Unduhan Aria2 terhenti karena error.",
+                        reason_message="Unduhan PikPak terhenti karena error.",
                     )
 
     @staticmethod
@@ -618,29 +651,17 @@ class Aria2PikpakDownloads:
             )
             return
         except PikpakLinkTransientError as exc:
-            attempts = int(task["refresh_attempts"]) + 1
-            delay = min(300.0, float(5 * (2 ** min(attempts - 1, 6))))
-            self.store.update(
-                task["task_key"],
-                status="refreshing" if is_refresh else "pending",
-                reason_code="PIKPAK_LINK_RETRYING",
-                reason_message=str(exc) or "Gagal sementara meminta link PikPak; mencoba ulang…",
-                refresh_attempts=attempts,
-                next_refresh_at=self.clock() + delay,
-                download_speed=0,
+            self._schedule_transient_retry(
+                task,
+                is_refresh=is_refresh,
+                message=str(exc) or "Gagal sementara meminta link PikPak; mencoba ulang…",
             )
             return
         except Exception:
-            attempts = int(task["refresh_attempts"]) + 1
-            delay = min(300.0, float(5 * (2 ** min(attempts - 1, 6))))
-            self.store.update(
-                task["task_key"],
-                status="refreshing" if is_refresh else "pending",
-                reason_code="PIKPAK_LINK_RETRYING",
-                reason_message="Gagal sementara menghubungi Gateway untuk link PikPak.",
-                refresh_attempts=attempts,
-                next_refresh_at=self.clock() + delay,
-                download_speed=0,
+            self._schedule_transient_retry(
+                task,
+                is_refresh=is_refresh,
+                message="Gagal sementara menghubungi Gateway untuk link PikPak.",
             )
             return
 
@@ -658,9 +679,13 @@ class Aria2PikpakDownloads:
         dest = Path(task["destination"])
         options = self._build_aria2_options(dest, link_info)
         old_gid = task["gid"]
-        if is_refresh and old_gid:
-            # Clean up stopped error GID result before re-adding with continue=true
+        if old_gid:
+            # Remove any old stopped/paused GID before re-adding with continue=true
             # so aria2 resumes seamlessly from the existing .aria2 partial file.
+            try:
+                self.rpc("forceRemove", old_gid)
+            except Exception:
+                pass
             try:
                 self.rpc("removeDownloadResult", old_gid)
             except Exception:
@@ -753,7 +778,7 @@ class Aria2PikpakDownloads:
 
     def control(self, task_key: str, action: str) -> dict[str, Any]:
         clean_action = str(action or "").strip().lower()
-        if clean_action not in {"pause", "resume", "cancel"}:
+        if clean_action not in PIKPAK_TASK_ACTIONS:
             raise PikpakDownloadError("Aksi tugas PikPak tidak dikenal.")
         with self._tick_lock:
             task = self.store.get(task_key)
@@ -783,7 +808,11 @@ class Aria2PikpakDownloads:
             if clean_action == "resume":
                 if status in {"complete", "skipped", "cancelled"}:
                     raise PikpakDownloadError("Tugas sudah selesai dan tidak dapat dilanjutkan.")
-                if gid and status == "paused":
+                # Enforce the per-account concurrency ceiling even when unpausing.
+                slot_available = (
+                    self.store.count_in_flight(task["account_id"]) < self.max_active_per_account
+                )
+                if gid and status == "paused" and slot_available:
                     try:
                         self.rpc("unpause", gid)
                         updated = self.store.update(
@@ -801,13 +830,14 @@ class Aria2PikpakDownloads:
                 self.store.update(
                     task["task_key"],
                     status="pending",
-                    reason_code="",
-                    reason_message="",
+                    reason_code="" if slot_available else "PIKPAK_WAITING_SLOT",
+                    reason_message="" if slot_available else "Menunggu slot unduhan akun tersedia.",
                     captcha_url="",
                     refresh_attempts=0,
                     next_refresh_at=0,
                 )
-                self.tick()
+                if slot_available:
+                    self.tick()
                 refreshed = self.store.get(task["task_key"])
                 return {"item": self._public_task(refreshed or task)}
 

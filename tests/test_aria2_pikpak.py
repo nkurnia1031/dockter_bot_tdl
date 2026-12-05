@@ -393,6 +393,48 @@ class Aria2PikpakSingleFileTests(unittest.TestCase):
         assert t3_now is not None
         self.assertEqual(t3_now["status"], "active")
 
+    def test_resume_respects_max_two_active_cap_when_other_files_filled_slots(self):
+        res = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "items": [
+                    {"file_id": "f1", "file_name": "a.bin", "relative_dir": "", "size": 1024},
+                    {"file_id": "f2", "file_name": "b.bin", "relative_dir": "", "size": 1024},
+                    {"file_id": "f3", "file_name": "c.bin", "relative_dir": "", "size": 1024},
+                ],
+            }
+        )
+        t1, t2, t3 = res["items"]
+        self.manager.control(t1["task_key"], "pause")
+        # Tick promotes t3 into the freed slot -> now t2 and t3 are active (2/2)
+        self.manager.tick()
+        self.assertEqual(self.manager.store.get(t3["task_key"])["status"], "active")
+
+        # Resuming t1 while 2 files are already active must queue it as pending, NOT unpause it
+        resumed = self.manager.control(t1["task_key"], "resume")
+        self.assertEqual(resumed["item"]["status"], "pending")
+        self.assertEqual(self.manager.store.count_in_flight("acc-1"), 2)
+
+        # Once t2 completes, tick promotes t1 into the newly opened slot
+        self.rpc.status[t2["gid"]]["status"] = "complete"
+        self.manager.tick()
+        self.assertEqual(self.manager.store.get(t1["task_key"])["status"], "active")
+        self.assertEqual(self.manager.store.count_in_flight("acc-1"), 2)
+
+    def test_empty_folder_only_enqueue_creates_directory_without_failing(self):
+        res = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "items": [],
+                "empty_dirs": ["EmptyOnly/Nested"],
+            }
+        )
+        self.assertEqual(res["items"], [])
+        self.assertEqual(len(res["created_dirs"]), 1)
+        self.assertTrue((self.target / "EmptyOnly" / "Nested").is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

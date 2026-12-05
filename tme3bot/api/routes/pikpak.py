@@ -10,6 +10,7 @@ from tme3bot.api.schemas import (
 )
 from tme3bot.domain.models import DomainError
 from tme3bot.infrastructure.http_client import JsonHttpError
+from tme3bot.pikpak import PIKPAK_TASK_ACTIONS
 
 
 def _service(context):
@@ -23,13 +24,18 @@ def _service(context):
     return service
 
 
-def _dispatch_worker_pikpak(context, worker: str, method_name: str, *args, require_enabled: bool = True):
+def _require_worker(context, worker: str, *, require_enabled: bool = True) -> dict:
     registry = getattr(context, "worker_registry", None)
     record = registry.get(worker) if registry is not None else None
     if record is None:
         raise DomainError("WORKER_NOT_FOUND", "Worker tidak ditemukan.", status_code=404)
     if require_enabled and not bool(record.get("enabled", True)):
         raise DomainError("WORKER_DISABLED", "Worker sedang nonaktif.", status_code=409)
+    return record
+
+
+def _dispatch_worker_pikpak(context, worker: str, method_name: str, *args, require_enabled: bool = True):
+    _require_worker(context, worker, require_enabled=require_enabled)
     dispatcher = getattr(context, "worker_dispatcher", None)
     call = getattr(dispatcher, method_name, None) if dispatcher is not None else None
     if not callable(call):
@@ -139,12 +145,7 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
     ):
         del actor
         worker_name = str(body.worker).strip()
-        registry = getattr(context, "worker_registry", None)
-        record = registry.get(worker_name) if registry is not None else None
-        if record is None:
-            raise DomainError("WORKER_NOT_FOUND", "Worker tidak ditemukan.", status_code=404)
-        if not bool(record.get("enabled", True)):
-            raise DomainError("WORKER_DISABLED", "Worker sedang nonaktif.", status_code=409)
+        _require_worker(context, worker_name, require_enabled=True)
         manifest = _service(context).build_download_manifest(
             account_id,
             [
@@ -173,6 +174,7 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
             "worker": worker_name,
             "account_id": manifest["account_id"],
             "items": worker_result.get("items") or [],
+            "created_dirs": worker_result.get("created_dirs") or [],
         }
 
     @app.get("/api/v1/pikpak/workers/{name}/tasks")
@@ -193,7 +195,7 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         actor=Depends(current_actor),
     ):
         del actor
-        if action not in {"pause", "resume", "cancel"}:
+        if action not in PIKPAK_TASK_ACTIONS:
             raise DomainError(
                 "PIKPAK_TASK_ACTION_INVALID",
                 "Aksi task PikPak tidak dikenal.",

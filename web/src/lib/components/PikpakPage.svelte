@@ -71,6 +71,7 @@
 
   type Crumb = { id: string; name: string };
   type SortMode = 'name_asc' | 'name_desc' | 'size_desc' | 'size_asc';
+  type SizeFilter = 'all' | 'small' | 'medium' | 'large';
 
   const COOKIE_GUIDANCE =
     'File cookie Netscape tidak didukung oleh PikPak karena web PikPak menyimpan sesi di localStorage, bukan HTTP Cookie. Buat Token pribadi PikPak di pengaturan akun web mypikpak.com lalu tempel di sini.';
@@ -97,6 +98,7 @@
   let loadingFiles = $state(false);
   let filesError = $state('');
   let filterText = $state('');
+  let sizeFilter = $state<SizeFilter>('all');
   let sortMode = $state<SortMode>('name_asc');
   let explorerSeq = 0;
 
@@ -125,11 +127,20 @@
   );
   let selectedEntries = $derived(entries.filter((item) => selectedIds.includes(item.id)));
 
+  const MIB_100 = 100 * 1024 * 1024;
+  const GIB_1 = 1024 * 1024 * 1024;
+
   let visibleEntries = $derived.by(() => {
     const query = filterText.trim().toLowerCase();
-    const filtered = query
-      ? entries.filter((item) => item.name.toLowerCase().includes(query))
-      : entries;
+    const filtered = entries.filter((item) => {
+      if (query && !item.name.toLowerCase().includes(query)) return false;
+      if (sizeFilter === 'all') return true;
+      if (item.kind === 'drive#folder') return false;
+      const size = Number(item.size || 0);
+      if (sizeFilter === 'small') return size < MIB_100;
+      if (sizeFilter === 'medium') return size >= MIB_100 && size <= GIB_1;
+      return size > GIB_1;
+    });
     return [...filtered].sort((a, b) => {
       const aFolder = a.kind === 'drive#folder' ? 0 : 1;
       const bFolder = b.kind === 'drive#folder' ? 0 : 1;
@@ -589,6 +600,8 @@
   }
 
   const statusLabel = (status: string) => (status === 'valid' ? 'Valid' : 'Perlu token baru');
+  const tierLabel = (userType?: number | null) =>
+    userType === 1 ? 'VIP' : userType === 2 ? 'Free' : userType != null ? 'Standar' : '';
   const expiry = (value?: number | null) => (value ? new Date(value * 1000).toLocaleString() : '-');
 
   onMount(() => {
@@ -676,7 +689,7 @@
       </button>
       <div class="border-t border-[var(--line)] pt-3">
         <label class="muted block text-xs font-semibold" for="pikpak-cookie-file">
-          Unggah file cookie (.txt)
+          Cek unggahan berkas teks (.txt)
         </label>
         <input
           id="pikpak-cookie-file"
@@ -701,6 +714,7 @@
           {#each accounts as account (account.id)}
             {@const isActive = account.id === activeAccountId}
             {@const isBusy = busyAccountId === account.id}
+            {@const tier = tierLabel(account.user_type)}
             <li
               class="space-y-2 rounded-xl border p-3 text-sm {isActive
                 ? 'border-sky-400 bg-sky-50/40 dark:border-sky-700 dark:bg-sky-950/20'
@@ -714,6 +728,15 @@
                       class="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-bold text-sky-800 dark:bg-sky-950 dark:text-sky-200"
                     >
                       Aktif
+                    </span>
+                  {/if}
+                  {#if tier}
+                    <span
+                      class="rounded px-1.5 py-0.5 text-xs font-bold {tier === 'VIP'
+                        ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200'
+                        : 'bg-[var(--panel)] text-[var(--muted)]'}"
+                    >
+                      {tier}
                     </span>
                   {/if}
                   <span
@@ -877,6 +900,17 @@
           bind:value={filterText}
           disabled={!activeAccountId}
         />
+        <select
+          class="field w-40 text-xs"
+          aria-label="Filter ukuran"
+          bind:value={sizeFilter}
+          disabled={!activeAccountId}
+        >
+          <option value="all">Semua ukuran</option>
+          <option value="small">&lt; 100 MiB</option>
+          <option value="medium">100 MiB – 1 GiB</option>
+          <option value="large">&gt; 1 GiB</option>
+        </select>
         <select
           class="field w-44 text-xs"
           aria-label="Urutkan"

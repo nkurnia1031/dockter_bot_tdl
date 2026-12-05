@@ -186,14 +186,21 @@ class PikpakAccountServiceTests(unittest.TestCase):
 
     def test_replace_token_enforces_matching_user_and_preserves_label(self):
         self.service.add_account(make_jwt("pp-user-1"), "Drive Utama")
-        # Mark needs_new_token first via definitive rejection on replace
+        # A rejected unsaved candidate token must NOT invalidate an already-valid saved account
         self.server.about_response = (401, {"error_code": 16, "error": "unauthenticated"})
         with self.assertRaises(DomainError) as rejected:
             self.service.replace_token("pp-user-1", make_jwt("pp-user-1"))
         self.assertEqual(rejected.exception.code, "PIKPAK_TOKEN_REJECTED")
         saved = self.service.list_accounts()[0]
-        self.assertEqual(saved["status"], "needs_new_token")
+        self.assertEqual(saved["status"], "valid")
         self.assertEqual(saved["label"], "Drive Utama")
+
+        # Definitive rejection on stored token (during list_files) marks needs_new_token
+        self.server.files_pages[("", "")] = (401, {"error_code": 16, "error": "unauthenticated"})
+        with self.assertRaises(DomainError):
+            self.service.list_files("pp-user-1")
+        self.assertEqual(self.service.list_accounts()[0]["status"], "needs_new_token")
+        self.server.files_pages.clear()
 
         # Mismatched user id must be rejected without touching the account
         self.server.about_response = (
@@ -218,6 +225,37 @@ class PikpakAccountServiceTests(unittest.TestCase):
             self.service.replace_token("pp-user-1", make_jwt("pp-user-1"))
         self.assertEqual(busy.exception.code, "PIKPAK_UNAVAILABLE")
         self.assertEqual(self.service.list_accounts()[0]["status"], "valid")
+
+    def test_captcha_init_signs_and_retries_once_when_non_interactive_token_issued(self):
+        # First call returns captcha_invalid; once X-Captcha-Token is sent, succeed
+        original_get = self.service.client._raw_get
+        calls = {"n": 0}
+
+        def guarded_raw_get(path, token, device_id, *, captcha_token="", query):
+            if path == "/drive/v1/about" and not captcha_token:
+                calls["n"] += 1
+                self.server.about_response = (
+                    400,
+                    {"error_code": 9, "error": "captcha_invalid"},
+                )
+            elif path == "/drive/v1/about" and captcha_token == "fresh-cap-tok":
+                self.server.about_response = (
+                    200,
+                    {"kind": "drive#about", "user_type": 1, "quota": {"limit": "1000", "usage": "10"}},
+                )
+            return original_get(path, token, device_id, captcha_token=captcha_token, query=query)
+
+        self.server.captcha_init_response = (200, {"captcha_token": "fresh-cap-tok", "expires_in": 300, "url": ""})
+        self.service.client._raw_get = guarded_raw_get
+        account = self.service.add_account(make_jwt("pp-cap-1"), "VIP")
+        self.assertEqual(account["user_type"], 1)
+        self.assertEqual(calls["n"], 1)
+        init_reqs = [r for r in self.server.requests if r.get("path") == "/v1/shield/captcha/init"]
+        self.assertEqual(len(init_reqs), 1)
+        meta = init_reqs[0]["body"]["meta"]
+        self.assertRegex(meta["captcha_sign"], r"^1\.[0-9a-f]{32}$")
+        self.assertEqual(meta["user_id"], "pp-cap-1")
+        self.assertEqual(init_reqs[0]["client_version"], "2.0.0")
 
     def test_netscape_cookie_file_is_rejected_with_guidance_and_no_echo(self):
         cookie_text = (
