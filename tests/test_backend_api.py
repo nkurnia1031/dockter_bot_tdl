@@ -3745,6 +3745,39 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(blocked.status_code, 409)
         self.assertEqual(blocked.json()["error"]["code"], "WORKER_DISABLED")
 
+    def test_pikpak_task_controls_and_internal_captcha_url_surface(self):
+        client = TestClient(create_backend_app(self.context))
+        auth = self.login(42)
+        self.assertEqual(
+            client.post("/api/v1/pikpak/accounts", headers=auth, json={"token": make_jwt("pp-c1"), "label": "C1"}).status_code,
+            201,
+        )
+        self.fake_pikpak.file_details["f-cap"] = (
+            400,
+            {"error_code": 9, "error": "captcha_required", "url": "https://mypikpak.com/verify/123"},
+        )
+        cap_resp = client.post(
+            "/internal/v1/pikpak/accounts/pp-c1/files/f-cap/link",
+            headers={"Authorization": f"Bearer {self.context.config.backend_internal_token}"},
+        )
+        self.assertEqual(cap_resp.status_code, 409)
+        self.assertEqual(cap_resp.json()["error"]["code"], "PIKPAK_CAPTCHA_REQUIRED")
+        self.assertEqual(
+            cap_resp.json()["error"]["details"]["captcha_url"],
+            "https://mypikpak.com/verify/123",
+        )
+
+        paused = client.post("/api/v1/pikpak/workers/local/tasks/pk-1/pause", headers=auth)
+        self.assertEqual(paused.status_code, 200)
+        self.assertEqual(paused.json()["item"]["status"], "paused")
+
+        cancelled = client.post("/api/v1/pikpak/workers/local/tasks/pk-1/cancel", headers=auth)
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertEqual(cancelled.json()["item"]["status"], "cancelled")
+
+        unknown = client.post("/api/v1/pikpak/workers/local/tasks/pk-1/explode", headers=auth)
+        self.assertEqual(unknown.status_code, 404)
+
     def test_decrypt_history_rejects_oversized_result_without_echoing_it(self):
         oversized = "private-" + ("x" * 65536)
         response = self.client.post(

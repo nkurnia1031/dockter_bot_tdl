@@ -310,4 +310,90 @@ describe('PikpakPage', () => {
       })
     );
   });
+
+  it('controls worker tasks (pause, resume, cancel) and surfaces captcha holds clearly', async () => {
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({
+          items: [{ ...account, link_check: undefined }],
+          active_account_id: 'pp-user-1',
+        });
+      }
+      if (path.startsWith('/pikpak/accounts/pp-user-1/files')) {
+        return Promise.resolve({ account_id: 'pp-user-1', parent_id: '', items: [] });
+      }
+      if (path === '/workers') {
+        return Promise.resolve({ items: [{ name: 'bot.worker1.naufix.space', enabled: true }] });
+      }
+      if (path === '/pikpak/workers/bot.worker1.naufix.space/tasks') {
+        return Promise.resolve({
+          items: [
+            {
+              task_key: 'pk-act',
+              gid: '0000000000000001',
+              account_id: 'pp-user-1',
+              file_id: 'f1',
+              file_name: 'Running.mkv',
+              relative_dir: '',
+              destination: '/workspace/aria2/Running.mkv',
+              expected_size: 4096,
+              status: 'active',
+              reason_code: '',
+              reason_message: '',
+              captcha_url: '',
+              completed_length: 1024,
+              total_length: 4096,
+              download_speed: 256,
+            },
+            {
+              task_key: 'pk-cap',
+              gid: '',
+              account_id: 'pp-user-1',
+              file_id: 'f2',
+              file_name: 'Blocked.mkv',
+              relative_dir: '',
+              destination: '/workspace/aria2/Blocked.mkv',
+              expected_size: 2048,
+              status: 'captcha_blocked',
+              reason_code: 'PIKPAK_CAPTCHA_REQUIRED',
+              reason_message: 'PikPak meminta verifikasi captcha.',
+              captcha_url: 'https://mypikpak.com/shield/verify?id=abc',
+              completed_length: 0,
+              total_length: 2048,
+              download_speed: 0,
+            },
+          ],
+        });
+      }
+      return Promise.resolve({ items: [] });
+    });
+    postMock.mockResolvedValue({ item: { task_key: 'pk-act', status: 'paused' } });
+
+    render(PikpakPage);
+    expect(await screen.findByText('Running.mkv')).toBeTruthy();
+    expect(screen.getByText('Tertahan captcha')).toBeTruthy();
+    const verifyLink = screen.getByRole('link', { name: /Buka verifikasi PikPak/ }) as HTMLAnchorElement;
+    expect(verifyLink.href).toBe('https://mypikpak.com/shield/verify?id=abc');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Jeda Running.mkv' }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith(
+        '/pikpak/workers/bot.worker1.naufix.space/tasks/pk-act/pause'
+      )
+    );
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Lanjutkan Blocked.mkv' }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith(
+        '/pikpak/workers/bot.worker1.naufix.space/tasks/pk-cap/resume'
+      )
+    );
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Batalkan Running.mkv' }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith(
+        '/pikpak/workers/bot.worker1.naufix.space/tasks/pk-act/cancel'
+      )
+    );
+  });
 });

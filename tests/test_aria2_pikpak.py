@@ -292,6 +292,107 @@ class Aria2PikpakSingleFileTests(unittest.TestCase):
         self.assertEqual(tasks_by_file["f4"]["status"], "pending")
         self.assertEqual(len(self.links.calls), 4)
 
+    def test_expired_link_403_triggers_refresh_and_resumes_with_continue_true(self):
+        res = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "items": [{"file_id": "f1", "file_name": "BigMovie.mkv", "relative_dir": "", "size": 2048}],
+            }
+        )
+        task_key = res["items"][0]["task_key"]
+        old_gid = res["items"][0]["gid"]
+        self.assertEqual(len(self.links.calls), 1)
+
+        # Simulate mid-download HTTP 403 link expiry with partial data already downloaded
+        self.rpc.status[old_gid] = {
+            "gid": old_gid,
+            "status": "error",
+            "errorCode": "24",
+            "errorMessage": "The response status is not successful. status=403",
+            "completedLength": "1024",
+            "totalLength": "2048",
+            "downloadSpeed": "0",
+        }
+        self.manager.tick()
+
+        # Should have requested a fresh link, cleaned old result, and re-added with continue=true
+        self.assertEqual(len(self.links.calls), 2)
+        add_calls = [c for c in self.rpc.calls if c[0] == "addUri"]
+        self.assertEqual(len(add_calls), 2)
+        fresh_urls, fresh_opts = add_calls[1][1]
+        self.assertIn("seq=2", fresh_urls[0])
+        self.assertEqual(fresh_opts["continue"], "true")
+        self.assertIn(("removeDownloadResult", (old_gid,)), self.rpc.calls)
+
+        updated = self.manager.store.get(task_key)
+        assert updated is not None
+        self.assertEqual(updated["status"], "active")
+        self.assertNotEqual(updated["gid"], old_gid)
+
+    def test_captcha_with_url_and_empty_token_holds_task_clearly_without_bypass(self):
+        self.links.error = PikpakLinkBlockedError(
+            "PikPak meminta verifikasi captcha.",
+            captcha_url="https://mypikpak.com/shield/verify?id=abc",
+        )
+        res = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "items": [{"file_id": "f-cap", "file_name": "Guarded.mkv", "relative_dir": "", "size": 1024}],
+            }
+        )
+        item = res["items"][0]
+        self.assertEqual(item["status"], "captcha_blocked")
+        self.assertEqual(item["reason_code"], "PIKPAK_CAPTCHA_REQUIRED")
+        self.assertEqual(item["captcha_url"], "https://mypikpak.com/shield/verify?id=abc")
+        self.assertEqual(self.rpc.calls, [])
+
+        # Subsequent ticks must NOT retry or attempt to bypass the captcha hold
+        self.manager.tick()
+        self.manager.tick()
+        self.assertEqual(len(self.links.calls), 1)
+
+        # Once the operator resolves captcha manually and resumes, download starts cleanly
+        self.links.error = None
+        resumed = self.manager.control(item["task_key"], "resume")
+        self.assertEqual(resumed["item"]["status"], "active")
+        self.assertEqual(resumed["item"]["captcha_url"], "")
+        self.assertEqual(len(self.links.calls), 2)
+
+    def test_operator_pause_resume_and_cancel_controls_and_slot_release(self):
+        res = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "items": [
+                    {"file_id": "f1", "file_name": "one.bin", "relative_dir": "", "size": 1024},
+                    {"file_id": "f2", "file_name": "two.bin", "relative_dir": "", "size": 1024},
+                    {"file_id": "f3", "file_name": "three.bin", "relative_dir": "", "size": 1024},
+                ],
+            }
+        )
+        t1, t2, t3 = res["items"]
+        self.assertEqual([t1["status"], t2["status"], t3["status"]], ["active", "active", "pending"])
+
+        paused = self.manager.control(t1["task_key"], "pause")
+        self.assertEqual(paused["item"]["status"], "paused")
+        self.assertIn(("forcePause", (t1["gid"],)), self.rpc.calls)
+
+        resumed = self.manager.control(t1["task_key"], "resume")
+        self.assertEqual(resumed["item"]["status"], "active")
+        self.assertIn(("unpause", (t1["gid"],)), self.rpc.calls)
+
+        cancelled = self.manager.control(t2["task_key"], "cancel")
+        self.assertEqual(cancelled["item"]["status"], "cancelled")
+        self.assertIn(("forceRemove", (t2["gid"],)), self.rpc.calls)
+        self.assertIn(("removeDownloadResult", (t2["gid"],)), self.rpc.calls)
+
+        # Cancelling t2 freed a slot, immediately promoting t3 to active
+        t3_now = self.manager.store.get(t3["task_key"])
+        assert t3_now is not None
+        self.assertEqual(t3_now["status"], "active")
+
 
 if __name__ == "__main__":
     unittest.main()

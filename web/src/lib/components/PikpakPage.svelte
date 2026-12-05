@@ -7,7 +7,9 @@
     FileText,
     Folder,
     KeyRound,
+    Pause,
     Pencil,
+    Play,
     RefreshCw,
     Save,
     Trash2,
@@ -111,6 +113,7 @@
   let taskWorker = $state('');
   let tasks = $state<PikpakTask[]>([]);
   let loadingTasks = $state(false);
+  let busyTaskKey = $state('');
   let tasksError = $state('');
   let taskPollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -278,6 +281,28 @@
       stopTaskPolling();
     } finally {
       if (!quiet) loadingTasks = false;
+    }
+  }
+
+  function safeCaptchaUrl(raw?: string): string {
+    const clean = String(raw || '').trim();
+    return /^https:\/\//i.test(clean) ? clean : '';
+  }
+
+  async function controlTask(task: PikpakTask, action: 'pause' | 'resume' | 'cancel') {
+    if (!taskWorker || busyTaskKey) return;
+    busyTaskKey = task.task_key;
+    tasksError = '';
+    try {
+      await post<{ item: PikpakTask }>(
+        `/pikpak/workers/${encodeURIComponent(taskWorker)}/tasks/${encodeURIComponent(task.task_key)}/${action}`
+      );
+      await loadTasks(taskWorker, true);
+    } catch (cause) {
+      tasksError =
+        cause instanceof Error ? cause.message : 'Gagal menjalankan aksi tugas PikPak.';
+    } finally {
+      busyTaskKey = '';
     }
   }
 
@@ -1057,13 +1082,61 @@
       <ul class="space-y-2">
         {#each tasks as task (task.task_key)}
           {@const pct = progressPercent(task)}
+          {@const isTerminal = ['complete', 'skipped', 'cancelled'].includes(task.status)}
+          {@const canPause = ['active', 'queued', 'pending', 'refreshing'].includes(task.status)}
+          {@const canResume = ['paused', 'captcha_blocked', 'error'].includes(task.status)}
+          {@const captchaHref = safeCaptchaUrl(task.captcha_url)}
+          {@const taskBusy = busyTaskKey === task.task_key}
           <li class="space-y-1.5 rounded-xl border border-[var(--line)] p-3 text-sm">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="min-w-0">
                 <b class="break-all">{task.relative_dir ? `${task.relative_dir}/` : ''}{task.file_name}</b>
-                <span class="muted ml-2 text-xs">{taskStatusLabel(task.status)}</span>
+                <span
+                  class="ml-2 rounded px-1.5 py-0.5 text-xs font-bold {task.status === 'captcha_blocked'
+                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200'
+                    : task.status === 'error'
+                      ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-200'
+                      : 'bg-[var(--panel)] text-[var(--muted)]'}"
+                >
+                  {taskStatusLabel(task.status)}
+                </span>
               </div>
-              <span class="text-xs font-bold">{pct}%</span>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="text-xs font-bold">{pct}%</span>
+                {#if canPause}
+                  <button
+                    type="button"
+                    class="button text-xs"
+                    aria-label="Jeda {task.file_name}"
+                    disabled={taskBusy}
+                    onclick={() => void controlTask(task, 'pause')}
+                  >
+                    <Pause size={13} /> Jeda
+                  </button>
+                {/if}
+                {#if canResume}
+                  <button
+                    type="button"
+                    class="button text-xs"
+                    aria-label="Lanjutkan {task.file_name}"
+                    disabled={taskBusy}
+                    onclick={() => void controlTask(task, 'resume')}
+                  >
+                    <Play size={13} /> Lanjutkan
+                  </button>
+                {/if}
+                {#if !isTerminal}
+                  <button
+                    type="button"
+                    class="button text-xs text-rose-700 dark:text-rose-300"
+                    aria-label="Batalkan {task.file_name}"
+                    disabled={taskBusy}
+                    onclick={() => void controlTask(task, 'cancel')}
+                  >
+                    <X size={13} /> Batalkan
+                  </button>
+                {/if}
+              </div>
             </div>
             <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel)]">
               <div class="h-full bg-sky-500 transition-all" style="width: {pct}%"></div>
@@ -1077,8 +1150,21 @@
               </span>
               <span class="break-all font-mono">{task.destination}</span>
             </div>
-            {#if task.reason_message}
-              <p class="text-xs text-amber-700 dark:text-amber-300">{task.reason_message}</p>
+            {#if task.reason_message || captchaHref}
+              <p class="text-xs text-amber-700 dark:text-amber-300">
+                {task.reason_message}
+                {#if captchaHref}
+                  {' '}
+                  <a
+                    href={captchaHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="font-bold underline"
+                  >
+                    Buka verifikasi PikPak
+                  </a>
+                {/if}
+              </p>
             {/if}
           </li>
         {/each}
