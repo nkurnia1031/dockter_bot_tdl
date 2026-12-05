@@ -228,6 +228,10 @@ _Avoid_: Storage, katalog Storage.
 Salinan file atau folder dari Akun PikPak ke folder `/workspace` pada Worker pilihan operator lewat Aria2. Folder diunduh rekursif dengan struktur relatif tetap; link unduh PikPak dibuat ulang oleh Gateway tepat sebelum dipakai karena cepat kedaluwarsa.
 _Avoid_: Unduhan Aria2 (link statis), Unduhan Storage.
 
+**Batch Unduhan PikPak**:
+Pengelompokan tampilan **Unduhan PikPak** pada satu folder tujuan `/workspace` di Worker yang berisi pohon folder bertingkat (collapsible) sesuai struktur relatif sumber. Setiap simpul folder menampilkan hitungan file langsung dan subfolder langsung di level tersebut serta ringkasan progres agregat.
+_Avoid_: Job konversi media, antrean global Aria2.
+
 ## Storage
 
 **Unduhan Storage**:

@@ -264,8 +264,8 @@ describe('PikpakPage', () => {
     });
     render(PikpakPage);
     expect(await screen.findByText('Beta.mkv')).toBeTruthy();
-    // Task panel shows active task progress
-    expect(await screen.findByText('50%')).toBeTruthy();
+    // Task panel shows active task progress (batch header + item row)
+    expect((await screen.findAllByText('50%')).length).toBeGreaterThanOrEqual(1);
 
     // Click download on single file Beta.mkv
     await fireEvent.click(screen.getByRole('button', { name: 'Unduh Beta.mkv' }));
@@ -401,5 +401,152 @@ describe('PikpakPage', () => {
         '/pikpak/workers/bot.worker1.naufix.space/tasks/pk-act/cancel'
       )
     );
+  });
+
+  it('renders tasks grouped into batches with collapsible nested folders, direct counts, and group controls', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({
+          items: [{ ...account, link_check: undefined }],
+          active_account_id: 'pp-user-1',
+        });
+      }
+      if (path.startsWith('/pikpak/accounts/pp-user-1/files')) {
+        return Promise.resolve({ account_id: 'pp-user-1', parent_id: '', items: [] });
+      }
+      if (path === '/workers') {
+        return Promise.resolve({ items: [{ name: 'bot.worker1.naufix.space', enabled: true }] });
+      }
+      if (path === '/pikpak/workers/bot.worker1.naufix.space/tasks') {
+        return Promise.resolve({
+          items: [
+            {
+              task_key: 'pk-1',
+              gid: 'g1',
+              account_id: 'pp-user-1',
+              file_id: 'f1',
+              file_name: 'a1.mp4',
+              relative_dir: 'Folder A',
+              destination: '/workspace/aria2/Folder A/a1.mp4',
+              expected_size: 1000,
+              status: 'complete',
+              reason_code: '',
+              reason_message: '',
+              completed_length: 1000,
+              total_length: 1000,
+              download_speed: 0,
+            },
+            {
+              task_key: 'pk-2',
+              gid: 'g2',
+              account_id: 'pp-user-1',
+              file_id: 'f2',
+              file_name: 'a2.mp4',
+              relative_dir: 'Folder A',
+              destination: '/workspace/aria2/Folder A/a2.mp4',
+              expected_size: 1000,
+              status: 'active',
+              reason_code: '',
+              reason_message: '',
+              completed_length: 500,
+              total_length: 1000,
+              download_speed: 100,
+            },
+            {
+              task_key: 'pk-3',
+              gid: 'g3',
+              account_id: 'pp-user-1',
+              file_id: 'f3',
+              file_name: 'sub1.mkv',
+              relative_dir: 'Folder A/Sub1',
+              destination: '/workspace/aria2/Folder A/Sub1/sub1.mkv',
+              expected_size: 1000,
+              status: 'pending',
+              reason_code: '',
+              reason_message: '',
+              completed_length: 0,
+              total_length: 1000,
+              download_speed: 0,
+            },
+            {
+              task_key: 'pk-4',
+              gid: 'g4',
+              account_id: 'pp-user-1',
+              file_id: 'f4',
+              file_name: 'sub2.mkv',
+              relative_dir: 'Folder A/Sub2',
+              destination: '/workspace/aria2/Folder A/Sub2/sub2.mkv',
+              expected_size: 1000,
+              status: 'paused',
+              reason_code: '',
+              reason_message: '',
+              completed_length: 200,
+              total_length: 1000,
+              download_speed: 0,
+            },
+            {
+              task_key: 'pk-5',
+              gid: 'g5',
+              account_id: 'pp-user-1',
+              file_id: 'f5',
+              file_name: 'done.zip',
+              relative_dir: 'Arsip',
+              destination: '/workspace/biasa/Arsip/done.zip',
+              expected_size: 500,
+              status: 'complete',
+              reason_code: '',
+              reason_message: '',
+              completed_length: 500,
+              total_length: 500,
+              download_speed: 0,
+            },
+          ],
+        });
+      }
+      return Promise.resolve({ items: [] });
+    });
+    postMock.mockResolvedValue({ item: { status: 'paused' } });
+
+    render(PikpakPage);
+    // Active batch /workspace/aria2 is expanded, Folder A is visible with direct count "2 file · 2 folder"
+    expect(await screen.findByText('/workspace/aria2')).toBeTruthy();
+    expect(screen.getByText('Folder A')).toBeTruthy();
+    expect(screen.getByText('2 file · 2 folder')).toBeTruthy();
+    // Collapsed by default -> direct files inside Folder A are hidden
+    expect(screen.queryByText('a1.mp4')).toBeNull();
+    expect(screen.queryByText('Sub1')).toBeNull();
+    // Terminal batch /workspace/biasa is collapsed by default
+    expect(screen.getByText('/workspace/biasa')).toBeTruthy();
+    expect(screen.queryByText('Arsip')).toBeNull();
+
+    // Expand Folder A -> shows its 2 direct files and 2 collapsed subfolders
+    await fireEvent.click(screen.getByRole('button', { name: 'Toggle folder Folder A' }));
+    expect(screen.getByText('a1.mp4')).toBeTruthy();
+    expect(screen.getByText('a2.mp4')).toBeTruthy();
+    expect(screen.getByText('Sub1')).toBeTruthy();
+    expect(screen.getByText('Sub2')).toBeTruthy();
+    expect(screen.queryByText('sub1.mkv')).toBeNull();
+
+    // Expand Sub1 -> shows sub1.mkv
+    await fireEvent.click(screen.getByRole('button', { name: 'Toggle folder Sub1' }));
+    expect(screen.getByText('sub1.mkv')).toBeTruthy();
+
+    // Bulk pause on Folder A calls pause only for pausable tasks (pk-2 active, pk-3 pending)
+    await fireEvent.click(screen.getByRole('button', { name: 'Jeda folder Folder A' }));
+    await waitFor(() => {
+      expect(postMock).toHaveBeenCalledWith('/pikpak/workers/bot.worker1.naufix.space/tasks/pk-2/pause');
+      expect(postMock).toHaveBeenCalledWith('/pikpak/workers/bot.worker1.naufix.space/tasks/pk-3/pause');
+    });
+    expect(postMock).not.toHaveBeenCalledWith('/pikpak/workers/bot.worker1.naufix.space/tasks/pk-1/pause');
+
+    // Bulk cancel on Folder A prompts confirmation first (wait until group action finishes refreshing)
+    const cancelFolderBtn = screen.getByRole('button', { name: 'Batalkan folder Folder A' }) as HTMLButtonElement;
+    await waitFor(() => expect(cancelFolderBtn.disabled).toBe(false));
+    await fireEvent.click(cancelFolderBtn);
+    expect(confirmSpy).toHaveBeenCalledOnce();
+    await waitFor(() => {
+      expect(postMock).toHaveBeenCalledWith('/pikpak/workers/bot.worker1.naufix.space/tasks/pk-4/cancel');
+    });
   });
 });

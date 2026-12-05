@@ -2,6 +2,8 @@
   import { onDestroy, onMount } from 'svelte';
   import {
     Check,
+    ChevronDown,
+    ChevronRight,
     Cloud,
     Download,
     FileText,
@@ -17,6 +19,19 @@
   } from '@lucide/svelte';
   import { api, patch, post, put, remove } from '$lib/api';
   import WorkspaceExplorer from '$lib/components/WorkspaceExplorer.svelte';
+  import {
+    buildPikpakTaskBatches,
+    cancellablePikpakTasks,
+    formatDirectFolderCounts,
+    isPikpakTaskPausable,
+    isPikpakTaskResumable,
+    isPikpakTaskTerminal,
+    pausablePikpakTasks,
+    resumablePikpakTasks,
+    type PikpakTaskBatch,
+    type PikpakTaskFolderNode,
+    type PikpakTaskGroupSummary,
+  } from '$lib/pikpak-task-tree';
 
   type Account = {
     id: string;
@@ -116,8 +131,11 @@
   let tasks = $state<PikpakTask[]>([]);
   let loadingTasks = $state(false);
   let busyTaskKey = $state('');
+  let busyGroupId = $state('');
   let tasksError = $state('');
   let taskPollTimer: ReturnType<typeof setInterval> | null = null;
+  let expandedTaskNodes = $state<Record<string, boolean>>({});
+  let taskBatches = $derived(buildPikpakTaskBatches(tasks));
 
   let activeAccount = $derived(accounts.find((a) => a.id === activeAccountId) ?? null);
   let currentFolder = $derived(breadcrumbs[breadcrumbs.length - 1] ?? { id: '', name: 'Root' });
@@ -301,7 +319,7 @@
   }
 
   async function controlTask(task: PikpakTask, action: 'pause' | 'resume' | 'cancel') {
-    if (!taskWorker || busyTaskKey) return;
+    if (!taskWorker || busyTaskKey || busyGroupId) return;
     busyTaskKey = task.task_key;
     tasksError = '';
     try {
@@ -314,6 +332,69 @@
         cause instanceof Error ? cause.message : 'Gagal menjalankan aksi tugas PikPak.';
     } finally {
       busyTaskKey = '';
+    }
+  }
+
+  function isBatchExpanded(batch: PikpakTaskBatch<PikpakTask>): boolean {
+    if (batch.id in expandedTaskNodes) return expandedTaskNodes[batch.id];
+    return !batch.summary.allTerminal;
+  }
+
+  function isFolderExpanded(folder: PikpakTaskFolderNode<PikpakTask>): boolean {
+    if (folder.id in expandedTaskNodes) return expandedTaskNodes[folder.id];
+    return false;
+  }
+
+  function toggleTaskNode(id: string, currentlyExpanded: boolean) {
+    expandedTaskNodes = { ...expandedTaskNodes, [id]: !currentlyExpanded };
+  }
+
+  function changeTaskWorker() {
+    expandedTaskNodes = {};
+    void loadTasks(taskWorker);
+  }
+
+  async function controlTaskGroup(
+    nodeId: string,
+    label: string,
+    groupTasks: PikpakTask[],
+    action: 'pause' | 'resume' | 'cancel',
+  ) {
+    if (!taskWorker || busyTaskKey || busyGroupId) return;
+    const eligible =
+      action === 'pause'
+        ? pausablePikpakTasks(groupTasks)
+        : action === 'resume'
+          ? resumablePikpakTasks(groupTasks)
+          : cancellablePikpakTasks(groupTasks);
+    if (!eligible.length) return;
+    if (
+      action === 'cancel' &&
+      typeof window !== 'undefined' &&
+      !window.confirm(`Batalkan ${eligible.length} tugas di ${label}?`)
+    ) {
+      return;
+    }
+    busyGroupId = nodeId;
+    tasksError = '';
+    let firstError = '';
+    try {
+      for (const task of eligible) {
+        try {
+          await post<{ item: PikpakTask }>(
+            `/pikpak/workers/${encodeURIComponent(taskWorker)}/tasks/${encodeURIComponent(task.task_key)}/${action}`
+          );
+        } catch (cause) {
+          if (!firstError) {
+            firstError =
+              cause instanceof Error ? cause.message : 'Sebagian aksi tugas PikPak gagal.';
+          }
+        }
+      }
+      await loadTasks(taskWorker, true);
+      if (firstError) tasksError = firstError;
+    } finally {
+      busyGroupId = '';
     }
   }
 
@@ -1080,7 +1161,7 @@
           class="field w-56 text-xs"
           aria-label="Worker tugas PikPak"
           bind:value={taskWorker}
-          onchange={() => void loadTasks(taskWorker)}
+          onchange={changeTaskWorker}
         >
           {#each workers as w (w.name)}
             <option value={w.name}>
@@ -1113,96 +1194,252 @@
     {:else if !tasks.length}
       <p class="muted text-sm">Belum ada tugas Unduhan PikPak pada worker ini.</p>
     {:else}
-      <ul class="space-y-2">
-        {#each tasks as task (task.task_key)}
-          {@const pct = progressPercent(task)}
-          {@const isTerminal = ['complete', 'skipped', 'cancelled'].includes(task.status)}
-          {@const canPause = ['active', 'queued', 'pending', 'refreshing'].includes(task.status)}
-          {@const canResume = ['paused', 'captcha_blocked', 'error'].includes(task.status)}
-          {@const captchaHref = safeCaptchaUrl(task.captcha_url)}
-          {@const taskBusy = busyTaskKey === task.task_key}
-          <li class="space-y-1.5 rounded-xl border border-[var(--line)] p-3 text-sm">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="min-w-0">
-                <b class="break-all">{task.relative_dir ? `${task.relative_dir}/` : ''}{task.file_name}</b>
-                <span
-                  class="ml-2 rounded px-1.5 py-0.5 text-xs font-bold {task.status === 'captcha_blocked'
-                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200'
-                    : task.status === 'error'
-                      ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-200'
-                      : 'bg-[var(--panel)] text-[var(--muted)]'}"
-                >
-                  {taskStatusLabel(task.status)}
-                </span>
-              </div>
-              <div class="flex flex-wrap items-center gap-1.5">
-                <span class="text-xs font-bold">{pct}%</span>
-                {#if canPause}
-                  <button
-                    type="button"
-                    class="button text-xs"
-                    aria-label="Jeda {task.file_name}"
-                    disabled={taskBusy}
-                    onclick={() => void controlTask(task, 'pause')}
-                  >
-                    <Pause size={13} /> Jeda
-                  </button>
-                {/if}
-                {#if canResume}
-                  <button
-                    type="button"
-                    class="button text-xs"
-                    aria-label="Lanjutkan {task.file_name}"
-                    disabled={taskBusy}
-                    onclick={() => void controlTask(task, 'resume')}
-                  >
-                    <Play size={13} /> Lanjutkan
-                  </button>
-                {/if}
-                {#if !isTerminal}
-                  <button
-                    type="button"
-                    class="button text-xs text-rose-700 dark:text-rose-300"
-                    aria-label="Batalkan {task.file_name}"
-                    disabled={taskBusy}
-                    onclick={() => void controlTask(task, 'cancel')}
-                  >
-                    <X size={13} /> Batalkan
-                  </button>
-                {/if}
-              </div>
-            </div>
-            <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel)]">
-              <div class="h-full bg-sky-500 transition-all" style="width: {pct}%"></div>
-            </div>
-            <div class="muted flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span>
-                {formatBytes(task.completed_length)} / {formatBytes(task.total_length || task.expected_size)}
-                {#if task.download_speed > 0}
-                  · {formatBytes(task.download_speed)}/s
-                {/if}
-              </span>
-              <span class="break-all font-mono">{task.destination}</span>
-            </div>
-            {#if task.reason_message || captchaHref}
-              <p class="text-xs text-amber-700 dark:text-amber-300">
-                {task.reason_message}
-                {#if captchaHref}
-                  {' '}
-                  <a
-                    href={captchaHref}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="font-bold underline"
-                  >
-                    Buka verifikasi PikPak
-                  </a>
-                {/if}
-              </p>
+      {#snippet groupControls(
+        nodeId: string,
+        kindLabel: string,
+        groupLabel: string,
+        groupTasks: PikpakTask[],
+        summary: PikpakTaskGroupSummary,
+      )}
+        {@const pausableCount = pausablePikpakTasks(groupTasks).length}
+        {@const resumableCount = resumablePikpakTasks(groupTasks).length}
+        {@const cancellableCount = cancellablePikpakTasks(groupTasks).length}
+        {@const groupBusy = busyGroupId === nodeId || Boolean(busyTaskKey)}
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-xs font-bold">{summary.percent}%</span>
+          {#if pausableCount > 0}
+            <button
+              type="button"
+              class="button text-xs"
+              aria-label="Jeda {kindLabel} {groupLabel}"
+              disabled={groupBusy}
+              onclick={() => void controlTaskGroup(nodeId, groupLabel, groupTasks, 'pause')}
+            >
+              <Pause size={13} /> Jeda
+            </button>
+          {/if}
+          {#if resumableCount > 0}
+            <button
+              type="button"
+              class="button text-xs"
+              aria-label="Lanjutkan {kindLabel} {groupLabel}"
+              disabled={groupBusy}
+              onclick={() => void controlTaskGroup(nodeId, groupLabel, groupTasks, 'resume')}
+            >
+              <Play size={13} /> Lanjutkan
+            </button>
+          {/if}
+          {#if cancellableCount > 0}
+            <button
+              type="button"
+              class="button text-xs text-rose-700 dark:text-rose-300"
+              aria-label="Batalkan {kindLabel} {groupLabel}"
+              disabled={groupBusy}
+              onclick={() => void controlTaskGroup(nodeId, groupLabel, groupTasks, 'cancel')}
+            >
+              <X size={13} /> Batalkan
+            </button>
+          {/if}
+        </div>
+      {/snippet}
+
+      {#snippet groupProgressSummary(summary: PikpakTaskGroupSummary, showTerminalBadge = false)}
+        <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel)]">
+          <div class="h-full bg-sky-500 transition-all" style="width: {summary.percent}%"></div>
+        </div>
+        <div class="muted flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span>
+            {summary.doneTasks}/{summary.totalTasks} selesai · {formatBytes(summary.completedBytes)} / {formatBytes(summary.totalBytes)}
+            {#if summary.downloadSpeed > 0}
+              · {formatBytes(summary.downloadSpeed)}/s
             {/if}
-          </li>
+          </span>
+          {#if showTerminalBadge && summary.allTerminal}
+            <span class="rounded bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+              Selesai
+            </span>
+          {/if}
+        </div>
+      {/snippet}
+
+      {#snippet taskItem(task: PikpakTask)}
+        {@const pct = progressPercent(task)}
+        {@const isTerminal = isPikpakTaskTerminal(task)}
+        {@const canPause = isPikpakTaskPausable(task)}
+        {@const canResume = isPikpakTaskResumable(task)}
+        {@const captchaHref = safeCaptchaUrl(task.captcha_url)}
+        {@const taskBusy = busyTaskKey === task.task_key || Boolean(busyGroupId)}
+        <li class="space-y-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/50 p-3 text-sm">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="min-w-0">
+              <b class="break-all">{task.file_name}</b>
+              <span
+                class="ml-2 rounded px-1.5 py-0.5 text-xs font-bold {task.status === 'captcha_blocked'
+                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200'
+                  : task.status === 'error'
+                    ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-200'
+                    : 'bg-[var(--panel)] text-[var(--muted)]'}"
+              >
+                {taskStatusLabel(task.status)}
+              </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="text-xs font-bold">{pct}%</span>
+              {#if canPause}
+                <button
+                  type="button"
+                  class="button text-xs"
+                  aria-label="Jeda {task.file_name}"
+                  disabled={taskBusy}
+                  onclick={() => void controlTask(task, 'pause')}
+                >
+                  <Pause size={13} /> Jeda
+                </button>
+              {/if}
+              {#if canResume}
+                <button
+                  type="button"
+                  class="button text-xs"
+                  aria-label="Lanjutkan {task.file_name}"
+                  disabled={taskBusy}
+                  onclick={() => void controlTask(task, 'resume')}
+                >
+                  <Play size={13} /> Lanjutkan
+                </button>
+              {/if}
+              {#if !isTerminal}
+                <button
+                  type="button"
+                  class="button text-xs text-rose-700 dark:text-rose-300"
+                  aria-label="Batalkan {task.file_name}"
+                  disabled={taskBusy}
+                  onclick={() => void controlTask(task, 'cancel')}
+                >
+                  <X size={13} /> Batalkan
+                </button>
+              {/if}
+            </div>
+          </div>
+          <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel)]">
+            <div class="h-full bg-sky-500 transition-all" style="width: {pct}%"></div>
+          </div>
+          <div class="muted flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span>
+              {formatBytes(task.completed_length)} / {formatBytes(task.total_length || task.expected_size)}
+              {#if task.download_speed > 0}
+                · {formatBytes(task.download_speed)}/s
+              {/if}
+            </span>
+            <span class="break-all font-mono">{task.destination}</span>
+          </div>
+          {#if task.reason_message || captchaHref}
+            <p class="text-xs text-amber-700 dark:text-amber-300">
+              {task.reason_message}
+              {#if captchaHref}
+                {' '}
+                <a
+                  href={captchaHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="font-bold underline"
+                >
+                  Buka verifikasi PikPak
+                </a>
+              {/if}
+            </p>
+          {/if}
+        </li>
+      {/snippet}
+
+      {#snippet folderNode(folder: PikpakTaskFolderNode<PikpakTask>)}
+        {@const expanded = isFolderExpanded(folder)}
+        <div class="space-y-2 rounded-xl border border-[var(--line)] p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              class="flex min-w-0 items-center gap-2 text-left text-sm font-bold hover:opacity-80"
+              aria-expanded={expanded}
+              aria-label="Toggle folder {folder.name}"
+              onclick={() => toggleTaskNode(folder.id, expanded)}
+            >
+              {#if expanded}
+                <ChevronDown size={15} class="shrink-0" />
+              {:else}
+                <ChevronRight size={15} class="shrink-0" />
+              {/if}
+              <Folder size={15} class="shrink-0 text-amber-500" />
+              <span class="break-all">{folder.name}</span>
+              <span class="rounded bg-[var(--panel)] px-2 py-0.5 text-xs font-semibold text-[var(--muted)]">
+                {formatDirectFolderCounts(folder.summary)}
+              </span>
+            </button>
+            {@render groupControls(folder.id, 'folder', folder.name, folder.allTasks, folder.summary)}
+          </div>
+          {@render groupProgressSummary(folder.summary)}
+          {#if expanded}
+            <div class="space-y-2 border-l-2 border-[var(--line)] pl-3">
+              {#if folder.subfolders.length}
+                <div class="space-y-2">
+                  {#each folder.subfolders as child (child.id)}
+                    {@render folderNode(child)}
+                  {/each}
+                </div>
+              {/if}
+              {#if folder.directFiles.length}
+                <ul class="space-y-2">
+                  {#each folder.directFiles as task (task.task_key)}
+                    {@render taskItem(task)}
+                  {/each}
+                </ul>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/snippet}
+
+      <div class="space-y-3">
+        {#each taskBatches as batch (batch.id)}
+          {@const batchExpanded = isBatchExpanded(batch)}
+          <section class="space-y-2.5 rounded-2xl border border-[var(--line)] bg-[var(--surface-soft)]/30 p-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                class="flex min-w-0 items-center gap-2 text-left text-sm font-extrabold hover:opacity-80"
+                aria-expanded={batchExpanded}
+                aria-label="Toggle batch {batch.targetDir}"
+                onclick={() => toggleTaskNode(batch.id, batchExpanded)}
+              >
+                {#if batchExpanded}
+                  <ChevronDown size={16} class="shrink-0" />
+                {:else}
+                  <ChevronRight size={16} class="shrink-0" />
+                {/if}
+                <Folder size={16} class="shrink-0 text-sky-500" />
+                <span class="break-all font-mono text-xs sm:text-sm">{batch.targetDir}</span>
+                <span class="rounded bg-[var(--panel)] px-2 py-0.5 text-xs font-semibold text-[var(--muted)]">
+                  {formatDirectFolderCounts(batch.summary)}
+                </span>
+              </button>
+              {@render groupControls(batch.id, 'batch', batch.targetDir, batch.allTasks, batch.summary)}
+            </div>
+            {@render groupProgressSummary(batch.summary, true)}
+            {#if batchExpanded}
+              <div class="space-y-2 pt-1">
+                {#each batch.subfolders as folder (folder.id)}
+                  {@render folderNode(folder)}
+                {/each}
+                {#if batch.directFiles.length}
+                  <ul class="space-y-2">
+                    {#each batch.directFiles as task (task.task_key)}
+                      {@render taskItem(task)}
+                    {/each}
+                  </ul>
+                {/if}
+              </div>
+            {/if}
+          </section>
         {/each}
-      </ul>
+      </div>
     {/if}
   </section>
 </div>
