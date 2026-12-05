@@ -1,6 +1,16 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Check, Cloud, KeyRound, Pencil, Save, Trash2 } from '@lucide/svelte';
+  import {
+    Check,
+    Cloud,
+    FileText,
+    Folder,
+    KeyRound,
+    Pencil,
+    RefreshCw,
+    Save,
+    Trash2,
+  } from '@lucide/svelte';
   import { api, patch, post, put, remove } from '$lib/api';
 
   type Account = {
@@ -19,6 +29,21 @@
     active_account_id?: string | null;
   };
 
+  type DriveEntry = {
+    id: string;
+    kind: 'drive#folder' | 'drive#file';
+    name: string;
+    parent_id?: string;
+    size: number;
+    mime_type?: string;
+    file_extension?: string;
+    modified_time?: string;
+    phase?: string;
+  };
+
+  type Crumb = { id: string; name: string };
+  type SortMode = 'name_asc' | 'name_desc' | 'size_desc' | 'size_asc';
+
   const COOKIE_GUIDANCE =
     'File cookie Netscape tidak didukung oleh PikPak karena web PikPak menyimpan sesi di localStorage, bukan HTTP Cookie. Buat Token pribadi PikPak di pengaturan akun web mypikpak.com lalu tempel di sini.';
 
@@ -35,6 +60,34 @@
   let replacingTokenValue = $state('');
   let error = $state('');
   let notice = $state('');
+
+  // Explorer state
+  let breadcrumbs = $state<Crumb[]>([{ id: '', name: 'Root' }]);
+  let entries = $state<DriveEntry[]>([]);
+  let loadingFiles = $state(false);
+  let filesError = $state('');
+  let filterText = $state('');
+  let sortMode = $state<SortMode>('name_asc');
+  let explorerSeq = 0;
+
+  let activeAccount = $derived(accounts.find((a) => a.id === activeAccountId) ?? null);
+  let currentFolder = $derived(breadcrumbs[breadcrumbs.length - 1] ?? { id: '', name: 'Root' });
+
+  let visibleEntries = $derived.by(() => {
+    const query = filterText.trim().toLowerCase();
+    const filtered = query
+      ? entries.filter((item) => item.name.toLowerCase().includes(query))
+      : entries;
+    return [...filtered].sort((a, b) => {
+      const aFolder = a.kind === 'drive#folder' ? 0 : 1;
+      const bFolder = b.kind === 'drive#folder' ? 0 : 1;
+      if (aFolder !== bFolder) return aFolder - bFolder;
+      if (sortMode === 'name_desc') return b.name.localeCompare(a.name);
+      if (sortMode === 'size_desc') return (b.size || 0) - (a.size || 0) || a.name.localeCompare(b.name);
+      if (sortMode === 'size_asc') return (a.size || 0) - (b.size || 0) || a.name.localeCompare(b.name);
+      return a.name.localeCompare(b.name);
+    });
+  });
 
   function looksLikeNetscapeCookie(raw: string): boolean {
     for (const line of raw.split(/\r?\n/)) {
@@ -75,17 +128,75 @@
     return `${size >= 10 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
   }
 
-  async function load() {
+  async function loadFolder(accountId: string | null, folderId: string) {
+    const seq = ++explorerSeq;
+    filesError = '';
+    if (!accountId) {
+      entries = [];
+      loadingFiles = false;
+      return;
+    }
+    const target = accounts.find((a) => a.id === accountId);
+    if (target && target.status !== 'valid') {
+      entries = [];
+      filesError = 'Akun aktif memerlukan token baru sebelum Explorer PikPak dapat dimuat.';
+      loadingFiles = false;
+      return;
+    }
+    loadingFiles = true;
+    try {
+      const data = await api<{ items: DriveEntry[] }>(
+        `/pikpak/accounts/${encodeURIComponent(accountId)}/files?parent_id=${encodeURIComponent(folderId)}`
+      );
+      if (seq !== explorerSeq) return;
+      entries = data.items || [];
+    } catch (cause) {
+      if (seq !== explorerSeq) return;
+      entries = [];
+      filesError = cause instanceof Error ? cause.message : 'Isi folder PikPak tidak dapat dimuat.';
+      const code = (cause as { code?: string })?.code;
+      if (code === 'PIKPAK_TOKEN_REJECTED') {
+        await load(false);
+      }
+    } finally {
+      if (seq === explorerSeq) loadingFiles = false;
+    }
+  }
+
+  async function load(reloadExplorer = true) {
     loading = true;
     try {
       const data = await api<AccountListResponse>('/pikpak/accounts');
       accounts = data.items;
-      activeAccountId = data.active_account_id ?? data.items[0]?.id ?? null;
+      const nextActive = data.active_account_id ?? data.items[0]?.id ?? null;
+      const accountChanged = nextActive !== activeAccountId;
+      activeAccountId = nextActive;
+      if (accountChanged) {
+        breadcrumbs = [{ id: '', name: 'Root' }];
+        filterText = '';
+      }
+      loading = false;
+      if (reloadExplorer) {
+        await loadFolder(activeAccountId, breadcrumbs[breadcrumbs.length - 1]?.id ?? '');
+      }
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Daftar akun PikPak tidak dapat dimuat.';
-    } finally {
       loading = false;
     }
+  }
+
+  async function openFolder(folder: DriveEntry) {
+    if (!activeAccountId) return;
+    breadcrumbs = [...breadcrumbs, { id: folder.id, name: folder.name }];
+    filterText = '';
+    await loadFolder(activeAccountId, folder.id);
+  }
+
+  async function jumpBreadcrumb(index: number) {
+    if (!activeAccountId) return;
+    breadcrumbs = breadcrumbs.slice(0, index + 1);
+    filterText = '';
+    await loadFolder(activeAccountId, breadcrumbs[breadcrumbs.length - 1]?.id ?? '');
   }
 
   async function submit() {
@@ -109,7 +220,7 @@
           : link?.ok === false
             ? 'Akses drive OK, tetapi pembuatan link unduh gagal.'
             : 'Akses drive OK; belum ada file untuk menguji link unduh.');
-      await load();
+      await load(true);
     } catch (cause) {
       token = '';
       error = cause instanceof Error ? cause.message : 'Akun PikPak tidak dapat disimpan.';
@@ -148,7 +259,10 @@
         `/pikpak/accounts/${encodeURIComponent(account.id)}/activate`
       );
       activeAccountId = res.active_account_id ?? account.id;
+      breadcrumbs = [{ id: '', name: 'Root' }];
+      filterText = '';
       notice = `Akun aktif berpindah ke ${account.label}.`;
+      await loadFolder(activeAccountId, '');
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Gagal berpindah akun PikPak.';
     } finally {
@@ -176,7 +290,7 @@
       editingLabelId = '';
       editingLabelValue = '';
       notice = `Label akun diperbarui menjadi ${item.label}.`;
-      await load();
+      await load(false);
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Gagal mengubah label akun PikPak.';
     } finally {
@@ -204,11 +318,11 @@
       replacingTokenId = '';
       replacingTokenValue = '';
       notice = `Token akun ${item.label} diperbarui dan valid.`;
-      await load();
+      await load(account.id === activeAccountId);
     } catch (cause) {
       replacingTokenValue = '';
       error = cause instanceof Error ? cause.message : 'Gagal mengganti token akun PikPak.';
-      await load();
+      await load(false);
     } finally {
       busyAccountId = '';
     }
@@ -230,7 +344,7 @@
         replacingTokenValue = '';
       }
       notice = `Akun ${account.label} dihapus.`;
-      await load();
+      await load(true);
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Gagal menghapus akun PikPak.';
     } finally {
@@ -241,7 +355,9 @@
   const statusLabel = (status: string) => (status === 'valid' ? 'Valid' : 'Perlu token baru');
   const expiry = (value?: number | null) => (value ? new Date(value * 1000).toLocaleString() : '-');
 
-  onMount(load);
+  onMount(() => {
+    void load(true);
+  });
 </script>
 
 <div class="space-y-6">
@@ -496,5 +612,127 @@
         </ul>
       {/if}
     </div>
+  </section>
+
+  <section
+    class="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 sm:p-5"
+  >
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h2 class="text-lg font-extrabold">Explorer PikPak</h2>
+        <p class="muted text-xs">
+          {#if activeAccount}
+            Akun aktif: <b>{activeAccount.label}</b> ({activeAccount.id})
+          {:else}
+            Tambahkan dan pilih Akun PikPak untuk menelusuri folder.
+          {/if}
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <input
+          class="field w-48 text-xs"
+          aria-label="Filter nama"
+          placeholder="Filter nama di folder ini..."
+          bind:value={filterText}
+          disabled={!activeAccountId}
+        />
+        <select
+          class="field w-44 text-xs"
+          aria-label="Urutkan"
+          bind:value={sortMode}
+          disabled={!activeAccountId}
+        >
+          <option value="name_asc">Nama A–Z</option>
+          <option value="name_desc">Nama Z–A</option>
+          <option value="size_desc">Ukuran terbesar</option>
+          <option value="size_asc">Ukuran terkecil</option>
+        </select>
+        <button
+          type="button"
+          class="button text-xs"
+          disabled={!activeAccountId || loadingFiles}
+          onclick={() => void loadFolder(activeAccountId, currentFolder.id)}
+        >
+          <RefreshCw size={14} /> Muat ulang
+        </button>
+      </div>
+    </div>
+
+    <nav aria-label="Breadcrumb PikPak" class="flex flex-wrap items-center gap-1 text-xs">
+      {#each breadcrumbs as crumb, index (crumb.id || 'root')}
+        {#if index > 0}<span class="muted">/</span>{/if}
+        <button
+          type="button"
+          class="rounded px-2 py-1 font-semibold hover:bg-[var(--panel)] {index ===
+          breadcrumbs.length - 1
+            ? 'text-[var(--ink)]'
+            : 'muted'}"
+          onclick={() => void jumpBreadcrumb(index)}
+        >
+          {crumb.name}
+        </button>
+      {/each}
+    </nav>
+
+    {#if filesError}
+      <p
+        role="alert"
+        class="rounded-xl bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200"
+      >
+        {filesError}
+      </p>
+    {/if}
+
+    {#if !activeAccountId}
+      <p class="muted text-sm">Belum ada akun PikPak aktif.</p>
+    {:else if loadingFiles}
+      <p class="muted text-sm">Memuat isi folder…</p>
+    {:else if !visibleEntries.length}
+      <p class="muted text-sm">
+        {filterText.trim() ? 'Tidak ada item yang cocok dengan filter.' : 'Folder ini kosong.'}
+      </p>
+    {:else}
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-sm">
+          <thead class="muted border-b border-[var(--line)] text-xs">
+            <tr>
+              <th class="py-2 pr-3">Nama</th>
+              <th class="py-2 pr-3">Ukuran</th>
+              <th class="py-2">Diperbarui</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-[var(--line)]">
+            {#each visibleEntries as entry (entry.id)}
+              <tr>
+                <td class="py-2.5 pr-3">
+                  {#if entry.kind === 'drive#folder'}
+                    <button
+                      type="button"
+                      class="inline-flex items-center gap-2 font-semibold hover:underline"
+                      aria-label="Buka folder {entry.name}"
+                      onclick={() => void openFolder(entry)}
+                    >
+                      <Folder size={16} class="text-amber-600 dark:text-amber-400" />
+                      <span data-testid="pikpak-entry-name">{entry.name}</span>
+                    </button>
+                  {:else}
+                    <span class="inline-flex items-center gap-2">
+                      <FileText size={16} class="muted" />
+                      <span data-testid="pikpak-entry-name">{entry.name}</span>
+                    </span>
+                  {/if}
+                </td>
+                <td class="muted py-2.5 pr-3 text-xs">
+                  {entry.kind === 'drive#folder' ? 'Folder' : formatBytes(entry.size)}
+                </td>
+                <td class="muted py-2.5 text-xs">
+                  {entry.modified_time ? new Date(entry.modified_time).toLocaleString() : '-'}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
   </section>
 </div>

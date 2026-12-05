@@ -42,16 +42,41 @@ const secondAccount = {
 describe('PikpakPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    apiMock.mockResolvedValue({
-      items: [{ ...account, link_check: undefined }, secondAccount],
-      active_account_id: 'pp-user-1',
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({
+          items: [{ ...account, link_check: undefined }, secondAccount],
+          active_account_id: 'pp-user-1',
+        });
+      }
+      if (path === '/pikpak/accounts/pp-user-1/files?parent_id=') {
+        return Promise.resolve({
+          account_id: 'pp-user-1',
+          parent_id: '',
+          items: [
+            { id: 'dir-1', kind: 'drive#folder', name: 'Koleksi', size: 0, phase: 'PHASE_TYPE_COMPLETE' },
+            { id: 'file-b', kind: 'drive#file', name: 'Beta.mkv', size: 1024, phase: 'PHASE_TYPE_COMPLETE' },
+            { id: 'file-a', kind: 'drive#file', name: 'Alpha.mkv', size: 4096, phase: 'PHASE_TYPE_COMPLETE' },
+          ],
+        });
+      }
+      if (path === '/pikpak/accounts/pp-user-1/files?parent_id=dir-1') {
+        return Promise.resolve({
+          account_id: 'pp-user-1',
+          parent_id: 'dir-1',
+          items: [
+            { id: 'file-sub', kind: 'drive#file', name: 'SubEpisode.mp4', size: 512, phase: 'PHASE_TYPE_COMPLETE' },
+          ],
+        });
+      }
+      return Promise.resolve({ account_id: 'pp-user-2', parent_id: '', items: [] });
     });
   });
   afterEach(() => cleanup());
 
   it('lists saved accounts without any token field', async () => {
     render(PikpakPage);
-    expect(await screen.findByText('Utama')).toBeTruthy();
+    expect(await screen.findByText('pp-user-1')).toBeTruthy();
     expect(screen.getByText('pp-user-1')).toBeTruthy();
     expect(apiMock).toHaveBeenCalledWith('/pikpak/accounts');
   });
@@ -62,7 +87,7 @@ describe('PikpakPage', () => {
       active_account_id: 'pp-user-1',
     });
     render(PikpakPage);
-    await screen.findByText('Utama');
+    await screen.findByText('pp-user-1');
     const token = screen.getByLabelText('Token pribadi PikPak') as HTMLTextAreaElement;
     await fireEvent.input(token, { target: { value: 'secret.jwt.value' } });
     await fireEvent.input(screen.getByLabelText('Label'), { target: { value: 'Ketiga' } });
@@ -85,7 +110,7 @@ describe('PikpakPage', () => {
       })
     );
     render(PikpakPage);
-    await screen.findByText('Utama');
+    await screen.findByText('pp-user-1');
     await fireEvent.input(screen.getByLabelText('Token pribadi PikPak'), {
       target: { value: 'a.b.c' },
     });
@@ -142,7 +167,7 @@ describe('PikpakPage', () => {
 
   it('rejects uploaded Netscape HTTP Cookie File with guidance and never sends it', async () => {
     render(PikpakPage);
-    await screen.findByText('Utama');
+    await screen.findByText('pp-user-1');
     const fileInput = screen.getByLabelText('Unggah file cookie (.txt)') as HTMLInputElement;
     const cookieFile = new File(
       [
@@ -157,5 +182,33 @@ describe('PikpakPage', () => {
     expect(alert.textContent).toContain('Token pribadi PikPak');
     expect(alert.textContent).not.toContain('secret-cookie-val');
     expect(postMock).not.toHaveBeenCalled();
+  });
+
+  it('browses folders with breadcrumb and filters/sorts locally without server search', async () => {
+    render(PikpakPage);
+    expect(await screen.findByText('Koleksi')).toBeTruthy();
+    expect(screen.getByText('Alpha.mkv')).toBeTruthy();
+    expect(screen.getByText('Beta.mkv')).toBeTruthy();
+
+    const callsBeforeFilter = apiMock.mock.calls.length;
+    await fireEvent.input(screen.getByLabelText('Filter nama'), { target: { value: 'alpha' } });
+    expect(screen.getByText('Alpha.mkv')).toBeTruthy();
+    expect(screen.queryByText('Beta.mkv')).toBeNull();
+    expect(apiMock.mock.calls.length).toBe(callsBeforeFilter);
+
+    // Clear filter and sort by size descending
+    await fireEvent.input(screen.getByLabelText('Filter nama'), { target: { value: '' } });
+    await fireEvent.change(screen.getByLabelText('Urutkan'), { target: { value: 'size_desc' } });
+    expect(apiMock.mock.calls.length).toBe(callsBeforeFilter);
+    const rowNames = screen.getAllByTestId('pikpak-entry-name').map((el) => el.textContent?.trim());
+    expect(rowNames).toEqual(['Koleksi', 'Alpha.mkv', 'Beta.mkv']);
+
+    // Drill down into folder and return via breadcrumb
+    await fireEvent.click(screen.getByRole('button', { name: 'Buka folder Koleksi' }));
+    expect(await screen.findByText('SubEpisode.mp4')).toBeTruthy();
+    expect(apiMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1/files?parent_id=dir-1');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Root' }));
+    expect(await screen.findByText('Alpha.mkv')).toBeTruthy();
   });
 });

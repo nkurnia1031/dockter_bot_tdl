@@ -70,3 +70,12 @@ def register_pikpak(app, context, *, current_actor) -> None:
     def delete_pikpak_account(account_id: str, actor=Depends(current_actor)):
         del actor
         return _service(context).delete_account(account_id)
+
+    @app.get("/api/v1/pikpak/accounts/{account_id}/files")
+    def list_pikpak_files(
+        account_id: str,
+        parent_id: str = "",
+        actor=Depends(current_actor),
+    ):
+        del actor
+        return _service(context).list_files(account_id, parent_id=parent_id)

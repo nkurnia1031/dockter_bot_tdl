@@ -290,6 +290,93 @@ class PikpakAccountService:
             expires_at=expires_at,
         )
 
+    def _require_credentials(self, account_id: str) -> tuple[str, str]:
+        clean_id = str(account_id or "").strip()
+        account = self.store.get_account(clean_id)
+        if account is None:
+            raise DomainError(
+                "PIKPAK_ACCOUNT_NOT_FOUND", "Akun PikPak tidak ditemukan.", status_code=404
+            )
+        expires_at = account.get("expires_at")
+        if expires_at is not None and expires_at <= time.time():
+            self.store.mark_needs_new_token(clean_id, "PIKPAK_TOKEN_EXPIRED")
+            raise DomainError(
+                "PIKPAK_TOKEN_REJECTED",
+                "Token akun PikPak sudah kedaluwarsa. Ganti dengan token baru.",
+                status_code=422,
+            )
+        token = self.store.get_token(clean_id)
+        device_id = self.store.get_device_id(clean_id) or uuid.uuid4().hex
+        return token, device_id
+
+    @staticmethod
+    def _parse_int(value: Any) -> int:
+        try:
+            parsed = int(value or 0)
+            return parsed if parsed >= 0 else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def list_files(self, account_id: str, parent_id: str = "") -> dict[str, Any]:
+        clean_id = str(account_id or "").strip()
+        token, device_id = self._require_credentials(clean_id)
+        raw_parent = str(parent_id or "").strip()
+        normalized_parent = "" if raw_parent.lower() == "root" else raw_parent
+
+        items: list[dict[str, Any]] = []
+        page_token = ""
+        seen_tokens: set[str] = set()
+        for _ in range(100):
+            query: dict[str, str] = {
+                "parent_id": normalized_parent,
+                "limit": "500",
+                "filters": '{"trashed":{"eq":false}}',
+            }
+            if page_token:
+                query["page_token"] = page_token
+            result = self.client.get("/drive/v1/files", token, device_id, **query)
+            self._raise_for_failure(result, clean_id)
+            for entry in result.body.get("files") or []:
+                if not isinstance(entry, dict):
+                    continue
+                entry_id = str(entry.get("id") or "").strip()
+                if not entry_id:
+                    continue
+                if bool(entry.get("trashed", False)):
+                    continue
+                kind = str(entry.get("kind") or "").strip()
+                if kind not in {"drive#folder", "drive#file"}:
+                    continue
+                phase = str(entry.get("phase") or "").strip()
+                if kind == "drive#file" and phase and phase != "PHASE_TYPE_COMPLETE":
+                    continue
+                items.append(
+                    {
+                        "id": entry_id,
+                        "kind": kind,
+                        "name": str(entry.get("name") or ""),
+                        "parent_id": str(entry.get("parent_id") or normalized_parent),
+                        "size": 0 if kind == "drive#folder" else self._parse_int(entry.get("size")),
+                        "mime_type": str(entry.get("mime_type") or ""),
+                        "file_extension": str(entry.get("file_extension") or ""),
+                        "modified_time": str(entry.get("modified_time") or ""),
+                        "created_time": str(entry.get("created_time") or ""),
+                        "hash": str(entry.get("hash") or ""),
+                        "phase": phase or "PHASE_TYPE_COMPLETE",
+                    }
+                )
+            next_token = str(result.body.get("next_page_token") or "").strip()
+            if not next_token or next_token in seen_tokens:
+                break
+            seen_tokens.add(next_token)
+            page_token = next_token
+
+        return {
+            "account_id": clean_id,
+            "parent_id": normalized_parent,
+            "items": items,
+        }
+
     def _check_link(self, listing: dict[str, Any], token: str, device_id: str) -> dict[str, Any]:
         files = [
             f

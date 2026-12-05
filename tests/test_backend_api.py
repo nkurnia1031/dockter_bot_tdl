@@ -3627,6 +3627,38 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(deleted.status_code, 200)
         self.assertEqual(deleted.json()["active_account_id"], "pp-m1")
 
+    def test_pikpak_explorer_lists_folder_pages_and_filters_incomplete(self):
+        client = TestClient(create_backend_app(self.context))
+        auth = self.login(42)
+        self.assertEqual(
+            client.post("/api/v1/pikpak/accounts", headers=auth, json={"token": make_jwt("pp-ex1"), "label": "Ex"}).status_code,
+            201,
+        )
+        self.fake_pikpak.files_pages[("", "")] = (
+            200,
+            {
+                "next_page_token": "p2",
+                "files": [
+                    {"id": "d1", "kind": "drive#folder", "name": "Movies", "size": "0", "trashed": False},
+                    {"id": "f_bad", "kind": "drive#file", "name": "Pending.mp4", "size": "10", "trashed": False, "phase": "PHASE_TYPE_PENDING"},
+                ],
+            },
+        )
+        self.fake_pikpak.files_pages[("", "p2")] = (
+            200,
+            {
+                "next_page_token": "",
+                "files": [
+                    {"id": "f1", "kind": "drive#file", "name": "Clip.mp4", "size": "2048", "trashed": False, "phase": "PHASE_TYPE_COMPLETE"},
+                ],
+            },
+        )
+        resp = client.get("/api/v1/pikpak/accounts/pp-ex1/files?parent_id=root", headers=auth)
+        self.assertEqual(resp.status_code, 200)
+        payload = resp.json()
+        self.assertEqual(payload["parent_id"], "")
+        self.assertEqual([item["id"] for item in payload["items"]], ["d1", "f1"])
+
     def test_decrypt_history_rejects_oversized_result_without_echoing_it(self):
         oversized = "private-" + ("x" * 65536)
         response = self.client.post(

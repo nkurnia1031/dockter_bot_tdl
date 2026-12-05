@@ -7,7 +7,7 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 def make_jwt(sub: str = "user-abc", *, exp_in: int = 86400, scope: str = "files:read") -> str:
@@ -20,7 +20,8 @@ def make_jwt(sub: str = "user-abc", *, exp_in: int = 86400, scope: str = "files:
 
 
 class FakePikpakServer:
-    """Behaviour is driven by ``about_response`` / ``files_response`` / ``link_response``.
+    """Behaviour is driven by ``about_response`` / ``files_response`` / ``link_response``
+    and optional ``files_pages[(parent_id, page_token)]`` / ``file_details[file_id]``.
 
     Each response is a ``(status, json_body)`` tuple.
     """
@@ -31,10 +32,12 @@ class FakePikpakServer:
             {"kind": "drive#about", "user_type": 3, "quota": {"limit": "1000", "usage": "10"}},
         )
         self.files_response = (200, {"files": [{"id": "f1", "kind": "drive#file", "name": "a.bin"}]})
+        self.files_pages: dict[tuple[str, str], tuple[int, dict]] = {}
         self.link_response = (
             200,
             {"web_content_link": "https://dl.example.test/a.bin", "links": {}},
         )
+        self.file_details: dict[str, tuple[int, dict]] = {}
         self.requests: list[dict] = []
         outer = self
 
@@ -43,10 +46,13 @@ class FakePikpakServer:
                 pass
 
             def do_GET(self):  # noqa: N802
-                path = urlsplit(self.path).path
+                split = urlsplit(self.path)
+                path = split.path
+                query = {k: v[0] for k, v in parse_qs(split.query, keep_blank_values=True).items()}
                 outer.requests.append(
                     {
                         "path": path,
+                        "query": query,
                         "authorization": self.headers.get("Authorization", ""),
                         "device_id": self.headers.get("X-Device-Id", ""),
                         "client_id": self.headers.get("X-Client-Id", ""),
@@ -55,9 +61,17 @@ class FakePikpakServer:
                 if path == "/drive/v1/about":
                     status, body = outer.about_response
                 elif path == "/drive/v1/files":
-                    status, body = outer.files_response
+                    key = (query.get("parent_id", ""), query.get("page_token", ""))
+                    if key in outer.files_pages:
+                        status, body = outer.files_pages[key]
+                    else:
+                        status, body = outer.files_response
                 elif path.startswith("/drive/v1/files/"):
-                    status, body = outer.link_response
+                    file_id = path.split("/drive/v1/files/", 1)[1]
+                    if file_id in outer.file_details:
+                        status, body = outer.file_details[file_id]
+                    else:
+                        status, body = outer.link_response
                 else:
                     status, body = 404, {}
                 payload = json.dumps(body).encode()

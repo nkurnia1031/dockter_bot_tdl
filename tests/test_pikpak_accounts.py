@@ -239,6 +239,93 @@ class PikpakAccountServiceTests(unittest.TestCase):
         self.assertEqual(ctx2.exception.code, "PIKPAK_COOKIE_NOT_SUPPORTED")
         self.assertNotIn("super-secret-cookie", str(ctx2.exception))
 
+    def test_list_files_normalizes_root_paginates_all_and_filters_trashed_and_incomplete(self):
+        self.service.add_account(make_jwt("pp-user-1"), "Utama")
+        self.server.requests.clear()
+        self.server.files_pages[("", "")] = (
+            200,
+            {
+                "next_page_token": "page-2",
+                "files": [
+                    {
+                        "id": "dir-1",
+                        "kind": "drive#folder",
+                        "name": "Anime",
+                        "parent_id": "",
+                        "size": "0",
+                        "trashed": False,
+                        "phase": "PHASE_TYPE_COMPLETE",
+                    },
+                    {
+                        "id": "file-trashed",
+                        "kind": "drive#file",
+                        "name": "Deleted.mkv",
+                        "size": "123",
+                        "trashed": True,
+                        "phase": "PHASE_TYPE_COMPLETE",
+                    },
+                    {
+                        "id": "file-pending",
+                        "kind": "drive#file",
+                        "name": "Downloading.mkv",
+                        "size": "500",
+                        "trashed": False,
+                        "phase": "PHASE_TYPE_RUNNING",
+                    },
+                ],
+            },
+        )
+        self.server.files_pages[("", "page-2")] = (
+            200,
+            {
+                "next_page_token": "",
+                "files": [
+                    {
+                        "id": "file-ok",
+                        "kind": "drive#file",
+                        "name": "Episode01.mkv",
+                        "parent_id": "",
+                        "size": "2048",
+                        "trashed": False,
+                        "phase": "PHASE_TYPE_COMPLETE",
+                        "mime_type": "video/x-matroska",
+                        "file_extension": "mkv",
+                        "modified_time": "2026-12-01T10:00:00Z",
+                    }
+                ],
+            },
+        )
+
+        result = self.service.list_files("pp-user-1", parent_id="root")
+        self.assertEqual(result["parent_id"], "")
+        self.assertEqual([item["id"] for item in result["items"]], ["dir-1", "file-ok"])
+        self.assertEqual(result["items"][1]["size"], 2048)
+
+        # Verify query params: parent_id="", limit=500, no server-side name/q search
+        self.assertEqual(len(self.server.requests), 2)
+        first_q = self.server.requests[0]["query"]
+        self.assertEqual(first_q["parent_id"], "")
+        self.assertEqual(first_q["limit"], "500")
+        self.assertEqual(first_q["filters"], '{"trashed":{"eq":false}}')
+        self.assertNotIn("q", first_q)
+        self.assertNotIn("search_text", first_q)
+        self.assertEqual(self.server.requests[1]["query"]["page_token"], "page-2")
+
+    def test_list_files_marks_needs_new_token_only_on_definitive_rejection(self):
+        self.service.add_account(make_jwt("pp-user-1"), "Utama")
+        self.server.files_pages[("folder-1", "")] = (503, {"error": "unavailable"})
+        with self.assertRaises(DomainError) as transient:
+            self.service.list_files("pp-user-1", parent_id="folder-1")
+        self.assertEqual(transient.exception.code, "PIKPAK_UNAVAILABLE")
+        self.assertEqual(self.service.list_accounts()[0]["status"], "valid")
+
+        self.server.files_pages[("folder-1", "")] = (401, {"error_code": 16, "error": "unauthenticated"})
+        with self.assertRaises(DomainError) as rejected:
+            self.service.list_files("pp-user-1", parent_id="folder-1")
+        self.assertEqual(rejected.exception.code, "PIKPAK_TOKEN_REJECTED")
+        self.assertEqual(self.service.list_accounts()[0]["status"], "needs_new_token")
+        self.assertEqual(self.service.list_accounts()[0]["label"], "Utama")
+
 
 if __name__ == "__main__":
     unittest.main()
