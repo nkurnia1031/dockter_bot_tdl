@@ -21,6 +21,8 @@ from tme3bot.infrastructure.auth import BotAuthService, SqliteAuthRepository
 from tme3bot.infrastructure.activity_journal import ActivityJournalStore
 from tme3bot.infrastructure.database_compaction import DatabaseCompactionService
 from tme3bot.infrastructure.decrypt_history_store import SqliteDecryptHistoryStore
+from tme3bot.infrastructure.pikpak_store import SqlitePikpakAccountStore
+from tme3bot.pikpak import PIKPAK_DRIVE_BASE_URL, PikpakAccountService, PikpakClient
 from tme3bot.infrastructure.device_auth import DeviceAuthService
 from tme3bot.infrastructure.http_client import WorkerHttpDispatcher
 from tme3bot.infrastructure.job_store import SqliteJobRepository
@@ -91,6 +93,13 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
     decrypt_history_store = SqliteDecryptHistoryStore(
         config.storage_db_file,
         config.state_file.parent / "runtime-settings" / "settings.key",
+    )
+    pikpak_service = PikpakAccountService(
+        SqlitePikpakAccountStore(
+            config.storage_db_file,
+            config.state_file.parent / "pikpak" / "pikpak.key",
+        ),
+        PikpakClient(os.environ.get("PIKPAK_DRIVE_BASE_URL") or PIKPAK_DRIVE_BASE_URL),
     )
     runtime_settings_store.seed_once(
         "backend-runtime-json-env-v1",
@@ -382,6 +391,7 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         runtime_readiness_store=runtime_readiness_store,
         activity_journal=activity_journal,
         decrypt_history_store=decrypt_history_store,
+        pikpak_service=pikpak_service,
     )
     return context, scheduler
 

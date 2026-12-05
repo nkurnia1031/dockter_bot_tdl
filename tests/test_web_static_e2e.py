@@ -20,6 +20,7 @@ ROUTE_TITLES = {
     "/storage/": "Storage",
     "/downloads/": "Download",
     "/aria2/": "AriaNg",
+    "/pikpak/": "PikPak",
     "/chat-send/": "Kirim ke Chat",
     "/exports/": "Export",
     "/quick-mode/": "Quick Mode",

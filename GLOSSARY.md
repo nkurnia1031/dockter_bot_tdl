@@ -206,6 +206,28 @@ _Avoid_: pengaturan proxy global, fallback Tor diam-diam.
 Relay worker untuk menerapkan cookie Netscape hanya pada task Aria2 yang URL-nya dikirim bersama form Links. Cookie disimpan privat per task untuk resume, tidak dikembalikan ke UI/API, dan dibersihkan ketika task selesai atau operator menghapus hasilnya.
 _Avoid_: header Cookie global, cookie lintas task.
 
+## PikPak
+
+**Akun PikPak**:
+Sesi login satu akun PikPak yang disimpan persisten di Gateway dan dibagikan ke semua operator Web yang sah. Diidentifikasi oleh ID pengguna PikPak (bukan email yang disamarkan), dengan label yang dapat diubah operator; operator dapat berpindah akun aktif kapan saja.
+_Avoid_: profil TDL, akun Telegram, cookie PikPak.
+
+**Sesi PikPak**:
+Kredensial milik satu Akun PikPak, saat ini diperoleh hanya dengan menempel Token pribadi PikPak (login OAuth perangkat ditunda), dan dipakai sampai PikPak menolaknya. Hanya Gateway yang memegangnya; Worker tidak pernah menerimanya.
+_Avoid_: file cookie, login cookie.
+
+**Token pribadi PikPak**:
+Token berumur panjang yang dibuat pengguna sendiri di pengaturan web PikPak lalu ditempel ke Gateway sebagai Sesi PikPak. Tidak dapat diperbarui otomatis; akun menjadi tidak valid saat token kedaluwarsa atau dicabut.
+_Avoid_: password PikPak, token OAuth.
+
+**Explorer PikPak**:
+Halaman penelusuran folder dan file pada Akun PikPak aktif, dengan aksi Download per item atau banyak item sekaligus. Hanya membaca; tidak mengubah isi drive PikPak.
+_Avoid_: Storage, katalog Storage.
+
+**Unduhan PikPak**:
+Salinan file atau folder dari Akun PikPak ke folder `/workspace` pada Worker pilihan operator lewat Aria2. Folder diunduh rekursif dengan struktur relatif tetap; link unduh PikPak dibuat ulang oleh Gateway tepat sebelum dipakai karena cepat kedaluwarsa.
+_Avoid_: Unduhan Aria2 (link statis), Unduhan Storage.
+
 ## Storage
 
 **Unduhan Storage**:

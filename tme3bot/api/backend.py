@@ -124,6 +124,7 @@ class BackendContext:
     runtime_readiness_store: Any = None
     activity_journal: Any = None
     decrypt_history_store: Any = None
+    pikpak_service: Any = None
 
 
 def _model_dict(model) -> dict[str, Any]:
@@ -491,6 +492,7 @@ def create_backend_app(context: BackendContext) -> FastAPI:
             or request.url.path.startswith("/api/v1/auth/devices")
             or request.url.path.startswith("/api/v1/auth/device/")
             or request.url.path == "/api/v1/activity"
+            or request.url.path.startswith("/api/v1/pikpak")
         )
         if sensitive_request:
             # Pydantic versions that include rejected input in error details
@@ -1293,6 +1295,9 @@ def create_backend_app(context: BackendContext) -> FastAPI:
         current_actor=current_actor,
     )
 
+
+    from tme3bot.api.routes.pikpak import register_pikpak
+    register_pikpak(app, context, current_actor=current_actor)
 
     from tme3bot.api.routes.workers import register_workers
     register_workers(

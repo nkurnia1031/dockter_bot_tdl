@@ -12,7 +12,7 @@
   import {
     Activity, Archive, Boxes, ChevronLeft, ChevronRight, Code2, Download, FileDown,
     HardDrive, KeyRound, LayoutDashboard, LogOut, Menu, MessageCircle, Moon,
-    Monitor, RefreshCw, Server, Settings, Sun, UserRoundPlus, Users, Volume2, Wrench, X, Zap
+    Cloud, Monitor, RefreshCw, Server, Settings, Sun, UserRoundPlus, Users, Volume2, Wrench, X, Zap
   } from '@lucide/svelte';
 
   let { children } = $props();
@@ -28,6 +28,7 @@
       { href: '/storage/', label: 'Storage', icon: HardDrive },
       { href: '/downloads/', label: 'Download', icon: Download },
       { href: '/aria2/', label: 'AriaNg', icon: Boxes },
+      { href: '/pikpak/', label: 'PikPak', icon: Cloud },
       { href: '/chat-send/', label: 'Kirim ke Chat', icon: MessageCircle }
     ] },
     { label: 'Pemrosesan', links: [

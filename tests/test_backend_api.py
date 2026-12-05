@@ -33,6 +33,9 @@ from tme3bot.infrastructure.auth import BotAuthService, SqliteAuthRepository
 from tme3bot.infrastructure.activity_journal import ActivityJournalStore
 from tme3bot.infrastructure.database_compaction import DatabaseCompactionService
 from tme3bot.infrastructure.decrypt_history_store import SqliteDecryptHistoryStore
+from tme3bot.infrastructure.pikpak_store import SqlitePikpakAccountStore
+from tme3bot.pikpak import PikpakAccountService, PikpakClient
+from tests.pikpak_fake import FakePikpakServer, make_jwt
 from tme3bot.infrastructure.device_auth import DeviceAuthService, challenge_payload
 from tme3bot.infrastructure.job_store import SqliteJobRepository
 from tme3bot.infrastructure.http_client import WorkerHttpDispatcher
@@ -707,6 +710,12 @@ class BackendApiTests(unittest.TestCase):
         self.decrypt_history_store = SqliteDecryptHistoryStore(
             db, root / "runtime-settings" / "settings.key"
         )
+        self.fake_pikpak = FakePikpakServer().start()
+        self.addCleanup(self.fake_pikpak.stop)
+        self.pikpak_service = PikpakAccountService(
+            SqlitePikpakAccountStore(db, root / "pikpak" / "pikpak.key"),
+            PikpakClient(self.fake_pikpak.base_url, timeout=5),
+        )
         runtime_settings_store.seed_once(
             "test-runtime-seed-v1", runtime_settings.get(), source="test-env"
         )
@@ -739,6 +748,7 @@ class BackendApiTests(unittest.TestCase):
             runtime_readiness_store=self.runtime_readiness_store,
             activity_journal=self.activity_journal,
             decrypt_history_store=self.decrypt_history_store,
+            pikpak_service=self.pikpak_service,
             bot=self.bot,
             runtime_settings=runtime_settings,
             runtime_settings_store=runtime_settings_store,
@@ -3526,6 +3536,57 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(own_history.json()["total"], 1)
         self.assertEqual(other_history.status_code, 200)
         self.assertEqual(other_history.json(), {"items": [], "total": 0, "next_offset": None})
+
+    def test_pikpak_accounts_add_and_list_never_expose_token(self):
+        client = TestClient(create_backend_app(self.context))
+        token = make_jwt("pp-api-1")
+
+        self.assertEqual(client.get("/api/v1/pikpak/accounts").status_code, 401)
+        created = client.post(
+            "/api/v1/pikpak/accounts",
+            headers=self.login(42),
+            json={"token": token, "label": "Utama"},
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(created.json()["item"]["id"], "pp-api-1")
+        self.assertNotIn(token, created.text)
+        listed = client.get("/api/v1/pikpak/accounts", headers=self.login(43))
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual([i["id"] for i in listed.json()["items"]], ["pp-api-1"])
+        self.assertNotIn(token, listed.text)
+
+    def test_pikpak_accounts_requires_csrf_for_cookie_sessions(self):
+        headers = self.browser_login()
+        body = {"token": make_jwt("pp-api-2"), "label": "X"}
+        rejected = self.client.post("/api/v1/pikpak/accounts", json=body)
+        self.assertEqual(rejected.status_code, 403)
+        accepted = self.client.post("/api/v1/pikpak/accounts", headers=headers, json=body)
+        self.assertEqual(accepted.status_code, 201, accepted.text)
+
+    def test_pikpak_accounts_error_codes_and_no_token_echo(self):
+        client = TestClient(create_backend_app(self.context))
+        token = make_jwt("pp-api-3")
+        self.fake_pikpak.about_response = (401, {"error_code": 16})
+        rejected = client.post(
+            "/api/v1/pikpak/accounts", headers=self.login(42),
+            json={"token": token, "label": "X"},
+        )
+        self.assertEqual(rejected.status_code, 422)
+        self.assertEqual(rejected.json()["error"]["code"], "PIKPAK_TOKEN_REJECTED")
+        self.assertNotIn(token, rejected.text)
+        self.fake_pikpak.about_response = (429, {})
+        busy = client.post(
+            "/api/v1/pikpak/accounts", headers=self.login(42),
+            json={"token": token, "label": "X"},
+        )
+        self.assertEqual(busy.status_code, 502)
+        self.assertEqual(busy.json()["error"]["code"], "PIKPAK_UNAVAILABLE")
+        invalid = client.post(
+            "/api/v1/pikpak/accounts", headers=self.login(42),
+            json={"token": "garbage-secret", "label": "X"},
+        )
+        self.assertEqual(invalid.status_code, 422)
+        self.assertNotIn("garbage-secret", invalid.text)
 
     def test_decrypt_history_rejects_oversized_result_without_echoing_it(self):
         oversized = "private-" + ("x" * 65536)

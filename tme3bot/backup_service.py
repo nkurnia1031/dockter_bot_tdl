@@ -202,6 +202,14 @@ class BackupService:
                 vault_key_target.chmod(0o600)
             except OSError:
                 pass
+        pikpak_key = data_root / "pikpak" / "pikpak.key"
+        if pikpak_key.is_file():
+            pikpak_key_target = data_target / "pikpak" / "pikpak.key"
+            self._copy_file(pikpak_key, pikpak_key_target)
+            try:
+                pikpak_key_target.chmod(0o600)
+            except OSError:
+                pass
         self._copy_profile_metadata(
             Path(self.config.profiles_root), data_target / "profiles"
         )

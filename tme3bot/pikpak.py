@@ -1,0 +1,214 @@
+"""PikPak personal-token accounts: JWT claim decoding, validation, service.
+
+Identity (``sub``), ``exp`` and ``scope`` come from the JWT payload (decoded
+only; the signature is not verified because PikPak is the authority, which we
+ask through the drive API). Tokens are never logged, echoed or returned.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+from tme3bot.domain.models import DomainError
+
+PIKPAK_DRIVE_BASE_URL = "https://api-drive.mypikpak.com"
+PIKPAK_CLIENT_ID = "YUMx5nI8ZU8Ap8pm"
+CAPTCHA_ERROR_CODE = 9
+UNAUTHENTICATED_ERROR_CODE = 16
+
+
+class PikpakTokenError(ValueError):
+    """The pasted token is not a usable PikPak JWT (message never has the token)."""
+
+
+def decode_token_claims(token: str) -> dict[str, Any]:
+    parts = str(token or "").strip().split(".")
+    if len(parts) != 3:
+        raise PikpakTokenError("Format token PikPak tidak valid.")
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+    except (ValueError, UnicodeError):
+        raise PikpakTokenError("Format token PikPak tidak valid.") from None
+    if not isinstance(claims, dict) or not str(claims.get("sub") or "").strip():
+        raise PikpakTokenError("Token PikPak tidak memuat ID pengguna.")
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+        raise PikpakTokenError("Token PikPak tidak memuat masa berlaku.")
+    return claims
+
+
+@dataclass
+class ProbeResult:
+    """Outcome of one drive API call: ok | rejected | captcha | transient."""
+
+    outcome: str
+    status: int = 0
+    body: dict[str, Any] = field(default_factory=dict)
+
+
+class PikpakClient:
+    def __init__(self, base_url: str = PIKPAK_DRIVE_BASE_URL, timeout: float = 15) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def get(self, path: str, token: str, device_id: str, **query: str) -> ProbeResult:
+        url = self.base_url + path
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Device-Id": device_id,
+                "X-Client-Id": PIKPAK_CLIENT_ID,
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                status, raw = response.status, response.read(1_000_000)
+        except urllib.error.HTTPError as exc:
+            status, raw = exc.code, exc.read(1_000_000)
+        except (urllib.error.URLError, OSError, ValueError):
+            return ProbeResult("transient")
+        try:
+            body = json.loads(raw or b"{}")
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        if 200 <= status < 300:
+            return ProbeResult("ok", status, body)
+        code = body.get("error_code")
+        error_name = str(body.get("error") or "").strip().lower()
+        if code == CAPTCHA_ERROR_CODE and error_name.startswith("captcha"):
+            return ProbeResult("captcha", status, body)
+        if status == 401 or code == UNAUTHENTICATED_ERROR_CODE:
+            return ProbeResult("rejected", status, body)
+        return ProbeResult("transient", status, body)
+
+
+def extract_download_url(detail: dict[str, Any]) -> str:
+    links = detail.get("links")
+    if isinstance(links, dict):
+        octet = links.get("application/octet-stream")
+        if isinstance(octet, dict):
+            url = str(octet.get("url") or "").strip()
+            if url:
+                return url
+    return str(detail.get("web_content_link") or "").strip()
+
+
+class PikpakAccountService:
+    def __init__(self, store, client: PikpakClient) -> None:
+        self.store = store
+        self.client = client
+
+    def add_account(self, token: str, label: str) -> dict[str, Any]:
+        token = str(token or "").strip()
+        label = str(label or "").strip()
+        if not 1 <= len(label) <= 80:
+            raise DomainError(
+                "PIKPAK_LABEL_INVALID", "Label akun PikPak wajib 1-80 karakter.", status_code=422
+            )
+        try:
+            claims = decode_token_claims(token)
+        except PikpakTokenError as exc:
+            raise DomainError("PIKPAK_TOKEN_INVALID", str(exc), status_code=422) from None
+        expires_at = int(claims["exp"])
+        if expires_at <= time.time():
+            raise DomainError(
+                "PIKPAK_TOKEN_INVALID", "Token PikPak sudah kedaluwarsa.", status_code=422
+            )
+        account_id = str(claims["sub"]).strip()
+        scope = str(claims.get("scope") or "").split()
+        device_id = self.store.get_device_id(account_id) or uuid.uuid4().hex
+
+        about = self.client.get("/drive/v1/about", token, device_id)
+        self._raise_for_failure(about, account_id)
+        listing = self.client.get(
+            "/drive/v1/files",
+            token,
+            device_id,
+            parent_id="",
+            limit="10",
+            filters='{"trashed":{"eq":false}}',
+        )
+        self._raise_for_failure(listing, account_id)
+        link_check = self._check_link(listing.body, token, device_id)
+
+        quota = about.body.get("quota")
+        user_type = about.body.get("user_type")
+        self.store.upsert(
+            account_id,
+            label=label,
+            token=token,
+            device_id=device_id,
+            scope=scope,
+            expires_at=expires_at,
+            user_type=user_type if isinstance(user_type, int) else None,
+            quota=quota if isinstance(quota, dict) else {},
+        )
+        account = next(a for a in self.list_accounts() if a["id"] == account_id)
+        account["link_check"] = link_check
+        return account
+
+    def list_accounts(self) -> list[dict[str, Any]]:
+        now = time.time()
+        accounts = self.store.list_accounts()
+        for account in accounts:
+            expires_at = account.get("expires_at")
+            if account["status"] == "valid" and expires_at is not None and expires_at <= now:
+                account["status"] = "needs_new_token"
+        return accounts
+
+    def _check_link(self, listing: dict[str, Any], token: str, device_id: str) -> dict[str, Any]:
+        files = [
+            f
+            for f in listing.get("files") or []
+            if isinstance(f, dict) and f.get("kind") == "drive#file" and f.get("id")
+        ]
+        if not files:
+            return {"ok": None, "reason": "no_file"}
+        result = self.client.get(
+            f"/drive/v1/files/{urllib.parse.quote(str(files[0]['id']), safe='')}",
+            token,
+            device_id,
+            usage="FETCH",
+        )
+        ok = result.outcome == "ok" and bool(extract_download_url(result.body))
+        return {"ok": ok, "reason": "" if ok else result.outcome}
+
+    def _raise_for_failure(self, result: ProbeResult, account_id: str) -> None:
+        if result.outcome == "ok":
+            return
+        if result.outcome == "rejected":
+            # Only a definitive rejection invalidates an already saved account.
+            self.store.mark_needs_new_token(account_id, "PIKPAK_TOKEN_REJECTED")
+            raise DomainError(
+                "PIKPAK_TOKEN_REJECTED",
+                "PikPak menolak token ini (dicabut atau tidak valid). Buat token baru.",
+                status_code=422,
+            )
+        if result.outcome == "captcha":
+            raise DomainError(
+                "PIKPAK_CAPTCHA_REQUIRED",
+                "PikPak meminta verifikasi captcha untuk akun ini; coba lagi nanti "
+                "atau selesaikan verifikasi di aplikasi/web PikPak.",
+                status_code=409,
+            )
+        raise DomainError(
+            "PIKPAK_UNAVAILABLE",
+            "PikPak tidak dapat dihubungi atau sedang membatasi permintaan; token tidak "
+            "dinilai salah. Coba lagi sebentar lagi.",
+            status_code=502,
+        )

@@ -649,6 +649,12 @@ class DecryptHistoryCreateRequest(BaseModel):
     result: str
 
 
+class PikpakAccountCreateRequest(BaseModel):
+    # Length is validated in the service so validation errors never echo a token.
+    token: str
+    label: str
+
+
 class WorkerEventRequest(BaseModel):
     sequence: int
     status: str
