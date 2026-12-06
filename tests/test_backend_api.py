@@ -3796,6 +3796,136 @@ class BackendApiTests(unittest.TestCase):
         unknown = client.post("/api/v1/pikpak/workers/local/tasks/pk-1/explode", headers=auth)
         self.assertEqual(unknown.status_code, 404)
 
+    def test_pikpak_manage_files_and_share_import_routes(self):
+        client = TestClient(create_backend_app(self.context))
+        auth = self.login(42)
+        self.context.pikpak_service.task_wait_timeout = 0.05
+        self.context.pikpak_service.task_poll_interval = 0.01
+
+        self.assertEqual(
+            client.post(
+                "/api/v1/pikpak/accounts",
+                headers=auth,
+                json={
+                    "token": make_jwt(
+                        "pp-full", scope="files:read files:write files:manage share"
+                    ),
+                    "label": "Full",
+                },
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            client.post(
+                "/api/v1/pikpak/accounts",
+                headers=auth,
+                json={"token": make_jwt("pp-ro", scope="files:read"), "label": "RO"},
+            ).status_code,
+            201,
+        )
+
+        # Unauthenticated rejected
+        self.assertEqual(
+            client.post(
+                "/api/v1/pikpak/shares/inspect",
+                json={"url": "https://mypikpak.com/s/SH1"},
+            ).status_code,
+            401,
+        )
+
+        # Create folder
+        self.fake_pikpak.create_folder_response = (
+            200,
+            {
+                "file": {
+                    "id": "dir-new-1",
+                    "kind": "drive#folder",
+                    "name": "Baru",
+                    "parent_id": "",
+                    "size": "0",
+                }
+            },
+        )
+        created = client.post(
+            "/api/v1/pikpak/accounts/pp-full/folders",
+            headers=auth,
+            json={"parent_id": "", "name": "Baru"},
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(created.json()["item"]["id"], "dir-new-1")
+
+        # Rename
+        renamed = client.patch(
+            "/api/v1/pikpak/accounts/pp-full/files/f1",
+            headers=auth,
+            json={"name": "Renamed.mkv"},
+        )
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()["item"]["name"], "Renamed.mkv")
+
+        # Move
+        moved = client.post(
+            "/api/v1/pikpak/accounts/pp-full/files/move",
+            headers=auth,
+            json={"ids": ["f1"], "parent_id": "dir-new-1"},
+        )
+        self.assertEqual(moved.status_code, 200, moved.text)
+        self.assertEqual(moved.json()["status"], "complete")
+        self.assertEqual(moved.json()["parent_id"], "dir-new-1")
+
+        # Trash (and read-only rejected with 403)
+        ro_trash = client.post(
+            "/api/v1/pikpak/accounts/pp-ro/files/trash",
+            headers=auth,
+            json={"ids": ["f1"]},
+        )
+        self.assertEqual(ro_trash.status_code, 403)
+        self.assertEqual(ro_trash.json()["error"]["code"], "PIKPAK_SCOPE_INSUFFICIENT")
+
+        trashed = client.post(
+            "/api/v1/pikpak/accounts/pp-full/files/trash",
+            headers=auth,
+            json={"ids": ["f1", "f2"]},
+        )
+        self.assertEqual(trashed.status_code, 200, trashed.text)
+        self.assertEqual(trashed.json()["status"], "complete")
+
+        # Share inspect & import
+        self.fake_pikpak.share_pages[("SH1", "", "")] = (
+            200,
+            {
+                "share_id": "SH1",
+                "share_status": "OK",
+                "title": "Share Satu",
+                "pass_code_token": "pct-1",
+                "files": [
+                    {"id": "sf-1", "kind": "drive#file", "name": "Video.mp4", "size": "2048"}
+                ],
+            },
+        )
+        inspected = client.post(
+            "/api/v1/pikpak/shares/inspect",
+            headers=auth,
+            json={"url": "https://mypikpak.com/s/SH1"},
+        )
+        self.assertEqual(inspected.status_code, 200, inspected.text)
+        self.assertEqual(inspected.json()["share_id"], "SH1")
+        self.assertEqual(inspected.json()["items"][0]["id"], "sf-1")
+
+        imported = client.post(
+            "/api/v1/pikpak/accounts/pp-full/shares/import",
+            headers=auth,
+            json={
+                "share_id": "SH1",
+                "pass_code_token": "pct-1",
+                "file_ids": ["sf-1"],
+                "parent_id": "dir-new-1",
+            },
+        )
+        self.assertEqual(imported.status_code, 200, imported.text)
+        self.assertEqual(imported.json()["status"], "complete")
+        self.assertEqual(imported.json()["count"], 1)
+
     def test_decrypt_history_rejects_oversized_result_without_echoing_it(self):
         oversized = "private-" + ("x" * 65536)
         response = self.client.post(

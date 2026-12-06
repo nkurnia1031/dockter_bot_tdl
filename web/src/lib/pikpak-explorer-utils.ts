@@ -1,0 +1,101 @@
+export type DriveEntry = {
+  id: string;
+  kind: 'drive#folder' | 'drive#file';
+  name: string;
+  parent_id?: string;
+  size: number;
+  mime_type?: string;
+  file_extension?: string;
+  modified_time?: string;
+  created_time?: string;
+  phase?: string;
+};
+
+export type Crumb = { id: string; name: string };
+export type SortMode =
+  | 'name_asc'
+  | 'name_desc'
+  | 'size_desc'
+  | 'size_asc'
+  | 'modified_desc'
+  | 'modified_asc';
+export type SizeFilter = 'all' | 'small' | 'medium' | 'large';
+
+const MIB_100 = 100 * 1024 * 1024;
+const GIB_1 = 1024 * 1024 * 1024;
+
+export function formatPikpakBytes(raw?: string | number | null): string {
+  const value = Number(raw ?? 0);
+  if (!Number.isFinite(value) || value <= 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let size = value;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return `${size >= 10 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
+}
+
+export function hasPikpakScope(scopes: string[] | undefined, requiredAny: string[]): boolean {
+  if (!scopes || scopes.length === 0) return true;
+  return requiredAny.some((scope) => scopes.includes(scope));
+}
+
+export function canPikpakWrite(scopes?: string[]): boolean {
+  return hasPikpakScope(scopes, ['files:write', 'files:manage']);
+}
+
+export function canPikpakManage(scopes?: string[]): boolean {
+  return hasPikpakScope(scopes, ['files:manage']);
+}
+
+function parseTimestamp(raw?: string): number {
+  if (!raw) return 0;
+  const ts = Date.parse(raw);
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+export function filterAndSortPikpakEntries(
+  entries: DriveEntry[],
+  filterText: string,
+  sizeFilter: SizeFilter,
+  sortMode: SortMode,
+): DriveEntry[] {
+  const query = filterText.trim().toLowerCase();
+  const filtered = entries.filter((item) => {
+    if (query && !item.name.toLowerCase().includes(query)) return false;
+    if (sizeFilter === 'all') return true;
+    if (item.kind === 'drive#folder') return false;
+    const size = Number(item.size || 0);
+    if (sizeFilter === 'small') return size < MIB_100;
+    if (sizeFilter === 'medium') return size >= MIB_100 && size <= GIB_1;
+    return size > GIB_1;
+  });
+
+  return [...filtered].sort((a, b) => {
+    const aFolder = a.kind === 'drive#folder' ? 0 : 1;
+    const bFolder = b.kind === 'drive#folder' ? 0 : 1;
+    if (aFolder !== bFolder) return aFolder - bFolder;
+    if (sortMode === 'name_desc') return b.name.localeCompare(a.name);
+    if (sortMode === 'size_desc') {
+      return (b.size || 0) - (a.size || 0) || a.name.localeCompare(b.name);
+    }
+    if (sortMode === 'size_asc') {
+      return (a.size || 0) - (b.size || 0) || a.name.localeCompare(b.name);
+    }
+    if (sortMode === 'modified_desc') {
+      return (
+        parseTimestamp(b.modified_time || b.created_time) -
+          parseTimestamp(a.modified_time || a.created_time) || a.name.localeCompare(b.name)
+      );
+    }
+    if (sortMode === 'modified_asc') {
+      return (
+        parseTimestamp(a.modified_time || a.created_time) -
+          parseTimestamp(b.modified_time || b.created_time) || a.name.localeCompare(b.name)
+      );
+    }
+    return a.name.localeCompare(b.name);
+  });
+}

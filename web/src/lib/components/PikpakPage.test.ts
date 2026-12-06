@@ -39,6 +39,15 @@ const secondAccount = {
   quota: { limit: '1000', usage: '20' },
 };
 
+const fullAccount = {
+  ...account,
+  scope: ['files:read', 'files:write', 'files:manage', 'share'],
+};
+
+async function openTab(name: RegExp) {
+  await fireEvent.click(await screen.findByRole('tab', { name }));
+}
+
 describe('PikpakPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -54,9 +63,30 @@ describe('PikpakPage', () => {
           account_id: 'pp-user-1',
           parent_id: '',
           items: [
-            { id: 'dir-1', kind: 'drive#folder', name: 'Koleksi', size: 0, phase: 'PHASE_TYPE_COMPLETE' },
-            { id: 'file-b', kind: 'drive#file', name: 'Beta.mkv', size: 1024, phase: 'PHASE_TYPE_COMPLETE' },
-            { id: 'file-a', kind: 'drive#file', name: 'Alpha.mkv', size: 4096, phase: 'PHASE_TYPE_COMPLETE' },
+            {
+              id: 'dir-1',
+              kind: 'drive#folder',
+              name: 'Koleksi',
+              size: 0,
+              modified_time: '2026-12-01T10:00:00Z',
+              phase: 'PHASE_TYPE_COMPLETE',
+            },
+            {
+              id: 'file-b',
+              kind: 'drive#file',
+              name: 'Beta.mkv',
+              size: 1024,
+              modified_time: '2026-12-02T10:00:00Z',
+              phase: 'PHASE_TYPE_COMPLETE',
+            },
+            {
+              id: 'file-a',
+              kind: 'drive#file',
+              name: 'Alpha.mkv',
+              size: 4096,
+              modified_time: '2026-12-05T10:00:00Z',
+              phase: 'PHASE_TYPE_COMPLETE',
+            },
           ],
         });
       }
@@ -65,7 +95,14 @@ describe('PikpakPage', () => {
           account_id: 'pp-user-1',
           parent_id: 'dir-1',
           items: [
-            { id: 'file-sub', kind: 'drive#file', name: 'SubEpisode.mp4', size: 512, phase: 'PHASE_TYPE_COMPLETE' },
+            {
+              id: 'file-sub',
+              kind: 'drive#file',
+              name: 'SubEpisode.mp4',
+              size: 512,
+              modified_time: '2026-12-03T10:00:00Z',
+              phase: 'PHASE_TYPE_COMPLETE',
+            },
           ],
         });
       }
@@ -139,6 +176,7 @@ describe('PikpakPage', () => {
 
   it('lists saved accounts with VIP tier and without any token field', async () => {
     render(PikpakPage);
+    await openTab(/Akun/);
     expect(await screen.findByText('pp-user-1')).toBeTruthy();
     expect(screen.getByText('VIP')).toBeTruthy();
     expect(apiMock).toHaveBeenCalledWith('/pikpak/accounts');
@@ -150,6 +188,7 @@ describe('PikpakPage', () => {
       active_account_id: 'pp-user-1',
     });
     render(PikpakPage);
+    await openTab(/Akun/);
     await screen.findByText('pp-user-1');
     const token = screen.getByLabelText('Token pribadi PikPak') as HTMLTextAreaElement;
     await fireEvent.input(token, { target: { value: 'secret.jwt.value' } });
@@ -173,6 +212,7 @@ describe('PikpakPage', () => {
       })
     );
     render(PikpakPage);
+    await openTab(/Akun/);
     await screen.findByText('pp-user-1');
     await fireEvent.input(screen.getByLabelText('Token pribadi PikPak'), {
       target: { value: 'a.b.c' },
@@ -184,6 +224,7 @@ describe('PikpakPage', () => {
 
   it('flags accounts that need a new token', async () => {
     render(PikpakPage);
+    await openTab(/Akun/);
     expect(await screen.findByText('Perlu token baru')).toBeTruthy();
   });
 
@@ -194,6 +235,7 @@ describe('PikpakPage', () => {
     removeMock.mockResolvedValue({ deleted: true, id: 'pp-user-2', active_account_id: 'pp-user-1' });
 
     render(PikpakPage);
+    await openTab(/Akun/);
     await screen.findByText('Cadangan');
 
     // Switch active account
@@ -230,6 +272,7 @@ describe('PikpakPage', () => {
 
   it('rejects uploaded Netscape HTTP Cookie File with guidance and never sends it', async () => {
     render(PikpakPage);
+    await openTab(/Akun/);
     await screen.findByText('pp-user-1');
     const fileInput = screen.getByLabelText('Cek unggahan berkas teks (.txt)') as HTMLInputElement;
     const cookieFile = new File(
@@ -289,14 +332,8 @@ describe('PikpakPage', () => {
     });
     render(PikpakPage);
     expect(await screen.findByText('Beta.mkv')).toBeTruthy();
-    // Phase 1 batch summary shows 50% + worker badge, and Detail reveals ActiveTask.mkv
-    expect((await screen.findAllByText('50%')).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText('bot.worker1.naufix.space').length).toBeGreaterThanOrEqual(2);
-    await fireEvent.click(screen.getByRole('button', { name: 'Detail batch bot.worker1.naufix.space /workspace/aria2' }));
-    expect(await screen.findByText('ActiveTask.mkv')).toBeTruthy();
-    await fireEvent.click(screen.getByRole('button', { name: /Kembali ke Ringkasan/ }));
 
-    // Click download on single file Beta.mkv
+    // Click download on single file Beta.mkv from Explorer tab
     await fireEvent.click(screen.getByRole('button', { name: 'Unduh Beta.mkv' }));
     const workerSelect = (await screen.findByLabelText('Worker tujuan')) as HTMLSelectElement;
     expect(workerSelect.value).toBe('bot.worker1.naufix.space');
@@ -314,6 +351,14 @@ describe('PikpakPage', () => {
         items: [{ id: 'file-b', kind: 'drive#file', name: 'Beta.mkv', size: 1024 }],
       })
     );
+
+    // Switch to Unduhan Worker tab -> Phase 1 batch summary shows 50% + worker badge, Detail reveals ActiveTask.mkv
+    await openTab(/Unduhan Worker/);
+    expect((await screen.findAllByText('50%')).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('bot.worker1.naufix.space').length).toBeGreaterThanOrEqual(2);
+    await fireEvent.click(screen.getByRole('button', { name: 'Detail batch bot.worker1.naufix.space /workspace/aria2' }));
+    expect(await screen.findByText('ActiveTask.mkv')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: /Kembali ke Ringkasan/ }));
   });
 
   it('supports downloading a folder directly and multi-selecting files + folders together', async () => {
@@ -431,6 +476,7 @@ describe('PikpakPage', () => {
     postMock.mockResolvedValue({ item: { task_key: 'pk-act', status: 'paused' } });
 
     render(PikpakPage);
+    await openTab(/Unduhan Worker/);
     await fireEvent.click(
       await screen.findByRole('button', { name: 'Detail batch bot.worker1.naufix.space /workspace/aria2' })
     );
@@ -610,6 +656,7 @@ describe('PikpakPage', () => {
     postMock.mockResolvedValue({ item: { status: 'paused' }, updated: 2 });
 
     render(PikpakPage);
+    await openTab(/Unduhan Worker/);
     // Phase 1 shows batches from BOTH workers with worker badges, counts, and no inner folder tree yet
     expect(await screen.findByText('/workspace/aria2')).toBeTruthy();
     expect(screen.getByText('/workspace/biasa')).toBeTruthy();
@@ -671,5 +718,241 @@ describe('PikpakPage', () => {
     // Back to Phase 1 summary
     await fireEvent.click(screen.getByRole('button', { name: /Kembali ke Ringkasan/ }));
     expect(await screen.findByText('/workspace/biasa')).toBeTruthy();
+  });
+
+  it('disables write and trash actions for read-only accounts while explaining scope requirements', async () => {
+    render(PikpakPage);
+    expect(await screen.findByText('Beta.mkv')).toBeTruthy();
+    expect(screen.getByText(/izin baca \(files:read\)/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: /Buat Folder/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Ganti nama Beta.mkv' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Pindahkan Beta.mkv' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Hapus ke Trash Beta.mkv' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('creates folder, renames, moves via Folder Picker, and trashes selected items for full-access account', async () => {
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({
+          items: [{ ...fullAccount, link_check: undefined }],
+          active_account_id: 'pp-user-1',
+        });
+      }
+      if (path === '/pikpak/accounts/pp-user-1/files?parent_id=') {
+        return Promise.resolve({
+          account_id: 'pp-user-1',
+          parent_id: '',
+          items: [
+            { id: 'dir-1', kind: 'drive#folder', name: 'Koleksi', size: 0, phase: 'PHASE_TYPE_COMPLETE' },
+            { id: 'file-b', kind: 'drive#file', name: 'Beta.mkv', size: 1024, phase: 'PHASE_TYPE_COMPLETE' },
+          ],
+        });
+      }
+      if (path === '/pikpak/accounts/pp-user-1/files?parent_id=dir-1') {
+        return Promise.resolve({ account_id: 'pp-user-1', parent_id: 'dir-1', items: [] });
+      }
+      if (path === '/workers') {
+        return Promise.resolve({ items: [] });
+      }
+      return Promise.resolve({ items: [] });
+    });
+
+    postMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts/pp-user-1/folders') {
+        return Promise.resolve({ item: { id: 'dir-new', kind: 'drive#folder', name: 'Arsip' } });
+      }
+      if (path === '/pikpak/accounts/pp-user-1/files/move') {
+        return Promise.resolve({ status: 'complete', task_id: 'tm-1', parent_id: 'dir-1', ids: ['file-b'] });
+      }
+      if (path === '/pikpak/accounts/pp-user-1/files/trash') {
+        return Promise.resolve({ status: 'complete', task_id: 'tt-1', ids: ['dir-1', 'file-b'] });
+      }
+      return Promise.resolve({});
+    });
+    patchMock.mockResolvedValue({
+      item: { id: 'file-b', kind: 'drive#file', name: 'BetaRenamed.mkv' },
+    });
+
+    render(PikpakPage);
+    expect(await screen.findByText('Beta.mkv')).toBeTruthy();
+
+    // Create folder
+    await fireEvent.click(screen.getByRole('button', { name: /Buat Folder/ }));
+    await fireEvent.input(screen.getByLabelText('Nama folder baru'), { target: { value: 'Arsip' } });
+    const createButtons = screen.getAllByRole('button', { name: 'Buat Folder' });
+    await fireEvent.click(createButtons[createButtons.length - 1]);
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1/folders', {
+        parent_id: '',
+        name: 'Arsip',
+      })
+    );
+
+    // Rename single item
+    await fireEvent.click(screen.getByRole('button', { name: 'Ganti nama Beta.mkv' }));
+    await fireEvent.input(screen.getByLabelText('Nama baru'), { target: { value: 'BetaRenamed.mkv' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Simpan nama' }));
+    await waitFor(() =>
+      expect(patchMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1/files/file-b', {
+        name: 'BetaRenamed.mkv',
+      })
+    );
+
+    // Move single item into Koleksi via Folder Picker
+    await fireEvent.click(screen.getByRole('button', { name: 'Pindahkan Beta.mkv' }));
+    const folderInPicker = await screen.findByRole('button', { name: 'Koleksi' });
+    await fireEvent.click(folderInPicker);
+    await fireEvent.click(screen.getByRole('button', { name: 'Pindahkan ke sini' }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1/files/move', {
+        ids: ['file-b'],
+        parent_id: 'dir-1',
+      })
+    );
+
+    // Multi-select batch trash with confirmation modal
+    await fireEvent.click(screen.getByLabelText('Pilih Koleksi'));
+    await fireEvent.click(screen.getByLabelText('Pilih Beta.mkv'));
+    await fireEvent.click(screen.getByRole('button', { name: /Hapus ke Trash \(2\)/ }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Pindahkan ke Trash' }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1/files/trash', {
+        ids: ['dir-1', 'file-b'],
+      })
+    );
+  });
+
+  it('browses PikPak share link with passcode, search, sort, and imports selected items via Folder Picker', async () => {
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({
+          items: [{ ...fullAccount, link_check: undefined }],
+          active_account_id: 'pp-user-1',
+        });
+      }
+      if (path === '/pikpak/accounts/pp-user-1/files?parent_id=') {
+        return Promise.resolve({
+          account_id: 'pp-user-1',
+          parent_id: '',
+          items: [{ id: 'dir-1', kind: 'drive#folder', name: 'Koleksi', size: 0 }],
+        });
+      }
+      if (path === '/pikpak/accounts/pp-user-1/files?parent_id=dir-1') {
+        return Promise.resolve({ account_id: 'pp-user-1', parent_id: 'dir-1', items: [] });
+      }
+      if (path === '/workers') {
+        return Promise.resolve({ items: [] });
+      }
+      return Promise.resolve({ items: [] });
+    });
+
+    postMock.mockImplementation((path: string, body?: Record<string, unknown>) => {
+      if (path === '/pikpak/shares/inspect') {
+        if (!body?.pass_code && !body?.pass_code_token) {
+          return Promise.resolve({
+            share_id: 'SH_LOCKED',
+            url: 'https://mypikpak.com/s/SH_LOCKED',
+            title: 'Share Terkunci',
+            owner: 'Owner',
+            status: 'PASS_CODE_EMPTY',
+            status_text: 'Passcode required',
+            needs_pass_code: true,
+            file_count: 0,
+            parent_id: '',
+            pass_code_token: '',
+            items: [],
+          });
+        }
+        if (body?.parent_id === 'sh-dir') {
+          return Promise.resolve({
+            share_id: 'SH_LOCKED',
+            url: 'https://mypikpak.com/s/SH_LOCKED',
+            title: 'Share Terkunci',
+            owner: 'Owner',
+            status: 'OK',
+            status_text: '',
+            needs_pass_code: false,
+            file_count: 2,
+            parent_id: 'sh-dir',
+            pass_code_token: 'pct-ok',
+            items: [
+              { id: 'sh-old', kind: 'drive#file', name: 'Old.mp4', size: 500, modified_time: '2026-12-01T00:00:00Z' },
+              { id: 'sh-new', kind: 'drive#file', name: 'New.mp4', size: 2000, modified_time: '2026-12-06T00:00:00Z' },
+            ],
+          });
+        }
+        return Promise.resolve({
+          share_id: 'SH_LOCKED',
+          url: 'https://mypikpak.com/s/SH_LOCKED',
+          title: 'Share Terkunci',
+          owner: 'Owner',
+          status: 'OK',
+          status_text: '',
+          needs_pass_code: false,
+          file_count: 1,
+          parent_id: '',
+          pass_code_token: 'pct-ok',
+          items: [
+            { id: 'sh-dir', kind: 'drive#folder', name: 'Album', size: 0, modified_time: '2026-12-05T00:00:00Z' },
+          ],
+        });
+      }
+      if (path === '/pikpak/accounts/pp-user-1/shares/import') {
+        return Promise.resolve({
+          status: 'complete',
+          task_id: 't-imp-1',
+          share_id: 'SH_LOCKED',
+          parent_id: 'dir-1',
+          file_ids: ['sh-new'],
+          count: 1,
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    render(PikpakPage);
+    await openTab(/Import Share/);
+
+    // Open locked share -> shows passcode alert
+    await fireEvent.input(screen.getByLabelText('Link Share PikPak'), {
+      target: { value: 'https://mypikpak.com/s/SH_LOCKED' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/ }));
+    expect(await screen.findByText(/dilindungi kode ekstraksi/)).toBeTruthy();
+
+    // Enter passcode and open again
+    await fireEvent.input(screen.getByLabelText(/Kode ekstraksi/), { target: { value: '1234' } });
+    await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/ }));
+    expect(await screen.findByText('Album')).toBeTruthy();
+
+    // Drill into share folder Album
+    await fireEvent.click(screen.getByRole('button', { name: 'Buka folder share Album' }));
+    expect(await screen.findByText('Old.mp4')).toBeTruthy();
+    expect(screen.getByText('New.mp4')).toBeTruthy();
+
+    // Sort newest first & search locally without extra API calls
+    const postCallsBefore = postMock.mock.calls.length;
+    await fireEvent.change(screen.getByLabelText('Urutkan share'), { target: { value: 'modified_desc' } });
+    const sorted = screen.getAllByTestId('pikpak-share-entry-name').map((el) => el.textContent?.trim());
+    expect(sorted).toEqual(['New.mp4', 'Old.mp4']);
+
+    await fireEvent.input(screen.getByLabelText('Cari nama di folder share'), { target: { value: 'new' } });
+    expect(screen.getByText('New.mp4')).toBeTruthy();
+    expect(screen.queryByText('Old.mp4')).toBeNull();
+    expect(postMock.mock.calls.length).toBe(postCallsBefore);
+
+    // Import New.mp4 into Koleksi via Folder Picker
+    await fireEvent.click(screen.getByRole('button', { name: 'Import New.mp4' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Koleksi' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Import ke sini' }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1/shares/import', {
+        share_id: 'SH_LOCKED',
+        pass_code_token: 'pct-ok',
+        file_ids: ['sh-new'],
+        parent_id: 'dir-1',
+      })
+    );
+    expect(await screen.findByText(/Berhasil mengimpor 1 item/)).toBeTruthy();
   });
 });

@@ -9,6 +9,12 @@ from tme3bot.api.schemas import (
     PikpakAccountRenameRequest,
     PikpakAccountTokenReplaceRequest,
     PikpakDownloadCreateRequest,
+    PikpakFileMoveRequest,
+    PikpakFileRenameRequest,
+    PikpakFileTrashRequest,
+    PikpakFolderCreateRequest,
+    PikpakShareImportRequest,
+    PikpakShareInspectRequest,
 )
 from tme3bot.application.pikpak_jobs import (
     control_pikpak_job,
@@ -143,6 +149,71 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
     ):
         del actor
         return _service(context).list_files(account_id, parent_id=parent_id)
+
+    @app.post("/api/v1/pikpak/accounts/{account_id}/folders", status_code=201)
+    def create_pikpak_folder(
+        account_id: str,
+        body: PikpakFolderCreateRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        return {"item": _service(context).create_folder(account_id, body.parent_id, body.name)}
+
+    @app.patch("/api/v1/pikpak/accounts/{account_id}/files/{file_id}")
+    def rename_pikpak_entry(
+        account_id: str,
+        file_id: str,
+        body: PikpakFileRenameRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        return {"item": _service(context).rename_entry(account_id, file_id, body.name)}
+
+    @app.post("/api/v1/pikpak/accounts/{account_id}/files/move")
+    def move_pikpak_entries(
+        account_id: str,
+        body: PikpakFileMoveRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        return _service(context).move_entries(account_id, body.ids, body.parent_id)
+
+    @app.post("/api/v1/pikpak/accounts/{account_id}/files/trash")
+    def trash_pikpak_entries(
+        account_id: str,
+        body: PikpakFileTrashRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        return _service(context).trash_entries(account_id, body.ids)
+
+    @app.post("/api/v1/pikpak/shares/inspect")
+    def inspect_pikpak_share(
+        body: PikpakShareInspectRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        return _service(context).inspect_share(
+            body.url,
+            pass_code=body.pass_code,
+            parent_id=body.parent_id,
+            pass_code_token=body.pass_code_token,
+        )
+
+    @app.post("/api/v1/pikpak/accounts/{account_id}/shares/import")
+    def import_pikpak_share(
+        account_id: str,
+        body: PikpakShareImportRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        return _service(context).import_share(
+            account_id,
+            share_id=body.share_id,
+            pass_code_token=body.pass_code_token,
+            file_ids=body.file_ids,
+            parent_id=body.parent_id,
+        )
 
     @app.post("/api/v1/pikpak/accounts/{account_id}/downloads", status_code=202)
     def start_pikpak_downloads(

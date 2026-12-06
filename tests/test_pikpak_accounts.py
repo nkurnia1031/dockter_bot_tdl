@@ -412,6 +412,318 @@ class PikpakAccountServiceTests(unittest.TestCase):
         self.assertNotIn("..", by_id["f-bonus"]["relative_dir"])
         self.assertTrue(by_id["f-bonus"]["relative_dir"].startswith("Show Name/Season 01/"))
 
+    def test_create_folder_and_rename_entry_validate_name_and_scope(self):
+        # Read-only account cannot create folder or rename
+        self.service.add_account(make_jwt("pp-ro", scope="files:read"), "ReadOnly")
+        self.server.requests.clear()
+        with self.assertRaises(DomainError) as ro_create:
+            self.service.create_folder("pp-ro", "", "Baru")
+        self.assertEqual(ro_create.exception.code, "PIKPAK_SCOPE_INSUFFICIENT")
+        self.assertEqual(ro_create.exception.status_code, 403)
+        with self.assertRaises(DomainError) as ro_rename:
+            self.service.rename_entry("pp-ro", "f1", "Baru.mkv")
+        self.assertEqual(ro_rename.exception.code, "PIKPAK_SCOPE_INSUFFICIENT")
+        self.assertEqual(ro_rename.exception.status_code, 403)
+        self.assertEqual(self.server.requests, [])
+
+        # Account with files:write succeeds
+        self.service.add_account(
+            make_jwt("pp-rw", scope="files:read files:write"), "Write"
+        )
+        self.server.requests.clear()
+        self.server.create_folder_response = (
+            200,
+            {
+                "file": {
+                    "id": "dir-created",
+                    "kind": "drive#folder",
+                    "name": "Koleksi Baru",
+                    "parent_id": "dir-parent",
+                    "size": "0",
+                    "phase": "PHASE_TYPE_COMPLETE",
+                }
+            },
+        )
+        created = self.service.create_folder("pp-rw", "dir-parent", "  Koleksi Baru  ")
+        self.assertEqual(created["id"], "dir-created")
+        self.assertEqual(created["kind"], "drive#folder")
+        self.assertEqual(created["name"], "Koleksi Baru")
+        self.assertEqual(created["parent_id"], "dir-parent")
+        create_req = self.server.requests[-1]
+        self.assertEqual(create_req["method"], "POST")
+        self.assertEqual(create_req["path"], "/drive/v1/files")
+        self.assertEqual(
+            create_req["body"],
+            {"kind": "drive#folder", "name": "Koleksi Baru", "parent_id": "dir-parent"},
+        )
+
+        # Invalid names rejected locally without network calls
+        self.server.requests.clear()
+        for bad_name in ("", "   ", "a/b", "a\\b", ".", ".."):
+            with self.assertRaises(DomainError) as bad:
+                self.service.create_folder("pp-rw", "", bad_name)
+            self.assertEqual(bad.exception.code, "PIKPAK_NAME_INVALID")
+            self.assertEqual(bad.exception.status_code, 422)
+        self.assertEqual(self.server.requests, [])
+
+        # Rename sends PATCH /drive/v1/files/{id}
+        renamed = self.service.rename_entry("pp-rw", "f1", "Episode 02.mkv")
+        self.assertEqual(renamed["id"], "f1")
+        self.assertEqual(renamed["name"], "Episode 02.mkv")
+        patch_req = self.server.requests[-1]
+        self.assertEqual(patch_req["method"], "PATCH")
+        self.assertEqual(patch_req["path"], "/drive/v1/files/f1")
+        self.assertEqual(patch_req["body"], {"name": "Episode 02.mkv"})
+
+    def test_move_and_trash_entries_poll_async_tasks_and_enforce_scopes(self):
+        self.service.task_wait_timeout = 0.05
+        self.service.task_poll_interval = 0.01
+
+        # files:write allows move, but NOT trash (requires files:manage)
+        self.service.add_account(
+            make_jwt("pp-rw", scope="files:read files:write"), "Write"
+        )
+        self.server.requests.clear()
+        with self.assertRaises(DomainError) as no_trash:
+            self.service.trash_entries("pp-rw", ["f1"])
+        self.assertEqual(no_trash.exception.code, "PIKPAK_SCOPE_INSUFFICIENT")
+        self.assertEqual(no_trash.exception.status_code, 403)
+
+        # Cannot move a folder into itself
+        with self.assertRaises(DomainError) as self_move:
+            self.service.move_entries("pp-rw", ["dir-1", "f1"], "dir-1")
+        self.assertEqual(self_move.exception.code, "PIKPAK_MOVE_INVALID")
+        self.assertEqual(self_move.exception.status_code, 422)
+
+        # Move polls task until PHASE_TYPE_COMPLETE
+        self.server.move_response = (200, {"task_id": "t-move-ok"})
+        self.server.task_responses["t-move-ok"] = [
+            (200, {"id": "t-move-ok", "phase": "PHASE_TYPE_RUNNING"}),
+            (200, {"id": "t-move-ok", "phase": "PHASE_TYPE_COMPLETE"}),
+        ]
+        moved = self.service.move_entries("pp-rw", ["f1", "f2"], "root")
+        self.assertEqual(moved["status"], "complete")
+        self.assertEqual(moved["task_id"], "t-move-ok")
+        self.assertEqual(moved["parent_id"], "")
+        move_reqs = [r for r in self.server.requests if r["path"] == "/drive/v1/files:batchMove"]
+        self.assertEqual(len(move_reqs), 1)
+        self.assertEqual(move_reqs[0]["body"], {"ids": ["f1", "f2"], "to": {"parent_id": ""}})
+
+        # files:manage allows trash; timeout returns pending without error
+        self.service.add_account(
+            make_jwt("pp-mgr", scope="files:read files:write files:manage"), "Mgr"
+        )
+        self.server.trash_response = (200, {"task_id": "t-trash-slow"})
+        self.server.task_responses["t-trash-slow"] = (
+            200,
+            {"id": "t-trash-slow", "phase": "PHASE_TYPE_RUNNING"},
+        )
+        trashed = self.service.trash_entries("pp-mgr", ["f1"])
+        self.assertEqual(trashed["status"], "pending")
+        self.assertEqual(trashed["task_id"], "t-trash-slow")
+        self.assertEqual(trashed["ids"], ["f1"])
+
+        # Upstream 403 on mutation does NOT mark account needs_new_token
+        self.server.trash_response = (403, {"error": "permission_denied", "error_description": "Forbidden"})
+        with self.assertRaises(DomainError) as forbidden:
+            self.service.trash_entries("pp-mgr", ["f1"])
+        self.assertEqual(forbidden.exception.code, "PIKPAK_FORBIDDEN")
+        self.assertEqual(forbidden.exception.status_code, 403)
+        mgr = next(a for a in self.service.list_accounts() if a["id"] == "pp-mgr")
+        self.assertEqual(mgr["status"], "valid")
+
+    def test_inspect_share_parses_urls_handles_passcode_and_browses_anonymously(self):
+        # Invalid share URLs rejected without network calls
+        self.server.requests.clear()
+        for bad_url in (
+            "",
+            "http://mypikpak.com/s/ABC123",
+            "https://evil.example/s/ABC123",
+            "https://mypikpak.com/drive/all",
+            "https://mypikpak.com/s/bad id!",
+        ):
+            with self.assertRaises(DomainError) as bad:
+                self.service.inspect_share(bad_url)
+            self.assertEqual(bad.exception.code, "PIKPAK_SHARE_URL_INVALID")
+            self.assertEqual(bad.exception.status_code, 422)
+        self.assertEqual(self.server.requests, [])
+
+        # Share requiring passcode returns structured needs_pass_code=True
+        self.server.share_pages[("SH_LOCKED", "", "")] = (
+            200,
+            {
+                "share_id": "SH_LOCKED",
+                "share_status": "PASS_CODE_EMPTY",
+                "share_status_text": "Passcode required",
+                "title": "Arsip Rahasia",
+                "files": [],
+            },
+        )
+        locked = self.service.inspect_share("https://mypikpak.com/s/SH_LOCKED")
+        self.assertTrue(locked["needs_pass_code"])
+        self.assertEqual(locked["status"], "PASS_CODE_EMPTY")
+        self.assertEqual(locked["items"], [])
+        self.assertEqual(self.server.requests[-1]["authorization"], "")
+
+        # Share with extra path segment & pagination works anonymously
+        self.server.requests.clear()
+        self.server.share_pages[("SH_OK", "", "")] = (
+            200,
+            {
+                "share_id": "SH_OK",
+                "share_status": "OK",
+                "title": "Koleksi Share",
+                "user_info": {"nickname": "Uploader"},
+                "file_num": "2",
+                "pass_code_token": "pct-123",
+                "next_page_token": "sp-2",
+                "files": [
+                    {
+                        "id": "sf-dir",
+                        "kind": "drive#folder",
+                        "name": "Folder Share",
+                        "size": "0",
+                        "modified_time": "2026-12-05T10:00:00Z",
+                    }
+                ],
+            },
+        )
+        self.server.share_pages[("SH_OK", "", "sp-2")] = (
+            200,
+            {
+                "share_id": "SH_OK",
+                "share_status": "OK",
+                "pass_code_token": "pct-123",
+                "next_page_token": "",
+                "files": [
+                    {
+                        "id": "sf-file",
+                        "kind": "drive#file",
+                        "name": "Clip.mp4",
+                        "size": "4096",
+                        "modified_time": "2026-12-06T10:00:00Z",
+                    }
+                ],
+            },
+        )
+        inspected = self.service.inspect_share(
+            "https://www.mypikpak.com/s/SH_OK/ExtraSeg_VP-?pass_code=9999"
+        )
+        self.assertFalse(inspected["needs_pass_code"])
+        self.assertEqual(inspected["share_id"], "SH_OK")
+        self.assertEqual(inspected["title"], "Koleksi Share")
+        self.assertEqual(inspected["owner"], "Uploader")
+        self.assertEqual(inspected["pass_code_token"], "pct-123")
+        self.assertEqual([i["id"] for i in inspected["items"]], ["sf-dir", "sf-file"])
+        self.assertEqual(self.server.requests[0]["path"], "/drive/v1/share")
+        self.assertEqual(self.server.requests[0]["authorization"], "")
+        self.assertEqual(self.server.requests[0]["query"]["pass_code"], "9999")
+
+        # Subfolder browse calls /drive/v1/share/detail anonymously with pass_code_token
+        self.server.share_pages[("SH_OK", "sf-dir", "")] = (
+            200,
+            {
+                "share_id": "SH_OK",
+                "share_status": "OK",
+                "pass_code_token": "pct-123",
+                "files": [
+                    {"id": "sf-nested", "kind": "drive#file", "name": "Nested.mkv", "size": "512"}
+                ],
+            },
+        )
+        sub = self.service.inspect_share(
+            "https://mypikpak.com/s/SH_OK",
+            parent_id="sf-dir",
+            pass_code_token="pct-123",
+        )
+        self.assertEqual(sub["parent_id"], "sf-dir")
+        self.assertEqual([i["id"] for i in sub["items"]], ["sf-nested"])
+        self.assertEqual(self.server.requests[-1]["path"], "/drive/v1/share/detail")
+        self.assertEqual(self.server.requests[-1]["authorization"], "")
+
+        # Expired share raises 404 PIKPAK_SHARE_UNAVAILABLE
+        self.server.share_pages[("SH_DEAD", "", "")] = (
+            200,
+            {"share_id": "SH_DEAD", "share_status": "DELETED", "share_status_text": "Link dihapus"},
+        )
+        with self.assertRaises(DomainError) as dead:
+            self.service.inspect_share("https://mypikpak.com/s/SH_DEAD")
+        self.assertEqual(dead.exception.code, "PIKPAK_SHARE_UNAVAILABLE")
+        self.assertEqual(dead.exception.status_code, 404)
+
+    def test_import_share_enforces_scope_and_handles_sync_and_async_restore(self):
+        self.service.task_wait_timeout = 0.05
+        self.service.task_poll_interval = 0.01
+
+        self.service.add_account(make_jwt("pp-ro", scope="files:read"), "RO")
+        with self.assertRaises(DomainError) as ro:
+            self.service.import_share(
+                "pp-ro",
+                share_id="SH_OK",
+                pass_code_token="pct-123",
+                file_ids=["sf-file"],
+                parent_id="",
+            )
+        self.assertEqual(ro.exception.code, "PIKPAK_SCOPE_INSUFFICIENT")
+        self.assertEqual(ro.exception.status_code, 403)
+
+        self.service.add_account(
+            make_jwt("pp-full", scope="files:read files:write files:manage share"), "Full"
+        )
+        self.server.requests.clear()
+        self.server.share_restore_response = (
+            200,
+            {
+                "restore_status": "RESTORE_COMPLETE",
+                "share_status": "OK",
+                "file_id": "dir-dest",
+                "restore_task_id": "",
+            },
+        )
+        res = self.service.import_share(
+            "pp-full",
+            share_id="SH_OK",
+            pass_code_token="pct-123",
+            file_ids=["sf-dir", "sf-file"],
+            parent_id="dir-dest",
+        )
+        self.assertEqual(res["status"], "complete")
+        self.assertEqual(res["count"], 2)
+        self.assertEqual(res["parent_id"], "dir-dest")
+        req = self.server.requests[-1]
+        self.assertEqual(req["method"], "POST")
+        self.assertEqual(req["path"], "/drive/v1/share/restore")
+        self.assertTrue(req["authorization"].startswith("Bearer "))
+        self.assertEqual(req["body"]["share_id"], "SH_OK")
+        self.assertEqual(req["body"]["parent_id"], "dir-dest")
+        self.assertEqual(req["body"]["file_ids"], ["sf-dir", "sf-file"])
+        self.assertTrue(req["body"]["specify_parent_id"])
+
+        # Async restore polls restore_task_id
+        self.server.share_restore_response = (
+            200,
+            {
+                "restore_status": "RESTORE_START",
+                "share_status": "OK",
+                "file_id": "",
+                "restore_task_id": "t-restore-1",
+            },
+        )
+        self.server.task_responses["t-restore-1"] = [
+            (200, {"id": "t-restore-1", "phase": "PHASE_TYPE_RUNNING"}),
+            (200, {"id": "t-restore-1", "phase": "PHASE_TYPE_COMPLETE"}),
+        ]
+        res2 = self.service.import_share(
+            "pp-full",
+            share_id="SH_OK",
+            pass_code_token="pct-123",
+            file_ids=["sf-file"],
+            parent_id="root",
+        )
+        self.assertEqual(res2["status"], "complete")
+        self.assertEqual(res2["task_id"], "t-restore-1")
+        self.assertEqual(res2["parent_id"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

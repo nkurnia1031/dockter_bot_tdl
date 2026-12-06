@@ -221,8 +221,16 @@ Token berumur panjang yang dibuat pengguna sendiri di pengaturan web PikPak lalu
 _Avoid_: password PikPak, token OAuth.
 
 **Explorer PikPak**:
-Halaman penelusuran folder dan file pada Akun PikPak aktif, dengan aksi Download per item atau banyak item sekaligus. Hanya membaca; tidak mengubah isi drive PikPak.
-_Avoid_: Storage, katalog Storage.
+Halaman penelusuran dan pengelolaan folder serta file pada Akun PikPak aktif, termasuk aksi unduh, buat folder, ganti nama, pindah, dan hapus ke Trash sesuai izin token akun.
+_Avoid_: Storage, katalog Storage, hapus permanen lewat Token pribadi PikPak.
+
+**Import Share PikPak**:
+Penelusuran isi tautan berbagi PikPak (dengan dukungan kode ekstraksi, pencarian, filter ukuran, dan pengurutan) untuk menyalin file atau folder pilihan ke folder tujuan pada Akun PikPak aktif.
+_Avoid_: Unduhan PikPak ke Worker, Link unduhan publik.
+
+**Pemilih Folder PikPak**:
+Dialog penelusuran folder pada Akun PikPak aktif yang dipakai bersama untuk memilih folder tujuan pemindahan item dan tujuan Import Share PikPak, dilengkapi pembuatan folder baru.
+_Avoid_: WorkspaceExplorer (`/workspace` worker).
 
 **Unduhan PikPak**:
 Salinan file atau folder dari Akun PikPak ke folder `/workspace` pada Worker pilihan operator lewat Aria2. Folder diunduh rekursif dengan struktur relatif tetap; link unduh PikPak dibuat ulang oleh Gateway tepat sebelum dipakai karena cepat kedaluwarsa.

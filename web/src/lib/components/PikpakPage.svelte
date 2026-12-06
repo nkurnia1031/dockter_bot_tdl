@@ -9,17 +9,33 @@
     Download,
     FileText,
     Folder,
+    FolderInput,
+    FolderPlus,
     KeyRound,
+    Link2,
     Pause,
     Pencil,
     Play,
     RefreshCw,
     Save,
     Trash2,
+    Users,
     X,
   } from '@lucide/svelte';
   import { api, patch, post, put, remove } from '$lib/api';
+  import PikpakFolderPickerModal from '$lib/components/PikpakFolderPickerModal.svelte';
+  import PikpakShareImportPanel from '$lib/components/PikpakShareImportPanel.svelte';
   import WorkspaceExplorer from '$lib/components/WorkspaceExplorer.svelte';
+  import {
+    canPikpakManage,
+    canPikpakWrite,
+    filterAndSortPikpakEntries,
+    formatPikpakBytes,
+    type Crumb,
+    type DriveEntry,
+    type SizeFilter,
+    type SortMode,
+  } from '$lib/pikpak-explorer-utils';
   import {
     buildPikpakTaskBatches,
     cancellablePikpakTasks,
@@ -33,6 +49,8 @@
     type PikpakTaskFolderNode,
     type PikpakTaskGroupSummary,
   } from '$lib/pikpak-task-tree';
+
+  type PikpakTab = 'explorer' | 'share' | 'downloads' | 'accounts';
 
   type Account = {
     id: string;
@@ -48,18 +66,6 @@
   type AccountListResponse = {
     items: Account[];
     active_account_id?: string | null;
-  };
-
-  type DriveEntry = {
-    id: string;
-    kind: 'drive#folder' | 'drive#file';
-    name: string;
-    parent_id?: string;
-    size: number;
-    mime_type?: string;
-    file_extension?: string;
-    modified_time?: string;
-    phase?: string;
   };
 
   type WorkerInfo = {
@@ -85,13 +91,13 @@
     download_speed: number;
   };
 
-  type Crumb = { id: string; name: string };
-  type SortMode = 'name_asc' | 'name_desc' | 'size_desc' | 'size_asc';
-  type SizeFilter = 'all' | 'small' | 'medium' | 'large';
-
   const COOKIE_GUIDANCE =
     'File cookie Netscape tidak didukung oleh PikPak karena web PikPak menyimpan sesi di localStorage, bukan HTTP Cookie. Buat Token pribadi PikPak di pengaturan akun web mypikpak.com lalu tempel di sini.';
   const ACTIVE_TASK_STATUSES = new Set(['pending', 'queued', 'active', 'refreshing']);
+
+  let activeTab = $state<PikpakTab>('explorer');
+  let initialTabResolved = $state(false);
+  let deepLinkDownloads = $state(false);
 
   let accounts = $state<Account[]>([]);
   let activeAccountId = $state<string | null>(null);
@@ -117,6 +123,27 @@
   let sizeFilter = $state<SizeFilter>('all');
   let sortMode = $state<SortMode>('name_asc');
   let explorerSeq = 0;
+
+  // Explorer write-action modal state
+  let createFolderDialogOpen = $state(false);
+  let newFolderName = $state('');
+  let createFolderSubmitting = $state(false);
+  let createFolderError = $state('');
+
+  let renameTarget = $state<DriveEntry | null>(null);
+  let renameValue = $state('');
+  let renameSubmitting = $state(false);
+  let renameError = $state('');
+
+  let moveDialogOpen = $state(false);
+  let moveTargets = $state<DriveEntry[]>([]);
+  let moveSubmitting = $state(false);
+  let moveError = $state('');
+
+  let trashDialogOpen = $state(false);
+  let trashTargets = $state<DriveEntry[]>([]);
+  let trashSubmitting = $state(false);
+  let trashError = $state('');
 
   // Workers & download dialog state
   let workers = $state<WorkerInfo[]>([]);
@@ -168,43 +195,45 @@
   let taskBatches = $derived(buildPikpakTaskBatches(tasks));
 
   let activeAccount = $derived(accounts.find((a) => a.id === activeAccountId) ?? null);
+  let activeAccountValid = $derived(activeAccount?.status === 'valid');
+  let canWriteDrive = $derived(
+    Boolean(activeAccountValid && canPikpakWrite(activeAccount?.scope))
+  );
+  let canTrashDrive = $derived(
+    Boolean(activeAccountValid && canPikpakManage(activeAccount?.scope))
+  );
+  let writeDisabledReason = $derived.by(() => {
+    if (!activeAccount) return 'Pilih akun PikPak aktif terlebih dahulu.';
+    if (!activeAccountValid) return 'Akun aktif memerlukan token baru.';
+    if (!canPikpakWrite(activeAccount.scope)) {
+      return 'Token akun aktif hanya memiliki izin baca (files:read). Butuh izin files:write atau files:manage.';
+    }
+    return '';
+  });
+  let trashDisabledReason = $derived.by(() => {
+    if (!activeAccount) return 'Pilih akun PikPak aktif terlebih dahulu.';
+    if (!activeAccountValid) return 'Akun aktif memerlukan token baru.';
+    if (!canPikpakManage(activeAccount.scope)) {
+      return 'Token akun aktif tidak memiliki izin files:manage untuk memindahkan item ke Trash.';
+    }
+    return '';
+  });
+  let activeBatchCount = $derived(batchSummaries.filter((b) => b.has_active).length);
   let currentFolder = $derived(breadcrumbs[breadcrumbs.length - 1] ?? { id: '', name: 'Root' });
   let selectedDirectory = $derived(downloadFolders[0] || '/workspace/aria2');
   let downloadWorkerEnabled = $derived(
     workers.find((w) => w.name === downloadWorker)?.enabled !== false
   );
   let selectedEntries = $derived(entries.filter((item) => selectedIds.includes(item.id)));
-
-  const MIB_100 = 100 * 1024 * 1024;
-  const GIB_1 = 1024 * 1024 * 1024;
-
-  let visibleEntries = $derived.by(() => {
-    const query = filterText.trim().toLowerCase();
-    const filtered = entries.filter((item) => {
-      if (query && !item.name.toLowerCase().includes(query)) return false;
-      if (sizeFilter === 'all') return true;
-      if (item.kind === 'drive#folder') return false;
-      const size = Number(item.size || 0);
-      if (sizeFilter === 'small') return size < MIB_100;
-      if (sizeFilter === 'medium') return size >= MIB_100 && size <= GIB_1;
-      return size > GIB_1;
-    });
-    return [...filtered].sort((a, b) => {
-      const aFolder = a.kind === 'drive#folder' ? 0 : 1;
-      const bFolder = b.kind === 'drive#folder' ? 0 : 1;
-      if (aFolder !== bFolder) return aFolder - bFolder;
-      if (sortMode === 'name_desc') return b.name.localeCompare(a.name);
-      if (sortMode === 'size_desc')
-        return (b.size || 0) - (a.size || 0) || a.name.localeCompare(b.name);
-      if (sortMode === 'size_asc')
-        return (a.size || 0) - (b.size || 0) || a.name.localeCompare(b.name);
-      return a.name.localeCompare(b.name);
-    });
-  });
+  let visibleEntries = $derived(
+    filterAndSortPikpakEntries(entries, filterText, sizeFilter, sortMode)
+  );
 
   let allVisibleSelected = $derived(
     visibleEntries.length > 0 && visibleEntries.every((item) => selectedIds.includes(item.id))
   );
+
+  const formatBytes = formatPikpakBytes;
 
   function toggleSelect(id: string) {
     selectedIds = selectedIds.includes(id)
@@ -246,19 +275,6 @@
       }
     }
     return false;
-  }
-
-  function formatBytes(raw?: string | number | null): string {
-    const value = Number(raw ?? 0);
-    if (!Number.isFinite(value) || value <= 0) return '0 B';
-    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-    let size = value;
-    let unit = 0;
-    while (size >= 1024 && unit < units.length - 1) {
-      size /= 1024;
-      unit += 1;
-    }
-    return `${size >= 10 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
   }
 
   function progressPercent(task: PikpakTask): number {
@@ -328,6 +344,9 @@
         const deepWorker = (params.get('worker') || '').trim();
         const deepBatch = (params.get('batch') || '').trim();
         if (deepWorker && deepBatch) {
+          deepLinkDownloads = true;
+          activeTab = 'downloads';
+          initialTabResolved = true;
           const found = batchSummaries.find(
             (b) => b.worker === deepWorker && b.batch_id === deepBatch && !b.preparing
           );
@@ -687,6 +706,10 @@
       const nextActive = data.active_account_id ?? data.items[0]?.id ?? null;
       const accountChanged = nextActive !== activeAccountId;
       activeAccountId = nextActive;
+      if (!initialTabResolved && !deepLinkDownloads) {
+        activeTab = data.items.length > 0 ? 'explorer' : 'accounts';
+        initialTabResolved = true;
+      }
       if (accountChanged) {
         breadcrumbs = [{ id: '', name: 'Root' }];
         filterText = '';
@@ -713,6 +736,186 @@
     breadcrumbs = breadcrumbs.slice(0, index + 1);
     filterText = '';
     await loadFolder(activeAccountId, breadcrumbs[breadcrumbs.length - 1]?.id ?? '');
+  }
+
+  function openCreateFolderDialog() {
+    if (!canWriteDrive) return;
+    newFolderName = '';
+    createFolderError = '';
+    createFolderDialogOpen = true;
+  }
+
+  function closeCreateFolderDialog() {
+    if (createFolderSubmitting) return;
+    createFolderDialogOpen = false;
+    newFolderName = '';
+    createFolderError = '';
+  }
+
+  async function confirmCreateFolder() {
+    const clean = newFolderName.trim();
+    if (!clean || !activeAccountId || createFolderSubmitting) return;
+    createFolderSubmitting = true;
+    createFolderError = '';
+    error = '';
+    notice = '';
+    try {
+      const res = await post<{ item: DriveEntry }>(
+        `/pikpak/accounts/${encodeURIComponent(activeAccountId)}/folders`,
+        { parent_id: currentFolder.id, name: clean }
+      );
+      createFolderDialogOpen = false;
+      newFolderName = '';
+      notice = `Folder "${res.item?.name || clean}" berhasil dibuat.`;
+      await loadFolder(activeAccountId, currentFolder.id);
+    } catch (cause) {
+      createFolderError =
+        cause instanceof Error ? cause.message : 'Gagal membuat folder baru di PikPak.';
+    } finally {
+      createFolderSubmitting = false;
+    }
+  }
+
+  function openRenameDialog(item: DriveEntry) {
+    if (!canWriteDrive) return;
+    renameTarget = item;
+    renameValue = item.name;
+    renameError = '';
+  }
+
+  function closeRenameDialog() {
+    if (renameSubmitting) return;
+    renameTarget = null;
+    renameValue = '';
+    renameError = '';
+  }
+
+  async function confirmRename() {
+    const target = renameTarget;
+    const clean = renameValue.trim();
+    if (!target || !clean || !activeAccountId || renameSubmitting) return;
+    renameSubmitting = true;
+    renameError = '';
+    error = '';
+    notice = '';
+    try {
+      const res = await patch<{ item: DriveEntry }>(
+        `/pikpak/accounts/${encodeURIComponent(activeAccountId)}/files/${encodeURIComponent(target.id)}`,
+        { name: clean }
+      );
+      renameTarget = null;
+      renameValue = '';
+      notice = `Nama item diubah menjadi "${res.item?.name || clean}".`;
+      await loadFolder(activeAccountId, currentFolder.id);
+    } catch (cause) {
+      renameError = cause instanceof Error ? cause.message : 'Gagal mengganti nama item PikPak.';
+    } finally {
+      renameSubmitting = false;
+    }
+  }
+
+  function openMoveDialog(items: DriveEntry[]) {
+    if (!items.length || !canWriteDrive) return;
+    moveTargets = items;
+    moveError = '';
+    moveDialogOpen = true;
+  }
+
+  function closeMoveDialog() {
+    if (moveSubmitting) return;
+    moveDialogOpen = false;
+    moveTargets = [];
+    moveError = '';
+  }
+
+  async function confirmMove(destination: Crumb) {
+    if (!activeAccountId || !moveTargets.length || moveSubmitting) return;
+    moveSubmitting = true;
+    moveError = '';
+    error = '';
+    notice = '';
+    try {
+      const res = await post<{ status: string; task_id?: string; parent_id: string }>(
+        `/pikpak/accounts/${encodeURIComponent(activeAccountId)}/files/move`,
+        {
+          ids: moveTargets.map((item) => item.id),
+          parent_id: destination.id,
+        }
+      );
+      const count = moveTargets.length;
+      moveDialogOpen = false;
+      moveTargets = [];
+      selectedIds = [];
+      notice =
+        res.status === 'pending'
+          ? `Pemindahan ${count} item ke "${destination.name}" diterima dan sedang diproses di server PikPak${res.task_id ? ` (ID tugas: ${res.task_id})` : ''}. Klik Muat ulang setelah beberapa detik.`
+          : `${count} item berhasil dipindahkan ke "${destination.name}".`;
+      if (res.status !== 'pending') {
+        await loadFolder(activeAccountId, currentFolder.id);
+      }
+    } catch (cause) {
+      moveError = cause instanceof Error ? cause.message : 'Gagal memindahkan item PikPak.';
+    } finally {
+      moveSubmitting = false;
+    }
+  }
+
+  function openTrashDialog(items: DriveEntry[]) {
+    if (!items.length || !canTrashDrive) return;
+    trashTargets = items;
+    trashError = '';
+    trashDialogOpen = true;
+  }
+
+  function closeTrashDialog() {
+    if (trashSubmitting) return;
+    trashDialogOpen = false;
+    trashTargets = [];
+    trashError = '';
+  }
+
+  async function confirmTrash() {
+    if (!activeAccountId || !trashTargets.length || trashSubmitting) return;
+    trashSubmitting = true;
+    trashError = '';
+    error = '';
+    notice = '';
+    try {
+      const res = await post<{ status: string; task_id?: string }>(
+        `/pikpak/accounts/${encodeURIComponent(activeAccountId)}/files/trash`,
+        { ids: trashTargets.map((item) => item.id) }
+      );
+      const count = trashTargets.length;
+      trashDialogOpen = false;
+      trashTargets = [];
+      selectedIds = [];
+      notice =
+        res.status === 'pending'
+          ? `Penghapusan ${count} item ke Trash diterima dan sedang diproses di server PikPak${res.task_id ? ` (ID tugas: ${res.task_id})` : ''}. Klik Muat ulang setelah beberapa detik.`
+          : `${count} item berhasil dipindahkan ke Trash PikPak.`;
+      if (res.status !== 'pending') {
+        await loadFolder(activeAccountId, currentFolder.id);
+      }
+    } catch (cause) {
+      trashError =
+        cause instanceof Error ? cause.message : 'Gagal memindahkan item ke Trash PikPak.';
+    } finally {
+      trashSubmitting = false;
+    }
+  }
+
+  async function handleQuickAccountSwitch(event: Event) {
+    const nextId = (event.currentTarget as HTMLSelectElement).value;
+    const found = accounts.find((a) => a.id === nextId);
+    if (found && found.id !== activeAccountId) {
+      await activate(found);
+    }
+  }
+
+  function handleDriveFolderMutated(targetParentId: string) {
+    if (activeAccountId && targetParentId === currentFolder.id) {
+      void loadFolder(activeAccountId, currentFolder.id);
+    }
   }
 
   async function submit() {
@@ -874,6 +1077,14 @@
   const expiry = (value?: number | null) => (value ? new Date(value * 1000).toLocaleString() : '-');
 
   onMount(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if ((params.get('worker') || '').trim() && (params.get('batch') || '').trim()) {
+        deepLinkDownloads = true;
+        activeTab = 'downloads';
+        initialTabResolved = true;
+      }
+    }
     void load(true);
     void loadWorkers();
   });
@@ -884,20 +1095,114 @@
 </script>
 
 <div class="space-y-6">
-  <header class="flex flex-wrap items-start gap-3">
-    <div
-      class="grid size-12 place-items-center rounded-2xl bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-200"
-    >
-      <Cloud size={23} />
+  <header class="flex flex-wrap items-start justify-between gap-4">
+    <div class="flex flex-wrap items-start gap-3">
+      <div
+        class="grid size-12 place-items-center rounded-2xl bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-200"
+      >
+        <Cloud size={23} />
+      </div>
+      <div>
+        <h1 class="text-2xl font-black tracking-tight">PikPak</h1>
+        <p class="muted mt-1">
+          Kelola drive PikPak, impor link share, dan unduh file/folder ke Worker lewat Aria2.
+        </p>
+      </div>
     </div>
-    <div>
-      <h1 class="text-2xl font-black tracking-tight">PikPak</h1>
-      <p class="muted mt-1">
-        Tempel Token pribadi PikPak. Token disimpan terenkripsi di Gateway dan tidak pernah
-        ditampilkan lagi.
-      </p>
-    </div>
+
+    {#if accounts.length > 0}
+      <div
+        class="flex flex-wrap items-center gap-2 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] px-3 py-2 text-xs"
+      >
+        <label class="muted font-bold" for="pikpak-quick-account">Akun aktif:</label>
+        <select
+          id="pikpak-quick-account"
+          class="field w-44 text-xs"
+          aria-label="Pilih akun PikPak aktif"
+          value={activeAccountId ?? ''}
+          disabled={Boolean(busyAccountId)}
+          onchange={(event) => void handleQuickAccountSwitch(event)}
+        >
+          {#each accounts as acc (acc.id)}
+            <option value={acc.id}>
+              {acc.label}{acc.status !== 'valid' ? ' (perlu token)' : ''}
+            </option>
+          {/each}
+        </select>
+        {#if activeAccount}
+          <span
+            class="rounded px-1.5 py-0.5 font-bold {activeAccount.status === 'valid'
+              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200'
+              : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200'}"
+          >
+            {statusLabel(activeAccount.status)}
+          </span>
+        {/if}
+      </div>
+    {/if}
   </header>
+
+  <div
+    role="tablist"
+    aria-label="Navigasi PikPak"
+    class="flex flex-wrap gap-2 border-b border-[var(--line)] pb-2"
+  >
+    <button
+      type="button"
+      role="tab"
+      aria-selected={activeTab === 'explorer'}
+      class="button text-xs {activeTab === 'explorer' ? 'primary' : 'secondary'}"
+      onclick={() => {
+        activeTab = 'explorer';
+        initialTabResolved = true;
+      }}
+    >
+      <Folder size={14} /> Explorer
+    </button>
+    <button
+      type="button"
+      role="tab"
+      aria-selected={activeTab === 'share'}
+      class="button text-xs {activeTab === 'share' ? 'primary' : 'secondary'}"
+      onclick={() => {
+        activeTab = 'share';
+        initialTabResolved = true;
+      }}
+    >
+      <Link2 size={14} /> Import Share
+    </button>
+    <button
+      type="button"
+      role="tab"
+      aria-selected={activeTab === 'downloads'}
+      class="button text-xs {activeTab === 'downloads' ? 'primary' : 'secondary'}"
+      onclick={() => {
+        activeTab = 'downloads';
+        initialTabResolved = true;
+      }}
+    >
+      <Download size={14} /> Unduhan Worker
+      {#if activeBatchCount > 0}
+        <span
+          class="rounded-full bg-sky-600 px-1.5 py-0.2 text-[11px] font-bold text-white"
+        >
+          {activeBatchCount}
+        </span>
+      {/if}
+    </button>
+    <button
+      type="button"
+      role="tab"
+      aria-selected={activeTab === 'accounts'}
+      class="button text-xs {activeTab === 'accounts' ? 'primary' : 'secondary'}"
+      onclick={() => {
+        activeTab = 'accounts';
+        initialTabResolved = true;
+      }}
+    >
+      <Users size={14} /> Akun ({accounts.length})
+    </button>
+  </div>
 
   {#if error}
     <p
@@ -916,426 +1221,514 @@
     </p>
   {/if}
 
-  <section class="grid gap-5 xl:grid-cols-[minmax(20rem,.85fr)_minmax(28rem,1.15fr)]">
-    <form
-      class="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 sm:p-5"
-      onsubmit={(event) => {
-        event.preventDefault();
-        void submit();
-      }}
-    >
-      <h2 class="text-lg font-extrabold">Tambah akun</h2>
-      <label class="block text-sm font-bold" for="pikpak-token">Token pribadi PikPak</label>
-      <textarea
-        id="pikpak-token"
-        class="field"
-        rows="4"
-        bind:value={token}
-        autocomplete="off"
-        spellcheck="false"
-        disabled={submitting}
-        placeholder="eyJ..."
-      ></textarea>
-      <label class="block text-sm font-bold" for="pikpak-label">Label</label>
-      <input
-        id="pikpak-label"
-        class="field"
-        bind:value={label}
-        maxlength="80"
-        disabled={submitting}
-      />
-      <p class="muted text-xs">
-        Disarankan token read-only (<code>files:read</code>). Akun yang sama (ID pengguna PikPak)
-        diperbarui, bukan diduplikasi.
-      </p>
-      <button
-        class="button primary w-full"
-        type="submit"
-        disabled={submitting || !token.trim() || !label.trim()}
+  {#if activeTab === 'accounts'}
+    <section class="grid gap-5 xl:grid-cols-[minmax(20rem,.85fr)_minmax(28rem,1.15fr)]">
+      <form
+        class="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 sm:p-5"
+        onsubmit={(event) => {
+          event.preventDefault();
+          void submit();
+        }}
       >
-        <Save size={16} />
-        {submitting ? 'Memvalidasi…' : 'Simpan & validasi'}
-      </button>
-      <div class="border-t border-[var(--line)] pt-3">
-        <label class="muted block text-xs font-semibold" for="pikpak-cookie-file">
-          Cek unggahan berkas teks (.txt)
-        </label>
+        <h2 class="text-lg font-extrabold">Tambah akun</h2>
+        <label class="block text-sm font-bold" for="pikpak-token">Token pribadi PikPak</label>
+        <textarea
+          id="pikpak-token"
+          class="field"
+          rows="4"
+          bind:value={token}
+          autocomplete="off"
+          spellcheck="false"
+          disabled={submitting}
+          placeholder="eyJ..."
+        ></textarea>
+        <label class="block text-sm font-bold" for="pikpak-label">Label</label>
         <input
-          id="pikpak-cookie-file"
-          class="mt-1 block w-full text-xs"
-          type="file"
-          accept=".txt,text/plain"
-          onchange={handleCookieFileCheck}
+          id="pikpak-label"
+          class="field"
+          bind:value={label}
+          maxlength="80"
+          disabled={submitting}
         />
-      </div>
-    </form>
+        <p class="muted text-xs">
+          Token <code>files:read</code> cukup untuk melihat &amp; mengunduh. Tambahkan
+          <code>files:write</code>, <code>files:manage</code>, dan <code>share</code> untuk buat
+          folder, ganti nama, pindah, hapus ke Trash, dan import share. Akun yang sama (ID
+          pengguna PikPak) diperbarui, bukan diduplikasi.
+        </p>
+        <button
+          class="button primary w-full"
+          type="submit"
+          disabled={submitting || !token.trim() || !label.trim()}
+        >
+          <Save size={16} />
+          {submitting ? 'Memvalidasi…' : 'Simpan & validasi'}
+        </button>
+        <div class="border-t border-[var(--line)] pt-3">
+          <label class="muted block text-xs font-semibold" for="pikpak-cookie-file">
+            Cek unggahan berkas teks (.txt)
+          </label>
+          <input
+            id="pikpak-cookie-file"
+            class="mt-1 block w-full text-xs"
+            type="file"
+            accept=".txt,text/plain"
+            onchange={handleCookieFileCheck}
+          />
+        </div>
+      </form>
 
-    <div
-      class="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 sm:p-5"
-    >
-      <h2 class="text-lg font-extrabold">Akun tersimpan</h2>
-      {#if loading}
-        <p class="muted text-sm">Memuat…</p>
-      {:else if !accounts.length}
-        <p class="muted text-sm">Belum ada akun PikPak.</p>
-      {:else}
-        <ul class="space-y-2">
-          {#each accounts as account (account.id)}
-            {@const isActive = account.id === activeAccountId}
-            {@const isBusy = busyAccountId === account.id}
-            {@const tier = tierLabel(account.user_type)}
-            <li
-              class="space-y-2 rounded-xl border p-3 text-sm {isActive
-                ? 'border-sky-400 bg-sky-50/40 dark:border-sky-700 dark:bg-sky-950/20'
-                : 'border-[var(--line)]'}"
-            >
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex flex-wrap items-center gap-2">
-                  <b>{account.label}</b>
-                  {#if isActive}
+      <div
+        class="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 sm:p-5"
+      >
+        <h2 class="text-lg font-extrabold">Akun tersimpan</h2>
+        {#if loading}
+          <p class="muted text-sm">Memuat…</p>
+        {:else if !accounts.length}
+          <p class="muted text-sm">Belum ada akun PikPak.</p>
+        {:else}
+          <ul class="space-y-2">
+            {#each accounts as account (account.id)}
+              {@const isActive = account.id === activeAccountId}
+              {@const isBusy = busyAccountId === account.id}
+              {@const tier = tierLabel(account.user_type)}
+              <li
+                class="space-y-2 rounded-xl border p-3 text-sm {isActive
+                  ? 'border-sky-400 bg-sky-50/40 dark:border-sky-700 dark:bg-sky-950/20'
+                  : 'border-[var(--line)]'}"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <b>{account.label}</b>
+                    {#if isActive}
+                      <span
+                        class="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-bold text-sky-800 dark:bg-sky-950 dark:text-sky-200"
+                      >
+                        Aktif
+                      </span>
+                    {/if}
+                    {#if tier}
+                      <span
+                        class="rounded px-1.5 py-0.5 text-xs font-bold {tier === 'VIP'
+                          ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200'
+                          : 'bg-[var(--panel)] text-[var(--muted)]'}"
+                      >
+                        {tier}
+                      </span>
+                    {/if}
                     <span
-                      class="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-bold text-sky-800 dark:bg-sky-950 dark:text-sky-200"
+                      class="rounded px-1.5 py-0.5 text-xs font-bold {account.status === 'valid'
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200'
+                        : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200'}"
                     >
-                      Aktif
+                      {statusLabel(account.status)}
                     </span>
-                  {/if}
-                  {#if tier}
-                    <span
-                      class="rounded px-1.5 py-0.5 text-xs font-bold {tier === 'VIP'
-                        ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200'
-                        : 'bg-[var(--panel)] text-[var(--muted)]'}"
-                    >
-                      {tier}
-                    </span>
-                  {/if}
-                  <span
-                    class="rounded px-1.5 py-0.5 text-xs font-bold {account.status === 'valid'
-                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200'
-                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200'}"
-                  >
-                    {statusLabel(account.status)}
-                  </span>
-                </div>
-                <div class="flex flex-wrap items-center gap-1.5">
-                  {#if !isActive}
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    {#if !isActive}
+                      <button
+                        type="button"
+                        class="button text-xs"
+                        aria-label="Gunakan {account.label}"
+                        disabled={isBusy}
+                        onclick={() => void activate(account)}
+                      >
+                        <Check size={14} /> Gunakan
+                      </button>
+                    {/if}
                     <button
                       type="button"
                       class="button text-xs"
-                      aria-label="Gunakan {account.label}"
+                      aria-label="Ubah label {account.label}"
                       disabled={isBusy}
-                      onclick={() => void activate(account)}
+                      onclick={() => startRename(account)}
                     >
-                      <Check size={14} /> Gunakan
+                      <Pencil size={14} /> Label
                     </button>
-                  {/if}
-                  <button
-                    type="button"
-                    class="button text-xs"
-                    aria-label="Ubah label {account.label}"
-                    disabled={isBusy}
-                    onclick={() => startRename(account)}
-                  >
-                    <Pencil size={14} /> Label
-                  </button>
-                  <button
-                    type="button"
-                    class="button text-xs"
-                    aria-label="Ganti token {account.label}"
-                    disabled={isBusy}
-                    onclick={() => startReplaceToken(account)}
-                  >
-                    <KeyRound size={14} /> Ganti token
-                  </button>
-                  <button
-                    type="button"
-                    class="button text-xs text-rose-700 dark:text-rose-300"
-                    aria-label="Hapus {account.label}"
-                    disabled={isBusy}
-                    onclick={() => void deleteAccount(account)}
-                  >
-                    <Trash2 size={14} /> Hapus
-                  </button>
+                    <button
+                      type="button"
+                      class="button text-xs"
+                      aria-label="Ganti token {account.label}"
+                      disabled={isBusy}
+                      onclick={() => startReplaceToken(account)}
+                    >
+                      <KeyRound size={14} /> Ganti token
+                    </button>
+                    <button
+                      type="button"
+                      class="button text-xs text-rose-700 dark:text-rose-300"
+                      aria-label="Hapus {account.label}"
+                      disabled={isBusy}
+                      onclick={() => void deleteAccount(account)}
+                    >
+                      <Trash2 size={14} /> Hapus
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <div class="muted text-xs">
-                <span>{account.id}</span> · berlaku s/d {expiry(account.expires_at)}
-                {#if account.quota?.limit}
-                  · {formatBytes(account.quota.usage)} / {formatBytes(account.quota.limit)}
-                {/if}
-                {#if account.scope?.length}
-                  · {account.scope.join(' ')}
-                {/if}
-              </div>
+                <div class="muted text-xs">
+                  <span>{account.id}</span> · berlaku s/d {expiry(account.expires_at)}
+                  {#if account.quota?.limit}
+                    · {formatBytes(account.quota.usage)} / {formatBytes(account.quota.limit)}
+                  {/if}
+                  {#if account.scope?.length}
+                    · {account.scope.join(' ')}
+                  {/if}
+                </div>
 
-              {#if editingLabelId === account.id}
-                <form
-                  class="flex flex-wrap items-center gap-2 pt-1"
-                  onsubmit={(event) => {
-                    event.preventDefault();
-                    void saveRename(account);
-                  }}
-                >
-                  <input
-                    class="field flex-1 text-xs"
-                    aria-label="Label baru {account.label}"
-                    bind:value={editingLabelValue}
-                    maxlength="80"
-                    disabled={isBusy}
-                  />
-                  <button
-                    type="submit"
-                    class="button primary text-xs"
-                    disabled={isBusy || !editingLabelValue.trim()}
-                  >
-                    Simpan label
-                  </button>
-                  <button
-                    type="button"
-                    class="button text-xs"
-                    onclick={() => {
-                      editingLabelId = '';
+                {#if editingLabelId === account.id}
+                  <form
+                    class="flex flex-wrap items-center gap-2 pt-1"
+                    onsubmit={(event) => {
+                      event.preventDefault();
+                      void saveRename(account);
                     }}
                   >
-                    Batal
-                  </button>
-                </form>
-              {/if}
-
-              {#if replacingTokenId === account.id}
-                <form
-                  class="space-y-2 pt-1"
-                  onsubmit={(event) => {
-                    event.preventDefault();
-                    void saveReplaceToken(account);
-                  }}
-                >
-                  <textarea
-                    class="field text-xs"
-                    rows="3"
-                    aria-label="Token baru {account.label}"
-                    bind:value={replacingTokenValue}
-                    autocomplete="off"
-                    spellcheck="false"
-                    disabled={isBusy}
-                    placeholder="Tempel Token pribadi PikPak baru..."
-                  ></textarea>
-                  <div class="flex flex-wrap items-center gap-2">
+                    <input
+                      class="field flex-1 text-xs"
+                      aria-label="Label baru {account.label}"
+                      bind:value={editingLabelValue}
+                      maxlength="80"
+                      disabled={isBusy}
+                    />
                     <button
                       type="submit"
                       class="button primary text-xs"
-                      disabled={isBusy || !replacingTokenValue.trim()}
+                      disabled={isBusy || !editingLabelValue.trim()}
                     >
-                      Simpan token baru
+                      Simpan label
                     </button>
                     <button
                       type="button"
                       class="button text-xs"
                       onclick={() => {
-                        replacingTokenId = '';
-                        replacingTokenValue = '';
+                        editingLabelId = '';
                       }}
                     >
                       Batal
                     </button>
-                  </div>
-                </form>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </div>
-  </section>
+                  </form>
+                {/if}
 
-  <section
-    class="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 sm:p-5"
-  >
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="text-lg font-extrabold">Explorer PikPak</h2>
-        <p class="muted text-xs">
-          {#if activeAccount}
-            Akun aktif: <b>{activeAccount.label}</b> ({activeAccount.id})
-          {:else}
-            Tambahkan dan pilih Akun PikPak untuk menelusuri folder.
-          {/if}
-        </p>
+                {#if replacingTokenId === account.id}
+                  <form
+                    class="space-y-2 pt-1"
+                    onsubmit={(event) => {
+                      event.preventDefault();
+                      void saveReplaceToken(account);
+                    }}
+                  >
+                    <textarea
+                      class="field text-xs"
+                      rows="3"
+                      aria-label="Token baru {account.label}"
+                      bind:value={replacingTokenValue}
+                      autocomplete="off"
+                      spellcheck="false"
+                      disabled={isBusy}
+                      placeholder="Tempel Token pribadi PikPak baru..."
+                    ></textarea>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <button
+                        type="submit"
+                        class="button primary text-xs"
+                        disabled={isBusy || !replacingTokenValue.trim()}
+                      >
+                        Simpan token baru
+                      </button>
+                      <button
+                        type="button"
+                        class="button text-xs"
+                        onclick={() => {
+                          replacingTokenId = '';
+                          replacingTokenValue = '';
+                        }}
+                      >
+                        Batal
+                      </button>
+                    </div>
+                  </form>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
       </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <input
-          class="field w-48 text-xs"
-          aria-label="Filter nama"
-          placeholder="Filter nama di folder ini..."
-          bind:value={filterText}
-          disabled={!activeAccountId}
-        />
-        <select
-          class="field w-40 text-xs"
-          aria-label="Filter ukuran"
-          bind:value={sizeFilter}
-          disabled={!activeAccountId}
-        >
-          <option value="all">Semua ukuran</option>
-          <option value="small">&lt; 100 MiB</option>
-          <option value="medium">100 MiB – 1 GiB</option>
-          <option value="large">&gt; 1 GiB</option>
-        </select>
-        <select
-          class="field w-44 text-xs"
-          aria-label="Urutkan"
-          bind:value={sortMode}
-          disabled={!activeAccountId}
-        >
-          <option value="name_asc">Nama A–Z</option>
-          <option value="name_desc">Nama Z–A</option>
-          <option value="size_desc">Ukuran terbesar</option>
-          <option value="size_asc">Ukuran terkecil</option>
-        </select>
-        <button
-          type="button"
-          class="button text-xs"
-          disabled={!activeAccountId || loadingFiles}
-          onclick={() => void loadFolder(activeAccountId, currentFolder.id)}
-        >
-          <RefreshCw size={14} /> Muat ulang
-        </button>
-      </div>
-    </div>
+    </section>
+  {/if}
 
-    <nav aria-label="Breadcrumb PikPak" class="flex flex-wrap items-center gap-1 text-xs">
-      {#each breadcrumbs as crumb, index (crumb.id || 'root')}
-        {#if index > 0}<span class="muted">/</span>{/if}
-        <button
-          type="button"
-          class="rounded px-2 py-1 font-semibold hover:bg-[var(--panel)] {index ===
-          breadcrumbs.length - 1
-            ? 'text-[var(--ink)]'
-            : 'muted'}"
-          onclick={() => void jumpBreadcrumb(index)}
-        >
-          {crumb.name}
-        </button>
-      {/each}
-    </nav>
-
-    {#if filesError}
-      <p
-        role="alert"
-        class="rounded-xl bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200"
-      >
-        {filesError}
-      </p>
-    {/if}
-
-    {#if selectedEntries.length > 0}
-      <div
-        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50/60 px-3 py-2 text-xs dark:border-sky-800 dark:bg-sky-950/30"
-      >
-        <span class="font-bold">{selectedEntries.length} item dipilih</span>
+  {#if activeTab === 'explorer'}
+    <section
+      class="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 sm:p-5"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-lg font-extrabold">Explorer PikPak</h2>
+          <p class="muted text-xs">
+            {#if activeAccount}
+              Akun aktif: <b>{activeAccount.label}</b> ({activeAccount.id})
+            {:else}
+              Tambahkan dan pilih Akun PikPak di tab Akun untuk menelusuri folder.
+            {/if}
+          </p>
+        </div>
         <div class="flex flex-wrap items-center gap-2">
+          <input
+            class="field w-48 text-xs"
+            aria-label="Filter nama"
+            placeholder="Filter nama di folder ini..."
+            bind:value={filterText}
+            disabled={!activeAccountId}
+          />
+          <select
+            class="field w-40 text-xs"
+            aria-label="Filter ukuran"
+            bind:value={sizeFilter}
+            disabled={!activeAccountId}
+          >
+            <option value="all">Semua ukuran</option>
+            <option value="small">&lt; 100 MiB</option>
+            <option value="medium">100 MiB – 1 GiB</option>
+            <option value="large">&gt; 1 GiB</option>
+          </select>
+          <select
+            class="field w-44 text-xs"
+            aria-label="Urutkan"
+            bind:value={sortMode}
+            disabled={!activeAccountId}
+          >
+            <option value="name_asc">Nama A–Z</option>
+            <option value="name_desc">Nama Z–A</option>
+            <option value="size_desc">Ukuran terbesar</option>
+            <option value="size_asc">Ukuran terkecil</option>
+            <option value="modified_desc">Terbaru</option>
+            <option value="modified_asc">Terlama</option>
+          </select>
           <button
             type="button"
-            class="button primary text-xs"
-            onclick={() => openDownloadDialog(selectedEntries)}
+            class="button text-xs"
+            disabled={!canWriteDrive}
+            title={writeDisabledReason || 'Buat folder baru di folder saat ini'}
+            onclick={openCreateFolderDialog}
           >
-            <Download size={14} /> Unduh terpilih ({selectedEntries.length})
+            <FolderPlus size={14} /> Buat Folder
           </button>
           <button
             type="button"
             class="button text-xs"
-            onclick={() => {
-              selectedIds = [];
-            }}
+            disabled={!activeAccountId || loadingFiles}
+            onclick={() => void loadFolder(activeAccountId, currentFolder.id)}
           >
-            Bersihkan pilihan
+            <RefreshCw size={14} /> Muat ulang
           </button>
         </div>
       </div>
-    {/if}
 
-    {#if !activeAccountId}
-      <p class="muted text-sm">Belum ada akun PikPak aktif.</p>
-    {:else if loadingFiles}
-      <p class="muted text-sm">Memuat isi folder…</p>
-    {:else if !visibleEntries.length}
-      <p class="muted text-sm">
-        {filterText.trim() ? 'Tidak ada item yang cocok dengan filter.' : 'Folder ini kosong.'}
-      </p>
-    {:else}
-      <div class="overflow-x-auto">
-        <table class="w-full text-left text-sm">
-          <thead class="muted border-b border-[var(--line)] text-xs">
-            <tr>
-              <th class="w-8 py-2 pr-2">
-                <input
-                  type="checkbox"
-                  aria-label="Pilih semua item"
-                  checked={allVisibleSelected}
-                  onchange={toggleSelectAllVisible}
-                />
-              </th>
-              <th class="py-2 pr-3">Nama</th>
-              <th class="py-2 pr-3">Ukuran</th>
-              <th class="py-2 pr-3">Diperbarui</th>
-              <th class="py-2 text-right">Aksi</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-[var(--line)]">
-            {#each visibleEntries as entry (entry.id)}
+      {#if activeAccountValid && (!canWriteDrive || !canTrashDrive)}
+        <p class="rounded-xl bg-amber-50 p-2.5 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+          {#if !canWriteDrive}
+            {writeDisabledReason}
+          {:else}
+            {trashDisabledReason}
+          {/if}
+        </p>
+      {/if}
+
+      <nav aria-label="Breadcrumb PikPak" class="flex flex-wrap items-center gap-1 text-xs">
+        {#each breadcrumbs as crumb, index (crumb.id || 'root')}
+          {#if index > 0}<span class="muted">/</span>{/if}
+          <button
+            type="button"
+            class="rounded px-2 py-1 font-semibold hover:bg-[var(--panel)] {index ===
+            breadcrumbs.length - 1
+              ? 'text-[var(--ink)]'
+              : 'muted'}"
+            onclick={() => void jumpBreadcrumb(index)}
+          >
+            {crumb.name}
+          </button>
+        {/each}
+      </nav>
+
+      {#if filesError}
+        <p
+          role="alert"
+          class="rounded-xl bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200"
+        >
+          {filesError}
+        </p>
+      {/if}
+
+      {#if selectedEntries.length > 0}
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50/60 px-3 py-2 text-xs dark:border-sky-800 dark:bg-sky-950/30"
+        >
+          <span class="font-bold">{selectedEntries.length} item dipilih</span>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="button primary text-xs"
+              onclick={() => openDownloadDialog(selectedEntries)}
+            >
+              <Download size={14} /> Unduh terpilih ({selectedEntries.length})
+            </button>
+            <button
+              type="button"
+              class="button text-xs"
+              disabled={!canWriteDrive}
+              title={writeDisabledReason || 'Pindahkan item terpilih'}
+              onclick={() => openMoveDialog(selectedEntries)}
+            >
+              <FolderInput size={14} /> Pindahkan ({selectedEntries.length})
+            </button>
+            <button
+              type="button"
+              class="button text-xs text-rose-700 dark:text-rose-300"
+              disabled={!canTrashDrive}
+              title={trashDisabledReason || 'Pindahkan item terpilih ke Trash'}
+              onclick={() => openTrashDialog(selectedEntries)}
+            >
+              <Trash2 size={14} /> Hapus ke Trash ({selectedEntries.length})
+            </button>
+            <button
+              type="button"
+              class="button text-xs"
+              onclick={() => {
+                selectedIds = [];
+              }}
+            >
+              Bersihkan pilihan
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if !activeAccountId}
+        <p class="muted text-sm">Belum ada akun PikPak aktif.</p>
+      {:else if loadingFiles}
+        <p class="muted text-sm">Memuat isi folder…</p>
+      {:else if !visibleEntries.length}
+        <p class="muted text-sm">
+          {filterText.trim() || sizeFilter !== 'all'
+            ? 'Tidak ada item yang cocok dengan filter.'
+            : 'Folder ini kosong.'}
+        </p>
+      {:else}
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-sm">
+            <thead class="muted border-b border-[var(--line)] text-xs">
               <tr>
-                <td class="py-2.5 pr-2">
+                <th class="w-8 py-2 pr-2">
                   <input
                     type="checkbox"
-                    aria-label="Pilih {entry.name}"
-                    checked={selectedIds.includes(entry.id)}
-                    onchange={() => toggleSelect(entry.id)}
+                    aria-label="Pilih semua item"
+                    checked={allVisibleSelected}
+                    onchange={toggleSelectAllVisible}
                   />
-                </td>
-                <td class="py-2.5 pr-3">
-                  {#if entry.kind === 'drive#folder'}
-                    <button
-                      type="button"
-                      class="inline-flex items-center gap-2 font-semibold hover:underline"
-                      aria-label="Buka folder {entry.name}"
-                      onclick={() => void openFolder(entry)}
-                    >
-                      <Folder size={16} class="text-amber-600 dark:text-amber-400" />
-                      <span data-testid="pikpak-entry-name">{entry.name}</span>
-                    </button>
-                  {:else}
-                    <span class="inline-flex items-center gap-2">
-                      <FileText size={16} class="muted" />
-                      <span data-testid="pikpak-entry-name">{entry.name}</span>
-                    </span>
-                  {/if}
-                </td>
-                <td class="muted py-2.5 pr-3 text-xs">
-                  {entry.kind === 'drive#folder' ? 'Folder' : formatBytes(entry.size)}
-                </td>
-                <td class="muted py-2.5 pr-3 text-xs">
-                  {entry.modified_time ? new Date(entry.modified_time).toLocaleString() : '-'}
-                </td>
-                <td class="py-2.5 text-right">
-                  <button
-                    type="button"
-                    class="button text-xs"
-                    aria-label="Unduh {entry.name}"
-                    onclick={() => openDownloadDialog([entry])}
-                  >
-                    <Download size={14} /> Download
-                  </button>
-                </td>
+                </th>
+                <th class="py-2 pr-3">Nama</th>
+                <th class="py-2 pr-3">Ukuran</th>
+                <th class="py-2 pr-3">Diperbarui</th>
+                <th class="py-2 text-right">Aksi</th>
               </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    {/if}
-  </section>
+            </thead>
+            <tbody class="divide-y divide-[var(--line)]">
+              {#each visibleEntries as entry (entry.id)}
+                <tr>
+                  <td class="py-2.5 pr-2">
+                    <input
+                      type="checkbox"
+                      aria-label="Pilih {entry.name}"
+                      checked={selectedIds.includes(entry.id)}
+                      onchange={() => toggleSelect(entry.id)}
+                    />
+                  </td>
+                  <td class="py-2.5 pr-3">
+                    {#if entry.kind === 'drive#folder'}
+                      <button
+                        type="button"
+                        class="inline-flex items-center gap-2 font-semibold hover:underline"
+                        aria-label="Buka folder {entry.name}"
+                        onclick={() => void openFolder(entry)}
+                      >
+                        <Folder size={16} class="text-amber-600 dark:text-amber-400" />
+                        <span data-testid="pikpak-entry-name">{entry.name}</span>
+                      </button>
+                    {:else}
+                      <span class="inline-flex items-center gap-2">
+                        <FileText size={16} class="muted" />
+                        <span data-testid="pikpak-entry-name">{entry.name}</span>
+                      </span>
+                    {/if}
+                  </td>
+                  <td class="muted py-2.5 pr-3 text-xs">
+                    {entry.kind === 'drive#folder' ? 'Folder' : formatBytes(entry.size)}
+                  </td>
+                  <td class="muted py-2.5 pr-3 text-xs">
+                    {entry.modified_time ? new Date(entry.modified_time).toLocaleString() : '-'}
+                  </td>
+                  <td class="py-2.5 text-right">
+                    <div class="inline-flex flex-wrap items-center justify-end gap-1">
+                      <button
+                        type="button"
+                        class="button text-xs"
+                        aria-label="Unduh {entry.name}"
+                        onclick={() => openDownloadDialog([entry])}
+                      >
+                        <Download size={14} /> Download
+                      </button>
+                      <button
+                        type="button"
+                        class="button text-xs"
+                        aria-label="Ganti nama {entry.name}"
+                        disabled={!canWriteDrive}
+                        title={writeDisabledReason || `Ganti nama ${entry.name}`}
+                        onclick={() => openRenameDialog(entry)}
+                      >
+                        <Pencil size={13} /> Rename
+                      </button>
+                      <button
+                        type="button"
+                        class="button text-xs"
+                        aria-label="Pindahkan {entry.name}"
+                        disabled={!canWriteDrive}
+                        title={writeDisabledReason || `Pindahkan ${entry.name}`}
+                        onclick={() => openMoveDialog([entry])}
+                      >
+                        <FolderInput size={13} /> Pindah
+                      </button>
+                      <button
+                        type="button"
+                        class="button text-xs text-rose-700 dark:text-rose-300"
+                        aria-label="Hapus ke Trash {entry.name}"
+                        disabled={!canTrashDrive}
+                        title={trashDisabledReason || `Pindahkan ${entry.name} ke Trash`}
+                        onclick={() => openTrashDialog([entry])}
+                      >
+                        <Trash2 size={13} /> Hapus
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </section>
+  {/if}
 
-  <section
-    class="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 sm:p-5"
-  >
+  {#if activeTab === 'share'}
+    <PikpakShareImportPanel
+      {activeAccount}
+      defaultTargetBreadcrumbs={breadcrumbs}
+      onimported={handleDriveFolderMutated}
+    />
+  {/if}
+
+  {#if activeTab === 'downloads'}
+    <section
+      class="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 sm:p-5"
+    >
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
         <h2 class="text-lg font-extrabold">Tugas Unduhan PikPak</h2>
@@ -1769,6 +2162,7 @@
       </div>
     {/if}
   </section>
+  {/if}
 </div>
 
 {#if downloadDialogOpen}
@@ -1849,6 +2243,241 @@
           onclick={() => void confirmDownload()}
         >
           {downloadSubmitting ? 'Mengirim…' : 'Mulai unduhan'}
+        </button>
+      </footer>
+    </section>
+  </div>
+{/if}
+
+{#if createFolderDialogOpen}
+  <div
+    class="fixed inset-0 z-[105] flex items-center justify-center overflow-y-auto bg-black/55 p-3 sm:p-5"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="pikpak-create-folder-title"
+  >
+    <form
+      class="w-full max-w-md space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4 shadow-2xl sm:p-5"
+      onsubmit={(event) => {
+        event.preventDefault();
+        void confirmCreateFolder();
+      }}
+    >
+      <header class="flex items-start justify-between gap-3">
+        <div>
+          <h2 id="pikpak-create-folder-title" class="text-lg font-extrabold">Buat Folder PikPak</h2>
+          <p class="muted mt-1 text-xs">Di dalam: {breadcrumbs.map((c) => c.name).join(' / ')}</p>
+        </div>
+        <button
+          type="button"
+          class="button secondary !p-2"
+          aria-label="Tutup dialog buat folder"
+          disabled={createFolderSubmitting}
+          onclick={closeCreateFolderDialog}
+        >
+          <X size={16} />
+        </button>
+      </header>
+
+      <div class="space-y-1.5">
+        <label class="block text-sm font-bold" for="pikpak-new-folder-name">Nama folder baru</label>
+        <input
+          id="pikpak-new-folder-name"
+          class="field"
+          bind:value={newFolderName}
+          maxlength="255"
+          disabled={createFolderSubmitting}
+          placeholder="Masukkan nama folder..."
+        />
+      </div>
+
+      {#if createFolderError}
+        <p
+          role="alert"
+          class="rounded-xl bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200"
+        >
+          {createFolderError}
+        </p>
+      {/if}
+
+      <footer class="flex justify-end gap-2">
+        <button
+          type="button"
+          class="button secondary"
+          disabled={createFolderSubmitting}
+          onclick={closeCreateFolderDialog}
+        >
+          Batal
+        </button>
+        <button
+          type="submit"
+          class="button primary"
+          disabled={createFolderSubmitting || !newFolderName.trim()}
+        >
+          {createFolderSubmitting ? 'Membuat…' : 'Buat Folder'}
+        </button>
+      </footer>
+    </form>
+  </div>
+{/if}
+
+{#if renameTarget}
+  <div
+    class="fixed inset-0 z-[105] flex items-center justify-center overflow-y-auto bg-black/55 p-3 sm:p-5"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="pikpak-rename-title"
+  >
+    <form
+      class="w-full max-w-md space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4 shadow-2xl sm:p-5"
+      onsubmit={(event) => {
+        event.preventDefault();
+        void confirmRename();
+      }}
+    >
+      <header class="flex items-start justify-between gap-3">
+        <div>
+          <h2 id="pikpak-rename-title" class="text-lg font-extrabold">Ganti Nama Item</h2>
+          <p class="muted mt-1 break-all text-xs">Item: {renameTarget.name}</p>
+        </div>
+        <button
+          type="button"
+          class="button secondary !p-2"
+          aria-label="Tutup dialog ganti nama"
+          disabled={renameSubmitting}
+          onclick={closeRenameDialog}
+        >
+          <X size={16} />
+        </button>
+      </header>
+
+      <div class="space-y-1.5">
+        <label class="block text-sm font-bold" for="pikpak-rename-input">Nama baru</label>
+        <input
+          id="pikpak-rename-input"
+          class="field"
+          bind:value={renameValue}
+          maxlength="255"
+          disabled={renameSubmitting}
+        />
+      </div>
+
+      {#if renameError}
+        <p
+          role="alert"
+          class="rounded-xl bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200"
+        >
+          {renameError}
+        </p>
+      {/if}
+
+      <footer class="flex justify-end gap-2">
+        <button
+          type="button"
+          class="button secondary"
+          disabled={renameSubmitting}
+          onclick={closeRenameDialog}
+        >
+          Batal
+        </button>
+        <button
+          type="submit"
+          class="button primary"
+          disabled={renameSubmitting || !renameValue.trim()}
+        >
+          {renameSubmitting ? 'Menyimpan…' : 'Simpan nama'}
+        </button>
+      </footer>
+    </form>
+  </div>
+{/if}
+
+{#if activeAccountId}
+  <PikpakFolderPickerModal
+    open={moveDialogOpen}
+    accountId={activeAccountId}
+    title="Pindahkan Item PikPak"
+    subtitle={moveTargets.length === 1
+      ? `Memindahkan: ${moveTargets[0].name}`
+      : `Memindahkan ${moveTargets.length} item terpilih`}
+    confirmLabel="Pindahkan ke sini"
+    submitting={moveSubmitting}
+    externalError={moveError}
+    excludedIds={moveTargets.filter((item) => item.kind === 'drive#folder').map((item) => item.id)}
+    initialBreadcrumbs={breadcrumbs}
+    canCreateFolder={canWriteDrive}
+    onclose={closeMoveDialog}
+    onconfirm={confirmMove}
+    onfoldercreated={handleDriveFolderMutated}
+  />
+{/if}
+
+{#if trashDialogOpen}
+  <div
+    class="fixed inset-0 z-[105] flex items-center justify-center overflow-y-auto bg-black/55 p-3 sm:p-5"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="pikpak-trash-title"
+  >
+    <section
+      class="w-full max-w-md space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4 shadow-2xl sm:p-5"
+    >
+      <header class="flex items-start justify-between gap-3">
+        <div>
+          <h2 id="pikpak-trash-title" class="text-lg font-extrabold">Hapus ke Trash PikPak</h2>
+          <p class="muted mt-1 text-xs">
+            Item akan dipindahkan ke Trash (Recycle Bin) PikPak dan masih dapat dipulihkan dari
+            web/aplikasi PikPak.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="button secondary !p-2"
+          aria-label="Tutup dialog hapus"
+          disabled={trashSubmitting}
+          onclick={closeTrashDialog}
+        >
+          <X size={16} />
+        </button>
+      </header>
+
+      <div class="rounded-xl border border-[var(--line)] bg-[var(--panel-strong)] p-3 text-xs">
+        <p class="font-bold">{trashTargets.length} item akan dipindahkan ke Trash:</p>
+        <ul class="muted mt-1.5 list-disc space-y-0.5 pl-4">
+          {#each trashTargets.slice(0, 6) as item (item.id)}
+            <li class="break-all">{item.name}</li>
+          {/each}
+          {#if trashTargets.length > 6}
+            <li>…dan {trashTargets.length - 6} item lainnya</li>
+          {/if}
+        </ul>
+      </div>
+
+      {#if trashError}
+        <p
+          role="alert"
+          class="rounded-xl bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200"
+        >
+          {trashError}
+        </p>
+      {/if}
+
+      <footer class="flex justify-end gap-2">
+        <button
+          type="button"
+          class="button secondary"
+          disabled={trashSubmitting}
+          onclick={closeTrashDialog}
+        >
+          Batal
+        </button>
+        <button
+          type="button"
+          class="button primary !bg-rose-600 hover:!bg-rose-700"
+          disabled={trashSubmitting}
+          onclick={() => void confirmTrash()}
+        >
+          {trashSubmitting ? 'Menghapus…' : 'Pindahkan ke Trash'}
         </button>
       </footer>
     </section>

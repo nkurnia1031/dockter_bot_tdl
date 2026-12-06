@@ -38,6 +38,19 @@ class FakePikpakServer:
             {"web_content_link": "https://dl.example.test/a.bin", "links": {}},
         )
         self.file_details: dict[str, tuple[int, dict]] = {}
+        self.create_folder_response: tuple[int, dict] = (
+            200,
+            {"file": {"id": "dir-new", "kind": "drive#folder", "name": "New", "parent_id": "", "size": "0"}},
+        )
+        self.rename_responses: dict[str, tuple[int, dict]] = {}
+        self.move_response: tuple[int, dict] = (200, {"task_id": "task-move-1"})
+        self.trash_response: tuple[int, dict] = (200, {"task_id": "task-trash-1"})
+        self.task_responses: dict[str, list[tuple[int, dict]] | tuple[int, dict]] = {}
+        self.share_pages: dict[tuple[str, str, str], tuple[int, dict]] = {}
+        self.share_restore_response: tuple[int, dict] = (
+            200,
+            {"restore_status": "RESTORE_COMPLETE", "share_status": "OK", "file_id": "", "restore_task_id": ""},
+        )
         self.captcha_init_response: tuple[int, dict] = (200, {"captcha_token": "", "url": ""})
         self.requests: list[dict] = []
         outer = self
@@ -54,27 +67,77 @@ class FakePikpakServer:
                 self.end_headers()
                 self.wfile.write(payload)
 
-            def do_POST(self):  # noqa: N802
-                split = urlsplit(self.path)
-                path = split.path
+            def _read_json(self) -> dict:
                 length = int(self.headers.get("Content-Length", "0") or 0)
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
-                    req_body = json.loads(raw)
+                    parsed = json.loads(raw)
+                    return parsed if isinstance(parsed, dict) else {}
                 except ValueError:
-                    req_body = {}
+                    return {}
+
+            def do_PATCH(self):  # noqa: N802
+                split = urlsplit(self.path)
+                path = split.path
+                req_body = self._read_json()
+                outer.requests.append(
+                    {
+                        "method": "PATCH",
+                        "path": path,
+                        "body": req_body,
+                        "authorization": self.headers.get("Authorization", ""),
+                        "device_id": self.headers.get("X-Device-Id", ""),
+                        "client_id": self.headers.get("X-Client-Id", ""),
+                        "client_version": self.headers.get("X-Client-Version", ""),
+                        "captcha_token": self.headers.get("X-Captcha-Token", ""),
+                    }
+                )
+                if path.startswith("/drive/v1/files/"):
+                    file_id = path.split("/drive/v1/files/", 1)[1]
+                    if file_id in outer.rename_responses:
+                        status, body = outer.rename_responses[file_id]
+                    else:
+                        status, body = (
+                            200,
+                            {
+                                "id": file_id,
+                                "kind": "drive#file",
+                                "name": str(req_body.get("name") or ""),
+                                "parent_id": "",
+                                "size": "123",
+                                "phase": "PHASE_TYPE_COMPLETE",
+                            },
+                        )
+                else:
+                    status, body = 404, {}
+                self._send_json(status, body)
+
+            def do_POST(self):  # noqa: N802
+                split = urlsplit(self.path)
+                path = split.path
+                req_body = self._read_json()
                 outer.requests.append(
                     {
                         "method": "POST",
                         "path": path,
                         "body": req_body,
+                        "authorization": self.headers.get("Authorization", ""),
                         "device_id": self.headers.get("X-Device-Id", ""),
                         "client_id": self.headers.get("X-Client-Id", ""),
                         "client_version": self.headers.get("X-Client-Version", ""),
+                        "captcha_token": self.headers.get("X-Captcha-Token", ""),
                     }
                 )
                 if path == "/v1/shield/captcha/init":
                     status, body = outer.captcha_init_response
+                elif path == "/drive/v1/files":
+                    status, body = outer.create_folder_response
+                elif path == "/drive/v1/files:batchMove":
+                    status, body = outer.move_response
+                elif path == "/drive/v1/files:batchTrash":
+                    status, body = outer.trash_response
+                elif path == "/drive/v1/share/restore":
+                    status, body = outer.share_restore_response
                 else:
                     status, body = 404, {}
                 self._send_json(status, body)
@@ -109,6 +172,25 @@ class FakePikpakServer:
                         status, body = outer.file_details[file_id]
                     else:
                         status, body = outer.link_response
+                elif path.startswith("/drive/v1/tasks/"):
+                    task_id = path.split("/drive/v1/tasks/", 1)[1]
+                    entry = outer.task_responses.get(task_id)
+                    if isinstance(entry, list) and entry:
+                        status, body = entry.pop(0) if len(entry) > 1 else entry[0]
+                    elif isinstance(entry, tuple):
+                        status, body = entry
+                    else:
+                        status, body = 200, {"id": task_id, "phase": "PHASE_TYPE_COMPLETE"}
+                elif path in {"/drive/v1/share", "/drive/v1/share/detail"}:
+                    key = (
+                        query.get("share_id", ""),
+                        query.get("parent_id", "") if path == "/drive/v1/share/detail" else "",
+                        query.get("page_token", ""),
+                    )
+                    if key in outer.share_pages:
+                        status, body = outer.share_pages[key]
+                    else:
+                        status, body = 404, {"error": "share_not_found"}
                 else:
                     status, body = 404, {}
                 self._send_json(status, body)
