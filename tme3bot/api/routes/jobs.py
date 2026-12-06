@@ -102,6 +102,18 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
             filter_kwargs["statuses"] = status_values
         else:
             filter_kwargs["status"] = None
+        if not kind_values or "pikpak_download" in kind_values:
+            try:
+                from tme3bot.api.routes.pikpak import _dispatch_worker_pikpak
+                from tme3bot.application.pikpak_jobs import sync_active_pikpak_jobs
+
+                sync_active_pikpak_jobs(
+                    context,
+                    dispatch_fn=_dispatch_worker_pikpak,
+                    service=getattr(context, "pikpak_service", None),
+                )
+            except Exception:
+                pass
         if ids is not None:
             filter_kwargs["job_ids"] = id_values
             filter_kwargs["actor_user_id"] = actor.telegram_user_id
@@ -707,17 +719,37 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
             "source": "empty",
         }
 
+    def _control_maybe_pikpak(actor, job_id: str, action: str):
+        job = context.control_plane.jobs.get(job_id)
+        if job is not None and job.kind == "pikpak_download":
+            from tme3bot.api.routes.pikpak import _dispatch_worker_pikpak
+            from tme3bot.application.pikpak_jobs import control_pikpak_job
+
+            return job_dict(
+                control_pikpak_job(
+                    context,
+                    job,
+                    action,
+                    dispatch_fn=_dispatch_worker_pikpak,
+                )
+            )
+        if action == "cancel":
+            return job_dict(context.control_plane.cancel_job(actor, job_id))
+        if action == "pause":
+            return job_dict(context.control_plane.pause_job(actor, job_id))
+        return job_dict(context.control_plane.resume_job(actor, job_id))
+
     @app.post("/api/v1/jobs/{job_id}/cancel", response_model=JobResponse)
     def cancel_job(job_id: str, actor=Depends(current_actor)):
-        return job_dict(context.control_plane.cancel_job(actor, job_id))
+        return _control_maybe_pikpak(actor, job_id, "cancel")
 
     @app.post("/api/v1/jobs/{job_id}/pause", response_model=JobResponse)
     def pause_job(job_id: str, actor=Depends(current_actor)):
-        return job_dict(context.control_plane.pause_job(actor, job_id))
+        return _control_maybe_pikpak(actor, job_id, "pause")
 
     @app.post("/api/v1/jobs/{job_id}/resume", response_model=JobResponse)
     def resume_job(job_id: str, actor=Depends(current_actor)):
-        return job_dict(context.control_plane.resume_job(actor, job_id))
+        return _control_maybe_pikpak(actor, job_id, "resume")
 
     @app.post("/api/v1/jobs/terminate-active", response_model=ObjectResponse)
     def terminate_active_jobs(

@@ -3710,7 +3710,7 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(minted.json()["url"], "https://dl.example.test/raw/Clip.mp4?sign=s1")
         self.assertNotIn(token, minted.text)
 
-        # Submit single file download to active worker — no token sent to worker
+        # Submit single file download to active worker — returns 202 immediately, runs enqueue in background without token
         submitted = client.post(
             "/api/v1/pikpak/accounts/pp-dl1/downloads",
             headers=auth,
@@ -3720,11 +3720,29 @@ class BackendApiTests(unittest.TestCase):
                 "items": [{"id": "f1", "kind": "drive#file", "name": "Clip.mp4", "size": 4096}],
             },
         )
-        self.assertEqual(submitted.status_code, 200, submitted.text)
-        self.assertEqual(submitted.json()["items"][0]["status"], "active")
-        enqueue_calls = [c for c in self.dispatcher.aria2_links_calls if c[0] == "pikpak_enqueue"]
+        self.assertEqual(submitted.status_code, 202, submitted.text)
+        body = submitted.json()
+        self.assertTrue(body["accepted"])
+        self.assertTrue(body["job_id"])
+        self.assertTrue(body["batch_id"])
+        self.assertEqual(body["account_label"], "DL")
+
+        deadline = time.monotonic() + 3.0
+        enqueue_calls = []
+        while time.monotonic() < deadline:
+            enqueue_calls = [c for c in self.dispatcher.aria2_links_calls if c[0] == "pikpak_enqueue"]
+            if enqueue_calls:
+                break
+            time.sleep(0.05)
         self.assertEqual(len(enqueue_calls), 1)
         self.assertNotIn(token, repr(enqueue_calls[0]))
+
+        # Job appears in Activity (/api/v1/jobs) with kind=pikpak_download and account_label
+        jobs_resp = client.get("/api/v1/jobs?kind=pikpak_download", headers=auth)
+        self.assertEqual(jobs_resp.status_code, 200)
+        pk_jobs = [j for j in jobs_resp.json()["items"] if j["id"] == body["job_id"]]
+        self.assertEqual(len(pk_jobs), 1)
+        self.assertEqual(pk_jobs[0]["payload"]["account_label"], "DL")
 
         # Tasks proxy works
         tasks = client.get("/api/v1/pikpak/workers/local/tasks", headers=auth)

@@ -680,7 +680,7 @@
       <div class="mb-3 flex items-center justify-between"><h3 class="font-extrabold">Sedang berjalan</h3><span class="badge running">{activeJobs.length} aktif / antre</span></div>
       <div class="space-y-2.5">
         {#each activeJobs as job (job.id)}
-          <JobProgressCard job={job} liteMode={isLite} onReport={() => openReport(job)} onLog={() => openLog(job)} onTerminate={() => requestTerminate('one', job)} onPauseToggle={(job.kind === 'tts' || (quickMode && job.payload?.quick_mode)) ? () => togglePause(job) : undefined} actionPending={Boolean(jobActionPending[job.id])}/>
+          <JobProgressCard job={job} liteMode={isLite} onReport={() => openReport(job)} onLog={() => openLog(job)} onTerminate={() => requestTerminate('one', job)} onPauseToggle={(job.kind === 'tts' || (job.kind === 'pikpak_download' && !job.progress?.pikpak?.preparing) || (quickMode && job.payload?.quick_mode)) ? () => togglePause(job) : undefined} actionPending={Boolean(jobActionPending[job.id])}/>
         {/each}
       </div>
     </div>
@@ -701,7 +701,10 @@
             {#if job.id}
               <span class="font-mono text-xs font-semibold text-slate-500" title="Job ID: {job.id}">#{job.id.slice(0, 8)}</span>
             {/if}
-            <b class="capitalize">{job.kind === 'tts' ? 'TTS' : job.kind === 'utility' ? utilityOperationLabel(job) : job.kind === 'storage_reconcile' ? 'Storage reconcile' : job.kind === 'storage_rclone_manage' ? `Rclone ${job.payload?.action || 'manage'}` : job.kind.replaceAll('_',' ')}</b>
+            <b class="capitalize">{job.kind === 'tts' ? 'TTS' : job.kind === 'pikpak_download' ? 'Unduhan PikPak' : job.kind === 'utility' ? utilityOperationLabel(job) : job.kind === 'storage_reconcile' ? 'Storage reconcile' : job.kind === 'storage_rclone_manage' ? `Rclone ${job.payload?.action || 'manage'}` : job.kind.replaceAll('_',' ')}</b>
+            {#if job.kind === 'pikpak_download' && (job.progress?.pikpak?.account_label || job.payload?.account_label)}
+              <span class="rounded bg-violet-100 px-1.5 py-0.5 text-xs font-bold text-violet-800 dark:bg-violet-950 dark:text-violet-200" title="Akun PikPak">{job.progress?.pikpak?.account_label || job.payload?.account_label}</span>
+            {/if}
             {#if cpuMode}<span class={utilityCpuModeBadgeClass(cpuMode)} title="Mode CPU">{utilityCpuModeLabel(cpuMode)}</span>{/if}
             {#if job.payload?.quick_mode}<span class="badge running">Quick Mode</span>{/if}
             {#if stageId}
@@ -710,7 +713,15 @@
             <span class={`badge ${job.status}`}>{isLite ? liteStatusLabel(job.status) : job.status}</span>
             <span class="muted text-xs">{job.worker || '-'}</span>
           </div>
-          {#if job.kind === 'utility'}
+          {#if job.kind === 'pikpak_download'}
+            {@const pk = job.progress?.pikpak || {}}
+            <p class="muted mt-1 truncate font-mono text-xs">{pk.target_dir || job.payload?.directory || '/workspace/aria2'}</p>
+            {#if pk.total_files !== undefined && !pk.preparing}
+              <p class="muted mt-0.5 truncate text-xs">{pk.total_files} file · {pk.total_folders ?? 0} folder · {formatBytes(pk.completed_bytes || 0)} / {formatBytes(pk.total_bytes || 0)}</p>
+            {:else}
+              <p class="muted mt-0.5 truncate text-sm">{isLite ? liteJobMessage(job) : jobMessage(job)}</p>
+            {/if}
+          {:else if job.kind === 'utility'}
             {@const folders = utilityFolders(job)}
             {#if folders.length}
               <p class="muted mt-1 flex min-w-0 items-center gap-2 truncate text-xs" title={utilityFolderTitle(job)}>
@@ -728,6 +739,9 @@
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <small class="muted mr-auto whitespace-nowrap lg:mr-0">{formatDate(job.updated_at)}</small>
+          {#if job.kind === 'pikpak_download' && job.worker && (job.progress?.pikpak?.batch_id || job.payload?.batch_id) && !job.progress?.pikpak?.preparing}
+            <a href={`/pikpak/?worker=${encodeURIComponent(String(job.worker))}&batch=${encodeURIComponent(String(job.progress?.pikpak?.batch_id || job.payload?.batch_id))}`} class="button secondary">Detail di PikPak</a>
+          {/if}
           <button class="button secondary" onclick={() => openReport(job)}><FileText size={15}/>Report</button>
           {#if !isLite}<button class="button secondary" onclick={() => openLog(job)}><SquareTerminal size={15}/>Log</button>{/if}
           {#if job.kind === 'storage_upload' && ['failed','cancelled'].includes(job.status) && hasAmbiguousStorageFiles(job)}

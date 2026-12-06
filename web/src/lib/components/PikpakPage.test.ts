@@ -486,6 +486,8 @@ describe('PikpakPage', () => {
           items: [
             {
               batch_id: 'b-w1',
+              account_id: 'pp-user-1',
+              account_label: 'Akun Utama',
               target_dir: '/workspace/aria2',
               total_files: 4,
               total_folders: 3,
@@ -613,6 +615,7 @@ describe('PikpakPage', () => {
     expect(screen.getByText('/workspace/biasa')).toBeTruthy();
     expect(screen.getAllByText('bot.worker1.naufix.space').length).toBeGreaterThanOrEqual(2);
     expect(screen.getAllByText('bot.worker5.naufix.space').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText('Akun Utama').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('4 file · 3 folder')).toBeTruthy();
     expect(screen.getByText('1 file · 1 folder')).toBeTruthy();
     expect(screen.queryByText('Folder A')).toBeNull();

@@ -130,6 +130,9 @@
   type PikpakBatchSummary = {
     worker: string;
     batch_id: string;
+    job_id?: string;
+    account_id?: string;
+    account_label?: string;
     target_dir: string;
     total_files: number;
     total_folders: number;
@@ -143,6 +146,8 @@
     resumable_count: number;
     cancellable_count: number;
     all_terminal: boolean;
+    preparing?: boolean;
+    error?: string;
     created_at: number;
     updated_at: number;
   };
@@ -318,6 +323,39 @@
       const firstEnabled = list.find((w) => w.enabled !== false)?.name || list[0]?.name || '';
       if (!downloadWorker && firstEnabled) downloadWorker = firstEnabled;
       await loadBatches();
+      if (typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        const deepWorker = (params.get('worker') || '').trim();
+        const deepBatch = (params.get('batch') || '').trim();
+        if (deepWorker && deepBatch) {
+          const found = batchSummaries.find(
+            (b) => b.worker === deepWorker && b.batch_id === deepBatch && !b.preparing
+          );
+          if (found) {
+            openBatchDetail(found);
+          } else {
+            openBatchDetail({
+              worker: deepWorker,
+              batch_id: deepBatch,
+              target_dir: '/workspace/aria2',
+              total_files: 0,
+              total_folders: 0,
+              done_tasks: 0,
+              total_bytes: 0,
+              completed_bytes: 0,
+              download_speed: 0,
+              percent: 0,
+              has_active: true,
+              pausable_count: 0,
+              resumable_count: 0,
+              cancellable_count: 0,
+              all_terminal: false,
+              created_at: 0,
+              updated_at: 0,
+            });
+          }
+        }
+      }
     } catch {
       workers = [];
     }
@@ -566,9 +604,13 @@
     notice = '';
     try {
       const res = await post<{
+        accepted?: boolean;
+        job_id?: string;
         worker: string;
         account_id: string;
-        items: Array<{ file_name: string; status: string; reason_code?: string }>;
+        account_label?: string;
+        batch_id?: string;
+        items?: Array<{ file_name: string; status: string; reason_code?: string }>;
       }>(`/pikpak/accounts/${encodeURIComponent(activeAccountId)}/downloads`, {
         worker: downloadWorker,
         directory: selectedDirectory,
@@ -579,10 +621,15 @@
           size: item.size || 0,
         })),
       });
-      const count = res.items?.length || 0;
-      const skipped = (res.items || []).filter((i) => i.status === 'skipped').length;
-      notice = `Unduhan PikPak dikirim ke ${res.worker}: ${count} item` +
-        (skipped ? ` (${skipped} dilewati karena sudah ada).` : '.');
+      if (res.accepted) {
+        notice = `Permintaan unduhan diterima untuk ${res.worker}; menyiapkan daftar file di balik layar.`;
+      } else {
+        const count = res.items?.length || 0;
+        const skipped = (res.items || []).filter((i) => i.status === 'skipped').length;
+        notice =
+          `Unduhan PikPak dikirim ke ${res.worker}: ${count} item` +
+          (skipped ? ` (${skipped} dilewati karena sudah ada).` : '.');
+      }
       downloadDialogOpen = false;
       downloadTargets = [];
       selectedIds = [];
@@ -1369,7 +1416,20 @@
                   <span class="rounded bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-800 dark:bg-sky-950 dark:text-sky-200">
                     {batch.worker}
                   </span>
-                  {#if batch.all_terminal}
+                  {#if batch.account_label}
+                    <span class="rounded bg-violet-100 px-2 py-0.5 text-xs font-semibold text-violet-800 dark:bg-violet-950 dark:text-violet-200">
+                      {batch.account_label}
+                    </span>
+                  {/if}
+                  {#if batch.preparing}
+                    <span class="rounded bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                      Menyiapkan daftar file…
+                    </span>
+                  {:else if batch.error}
+                    <span class="rounded bg-rose-100 px-2 py-0.5 text-xs font-semibold text-rose-800 dark:bg-rose-950 dark:text-rose-200">
+                      Gagal
+                    </span>
+                  {:else if batch.all_terminal}
                     <span class="rounded bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
                       Selesai
                     </span>
@@ -1414,6 +1474,7 @@
                     type="button"
                     class="button secondary text-xs"
                     aria-label="Detail batch {batch.worker} {batch.target_dir}"
+                    disabled={Boolean(batch.preparing) || Boolean(batch.error)}
                     onclick={() => openBatchDetail(batch)}
                   >
                     Detail
@@ -1421,17 +1482,26 @@
                 </div>
               </div>
               <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel)]">
-                <div class="h-full bg-sky-500 transition-all" style="width: {batch.percent}%"></div>
+                <div
+                  class={`h-full transition-all ${batch.preparing ? 'w-1/3 animate-pulse bg-amber-500' : batch.error ? 'w-full bg-rose-500' : 'bg-sky-500'}`}
+                  style={batch.preparing || batch.error ? undefined : `width: ${batch.percent}%`}
+                ></div>
               </div>
-              <div class="muted flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span>{batch.total_files} file · {batch.total_folders} folder</span>
-                <span>
-                  {formatBytes(batch.completed_bytes)} / {formatBytes(batch.total_bytes)}
-                  {#if batch.download_speed > 0}
-                    · {formatBytes(batch.download_speed)}/s
-                  {/if}
-                </span>
-              </div>
+              {#if batch.preparing}
+                <p class="muted text-xs">Memindai folder PikPak dan mengirim tugas ke worker di balik layar…</p>
+              {:else if batch.error}
+                <p class="text-xs text-rose-700 dark:text-rose-300">{batch.error}</p>
+              {:else}
+                <div class="muted flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span>{batch.total_files} file · {batch.total_folders} folder</span>
+                  <span>
+                    {formatBytes(batch.completed_bytes)} / {formatBytes(batch.total_bytes)}
+                    {#if batch.download_speed > 0}
+                      · {formatBytes(batch.download_speed)}/s
+                    {/if}
+                  </span>
+                </div>
+              {/if}
             </section>
           {/each}
         </div>
@@ -1667,6 +1737,11 @@
                   <span class="rounded bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-800 dark:bg-sky-950 dark:text-sky-200">
                     {selectedDetailBatch.worker}
                   </span>
+                  {#if selectedDetailBatch.account_label}
+                    <span class="rounded bg-violet-100 px-2 py-0.5 text-xs font-semibold text-violet-800 dark:bg-violet-950 dark:text-violet-200">
+                      {selectedDetailBatch.account_label}
+                    </span>
+                  {/if}
                 {/if}
                 <span class="rounded bg-[var(--panel)] px-2 py-0.5 text-xs font-semibold text-[var(--muted)]">
                   {formatDirectFolderCounts(batch.summary)}

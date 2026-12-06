@@ -10,6 +10,11 @@ from tme3bot.api.schemas import (
     PikpakAccountTokenReplaceRequest,
     PikpakDownloadCreateRequest,
 )
+from tme3bot.application.pikpak_jobs import (
+    control_pikpak_job,
+    submit_pikpak_download_job,
+    sync_pikpak_worker_batches,
+)
 from tme3bot.domain.models import DomainError
 from tme3bot.infrastructure.http_client import JsonHttpError
 from tme3bot.pikpak import PIKPAK_TASK_ACTIONS
@@ -139,18 +144,21 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         del actor
         return _service(context).list_files(account_id, parent_id=parent_id)
 
-    @app.post("/api/v1/pikpak/accounts/{account_id}/downloads")
+    @app.post("/api/v1/pikpak/accounts/{account_id}/downloads", status_code=202)
     def start_pikpak_downloads(
         account_id: str,
         body: PikpakDownloadCreateRequest,
         actor=Depends(current_actor),
     ):
-        del actor
         worker_name = str(body.worker).strip()
         _require_worker(context, worker_name, require_enabled=True)
-        manifest = _service(context).build_download_manifest(
-            account_id,
-            [
+        return submit_pikpak_download_job(
+            context,
+            actor=actor,
+            account_id=account_id,
+            worker_name=worker_name,
+            directory=str(body.directory).strip(),
+            items=[
                 {
                     "id": item.id,
                     "kind": item.kind,
@@ -159,36 +167,26 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
                 }
                 for item in body.items
             ],
+            dispatch_fn=_dispatch_worker_pikpak,
+            service=_service(context),
         )
-        worker_result = _dispatch_worker_pikpak(
-            context,
-            worker_name,
-            "aria2_pikpak_enqueue",
-            {
-                "account_id": manifest["account_id"],
-                "directory": str(body.directory).strip(),
-                "items": manifest["items"],
-                "empty_dirs": manifest["empty_dirs"],
-            },
-            require_enabled=True,
-        )
-        return {
-            "worker": worker_name,
-            "account_id": manifest["account_id"],
-            "batch_id": worker_result.get("batch_id") or "",
-            "items": worker_result.get("items") or [],
-            "created_dirs": worker_result.get("created_dirs") or [],
-        }
 
     @app.get("/api/v1/pikpak/workers/{name}/batches")
     def list_pikpak_worker_batches(name: str, actor=Depends(current_actor)):
         del actor
-        return _dispatch_worker_pikpak(
+        worker_res = _dispatch_worker_pikpak(
             context,
             name,
             "aria2_pikpak_batches",
             require_enabled=False,
         )
+        items = sync_pikpak_worker_batches(
+            context,
+            name,
+            worker_res.get("items") or [],
+            service=_service(context),
+        )
+        return {"items": items}
 
     @app.get("/api/v1/pikpak/workers/{name}/tasks")
     def list_pikpak_worker_tasks(
@@ -221,6 +219,24 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
                 status_code=404,
             )
         batch_id = str((body or {}).get("batch_id") or "").strip()
+        store = getattr(getattr(context, "control_plane", None), "jobs", None)
+        if store is not None and batch_id:
+            try:
+                matching = [
+                    j
+                    for j in store.list(kind="pikpak_download", worker=name, limit=50)
+                    if str((j.payload or {}).get("batch_id") or "").strip() == batch_id
+                ]
+            except Exception:
+                matching = []
+            if matching and not matching[0].status.terminal:
+                control_pikpak_job(
+                    context,
+                    matching[0],
+                    action,
+                    dispatch_fn=_dispatch_worker_pikpak,
+                )
+                return {"batch_id": batch_id, "action": action, "updated": 1}
         return _dispatch_worker_pikpak(
             context,
             name,

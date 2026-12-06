@@ -214,6 +214,7 @@ class Aria2PikpakSingleFileTests(unittest.TestCase):
         batches = self.manager.batches()["items"]
         by_id = {b["batch_id"]: b for b in batches}
         self.assertEqual(len(by_id), 3)
+        self.assertEqual(by_id[b1_id]["account_id"], "acc-1")
         self.assertEqual(by_id[b1_id]["total_files"], 3)
         self.assertEqual(by_id[b1_id]["total_folders"], 2)  # Season 1 and Season 1/Sub
         self.assertEqual(by_id[b1_id]["total_bytes"], 5048)  # 2 active (1024 each via FakeRpc) + 1 pending (3000)

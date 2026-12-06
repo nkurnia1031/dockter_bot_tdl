@@ -27,7 +27,24 @@
     progress.indeterminate && (activePercent === undefined || uploadTelemetryMissing)
   );
   const speed = $derived(progress.transfer.speed_bps ? `${formatBytes(progress.transfer.speed_bps)}/dtk` : progress.transfer.speed_text || 'Menghitung...');
-  const headline = $derived(job.kind === 'tts' ? job.payload?.title || progress.message : progress.batch.name || progress.item.name || progress.message);
+  const pikpakMeta = $derived(job.kind === 'pikpak_download' ? (job.progress?.pikpak || {}) : null);
+  const pikpakAccountLabel = $derived(
+    job.kind === 'pikpak_download'
+      ? String(pikpakMeta?.account_label || job.payload?.account_label || job.payload?.account_id || '')
+      : ''
+  );
+  const pikpakDetailHref = $derived(
+    job.kind === 'pikpak_download' && job.worker && (pikpakMeta?.batch_id || job.payload?.batch_id) && !pikpakMeta?.preparing
+      ? `/pikpak/?worker=${encodeURIComponent(String(job.worker))}&batch=${encodeURIComponent(String(pikpakMeta?.batch_id || job.payload?.batch_id))}`
+      : ''
+  );
+  const headline = $derived(
+    job.kind === 'tts'
+      ? job.payload?.title || progress.message
+      : job.kind === 'pikpak_download'
+        ? `Unduhan PikPak · ${pikpakMeta?.target_dir || job.payload?.directory || '/workspace/aria2'}`
+        : progress.batch.name || progress.item.name || progress.message
+  );
   const elapsed = $derived(formatDuration(progress.elapsedSeconds ?? ((Date.now() - new Date(job.created_at).getTime()) / 1000)));
   const timing = $derived(job.progress?.timing || {});
   const observability = $derived(job.progress?.observability || {});
@@ -57,7 +74,9 @@
   const liteStatus = $derived(({ queued: 'Menunggu', dispatched: 'Berjalan', running: 'Berjalan', paused: 'Dijeda' } as Record<string, string>)[job.status] || job.status);
   const liteTitle = $derived(job.kind === 'tts'
     ? job.payload?.title || 'TTS'
-    : job.kind === 'utility'
+    : job.kind === 'pikpak_download'
+      ? `Unduhan PikPak${pikpakAccountLabel ? ` (${pikpakAccountLabel})` : ''}`
+      : job.kind === 'utility'
       ? job.payload?.utility || 'Utility'
       : job.kind === 'storage_upload'
         ? `Upload ${job.payload?.provider || 'Storage'}`
@@ -166,6 +185,9 @@
           {#if job.kind === 'storage_upload' && progress.activeItems.length > 1}
             <span class="rounded bg-violet-100 px-1.5 py-0.5 text-xs font-bold text-violet-800 dark:bg-violet-950 dark:text-violet-200">{progress.activeItems.length} file aktif</span>
           {/if}
+          {#if pikpakAccountLabel}
+            <span class="rounded bg-violet-100 px-1.5 py-0.5 text-xs font-bold text-violet-800 dark:bg-violet-950 dark:text-violet-200" title="Akun PikPak">{pikpakAccountLabel}</span>
+          {/if}
           <span class="muted hidden text-xs sm:inline">{job.profile} / {job.worker}</span>
         </div>
 
@@ -206,6 +228,16 @@
         </div>
         {#if mediaSummary}
           <MediaProgressSummary media={mediaSummary}/>
+        {/if}
+        {#if pikpakMeta}
+          <div class="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-semibold text-[var(--muted)]">
+            {#if pikpakMeta.preparing}
+              <span>Menyiapkan daftar file PikPak di balik layar…</span>
+            {:else}
+              <span>{pikpakMeta.total_files ?? 0} file · {pikpakMeta.total_folders ?? 0} folder</span>
+              <span>{formatBytes(pikpakMeta.completed_bytes || 0)} / {formatBytes(pikpakMeta.total_bytes || 0)}</span>
+            {/if}
+          </div>
         {/if}
         {#if progress.overall.files_total !== undefined || progress.overall.bytes_total !== undefined}
           <div class="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-semibold text-[var(--muted)]">
@@ -272,6 +304,11 @@
             <button class={`button ${job.status === 'paused' ? '' : 'secondary'} !py-1.5 !px-3 text-xs`} onclick={onPauseToggle} disabled={actionPending || !['queued','dispatched','running','paused'].includes(job.status)} aria-label={job.status === 'paused' ? 'Lanjutkan job' : 'Jeda job'}>
               {#if job.status === 'paused'}<Play size={14}/><span>{actionPending ? 'Melanjutkan...' : 'Resume'}</span>{:else}<Pause size={14}/><span>{actionPending ? 'Menjeda...' : 'Pause'}</span>{/if}
             </button>
+          {/if}
+          {#if pikpakDetailHref}
+            <a href={pikpakDetailHref} class="button secondary !py-1.5 !px-3 text-xs">
+              <span>Detail di PikPak</span>
+            </a>
           {/if}
           <button class="button secondary !py-1.5 !px-3 text-xs" onclick={() => expanded = !expanded} aria-label="Toggle detail progress">
             <ChevronDown size={14} class={`transition-transform duration-200 ${expanded ? 'rotate-180' : ''}`}/>

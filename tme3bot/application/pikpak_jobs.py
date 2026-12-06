@@ -1,0 +1,600 @@
+"""Async PikPak download job orchestration and Activity synchronization."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+from tme3bot.domain.models import DomainError, Job, JobEvent, JobStatus, utc_now
+
+LOGGER = logging.getLogger(__name__)
+
+_SYNC_LOCK = threading.Lock()
+_LAST_WORKER_SYNC: dict[str, float] = {}
+
+
+def account_label_map(service: Any) -> dict[str, str]:
+    """Return mapping of PikPak account_id -> human-readable label/name/email."""
+    if service is None:
+        return {}
+    try:
+        data = service.list_accounts()
+    except Exception:
+        return {}
+    items = data if isinstance(data, list) else (data.get("items") if isinstance(data, dict) else [])
+    mapping: dict[str, str] = {}
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        acc_id = str(item.get("id") or "").strip()
+        if not acc_id:
+            continue
+        label = (
+            str(item.get("label") or "").strip()
+            or str(item.get("name") or "").strip()
+            or str(item.get("email") or "").strip()
+            or acc_id
+        )
+        mapping[acc_id] = label
+    return mapping
+
+
+def _job_store(context: Any) -> Any:
+    control_plane = getattr(context, "control_plane", None)
+    return getattr(control_plane, "jobs", None)
+
+
+def _next_sequence(store: Any, job: Job) -> int:
+    try:
+        events = store.events(job.id)
+        max_event_seq = max((int(e.sequence) for e in events), default=0)
+    except Exception:
+        max_event_seq = 0
+    return max(int(getattr(job, "progress_sequence", 0) or 0), max_event_seq) + 1
+
+
+def _append_state(
+    store: Any,
+    job_id: str,
+    target_status: JobStatus,
+    event_type: str,
+    *,
+    progress: dict[str, Any] | None = None,
+    result: dict[str, Any] | None = None,
+    error: dict[str, Any] | None = None,
+) -> Job | None:
+    job = store.get(job_id)
+    if job is None or job.status.terminal:
+        return job
+    if job.status == JobStatus.PAUSED and target_status == JobStatus.RUNNING:
+        seq = _next_sequence(store, job)
+        job, _ = store.append_event(
+            JobEvent(
+                job_id=job.id,
+                sequence=seq,
+                status=JobStatus.QUEUED,
+                event_type="pikpak.resuming",
+                progress=progress or job.progress,
+            )
+        )
+    seq = _next_sequence(store, job)
+    updated, _ = store.append_event(
+        JobEvent(
+            job_id=job.id,
+            sequence=seq,
+            status=target_status,
+            event_type=event_type,
+            progress=progress if progress is not None else dict(job.progress or {}),
+            result=result,
+            error=error,
+        )
+    )
+    return updated
+
+
+def _batch_to_progress(batch: dict[str, Any], *, account_label: str) -> dict[str, Any]:
+    total_files = int(batch.get("total_files") or 0)
+    total_folders = int(batch.get("total_folders") or 0)
+    done_tasks = int(batch.get("done_tasks") or 0)
+    total_bytes = int(batch.get("total_bytes") or 0)
+    completed_bytes = int(batch.get("completed_bytes") or 0)
+    download_speed = int(batch.get("download_speed") or 0)
+    percent = int(batch.get("percent") or 0)
+    has_active = bool(batch.get("has_active"))
+    all_terminal = bool(batch.get("all_terminal"))
+    resumable = int(batch.get("resumable_count") or 0)
+
+    if all_terminal:
+        phase = "complete"
+        message = f"Selesai: {done_tasks}/{total_files} file"
+    elif has_active:
+        phase = "downloading"
+        message = f"Mengunduh {done_tasks}/{total_files} file ({percent}%)"
+    elif resumable > 0:
+        phase = "paused"
+        message = f"Dijeda / tertahan: {done_tasks}/{total_files} file"
+    else:
+        phase = "queued"
+        message = f"Menunggu: {done_tasks}/{total_files} file"
+
+    return {
+        "phase": phase,
+        "message": message,
+        "indeterminate": False,
+        "overall": {
+            "percent": percent,
+            "current": done_tasks,
+            "total": total_files,
+            "unit": "files",
+        },
+        "transfer": {
+            "bytes_current": completed_bytes,
+            "bytes_total": total_bytes,
+            "speed_bps": download_speed,
+        },
+        "pikpak": {
+            "batch_id": str(batch.get("batch_id") or ""),
+            "target_dir": str(batch.get("target_dir") or ""),
+            "account_id": str(batch.get("account_id") or ""),
+            "account_label": account_label,
+            "total_files": total_files,
+            "total_folders": total_folders,
+            "done_tasks": done_tasks,
+            "total_bytes": total_bytes,
+            "completed_bytes": completed_bytes,
+            "download_speed": download_speed,
+            "percent": percent,
+            "has_active": has_active,
+            "pausable_count": int(batch.get("pausable_count") or 0),
+            "resumable_count": resumable,
+            "cancellable_count": int(batch.get("cancellable_count") or 0),
+            "all_terminal": all_terminal,
+            "preparing": False,
+        },
+    }
+
+
+def _target_status_for_batch(batch: dict[str, Any]) -> JobStatus:
+    if bool(batch.get("all_terminal")):
+        return JobStatus.SUCCEEDED
+    if bool(batch.get("has_active")):
+        return JobStatus.RUNNING
+    if int(batch.get("resumable_count") or 0) > 0:
+        return JobStatus.PAUSED
+    return JobStatus.RUNNING
+
+
+def submit_pikpak_download_job(
+    context: Any,
+    *,
+    actor: Any,
+    account_id: str,
+    worker_name: str,
+    directory: str,
+    items: list[dict[str, Any]],
+    dispatch_fn: Callable[..., dict[str, Any]],
+    service: Any,
+    run_inline: bool = False,
+) -> dict[str, Any]:
+    """Accept PikPak download immediately, run folder scan + worker enqueue in background."""
+    clean_account = str(account_id).strip()
+    clean_dir = str(directory).strip() or "/workspace/aria2"
+    labels = account_label_map(service)
+    account_label = labels.get(clean_account) or clean_account
+    batch_id = uuid.uuid4().hex
+    job_id = uuid.uuid4().hex
+    store = _job_store(context)
+
+    selected_names = [str(item.get("name") or "").strip() for item in items if item.get("name")]
+    initial_progress = {
+        "phase": "preparing",
+        "message": "Menyiapkan daftar file PikPak…",
+        "indeterminate": True,
+        "overall": {"percent": 0, "current": 0, "total": len(items), "unit": "files"},
+        "pikpak": {
+            "batch_id": batch_id,
+            "target_dir": clean_dir,
+            "account_id": clean_account,
+            "account_label": account_label,
+            "total_files": 0,
+            "total_folders": 0,
+            "done_tasks": 0,
+            "total_bytes": 0,
+            "completed_bytes": 0,
+            "download_speed": 0,
+            "percent": 0,
+            "has_active": True,
+            "pausable_count": 0,
+            "resumable_count": 0,
+            "cancellable_count": 0,
+            "all_terminal": False,
+            "preparing": True,
+        },
+    }
+
+    if store is not None:
+        profile = str(getattr(actor, "profile", "default") or "default")
+        actor_uid = int(getattr(actor, "telegram_user_id", 0) or 0)
+        job = Job(
+            id=job_id,
+            kind="pikpak_download",
+            profile=profile,
+            actor_user_id=actor_uid,
+            worker=worker_name,
+            status=JobStatus.QUEUED,
+            payload={
+                "account_id": clean_account,
+                "account_label": account_label,
+                "batch_id": batch_id,
+                "directory": clean_dir,
+                "selected_count": len(items),
+                "selected_names": selected_names[:5],
+            },
+            progress=initial_progress,
+        )
+        store.create(job)
+
+    def _prepare_and_enqueue() -> None:
+        try:
+            if store is not None:
+                current = store.get(job_id)
+                if current is not None and current.status == JobStatus.CANCELLED:
+                    return
+                _append_state(
+                    store,
+                    job_id,
+                    JobStatus.RUNNING,
+                    "pikpak.preparing",
+                    progress=initial_progress,
+                )
+
+            manifest = service.build_download_manifest(clean_account, items)
+            if store is not None:
+                current = store.get(job_id)
+                if current is not None and current.status == JobStatus.CANCELLED:
+                    return
+
+            worker_result = dispatch_fn(
+                context,
+                worker_name,
+                "aria2_pikpak_enqueue",
+                {
+                    "batch_id": batch_id,
+                    "account_id": manifest["account_id"],
+                    "directory": clean_dir,
+                    "items": manifest["items"],
+                    "empty_dirs": manifest["empty_dirs"],
+                },
+                require_enabled=True,
+            )
+            enqueued_items = worker_result.get("items") or []
+            created_dirs = worker_result.get("created_dirs") or []
+            folders: set[str] = set()
+            total_bytes = 0
+            completed_bytes = 0
+            done_tasks = 0
+            has_active = False
+            pausable = 0
+            cancellable = 0
+            for item in enqueued_items:
+                rel = str(item.get("relative_dir") or "").replace("\\", "/").strip("/")
+                if rel:
+                    acc: list[str] = []
+                    for part in rel.split("/"):
+                        if part:
+                            acc.append(part)
+                            folders.add("/".join(acc))
+                st = str(item.get("status") or "")
+                tb = int(item.get("total_length") or item.get("expected_size") or 0)
+                cb = int(item.get("completed_length") or 0)
+                if st in {"complete", "skipped"} and tb > 0:
+                    cb = tb
+                total_bytes += tb
+                completed_bytes += min(cb, tb) if tb > 0 else cb
+                if st in {"pending", "queued", "active", "refreshing"}:
+                    has_active = True
+                    pausable += 1
+                if st in {"complete", "skipped", "cancelled"}:
+                    done_tasks += 1
+                else:
+                    cancellable += 1
+
+            total_files = len(enqueued_items)
+            all_terminal = total_files == 0 or done_tasks == total_files
+            percent = (
+                100
+                if all_terminal
+                else (min(100, round((completed_bytes / total_bytes) * 100)) if total_bytes > 0 else 0)
+            )
+            summary_batch = {
+                "batch_id": str(worker_result.get("batch_id") or batch_id),
+                "account_id": manifest["account_id"],
+                "target_dir": clean_dir,
+                "total_files": total_files,
+                "total_folders": len(folders),
+                "done_tasks": done_tasks,
+                "total_bytes": total_bytes,
+                "completed_bytes": completed_bytes,
+                "download_speed": 0,
+                "percent": percent,
+                "has_active": has_active,
+                "pausable_count": pausable,
+                "resumable_count": 0,
+                "cancellable_count": cancellable,
+                "all_terminal": all_terminal,
+            }
+            if store is not None:
+                progress = _batch_to_progress(summary_batch, account_label=account_label)
+                target_status = JobStatus.SUCCEEDED if all_terminal else JobStatus.RUNNING
+                _append_state(
+                    store,
+                    job_id,
+                    target_status,
+                    "pikpak.enqueued",
+                    progress=progress,
+                    result={
+                        "batch_id": summary_batch["batch_id"],
+                        "total_files": total_files,
+                        "total_folders": len(folders),
+                        "created_dirs": len(created_dirs),
+                    }
+                    if all_terminal
+                    else None,
+                )
+        except Exception as exc:
+            LOGGER.warning("Async PikPak download preparation failed (job=%s): %s", job_id, exc)
+            err_msg = str(exc)[:240] or "Gagal menyiapkan unduhan PikPak."
+            err_code = getattr(exc, "code", None) or "PIKPAK_PREPARE_FAILED"
+            if store is not None:
+                failed_progress = dict(initial_progress)
+                failed_progress["phase"] = "failed"
+                failed_progress["message"] = err_msg
+                failed_progress["indeterminate"] = False
+                pikpak_meta = dict(failed_progress.get("pikpak") or {})
+                pikpak_meta["preparing"] = False
+                pikpak_meta["has_active"] = False
+                pikpak_meta["all_terminal"] = True
+                pikpak_meta["error"] = err_msg
+                failed_progress["pikpak"] = pikpak_meta
+                try:
+                    _append_state(
+                        store,
+                        job_id,
+                        JobStatus.FAILED,
+                        "pikpak.prepare_failed",
+                        progress=failed_progress,
+                        error={"code": str(err_code), "message": err_msg},
+                    )
+                except Exception:
+                    pass
+
+    if run_inline:
+        _prepare_and_enqueue()
+    else:
+        worker_thread = threading.Thread(
+            target=_prepare_and_enqueue,
+            daemon=True,
+            name=f"pikpak-prepare-{batch_id[:8]}",
+        )
+        worker_thread.start()
+
+    return {
+        "accepted": True,
+        "job_id": job_id,
+        "worker": worker_name,
+        "account_id": clean_account,
+        "account_label": account_label,
+        "batch_id": batch_id,
+        "items": [],
+        "created_dirs": [],
+    }
+
+
+def sync_pikpak_worker_batches(
+    context: Any,
+    worker_name: str,
+    live_batches: list[dict[str, Any]],
+    *,
+    service: Any,
+) -> list[dict[str, Any]]:
+    """Enrich worker batches with account_label, sync Gateway jobs, and merge preparing/failed jobs."""
+    labels = account_label_map(service)
+    store = _job_store(context)
+    jobs_by_batch: dict[str, Job] = {}
+    recent_jobs: list[Job] = []
+    if store is not None:
+        try:
+            recent_jobs = store.list(kind="pikpak_download", worker=worker_name, limit=50)
+        except Exception:
+            recent_jobs = []
+        for job in recent_jobs:
+            bid = str((job.payload or {}).get("batch_id") or "").strip()
+            if bid:
+                jobs_by_batch[bid] = job
+
+    enriched: list[dict[str, Any]] = []
+    seen_batch_ids: set[str] = set()
+    for raw in live_batches or []:
+        batch = dict(raw)
+        bid = str(batch.get("batch_id") or "").strip()
+        seen_batch_ids.add(bid)
+        acc_id = str(batch.get("account_id") or "").strip()
+        linked_job = jobs_by_batch.get(bid)
+        payload_label = str((linked_job.payload or {}).get("account_label") or "").strip() if linked_job else ""
+        acc_label = labels.get(acc_id) or payload_label or acc_id
+        batch["account_label"] = acc_label
+        batch["preparing"] = False
+        batch["error"] = ""
+        if linked_job is not None:
+            batch["job_id"] = linked_job.id
+            if not linked_job.status.terminal and store is not None:
+                target_status = _target_status_for_batch(batch)
+                next_progress = _batch_to_progress(batch, account_label=acc_label)
+                try:
+                    _append_state(
+                        store,
+                        linked_job.id,
+                        target_status,
+                        "pikpak.sync",
+                        progress=next_progress,
+                        result={
+                            "batch_id": bid,
+                            "total_files": batch.get("total_files", 0),
+                            "total_folders": batch.get("total_folders", 0),
+                        }
+                        if target_status == JobStatus.SUCCEEDED
+                        else None,
+                    )
+                except Exception:
+                    pass
+        enriched.append(batch)
+
+    cutoff = utc_now() - timedelta(hours=24)
+    for job in recent_jobs:
+        bid = str((job.payload or {}).get("batch_id") or "").strip()
+        if not bid or bid in seen_batch_ids:
+            continue
+        is_preparing = job.status in {JobStatus.QUEUED, JobStatus.RUNNING}
+        is_recent_failure = job.status == JobStatus.FAILED and job.created_at >= cutoff
+        if not is_preparing and not is_recent_failure:
+            continue
+        acc_id = str((job.payload or {}).get("account_id") or "").strip()
+        acc_label = labels.get(acc_id) or str((job.payload or {}).get("account_label") or "").strip() or acc_id
+        err_msg = ""
+        if job.status == JobStatus.FAILED:
+            err_msg = str((job.error or {}).get("message") or (job.progress or {}).get("message") or "Gagal menyiapkan unduhan.")
+        created_ts = job.created_at.timestamp() if isinstance(job.created_at, datetime) else time.time()
+        updated_ts = job.updated_at.timestamp() if isinstance(job.updated_at, datetime) else created_ts
+        enriched.append(
+            {
+                "batch_id": bid,
+                "job_id": job.id,
+                "account_id": acc_id,
+                "account_label": acc_label,
+                "target_dir": str((job.payload or {}).get("directory") or "/workspace/aria2"),
+                "total_files": 0,
+                "total_folders": 0,
+                "done_tasks": 0,
+                "total_bytes": 0,
+                "completed_bytes": 0,
+                "download_speed": 0,
+                "percent": 0,
+                "has_active": is_preparing,
+                "pausable_count": 0,
+                "resumable_count": 0,
+                "cancellable_count": 1 if is_preparing else 0,
+                "all_terminal": not is_preparing,
+                "preparing": is_preparing,
+                "error": err_msg,
+                "created_at": created_ts,
+                "updated_at": updated_ts,
+            }
+        )
+
+    enriched.sort(key=lambda b: (not bool(b.get("has_active")), -float(b.get("created_at") or 0)))
+    return enriched
+
+
+def sync_active_pikpak_jobs(
+    context: Any,
+    *,
+    dispatch_fn: Callable[..., dict[str, Any]],
+    service: Any,
+    min_interval_seconds: float = 2.0,
+) -> None:
+    """Sync active non-preparing pikpak_download Gateway jobs from their workers."""
+    store = _job_store(context)
+    if store is None:
+        return
+    try:
+        active_jobs = store.list(
+            kind="pikpak_download",
+            statuses=(JobStatus.RUNNING.value, JobStatus.PAUSED.value),
+            limit=50,
+        )
+    except Exception:
+        return
+    workers_to_sync: set[str] = set()
+    for job in active_jobs:
+        pikpak_meta = (job.progress or {}).get("pikpak") or {}
+        if bool(pikpak_meta.get("preparing")):
+            continue
+        if job.worker:
+            workers_to_sync.add(job.worker)
+    if not workers_to_sync:
+        return
+
+    now = time.monotonic()
+    due_workers: list[str] = []
+    with _SYNC_LOCK:
+        for worker_name in workers_to_sync:
+            last = _LAST_WORKER_SYNC.get(worker_name, 0.0)
+            if now - last >= min_interval_seconds:
+                _LAST_WORKER_SYNC[worker_name] = now
+                due_workers.append(worker_name)
+
+    for worker_name in due_workers:
+        try:
+            res = dispatch_fn(
+                context,
+                worker_name,
+                "aria2_pikpak_batches",
+                require_enabled=False,
+            )
+            sync_pikpak_worker_batches(
+                context,
+                worker_name,
+                res.get("items") or [],
+                service=service,
+            )
+        except Exception:
+            continue
+
+
+def control_pikpak_job(
+    context: Any,
+    job: Job,
+    action: str,
+    *,
+    dispatch_fn: Callable[..., dict[str, Any]],
+) -> Job:
+    """Control a pikpak_download job from Activity via the worker's batch control endpoint."""
+    store = _job_store(context)
+    batch_id = str((job.payload or {}).get("batch_id") or "").strip()
+    preparing = bool(((job.progress or {}).get("pikpak") or {}).get("preparing"))
+    if action == "cancel" and preparing:
+        updated = _append_state(
+            store,
+            job.id,
+            JobStatus.CANCELLED,
+            "pikpak.cancelled",
+            progress={**(job.progress or {}), "phase": "cancelled", "message": "Dibatalkan operator."},
+        )
+        return updated or job
+    if not batch_id:
+        raise DomainError("PIKPAK_BATCH_MISSING", "Batch ID PikPak tidak ditemukan pada job.", status_code=409)
+    dispatch_fn(
+        context,
+        job.worker,
+        "aria2_pikpak_batch_control",
+        batch_id,
+        action,
+        require_enabled=False,
+    )
+    target_status = {
+        "pause": JobStatus.PAUSED,
+        "resume": JobStatus.RUNNING,
+        "cancel": JobStatus.CANCELLED,
+    }[action]
+    updated = _append_state(
+        store,
+        job.id,
+        target_status,
+        f"pikpak.{action}",
+        progress=dict(job.progress or {}),
+    )
+    return updated or job

@@ -867,6 +867,7 @@ class Aria2PikpakDownloads:
             if entry is None:
                 entry = {
                     "batch_id": key,
+                    "account_id": str(row.get("account_id") or ""),
                     "target_dir": self._task_target_dir(row),
                     "folders": set(),
                     "total_files": 0,
@@ -927,6 +928,7 @@ class Aria2PikpakDownloads:
             summaries.append(
                 {
                     "batch_id": entry["batch_id"],
+                    "account_id": entry["account_id"],
                     "target_dir": entry["target_dir"],
                     "total_files": entry["total_files"],
                     "total_folders": len(entry["folders"]),
