@@ -618,6 +618,10 @@ class PikpakAccountServiceTests(unittest.TestCase):
         self.assertEqual([i["id"] for i in inspected["items"]], ["sf-dir", "sf-file"])
         self.assertEqual(inspected["items"][0]["size"], 120748604)
         self.assertEqual(inspected["items"][0]["total_count"], 13)
+        fallback_entry = self.service._normalize_entry(
+            {"id": "d-fb", "kind": "drive#folder", "name": "FB", "size": "512", "params": {"total_size": "0"}}
+        )
+        self.assertEqual(fallback_entry["size"], 512)
         self.assertEqual(self.server.requests[0]["path"], "/drive/v1/share")
         self.assertEqual(self.server.requests[0]["authorization"], "")
         self.assertEqual(self.server.requests[0]["query"]["pass_code"], "9999")

@@ -5,8 +5,8 @@
   import {
     canPikpakWrite,
     filterAndSortPikpakEntries,
-    formatPikpakBytes,
     formatPikpakEntrySize,
+    formatPikpakSelectionSize,
     type Crumb,
     type DriveEntry,
     type SizeFilter,
@@ -92,12 +92,16 @@
     filterAndSortPikpakEntries(entries, filterText, sizeFilter, sortMode)
   );
   let selectedEntries = $derived(entries.filter((item) => selectedIds.includes(item.id)));
-  let selectedTotalSize = $derived(
-    selectedEntries.reduce((sum, item) => sum + Number(item.size || 0), 0)
-  );
-  let importTargetsTotalSize = $derived(
-    importTargets.reduce((sum, item) => sum + Number(item.size || 0), 0)
-  );
+  let selectedSizeLabel = $derived(formatPikpakSelectionSize(selectedEntries));
+  let importSubtitle = $derived.by(() => {
+    if (!activeAccount || !importTargets.length) return '';
+    const prefix =
+      importTargets.length === 1
+        ? `Item: ${importTargets[0].name}`
+        : `${importTargets.length} item dipilih`;
+    const sizeLabel = formatPikpakSelectionSize(importTargets);
+    return `${prefix}${sizeLabel ? ` (${sizeLabel})` : ''} → akun ${activeAccount.label}`;
+  });
   let allVisibleSelected = $derived(
     visibleEntries.length > 0 && visibleEntries.every((item) => selectedIds.includes(item.id))
   );
@@ -413,8 +417,8 @@
           class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50/60 px-3 py-2 text-xs dark:border-sky-800 dark:bg-sky-950/30"
         >
           <span class="font-bold">
-            {selectedEntries.length} item share dipilih{selectedTotalSize > 0
-              ? ` · ${formatPikpakBytes(selectedTotalSize)}`
+            {selectedEntries.length} item share dipilih{selectedSizeLabel
+              ? ` · ${selectedSizeLabel}`
               : ''}
           </span>
           <div class="flex flex-wrap items-center gap-2">
@@ -529,9 +533,7 @@
     open={importDialogOpen}
     accountId={activeAccount.id}
     title="Import ke Akun PikPak"
-    subtitle={importTargets.length === 1
-      ? `Item: ${importTargets[0].name}${importTargetsTotalSize > 0 ? ` (${formatPikpakBytes(importTargetsTotalSize)})` : ''} → akun ${activeAccount.label}`
-      : `${importTargets.length} item dipilih${importTargetsTotalSize > 0 ? ` (${formatPikpakBytes(importTargetsTotalSize)})` : ''} → akun ${activeAccount.label}`}
+    subtitle={importSubtitle}
     confirmLabel="Import ke sini"
     submitting={importSubmitting}
     externalError={importError}

@@ -50,6 +50,29 @@ export function formatPikpakEntrySize(entry: DriveEntry): string {
   return formatPikpakBytes(entry.size);
 }
 
+export function summarizePikpakSelectionSize(entries: DriveEntry[]): {
+  bytes: number;
+  partial: boolean;
+} {
+  let bytes = 0;
+  let partial = false;
+  for (const item of entries) {
+    const size = Number(item.size || 0);
+    if (size > 0) {
+      bytes += size;
+    } else if (item.kind === 'drive#folder') {
+      partial = true;
+    }
+  }
+  return { bytes, partial };
+}
+
+export function formatPikpakSelectionSize(entries: DriveEntry[]): string {
+  const { bytes, partial } = summarizePikpakSelectionSize(entries);
+  if (bytes <= 0) return '';
+  return `${formatPikpakBytes(bytes)}${partial ? '+' : ''}`;
+}
+
 export function hasPikpakScope(scopes: string[] | undefined, requiredAny: string[]): boolean {
   if (!scopes || scopes.length === 0) return true;
   return requiredAny.some((scope) => scopes.includes(scope));

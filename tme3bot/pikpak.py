@@ -851,7 +851,7 @@ class PikpakAccountService:
         kind = str(entry.get("kind") or "").strip() or "drive#file"
         params = entry.get("params") if isinstance(entry.get("params"), dict) else {}
         if kind == "drive#folder":
-            size = self._parse_int(params.get("total_size") or entry.get("size"))
+            size = self._parse_int(params.get("total_size")) or self._parse_int(entry.get("size"))
             total_count = self._parse_int(params.get("total_count"))
         else:
             size = self._parse_int(entry.get("size"))

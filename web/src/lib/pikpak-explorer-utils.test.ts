@@ -5,6 +5,7 @@ import {
   filterAndSortPikpakEntries,
   formatPikpakBytes,
   formatPikpakEntrySize,
+  formatPikpakSelectionSize,
   type DriveEntry,
 } from './pikpak-explorer-utils';
 
@@ -114,5 +115,21 @@ describe('pikpak-explorer-utils', () => {
     expect(
       filterAndSortPikpakEntries(withFolderSize, '', 'large', 'name_asc').map((e) => e.id)
     ).toEqual(['d-big']);
+
+    expect(
+      formatPikpakSelectionSize([
+        { id: 'f1', kind: 'drive#file', name: 'a.mp4', size: 1024 },
+        { id: 'd1', kind: 'drive#folder', name: 'Known', size: 2048 },
+      ])
+    ).toBe('3.0 KiB');
+    expect(
+      formatPikpakSelectionSize([
+        { id: 'f1', kind: 'drive#file', name: 'a.mp4', size: 1024 },
+        { id: 'd2', kind: 'drive#folder', name: 'Unknown', size: 0 },
+      ])
+    ).toBe('1.0 KiB+');
+    expect(
+      formatPikpakSelectionSize([{ id: 'd2', kind: 'drive#folder', name: 'Unknown', size: 0 }])
+    ).toBe('');
   });
 });
