@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { AlertCircle, CheckCircle2, LoaderCircle } from '@lucide/svelte';
 
   type IndicatorState = 'idle' | 'loading' | 'success' | 'error';
@@ -36,47 +36,57 @@
   }
 
   function onStart(event: Event) {
-    const detail = (event as CustomEvent<RequestDetail>).detail || {};
-    pending = Number(detail.pending || 0);
-    indicatorState = 'loading';
-    message = pending > 1 ? `Memproses ${pending} permintaan...` : 'Memproses permintaan...';
-    clearTimers();
-    // Avoid flashing the indicator for very fast background GETs while still
-    // giving a visible acknowledgement for normal button requests.
-    showTimer = setTimeout(() => {
-      visible = true;
-      showTimer = undefined;
-    }, 120);
+    untrack(() => {
+      const detail = (event as CustomEvent<RequestDetail>).detail || {};
+      const nextPending = Number(detail.pending || 0);
+      pending = nextPending;
+      indicatorState = 'loading';
+      message = nextPending > 1 ? `Memproses ${nextPending} permintaan...` : 'Memproses permintaan...';
+      clearTimers();
+      // Avoid flashing the indicator for very fast background GETs while still
+      // giving a visible acknowledgement for normal button requests.
+      showTimer = setTimeout(() => {
+        visible = true;
+        showTimer = undefined;
+      }, 120);
+    });
   }
 
   function onEnd(event: Event) {
-    const detail = (event as CustomEvent<RequestDetail>).detail || {};
-    pending = Number(detail.pending || 0);
-    if (pending === 0 && indicatorState === 'loading') {
-      if (!visible) clearTimers();
-      else scheduleHide(180);
-    }
+    untrack(() => {
+      const detail = (event as CustomEvent<RequestDetail>).detail || {};
+      const nextPending = Number(detail.pending || 0);
+      pending = nextPending;
+      if (nextPending === 0 && indicatorState === 'loading') {
+        if (!visible) clearTimers();
+        else scheduleHide(180);
+      }
+    });
   }
 
   function onSuccess(event: Event) {
-    const detail = (event as CustomEvent<RequestDetail>).detail || {};
-    if (!detail.mutation) return;
-    pending = Number(detail.pending || 0);
-    indicatorState = 'success';
-    message = 'Permintaan berhasil diterima.';
-    visible = true;
-    if (showTimer) clearTimeout(showTimer);
-    scheduleHide();
+    untrack(() => {
+      const detail = (event as CustomEvent<RequestDetail>).detail || {};
+      if (!detail.mutation) return;
+      pending = Number(detail.pending || 0);
+      indicatorState = 'success';
+      message = 'Permintaan berhasil diterima.';
+      visible = true;
+      if (showTimer) clearTimeout(showTimer);
+      scheduleHide();
+    });
   }
 
   function onError(event: Event) {
-    const detail = (event as CustomEvent<RequestDetail>).detail || {};
-    pending = Number(detail.pending || 0);
-    indicatorState = 'error';
-    message = detail.message || 'Permintaan gagal diproses.';
-    visible = true;
-    if (showTimer) clearTimeout(showTimer);
-    scheduleHide(2400);
+    untrack(() => {
+      const detail = (event as CustomEvent<RequestDetail>).detail || {};
+      pending = Number(detail.pending || 0);
+      indicatorState = 'error';
+      message = detail.message || 'Permintaan gagal diproses.';
+      visible = true;
+      if (showTimer) clearTimeout(showTimer);
+      scheduleHide(2400);
+    });
   }
 
   onMount(() => {

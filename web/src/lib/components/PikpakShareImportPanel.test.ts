@@ -1,9 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const apiMock = vi.fn();
 const postMock = vi.fn();
 
 vi.mock('$lib/api', () => ({
+  api: (...args: unknown[]) => apiMock(...args),
   get: vi.fn().mockResolvedValue({ account_id: 'pp-1', parent_id: '', items: [] }),
   post: (...args: unknown[]) => postMock(...args),
 }));
@@ -34,6 +36,13 @@ describe('PikpakShareImportPanel split-screen UX', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    apiMock.mockResolvedValue({
+      account_id: 'pp-1',
+      parent_id: '',
+      items: [
+        { id: 'f-1', kind: 'drive#folder', name: 'Koleksi A', size: 0, modified_time: '' },
+      ],
+    });
     postMock.mockImplementation((path: string) => {
       if (path === '/pikpak/shares/inspect') {
         return Promise.resolve({
@@ -157,6 +166,8 @@ describe('PikpakShareImportPanel split-screen UX', () => {
 
     // Import selected triggers folder picker and submits all selected IDs
     await fireEvent.click(screen.getByRole('button', { name: /Import terpilih \(25\)/ }));
+    await screen.findByText('Koleksi A');
+    expect(apiMock).toHaveBeenCalledTimes(1);
     await fireEvent.click(await screen.findByRole('button', { name: 'Import ke sini' }));
     await waitFor(() =>
       expect(postMock).toHaveBeenCalledWith(
@@ -167,5 +178,27 @@ describe('PikpakShareImportPanel split-screen UX', () => {
         })
       )
     );
+  });
+
+  it('loads destination folders once and closes import modal via Batal and X buttons', async () => {
+    await openSampleShare();
+
+    await fireEvent.click(screen.getByLabelText('Pilih share Video 1.mp4'));
+    await fireEvent.click(screen.getByRole('button', { name: /Import terpilih \(1\)/ }));
+
+    await screen.findByText('Koleksi A');
+    expect(apiMock).toHaveBeenCalledTimes(1);
+
+    // Close via Batal
+    await fireEvent.click(screen.getByRole('button', { name: 'Batal' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // Reopen and close via X
+    await fireEvent.click(screen.getByRole('button', { name: /Import terpilih \(1\)/ }));
+    await screen.findByText('Koleksi A');
+    expect(apiMock).toHaveBeenCalledTimes(2);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Tutup pemilih folder PikPak' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 });

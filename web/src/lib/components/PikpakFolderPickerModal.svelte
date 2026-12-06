@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { Folder, FolderPlus, RefreshCw, X } from '@lucide/svelte';
   import { api, post } from '$lib/api';
   import { comparePikpakNames, type Crumb, type DriveEntry } from '$lib/pikpak-explorer-utils';
@@ -76,10 +77,12 @@
       initialBreadcrumbs && initialBreadcrumbs.length > 0
         ? initialBreadcrumbs.map((c) => ({ ...c }))
         : [{ id: '', name: 'Root' }];
-    breadcrumbs = initial;
-    showCreateForm = false;
-    newFolderName = '';
-    void loadFolder(initial[initial.length - 1]?.id ?? '');
+    untrack(() => {
+      breadcrumbs = initial;
+      showCreateForm = false;
+      newFolderName = '';
+      void loadFolder(initial[initial.length - 1]?.id ?? '');
+    });
   });
 
   function openSubfolder(folder: DriveEntry) {
