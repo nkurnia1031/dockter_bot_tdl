@@ -6,6 +6,7 @@
     canPikpakWrite,
     filterAndSortPikpakEntries,
     formatPikpakBytes,
+    formatPikpakEntrySize,
     type Crumb,
     type DriveEntry,
     type SizeFilter,
@@ -91,6 +92,12 @@
     filterAndSortPikpakEntries(entries, filterText, sizeFilter, sortMode)
   );
   let selectedEntries = $derived(entries.filter((item) => selectedIds.includes(item.id)));
+  let selectedTotalSize = $derived(
+    selectedEntries.reduce((sum, item) => sum + Number(item.size || 0), 0)
+  );
+  let importTargetsTotalSize = $derived(
+    importTargets.reduce((sum, item) => sum + Number(item.size || 0), 0)
+  );
   let allVisibleSelected = $derived(
     visibleEntries.length > 0 && visibleEntries.every((item) => selectedIds.includes(item.id))
   );
@@ -405,7 +412,11 @@
         <div
           class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50/60 px-3 py-2 text-xs dark:border-sky-800 dark:bg-sky-950/30"
         >
-          <span class="font-bold">{selectedEntries.length} item share dipilih</span>
+          <span class="font-bold">
+            {selectedEntries.length} item share dipilih{selectedTotalSize > 0
+              ? ` · ${formatPikpakBytes(selectedTotalSize)}`
+              : ''}
+          </span>
           <div class="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -486,7 +497,7 @@
                     {/if}
                   </td>
                   <td class="muted py-2.5 pr-3 text-xs">
-                    {entry.kind === 'drive#folder' ? 'Folder' : formatPikpakBytes(entry.size)}
+                    {formatPikpakEntrySize(entry)}
                   </td>
                   <td class="muted py-2.5 pr-3 text-xs">
                     {entry.modified_time ? new Date(entry.modified_time).toLocaleString() : '-'}
@@ -519,8 +530,8 @@
     accountId={activeAccount.id}
     title="Import ke Akun PikPak"
     subtitle={importTargets.length === 1
-      ? `Item: ${importTargets[0].name} → akun ${activeAccount.label}`
-      : `${importTargets.length} item dipilih → akun ${activeAccount.label}`}
+      ? `Item: ${importTargets[0].name}${importTargetsTotalSize > 0 ? ` (${formatPikpakBytes(importTargetsTotalSize)})` : ''} → akun ${activeAccount.label}`
+      : `${importTargets.length} item dipilih${importTargetsTotalSize > 0 ? ` (${formatPikpakBytes(importTargetsTotalSize)})` : ''} → akun ${activeAccount.label}`}
     confirmLabel="Import ke sini"
     submitting={importSubmitting}
     externalError={importError}

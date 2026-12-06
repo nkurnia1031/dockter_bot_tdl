@@ -31,6 +31,7 @@
     canPikpakWrite,
     filterAndSortPikpakEntries,
     formatPikpakBytes,
+    formatPikpakEntrySize,
     type Crumb,
     type DriveEntry,
     type SizeFilter,
@@ -1661,7 +1662,7 @@
                     {/if}
                   </td>
                   <td class="muted py-2.5 pr-3 text-xs">
-                    {entry.kind === 'drive#folder' ? 'Folder' : formatBytes(entry.size)}
+                    {formatPikpakEntrySize(entry)}
                   </td>
                   <td class="muted py-2.5 pr-3 text-xs">
                     {entry.modified_time ? new Date(entry.modified_time).toLocaleString() : '-'}

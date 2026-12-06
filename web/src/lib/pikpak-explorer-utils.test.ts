@@ -4,6 +4,7 @@ import {
   canPikpakWrite,
   filterAndSortPikpakEntries,
   formatPikpakBytes,
+  formatPikpakEntrySize,
   type DriveEntry,
 } from './pikpak-explorer-utils';
 
@@ -48,6 +49,27 @@ describe('pikpak-explorer-utils', () => {
     ]);
   });
 
+  it('sorts numeric folder and file names naturally (1, 2, 3, 10, 20, 100)', () => {
+    const numbered: DriveEntry[] = [
+      { id: '100', kind: 'drive#folder', name: '100', size: 0 },
+      { id: '20', kind: 'drive#folder', name: '20', size: 0 },
+      { id: '2', kind: 'drive#folder', name: '2', size: 0 },
+      { id: '10', kind: 'drive#folder', name: '10', size: 0 },
+      { id: '1', kind: 'drive#folder', name: '1', size: 0 },
+      { id: '3', kind: 'drive#folder', name: '3', size: 0 },
+      { id: 'f10', kind: 'drive#file', name: 'Episode 10.mkv', size: 100 },
+      { id: 'f2', kind: 'drive#file', name: 'Episode 2.mkv', size: 100 },
+    ];
+
+    expect(
+      filterAndSortPikpakEntries(numbered, '', 'all', 'name_asc').map((e) => e.name)
+    ).toEqual(['1', '2', '3', '10', '20', '100', 'Episode 2.mkv', 'Episode 10.mkv']);
+
+    expect(
+      filterAndSortPikpakEntries(numbered, '', 'all', 'name_desc').map((e) => e.name)
+    ).toEqual(['100', '20', '10', '3', '2', '1', 'Episode 10.mkv', 'Episode 2.mkv']);
+  });
+
   it('filters by name and size buckets', () => {
     expect(filterAndSortPikpakEntries(sample, 'huge', 'all', 'name_asc').map((e) => e.id)).toEqual([
       'a',
@@ -68,9 +90,29 @@ describe('pikpak-explorer-utils', () => {
     expect(canPikpakWrite(undefined)).toBe(true);
   });
 
-  it('formats byte values cleanly', () => {
+  it('formats byte values and folder sizes cleanly', () => {
     expect(formatPikpakBytes(0)).toBe('0 B');
     expect(formatPikpakBytes(1024)).toBe('1.0 KiB');
     expect(formatPikpakBytes(2 * 1024 * 1024 * 1024)).toBe('2.0 GiB');
+    expect(
+      formatPikpakEntrySize({
+        id: 'd1',
+        kind: 'drive#folder',
+        name: '425',
+        size: 120 * 1024 * 1024,
+        total_count: 13,
+      })
+    ).toBe('120 MiB · 13 item');
+    expect(
+      formatPikpakEntrySize({ id: 'd2', kind: 'drive#folder', name: 'Empty', size: 0 })
+    ).toBe('Folder');
+
+    const withFolderSize: DriveEntry[] = [
+      { id: 'd-big', kind: 'drive#folder', name: 'BigDir', size: 2 * 1024 * 1024 * 1024 },
+      { id: 'd-zero', kind: 'drive#folder', name: 'ZeroDir', size: 0 },
+    ];
+    expect(
+      filterAndSortPikpakEntries(withFolderSize, '', 'large', 'name_asc').map((e) => e.id)
+    ).toEqual(['d-big']);
   });
 });

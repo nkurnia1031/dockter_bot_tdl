@@ -4,6 +4,7 @@ export type DriveEntry = {
   name: string;
   parent_id?: string;
   size: number;
+  total_count?: number;
   mime_type?: string;
   file_extension?: string;
   modified_time?: string;
@@ -37,6 +38,18 @@ export function formatPikpakBytes(raw?: string | number | null): string {
   return `${size >= 10 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
 }
 
+export function formatPikpakEntrySize(entry: DriveEntry): string {
+  if (entry.kind === 'drive#folder') {
+    const size = Number(entry.size || 0);
+    const count = Number(entry.total_count || 0);
+    if (size > 0) {
+      return count > 0 ? `${formatPikpakBytes(size)} · ${count} item` : formatPikpakBytes(size);
+    }
+    return count > 0 ? `Folder · ${count} item` : 'Folder';
+  }
+  return formatPikpakBytes(entry.size);
+}
+
 export function hasPikpakScope(scopes: string[] | undefined, requiredAny: string[]): boolean {
   if (!scopes || scopes.length === 0) return true;
   return requiredAny.some((scope) => scopes.includes(scope));
@@ -48,6 +61,10 @@ export function canPikpakWrite(scopes?: string[]): boolean {
 
 export function canPikpakManage(scopes?: string[]): boolean {
   return hasPikpakScope(scopes, ['files:manage']);
+}
+
+export function comparePikpakNames(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 }
 
 function parseTimestamp(raw?: string): number {
@@ -66,8 +83,8 @@ export function filterAndSortPikpakEntries(
   const filtered = entries.filter((item) => {
     if (query && !item.name.toLowerCase().includes(query)) return false;
     if (sizeFilter === 'all') return true;
-    if (item.kind === 'drive#folder') return false;
     const size = Number(item.size || 0);
+    if (item.kind === 'drive#folder' && size <= 0) return false;
     if (sizeFilter === 'small') return size < MIB_100;
     if (sizeFilter === 'medium') return size >= MIB_100 && size <= GIB_1;
     return size > GIB_1;
@@ -77,25 +94,25 @@ export function filterAndSortPikpakEntries(
     const aFolder = a.kind === 'drive#folder' ? 0 : 1;
     const bFolder = b.kind === 'drive#folder' ? 0 : 1;
     if (aFolder !== bFolder) return aFolder - bFolder;
-    if (sortMode === 'name_desc') return b.name.localeCompare(a.name);
+    if (sortMode === 'name_desc') return comparePikpakNames(b.name, a.name);
     if (sortMode === 'size_desc') {
-      return (b.size || 0) - (a.size || 0) || a.name.localeCompare(b.name);
+      return (b.size || 0) - (a.size || 0) || comparePikpakNames(a.name, b.name);
     }
     if (sortMode === 'size_asc') {
-      return (a.size || 0) - (b.size || 0) || a.name.localeCompare(b.name);
+      return (a.size || 0) - (b.size || 0) || comparePikpakNames(a.name, b.name);
     }
     if (sortMode === 'modified_desc') {
       return (
         parseTimestamp(b.modified_time || b.created_time) -
-          parseTimestamp(a.modified_time || a.created_time) || a.name.localeCompare(b.name)
+          parseTimestamp(a.modified_time || a.created_time) || comparePikpakNames(a.name, b.name)
       );
     }
     if (sortMode === 'modified_asc') {
       return (
         parseTimestamp(a.modified_time || a.created_time) -
-          parseTimestamp(b.modified_time || b.created_time) || a.name.localeCompare(b.name)
+          parseTimestamp(b.modified_time || b.created_time) || comparePikpakNames(a.name, b.name)
       );
     }
-    return a.name.localeCompare(b.name);
+    return comparePikpakNames(a.name, b.name);
   });
 }

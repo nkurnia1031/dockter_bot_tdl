@@ -849,12 +849,20 @@ class PikpakAccountService:
 
     def _normalize_entry(self, entry: dict[str, Any], *, fallback_parent: str = "") -> dict[str, Any]:
         kind = str(entry.get("kind") or "").strip() or "drive#file"
+        params = entry.get("params") if isinstance(entry.get("params"), dict) else {}
+        if kind == "drive#folder":
+            size = self._parse_int(params.get("total_size") or entry.get("size"))
+            total_count = self._parse_int(params.get("total_count"))
+        else:
+            size = self._parse_int(entry.get("size"))
+            total_count = 0
         return {
             "id": str(entry.get("id") or "").strip(),
             "kind": kind,
             "name": str(entry.get("name") or ""),
             "parent_id": str(entry.get("parent_id") or fallback_parent),
-            "size": 0 if kind == "drive#folder" else self._parse_int(entry.get("size")),
+            "size": size,
+            "total_count": total_count,
             "mime_type": str(entry.get("mime_type") or ""),
             "file_extension": str(entry.get("file_extension") or ""),
             "modified_time": str(entry.get("modified_time") or ""),

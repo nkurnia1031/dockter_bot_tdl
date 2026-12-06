@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Folder, FolderPlus, RefreshCw, X } from '@lucide/svelte';
   import { api, post } from '$lib/api';
-  import type { Crumb, DriveEntry } from '$lib/pikpak-explorer-utils';
+  import { comparePikpakNames, type Crumb, type DriveEntry } from '$lib/pikpak-explorer-utils';
 
   let {
     open = false,
@@ -47,7 +47,7 @@
   let visibleFolders = $derived(
     folders
       .filter((item) => item.kind === 'drive#folder' && !excludedSet.has(item.id))
-      .sort((a, b) => a.name.localeCompare(b.name))
+      .sort((a, b) => comparePikpakNames(a.name, b.name))
   );
 
   async function loadFolder(folderId: string) {

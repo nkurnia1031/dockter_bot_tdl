@@ -583,6 +583,7 @@ class PikpakAccountServiceTests(unittest.TestCase):
                         "kind": "drive#folder",
                         "name": "Folder Share",
                         "size": "0",
+                        "params": {"total_size": "120748604", "total_count": "13"},
                         "modified_time": "2026-12-05T10:00:00Z",
                     }
                 ],
@@ -615,6 +616,8 @@ class PikpakAccountServiceTests(unittest.TestCase):
         self.assertEqual(inspected["owner"], "Uploader")
         self.assertEqual(inspected["pass_code_token"], "pct-123")
         self.assertEqual([i["id"] for i in inspected["items"]], ["sf-dir", "sf-file"])
+        self.assertEqual(inspected["items"][0]["size"], 120748604)
+        self.assertEqual(inspected["items"][0]["total_count"], 13)
         self.assertEqual(self.server.requests[0]["path"], "/drive/v1/share")
         self.assertEqual(self.server.requests[0]["authorization"], "")
         self.assertEqual(self.server.requests[0]["query"]["pass_code"], "9999")

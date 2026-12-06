@@ -893,7 +893,14 @@ describe('PikpakPage', () => {
           parent_id: '',
           pass_code_token: 'pct-ok',
           items: [
-            { id: 'sh-dir', kind: 'drive#folder', name: 'Album', size: 0, modified_time: '2026-12-05T00:00:00Z' },
+            {
+              id: 'sh-dir',
+              kind: 'drive#folder',
+              name: 'Album',
+              size: 120 * 1024 * 1024,
+              total_count: 13,
+              modified_time: '2026-12-05T00:00:00Z',
+            },
           ],
         });
       }
@@ -924,6 +931,7 @@ describe('PikpakPage', () => {
     await fireEvent.input(screen.getByLabelText(/Kode ekstraksi/), { target: { value: '1234' } });
     await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/ }));
     expect(await screen.findByText('Album')).toBeTruthy();
+    expect(screen.getByText('120 MiB · 13 item')).toBeTruthy();
 
     // Drill into share folder Album
     await fireEvent.click(screen.getByRole('button', { name: 'Buka folder share Album' }));
