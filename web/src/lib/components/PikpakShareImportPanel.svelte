@@ -1,17 +1,30 @@
 <script lang="ts">
-  import { FileText, Folder, Import, Link2, Lock, RefreshCw } from '@lucide/svelte';
+  import {
+    ChevronLeft,
+    ChevronRight,
+    FileText,
+    Folder,
+    Import,
+    Link2,
+    Lock,
+    RefreshCw,
+  } from '@lucide/svelte';
   import { post } from '$lib/api';
   import PikpakFolderPickerModal from '$lib/components/PikpakFolderPickerModal.svelte';
   import {
+    applyPikpakRangeSelection,
     canPikpakWrite,
     filterAndSortPikpakEntries,
     formatPikpakEntrySize,
     formatPikpakSelectionSize,
+    paginatePikpakEntries,
     type Crumb,
     type DriveEntry,
     type SizeFilter,
     type SortMode,
   } from '$lib/pikpak-explorer-utils';
+
+  const PAGE_SIZE = 10;
 
   type AccountSummary = {
     id: string;
@@ -46,6 +59,7 @@
 
   let shareUrlInput = $state('');
   let passCodeInput = $state('');
+  let showUrlForm = $state(true);
   let loadingShare = $state(false);
   let shareError = $state('');
   let shareNotice = $state('');
@@ -62,10 +76,18 @@
   let breadcrumbs = $state<Crumb[]>([{ id: '', name: 'Root Share' }]);
   let entries = $state<DriveEntry[]>([]);
   let selectedIds = $state<string[]>([]);
+  let lastAnchorId = $state<string | null>(null);
   let filterText = $state('');
   let sizeFilter = $state<SizeFilter>('all');
   let sortMode = $state<SortMode>('name_asc');
+  let currentPage = $state(1);
   let reqSeq = 0;
+
+  // Pointer drag block-select state (non-rendered refs use plain let)
+  let dragging = $state(false);
+  let dragAnchorId: string | null = null;
+  let dragSelectState = true;
+  let dragBaseSelectedIds: string[] = [];
 
   // Import Folder Picker modal state
   let importDialogOpen = $state(false);
@@ -73,6 +95,7 @@
   let importSubmitting = $state(false);
   let importError = $state('');
 
+  let isShareOpen = $derived(Boolean(shareId && !needsPassCode));
   let hasWriteAccess = $derived(
     Boolean(activeAccount && activeAccount.status === 'valid' && canPikpakWrite(activeAccount.scope))
   );
@@ -91,7 +114,12 @@
   let visibleEntries = $derived(
     filterAndSortPikpakEntries(entries, filterText, sizeFilter, sortMode)
   );
-  let selectedEntries = $derived(entries.filter((item) => selectedIds.includes(item.id)));
+  let visibleEntryIds = $derived(visibleEntries.map((item) => item.id));
+  let pagination = $derived(paginatePikpakEntries(visibleEntries, currentPage, PAGE_SIZE));
+  let pageEntries = $derived(pagination.items);
+
+  let selectedIdSet = $derived(new Set(selectedIds));
+  let selectedEntries = $derived(entries.filter((item) => selectedIdSet.has(item.id)));
   let selectedSizeLabel = $derived(formatPikpakSelectionSize(selectedEntries));
   let importSubtitle = $derived.by(() => {
     if (!activeAccount || !importTargets.length) return '';
@@ -102,23 +130,111 @@
     const sizeLabel = formatPikpakSelectionSize(importTargets);
     return `${prefix}${sizeLabel ? ` (${sizeLabel})` : ''} → akun ${activeAccount.label}`;
   });
+  let allPageSelected = $derived(
+    pageEntries.length > 0 && pageEntries.every((item) => selectedIdSet.has(item.id))
+  );
   let allVisibleSelected = $derived(
-    visibleEntries.length > 0 && visibleEntries.every((item) => selectedIds.includes(item.id))
+    visibleEntries.length > 0 && visibleEntries.every((item) => selectedIdSet.has(item.id))
   );
 
-  function toggleSelect(id: string) {
-    selectedIds = selectedIds.includes(id)
-      ? selectedIds.filter((item) => item !== id)
-      : [...selectedIds, id];
+  function clearSelection() {
+    selectedIds = [];
+    lastAnchorId = null;
+  }
+
+  function handleCheckboxClick(id: string, event: MouseEvent) {
+    const nextSelected = !selectedIdSet.has(id);
+    if (event.shiftKey && lastAnchorId) {
+      selectedIds = applyPikpakRangeSelection(
+        selectedIds,
+        visibleEntryIds,
+        lastAnchorId,
+        id,
+        nextSelected
+      );
+    } else {
+      selectedIds = nextSelected
+        ? [...selectedIds, id]
+        : selectedIds.filter((item) => item !== id);
+    }
+    lastAnchorId = id;
+  }
+
+  function handleRowPointerDown(id: string, event: PointerEvent) {
+    if (event.pointerType === 'touch' || event.isPrimary === false) return;
+    if (typeof event.button === 'number' && event.button !== 0) return;
+    if (
+      event.target instanceof Element &&
+      event.target.closest('button, input, a, select, textarea')
+    ) {
+      return;
+    }
+
+    const nextSelected = !selectedIdSet.has(id);
+    if (event.shiftKey && lastAnchorId) {
+      event.preventDefault();
+      selectedIds = applyPikpakRangeSelection(
+        selectedIds,
+        visibleEntryIds,
+        lastAnchorId,
+        id,
+        nextSelected
+      );
+      lastAnchorId = id;
+      return;
+    }
+
+    event.preventDefault();
+    dragging = true;
+    dragAnchorId = id;
+    dragBaseSelectedIds = [...selectedIds];
+    dragSelectState = nextSelected;
+    selectedIds = applyPikpakRangeSelection(
+      dragBaseSelectedIds,
+      visibleEntryIds,
+      id,
+      id,
+      dragSelectState
+    );
+    lastAnchorId = id;
+  }
+
+  function handleRowPointerEnter(id: string) {
+    if (!dragging || !dragAnchorId) return;
+    selectedIds = applyPikpakRangeSelection(
+      dragBaseSelectedIds,
+      visibleEntryIds,
+      dragAnchorId,
+      id,
+      dragSelectState
+    );
+    lastAnchorId = id;
+  }
+
+  function stopDragSelect() {
+    if (!dragging) return;
+    dragging = false;
+    dragAnchorId = null;
+    dragBaseSelectedIds = [];
+  }
+
+  function toggleSelectCurrentPage() {
+    const pageIds = pageEntries.map((item) => item.id);
+    if (allPageSelected) {
+      const pageSet = new Set(pageIds);
+      selectedIds = selectedIds.filter((id) => !pageSet.has(id));
+      return;
+    }
+    selectedIds = [...new Set([...selectedIds, ...pageIds])];
   }
 
   function toggleSelectAllVisible() {
     if (allVisibleSelected) {
-      const visibleSet = new Set(visibleEntries.map((item) => item.id));
+      const visibleSet = new Set(visibleEntryIds);
       selectedIds = selectedIds.filter((id) => !visibleSet.has(id));
       return;
     }
-    selectedIds = [...new Set([...selectedIds, ...visibleEntries.map((item) => item.id)])];
+    selectedIds = [...new Set([...selectedIds, ...visibleEntryIds])];
   }
 
   async function fetchShareFolder(
@@ -132,6 +248,8 @@
     loadingShare = true;
     shareError = '';
     selectedIds = [];
+    lastAnchorId = null;
+    currentPage = 1;
     try {
       const res = await post<ShareInspectResponse>('/pikpak/shares/inspect', {
         url: cleanUrl,
@@ -152,6 +270,7 @@
       }
       needsPassCode = Boolean(res.needs_pass_code);
       if (needsPassCode) {
+        showUrlForm = true;
         passCodeHint =
           res.status === 'PASS_CODE_ERROR'
             ? 'Kode ekstraksi salah. Periksa kembali lalu coba lagi.'
@@ -160,6 +279,7 @@
         return;
       }
       passCodeHint = '';
+      showUrlForm = false;
       if (options?.resetBreadcrumbs) {
         breadcrumbs = [{ id: '', name: res.title || 'Root Share' }];
       }
@@ -180,6 +300,7 @@
     shareNotice = '';
     filterText = '';
     sizeFilter = 'all';
+    currentPage = 1;
     passCodeToken = '';
     await fetchShareFolder(shareUrlInput, '', {
       resetBreadcrumbs: true,
@@ -192,6 +313,7 @@
     if (!loadedUrl) return;
     breadcrumbs = [...breadcrumbs, { id: folder.id, name: folder.name }];
     filterText = '';
+    currentPage = 1;
     await fetchShareFolder(loadedUrl, folder.id);
   }
 
@@ -199,6 +321,7 @@
     if (!loadedUrl) return;
     breadcrumbs = breadcrumbs.slice(0, index + 1);
     filterText = '';
+    currentPage = 1;
     const target = breadcrumbs[breadcrumbs.length - 1];
     await fetchShareFolder(loadedUrl, target?.id ?? '');
   }
@@ -241,7 +364,7 @@
           : `Berhasil mengimpor ${res.count} item ke folder "${destination.name}" pada akun ${activeAccount.label}.`;
       importDialogOpen = false;
       importTargets = [];
-      selectedIds = [];
+      clearSelection();
       if (res.status !== 'pending') {
         onimported?.(destination.id);
       }
@@ -254,64 +377,100 @@
   }
 </script>
 
-<section
-  class="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 sm:p-5"
->
-  <div>
-    <h2 class="text-lg font-extrabold">Import dari Link Share PikPak</h2>
-    <p class="muted mt-1 text-xs">
-      Tempel tautan berbagi PikPak (<code>https://mypikpak.com/s/...</code>) untuk menjelajahi
-      isi folder, menyaring/mengurutkan item, lalu mengimpor pilihan ke Akun PikPak aktif.
-    </p>
-  </div>
+<svelte:window onpointerup={stopDragSelect} onpointercancel={stopDragSelect} onblur={stopDragSelect} />
 
-  <form
-    class="grid gap-3 md:grid-cols-[1fr_11rem_auto]"
-    onsubmit={(event) => {
-      event.preventDefault();
-      void submitShareInspect();
-    }}
-  >
-    <div>
-      <label class="block text-xs font-bold" for="pikpak-share-url">Link Share PikPak</label>
-      <input
-        id="pikpak-share-url"
-        class="field mt-1 text-sm"
-        type="url"
-        placeholder="https://mypikpak.com/s/..."
-        bind:value={shareUrlInput}
-        disabled={loadingShare}
-        required
-      />
-    </div>
-    <div>
-      <label class="block text-xs font-bold" for="pikpak-share-passcode">
-        Kode ekstraksi (opsional)
-      </label>
-      <input
-        id="pikpak-share-passcode"
-        class="field mt-1 text-sm"
-        type="text"
-        placeholder="Kosongkan jika publik"
-        maxlength="128"
-        bind:value={passCodeInput}
-        disabled={loadingShare}
-      />
-    </div>
-    <div class="flex items-end">
+<section
+  class="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-3.5 sm:p-4"
+>
+  {#if isShareOpen}
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="min-w-0 flex-1">
+        <div class="flex min-w-0 items-center gap-2">
+          <h2 class="truncate text-base font-extrabold" title={shareTitle || shareId}>
+            {shareTitle || shareId}
+          </h2>
+          <span class="muted shrink-0 text-[11px]">
+            <code>{shareId}</code>
+            {#if shareFileCount > 0}
+              · {shareFileCount} item
+            {/if}
+          </span>
+        </div>
+        {#if shareOwner}
+          <p class="muted truncate text-[11px]">oleh {shareOwner}</p>
+        {/if}
+      </div>
       <button
-        type="submit"
-        class="button primary w-full md:w-auto"
-        disabled={loadingShare || !shareUrlInput.trim()}
+        type="button"
+        class="button shrink-0 px-2.5 py-1 text-xs"
+        aria-expanded={showUrlForm}
+        onclick={() => {
+          showUrlForm = !showUrlForm;
+        }}
       >
-        <Link2 size={15} />
-        {loadingShare ? 'Memuat…' : 'Buka Link Share'}
+        <Link2 size={13} />
+        {showUrlForm ? 'Tutup form' : 'Ganti link'}
       </button>
     </div>
-  </form>
+  {:else}
+    <div>
+      <h2 class="text-lg font-extrabold">Import dari Link Share PikPak</h2>
+      <p class="muted mt-1 text-xs">
+        Tempel tautan berbagi PikPak (<code>https://mypikpak.com/s/...</code>) untuk menjelajahi
+        isi folder, menyaring/mengurutkan item, lalu mengimpor pilihan ke Akun PikPak aktif.
+      </p>
+    </div>
+  {/if}
+
+  {#if !isShareOpen || showUrlForm}
+    <form
+      class="grid gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--panel)]/60 p-3 sm:grid-cols-[1fr_10rem_auto]"
+      onsubmit={(event) => {
+        event.preventDefault();
+        void submitShareInspect();
+      }}
+    >
+      <div class="min-w-0">
+        <label class="block text-xs font-bold" for="pikpak-share-url">Link Share PikPak</label>
+        <input
+          id="pikpak-share-url"
+          class="field mt-1 text-sm"
+          type="url"
+          placeholder="https://mypikpak.com/s/..."
+          bind:value={shareUrlInput}
+          disabled={loadingShare}
+          required
+        />
+      </div>
+      <div>
+        <label class="block text-xs font-bold" for="pikpak-share-passcode">
+          Kode ekstraksi (opsional)
+        </label>
+        <input
+          id="pikpak-share-passcode"
+          class="field mt-1 text-sm"
+          type="text"
+          placeholder="Kosongkan jika publik"
+          maxlength="128"
+          bind:value={passCodeInput}
+          disabled={loadingShare}
+        />
+      </div>
+      <div class="flex items-end">
+        <button
+          type="submit"
+          class="button primary w-full sm:w-auto"
+          disabled={loadingShare || !shareUrlInput.trim()}
+        >
+          <Link2 size={15} />
+          {loadingShare ? 'Memuat…' : 'Buka Link Share'}
+        </button>
+      </div>
+    </form>
+  {/if}
 
   {#if importDisabledReason}
-    <p class="rounded-xl bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+    <p class="rounded-xl bg-amber-50 p-2.5 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
       {importDisabledReason} Anda tetap dapat menelusuri isi link share, namun tombol Import
       dinonaktifkan hingga akun memiliki izin yang sesuai.
     </p>
@@ -320,7 +479,7 @@
   {#if shareError}
     <p
       role="alert"
-      class="rounded-xl bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200"
+      class="rounded-xl bg-rose-50 p-2.5 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200"
     >
       {shareError}
     </p>
@@ -329,7 +488,7 @@
   {#if shareNotice}
     <p
       role="status"
-      class="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"
+      class="rounded-xl bg-emerald-50 p-2.5 text-sm text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"
     >
       {shareNotice}
     </p>
@@ -345,55 +504,55 @@
     </div>
   {/if}
 
-  {#if shareId && !needsPassCode}
-    <div class="space-y-3 border-t border-[var(--line)] pt-4">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h3 class="text-base font-extrabold">{shareTitle || shareId}</h3>
-          <p class="muted text-xs">
-            ID: <code>{shareId}</code>
-            {#if shareOwner}
-              · oleh {shareOwner}
-            {/if}
-            {#if shareFileCount > 0}
-              · {shareFileCount} item root
-            {/if}
-          </p>
-        </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <input
-            class="field w-48 text-xs"
-            aria-label="Cari nama di folder share"
-            placeholder="Cari nama di folder share..."
-            bind:value={filterText}
-          />
-          <select
-            class="field w-40 text-xs"
-            aria-label="Filter ukuran share"
-            bind:value={sizeFilter}
-          >
-            <option value="all">Semua ukuran</option>
-            <option value="small">&lt; 100 MiB</option>
-            <option value="medium">100 MiB – 1 GiB</option>
-            <option value="large">&gt; 1 GiB</option>
-          </select>
-          <select class="field w-44 text-xs" aria-label="Urutkan share" bind:value={sortMode}>
-            <option value="name_asc">Nama A–Z</option>
-            <option value="name_desc">Nama Z–A</option>
-            <option value="size_desc">Ukuran terbesar</option>
-            <option value="size_asc">Ukuran terkecil</option>
-            <option value="modified_desc">Terbaru</option>
-            <option value="modified_asc">Terlama</option>
-          </select>
-          <button
-            type="button"
-            class="button text-xs"
-            disabled={loadingShare}
-            onclick={() => void fetchShareFolder(loadedUrl, currentShareFolder.id)}
-          >
-            <RefreshCw size={14} /> Muat ulang
-          </button>
-        </div>
+  {#if isShareOpen}
+    <div class="space-y-2.5 border-t border-[var(--line)] pt-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <input
+          class="field !w-auto min-w-[150px] flex-1 text-xs"
+          aria-label="Cari nama di folder share"
+          placeholder="Cari nama di folder share..."
+          bind:value={filterText}
+          oninput={() => {
+            currentPage = 1;
+          }}
+        />
+        <select
+          class="field !w-32 text-xs"
+          aria-label="Filter ukuran share"
+          bind:value={sizeFilter}
+          onchange={() => {
+            currentPage = 1;
+          }}
+        >
+          <option value="all">Semua ukuran</option>
+          <option value="small">&lt; 100 MiB</option>
+          <option value="medium">100 MiB – 1 GiB</option>
+          <option value="large">&gt; 1 GiB</option>
+        </select>
+        <select
+          class="field !w-36 text-xs"
+          aria-label="Urutkan share"
+          bind:value={sortMode}
+          onchange={() => {
+            currentPage = 1;
+          }}
+        >
+          <option value="name_asc">Nama A–Z</option>
+          <option value="name_desc">Nama Z–A</option>
+          <option value="size_desc">Ukuran terbesar</option>
+          <option value="size_asc">Ukuran terkecil</option>
+          <option value="modified_desc">Terbaru</option>
+          <option value="modified_asc">Terlama</option>
+        </select>
+        <button
+          type="button"
+          class="button shrink-0 px-2.5 py-1.5 text-xs"
+          aria-label="Muat ulang folder share"
+          disabled={loadingShare}
+          onclick={() => void fetchShareFolder(loadedUrl, currentShareFolder.id)}
+        >
+          <RefreshCw size={13} /> Muat ulang
+        </button>
       </div>
 
       <nav aria-label="Breadcrumb Link Share PikPak" class="flex flex-wrap items-center gap-1 text-xs">
@@ -401,7 +560,7 @@
           {#if index > 0}<span class="muted">/</span>{/if}
           <button
             type="button"
-            class="rounded px-2 py-1 font-semibold hover:bg-[var(--panel)] {index ===
+            class="rounded px-1.5 py-0.5 font-semibold hover:bg-[var(--panel)] {index ===
             breadcrumbs.length - 1
               ? 'text-[var(--ink)]'
               : 'muted'}"
@@ -412,116 +571,169 @@
         {/each}
       </nav>
 
-      {#if selectedEntries.length > 0}
-        <div
-          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50/60 px-3 py-2 text-xs dark:border-sky-800 dark:bg-sky-950/30"
-        >
-          <span class="font-bold">
-            {selectedEntries.length} item share dipilih{selectedSizeLabel
-              ? ` · ${selectedSizeLabel}`
-              : ''}
-          </span>
-          <div class="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              class="button primary text-xs"
-              disabled={!hasWriteAccess}
-              title={importDisabledReason || 'Import item terpilih ke Akun PikPak aktif'}
-              onclick={() => openImportDialog(selectedEntries)}
-            >
-              <Import size={14} /> Import terpilih ({selectedEntries.length})
-            </button>
-            <button
-              type="button"
-              class="button text-xs"
-              onclick={() => {
-                selectedIds = [];
-              }}
-            >
-              Bersihkan pilihan
-            </button>
-          </div>
-        </div>
-      {/if}
-
       {#if loadingShare}
-        <p class="muted text-sm">Memuat isi link share…</p>
+        <p class="muted py-4 text-sm">Memuat isi link share…</p>
       {:else if !visibleEntries.length}
-        <p class="muted text-sm">
+        <p class="muted py-4 text-sm">
           {filterText.trim() || sizeFilter !== 'all'
             ? 'Tidak ada item share yang cocok dengan pencarian/filter.'
             : 'Folder share ini kosong.'}
         </p>
       {:else}
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-sm">
-            <thead class="muted border-b border-[var(--line)] text-xs">
-              <tr>
-                <th class="w-8 py-2 pr-2">
-                  <input
-                    type="checkbox"
-                    aria-label="Pilih semua item share"
-                    checked={allVisibleSelected}
-                    onchange={toggleSelectAllVisible}
-                  />
-                </th>
-                <th class="py-2 pr-3">Nama</th>
-                <th class="py-2 pr-3">Ukuran</th>
-                <th class="py-2 pr-3">Diperbarui</th>
-                <th class="py-2 text-right">Aksi</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-[var(--line)]">
-              {#each visibleEntries as entry (entry.id)}
-                <tr>
-                  <td class="py-2.5 pr-2">
-                    <input
-                      type="checkbox"
-                      aria-label="Pilih share {entry.name}"
-                      checked={selectedIds.includes(entry.id)}
-                      onchange={() => toggleSelect(entry.id)}
-                    />
-                  </td>
-                  <td class="py-2.5 pr-3">
-                    {#if entry.kind === 'drive#folder'}
-                      <button
-                        type="button"
-                        class="inline-flex items-center gap-2 font-semibold hover:underline"
-                        aria-label="Buka folder share {entry.name}"
-                        onclick={() => void openShareFolder(entry)}
-                      >
-                        <Folder size={16} class="text-amber-600 dark:text-amber-400" />
-                        <span data-testid="pikpak-share-entry-name">{entry.name}</span>
-                      </button>
-                    {:else}
-                      <span class="inline-flex items-center gap-2">
-                        <FileText size={16} class="muted" />
-                        <span data-testid="pikpak-share-entry-name">{entry.name}</span>
-                      </span>
-                    {/if}
-                  </td>
-                  <td class="muted py-2.5 pr-3 text-xs">
-                    {formatPikpakEntrySize(entry)}
-                  </td>
-                  <td class="muted py-2.5 pr-3 text-xs">
-                    {entry.modified_time ? new Date(entry.modified_time).toLocaleString() : '-'}
-                  </td>
-                  <td class="py-2.5 text-right">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="button px-2 py-1 text-xs {allPageSelected ? '' : 'secondary'}"
+              aria-pressed={allPageSelected}
+              onclick={toggleSelectCurrentPage}
+            >
+              Pilih halaman ini ({pageEntries.length})
+            </button>
+            <button
+              type="button"
+              class="button px-2 py-1 text-xs {allVisibleSelected ? '' : 'secondary'}"
+              aria-pressed={allVisibleSelected}
+              onclick={toggleSelectAllVisible}
+            >
+              Pilih semua hasil ({visibleEntries.length})
+            </button>
+          </div>
+          <span class="muted text-[11px]">Shift+Klik atau seret baris untuk block select</span>
+        </div>
+
+        <ul
+          class="divide-y divide-[var(--line)] overflow-hidden rounded-xl border border-[var(--line)]"
+          class:select-none={dragging}
+        >
+          {#each pageEntries as entry (entry.id)}
+            {@const isSelected = selectedIdSet.has(entry.id)}
+            <li
+              class="flex items-center gap-2.5 px-2.5 py-2 transition-colors {isSelected
+                ? 'bg-sky-50/75 dark:bg-sky-950/35'
+                : 'hover:bg-[var(--panel)]'}"
+              data-testid="pikpak-share-row"
+              data-selected={isSelected ? 'true' : 'false'}
+              onpointerdown={(event) => handleRowPointerDown(entry.id, event)}
+              onpointerenter={() => handleRowPointerEnter(entry.id)}
+            >
+              <input
+                type="checkbox"
+                class="shrink-0 cursor-pointer"
+                aria-label="Pilih share {entry.name}"
+                checked={isSelected}
+                onclick={(event) => handleCheckboxClick(entry.id, event)}
+              />
+              <div class="min-w-0 flex-1">
+                <div class="flex min-w-0 items-center gap-1.5 text-sm">
+                  {#if entry.kind === 'drive#folder'}
                     <button
                       type="button"
-                      class="button text-xs"
-                      aria-label="Import {entry.name}"
-                      disabled={!hasWriteAccess}
-                      title={importDisabledReason || `Import ${entry.name} ke Akun PikPak aktif`}
-                      onclick={() => openImportDialog([entry])}
+                      class="inline-flex min-w-0 max-w-full items-center gap-1.5 font-semibold hover:underline"
+                      aria-label="Buka folder share {entry.name}"
+                      onclick={() => void openShareFolder(entry)}
                     >
-                      <Import size={14} /> Import
+                      <Folder size={15} class="shrink-0 text-amber-600 dark:text-amber-400" />
+                      <span
+                        class="truncate"
+                        data-testid="pikpak-share-entry-name"
+                        title={entry.name}
+                      >
+                        {entry.name}
+                      </span>
                     </button>
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
+                  {:else}
+                    <FileText size={15} class="muted shrink-0" />
+                    <span
+                      class="truncate"
+                      data-testid="pikpak-share-entry-name"
+                      title={entry.name}
+                    >
+                      {entry.name}
+                    </span>
+                  {/if}
+                </div>
+                <div class="muted mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px]">
+                  <span>{formatPikpakEntrySize(entry)}</span>
+                  {#if entry.modified_time}
+                    <span>· {new Date(entry.modified_time).toLocaleString()}</span>
+                  {/if}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="button shrink-0 px-2.5 py-1 text-xs"
+                aria-label="Import {entry.name}"
+                disabled={!hasWriteAccess}
+                title={importDisabledReason || `Import ${entry.name} ke Akun PikPak aktif`}
+                onclick={() => openImportDialog([entry])}
+              >
+                <Import size={13} /> Import
+              </button>
+            </li>
+          {/each}
+        </ul>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+          <span class="muted">
+            Menampilkan {pagination.startIndex}–{pagination.endIndex} dari {pagination.totalItems}
+          </span>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="button px-2 py-1 text-xs"
+              disabled={pagination.page <= 1}
+              onclick={() => {
+                currentPage = Math.max(1, pagination.page - 1);
+              }}
+            >
+              <ChevronLeft size={13} /> Sebelumnya
+            </button>
+            <span class="px-1.5 font-semibold">
+              Hal. {pagination.page} / {pagination.totalPages}
+            </span>
+            <button
+              type="button"
+              class="button px-2 py-1 text-xs"
+              disabled={pagination.page >= pagination.totalPages}
+              onclick={() => {
+                currentPage = Math.min(pagination.totalPages, pagination.page + 1);
+              }}
+            >
+              Berikutnya <ChevronRight size={13} />
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if selectedEntries.length > 0}
+        <div
+          data-testid="pikpak-share-sticky-bar"
+          class="sticky bottom-2 z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50/95 px-3 py-2 text-xs shadow-md backdrop-blur dark:border-sky-800 dark:bg-sky-950/95"
+        >
+          <span class="font-bold">
+            {selectedEntries.length} item dipilih{selectedSizeLabel
+              ? ` · ${selectedSizeLabel}`
+              : ''}
+          </span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="button primary px-2.5 py-1 text-xs"
+              disabled={!hasWriteAccess}
+              title={importDisabledReason || 'Import item terpilih ke Akun PikPak aktif'}
+              onclick={() => openImportDialog(selectedEntries)}
+            >
+              <Import size={13} /> Import terpilih ({selectedEntries.length})
+            </button>
+            <button
+              type="button"
+              class="button px-2.5 py-1 text-xs"
+              onclick={clearSelection}
+            >
+              Bersihkan
+            </button>
+          </div>
         </div>
       {/if}
     </div>

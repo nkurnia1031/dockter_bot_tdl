@@ -139,3 +139,66 @@ export function filterAndSortPikpakEntries(
     return comparePikpakNames(a.name, b.name);
   });
 }
+
+export type PaginatedResult<T> = {
+  items: T[];
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  totalItems: number;
+  startIndex: number;
+  endIndex: number;
+};
+
+export function paginatePikpakEntries<T>(
+  entries: T[],
+  page: number,
+  pageSize = 10,
+): PaginatedResult<T> {
+  const safePageSize = Math.max(1, Math.floor(pageSize) || 10);
+  const totalItems = entries.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / safePageSize));
+  const safePage = Math.min(Math.max(1, Math.floor(page) || 1), totalPages);
+  const offset = (safePage - 1) * safePageSize;
+  const items = entries.slice(offset, offset + safePageSize);
+  return {
+    items,
+    page: safePage,
+    pageSize: safePageSize,
+    totalPages,
+    totalItems,
+    startIndex: items.length > 0 ? offset + 1 : 0,
+    endIndex: items.length > 0 ? offset + items.length : 0,
+  };
+}
+
+export function applyPikpakRangeSelection(
+  selectedIds: string[],
+  orderedIds: string[],
+  anchorId: string | null,
+  targetId: string,
+  selectTarget: boolean,
+): string[] {
+  const targetIdx = orderedIds.indexOf(targetId);
+  if (targetIdx === -1) return selectedIds;
+  const anchorIdx = anchorId ? orderedIds.indexOf(anchorId) : -1;
+  const rangeIds =
+    anchorIdx === -1
+      ? [targetId]
+      : orderedIds.slice(Math.min(anchorIdx, targetIdx), Math.max(anchorIdx, targetIdx) + 1);
+
+  if (selectTarget) {
+    const next = [...selectedIds];
+    const existing = new Set(selectedIds);
+    for (const id of rangeIds) {
+      if (!existing.has(id)) {
+        next.push(id);
+        existing.add(id);
+      }
+    }
+    return next;
+  }
+
+  const removeSet = new Set(rangeIds);
+  return selectedIds.filter((id) => !removeSet.has(id));
+}

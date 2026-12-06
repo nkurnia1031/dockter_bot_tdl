@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyPikpakRangeSelection,
   canPikpakManage,
   canPikpakWrite,
   filterAndSortPikpakEntries,
   formatPikpakBytes,
   formatPikpakEntrySize,
   formatPikpakSelectionSize,
+  paginatePikpakEntries,
   type DriveEntry,
 } from './pikpak-explorer-utils';
 
@@ -131,5 +133,68 @@ describe('pikpak-explorer-utils', () => {
     expect(
       formatPikpakSelectionSize([{ id: 'd2', kind: 'drive#folder', name: 'Unknown', size: 0 }])
     ).toBe('');
+  });
+
+  it('paginates entries with max 10 items per page and clamps out-of-range pages', () => {
+    const items = Array.from({ length: 25 }, (_, i) => ({
+      id: `item-${i + 1}`,
+      kind: 'drive#file' as const,
+      name: `File ${i + 1}.mp4`,
+      size: 100,
+    }));
+
+    const page1 = paginatePikpakEntries(items, 1, 10);
+    expect(page1.items.map((e) => e.id)).toEqual(items.slice(0, 10).map((e) => e.id));
+    expect(page1.page).toBe(1);
+    expect(page1.totalPages).toBe(3);
+    expect(page1.totalItems).toBe(25);
+    expect(page1.startIndex).toBe(1);
+    expect(page1.endIndex).toBe(10);
+
+    const page3 = paginatePikpakEntries(items, 3, 10);
+    expect(page3.items.map((e) => e.id)).toEqual(items.slice(20, 25).map((e) => e.id));
+    expect(page3.startIndex).toBe(21);
+    expect(page3.endIndex).toBe(25);
+
+    // Out-of-bounds clamping
+    expect(paginatePikpakEntries(items, 99, 10).page).toBe(3);
+    expect(paginatePikpakEntries(items, 0, 10).page).toBe(1);
+
+    // Empty list
+    const empty = paginatePikpakEntries([], 2, 10);
+    expect(empty).toEqual({
+      items: [],
+      page: 1,
+      pageSize: 10,
+      totalPages: 1,
+      totalItems: 0,
+      startIndex: 0,
+      endIndex: 0,
+    });
+  });
+
+  it('applies forward, backward, and deselect block range selections while preserving other selections', () => {
+    const ordered = ['a', 'b', 'c', 'd', 'e', 'f'];
+
+    // Forward range select keeping existing selection outside range
+    expect(applyPikpakRangeSelection(['f'], ordered, 'b', 'd', true)).toEqual([
+      'f',
+      'b',
+      'c',
+      'd',
+    ]);
+
+    // Backward range select
+    expect(applyPikpakRangeSelection([], ordered, 'd', 'b', true)).toEqual(['b', 'c', 'd']);
+
+    // Range deselect preserves selections outside the range
+    expect(applyPikpakRangeSelection(['a', 'b', 'c', 'd', 'f'], ordered, 'b', 'd', false)).toEqual([
+      'a',
+      'f',
+    ]);
+
+    // Missing anchor falls back to target only
+    expect(applyPikpakRangeSelection(['a'], ordered, null, 'c', true)).toEqual(['a', 'c']);
+    expect(applyPikpakRangeSelection(['a', 'c'], ordered, 'missing', 'c', false)).toEqual(['a']);
   });
 });
