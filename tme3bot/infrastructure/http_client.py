@@ -1106,13 +1106,39 @@ class WorkerHttpDispatcher:
             "/internal/v1/aria2/pikpak/enqueue", payload, timeout=120,
         )
 
-    def aria2_pikpak_tasks(self, worker: str) -> dict[str, Any]:
+    def aria2_pikpak_batches(self, worker: str) -> dict[str, Any]:
         record = self.worker_registry.get(worker)
         if not record:
             raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
         return request_json(
             str(record["url"]), str(record["token"]), "GET",
-            "/internal/v1/aria2/pikpak/tasks", timeout=20,
+            "/internal/v1/aria2/pikpak/batches", timeout=20,
+        )
+
+    def aria2_pikpak_tasks(self, worker: str, batch_id: str | None = None) -> dict[str, Any]:
+        record = self.worker_registry.get(worker)
+        if not record:
+            raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
+        path = "/internal/v1/aria2/pikpak/tasks"
+        if batch_id:
+            path += f"?batch_id={quote(str(batch_id), safe='')}"
+        return request_json(
+            str(record["url"]), str(record["token"]), "GET",
+            path, timeout=20,
+        )
+
+    def aria2_pikpak_batch_control(
+        self, worker: str, batch_id: str, action: str
+    ) -> dict[str, Any]:
+        if action not in {"pause", "resume", "cancel"}:
+            raise ValueError("Aksi batch PikPak tidak valid.")
+        record = self.worker_registry.get(worker)
+        if not record:
+            raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
+        return request_json(
+            str(record["url"]), str(record["token"]), "POST",
+            f"/internal/v1/aria2/pikpak/batches/{action}",
+            {"batch_id": str(batch_id)}, timeout=20,
         )
 
     def aria2_pikpak_task_control(

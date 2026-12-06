@@ -170,6 +170,68 @@ class Aria2PikpakSingleFileTests(unittest.TestCase):
         self.assertIn(running["task_key"], keys)
         self.assertEqual(len(keys), 211)
 
+    def test_batches_summary_scoped_detail_and_batch_control(self):
+        first = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "items": [
+                    {"file_id": "b1-f1", "file_name": "Root.mkv", "relative_dir": "", "size": 1000},
+                    {"file_id": "b1-f2", "file_name": "Ep1.mkv", "relative_dir": "Season 1", "size": 2000},
+                    {"file_id": "b1-f3", "file_name": "Ep2.mkv", "relative_dir": "Season 1/Sub", "size": 3000},
+                ],
+            }
+        )
+        second = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "items": [
+                    {"file_id": "b2-f1", "file_name": "Other.mkv", "relative_dir": "", "size": 500},
+                ],
+            }
+        )
+        # Legacy task created before batch_id existed
+        self.manager.store.insert(
+            {
+                "account_id": "acc-1",
+                "file_id": "leg-1",
+                "file_name": "Legacy.mkv",
+                "relative_dir": "Old",
+                "destination": str(self.target / "Old" / "Legacy.mkv"),
+                "expected_size": 400,
+                "status": "paused",
+                "total_length": 400,
+            }
+        )
+
+        b1_id = first["batch_id"]
+        b2_id = second["batch_id"]
+        self.assertTrue(b1_id)
+        self.assertTrue(b2_id)
+        self.assertNotEqual(b1_id, b2_id)
+
+        batches = self.manager.batches()["items"]
+        by_id = {b["batch_id"]: b for b in batches}
+        self.assertEqual(len(by_id), 3)
+        self.assertEqual(by_id[b1_id]["total_files"], 3)
+        self.assertEqual(by_id[b1_id]["total_folders"], 2)  # Season 1 and Season 1/Sub
+        self.assertEqual(by_id[b1_id]["total_bytes"], 5048)  # 2 active (1024 each via FakeRpc) + 1 pending (3000)
+        self.assertEqual(by_id[b2_id]["total_files"], 1)
+        self.assertEqual(by_id[b2_id]["total_folders"], 0)
+        legacy_key = f"legacy:{self.target.resolve()}"
+        self.assertIn(legacy_key, by_id)
+        self.assertEqual(by_id[legacy_key]["total_files"], 1)
+        self.assertEqual(by_id[legacy_key]["total_folders"], 1)
+
+        scoped = self.manager.tasks(batch_id=b1_id)["items"]
+        self.assertEqual({t["file_id"] for t in scoped}, {"b1-f1", "b1-f2", "b1-f3"})
+
+        paused = self.manager.control_batch(b1_id, "pause")
+        self.assertEqual(paused["updated"], 3)
+        self.assertTrue(all(t["status"] == "paused" for t in self.manager.tasks(batch_id=b1_id)["items"]))
+        self.assertEqual(self.manager.tasks(batch_id=b2_id)["items"][0]["status"], "pending")
+
     def test_existing_file_is_skipped_without_overwriting(self):
         existing = self.target / "Already.mkv"
         existing.write_bytes(b"keep-me")

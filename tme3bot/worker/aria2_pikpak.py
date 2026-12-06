@@ -117,6 +117,7 @@ class PikpakTaskStore:
                 """
                 CREATE TABLE IF NOT EXISTS aria2_pikpak_tasks (
                     task_key TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL DEFAULT '',
                     gid TEXT NOT NULL DEFAULT '',
                     account_id TEXT NOT NULL,
                     file_id TEXT NOT NULL,
@@ -144,11 +145,24 @@ class PikpakTaskStore:
                     ON aria2_pikpak_tasks(account_id, status);
                 """
             )
+            cols = {
+                row["name"]
+                for row in db.execute("PRAGMA table_info(aria2_pikpak_tasks)").fetchall()
+            }
+            if "batch_id" not in cols:
+                db.execute(
+                    "ALTER TABLE aria2_pikpak_tasks ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''"
+                )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_aria2_pikpak_batch "
+                "ON aria2_pikpak_tasks(batch_id)"
+            )
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         return {
             "task_key": str(row["task_key"]),
+            "batch_id": str(row["batch_id"] or ""),
             "gid": str(row["gid"]),
             "account_id": str(row["account_id"]),
             "file_id": str(row["file_id"]),
@@ -196,14 +210,15 @@ class PikpakTaskStore:
             db.execute(
                 """
                 INSERT INTO aria2_pikpak_tasks(
-                    task_key, gid, account_id, file_id, file_name, relative_dir,
+                    task_key, batch_id, gid, account_id, file_id, file_name, relative_dir,
                     destination, expected_size, status, reason_code, reason_message,
                     captcha_url, completed_length, total_length, download_speed,
                     refresh_attempts, next_refresh_at, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     task_key,
+                    str(record.get("batch_id") or ""),
                     str(record.get("gid") or ""),
                     str(record["account_id"]),
                     str(record["file_id"]),
@@ -283,6 +298,23 @@ class PikpakTaskStore:
         rows = sorted(
             [*live_rows, *done_rows], key=lambda row: row["created_at"], reverse=True
         )
+        return [self._row_to_dict(row) for row in rows]
+
+    def list_all_tasks(self) -> list[dict[str, Any]]:
+        """Return all stored PikPak tasks ordered newest-first for batch grouping."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM aria2_pikpak_tasks ORDER BY created_at DESC"
+            ).fetchall()
+        return [self._row_to_dict(row) for row in rows]
+
+    def list_by_batch(self, batch_id: str) -> list[dict[str, Any]]:
+        """Return all tasks belonging to a specific batch_id."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM aria2_pikpak_tasks WHERE batch_id=? ORDER BY created_at DESC",
+                (str(batch_id or ""),),
+            ).fetchall()
         return [self._row_to_dict(row) for row in rows]
 
     def list_by_status(self, statuses: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -371,6 +403,7 @@ class Aria2PikpakDownloads:
     def _insert_skipped(
         self,
         *,
+        batch_id: str = "",
         account_id: str,
         file_id: str,
         file_name: str,
@@ -380,6 +413,7 @@ class Aria2PikpakDownloads:
     ) -> dict[str, Any]:
         record = self.store.insert(
             {
+                "batch_id": batch_id,
                 "account_id": account_id,
                 "file_id": file_id,
                 "file_name": file_name,
@@ -428,6 +462,7 @@ class Aria2PikpakDownloads:
         if not items and not clean_empty_dirs:
             raise PikpakDownloadError("Minimal satu item wajib dipilih untuk diunduh.")
         base_dir = self._workspace_base_dir(payload.get("directory"))
+        batch_id = str(payload.get("batch_id") or "").strip() or uuid.uuid4().hex
 
         # Create explicit empty directories from recursive folder walk if supplied.
         created_dirs: list[str] = []
@@ -457,6 +492,7 @@ class Aria2PikpakDownloads:
                 if destination.exists() or destination.is_symlink() or self.store.has_active_destination(str(destination)):
                     results.append(
                         self._insert_skipped(
+                            batch_id=batch_id,
                             account_id=account_id,
                             file_id=file_id,
                             file_name=file_name,
@@ -474,6 +510,7 @@ class Aria2PikpakDownloads:
                     except FileExistsError:
                         results.append(
                             self._insert_skipped(
+                                batch_id=batch_id,
                                 account_id=account_id,
                                 file_id=file_id,
                                 file_name=file_name,
@@ -485,6 +522,7 @@ class Aria2PikpakDownloads:
                         continue
                     record = self.store.insert(
                         {
+                            "batch_id": batch_id,
                             "account_id": account_id,
                             "file_id": file_id,
                             "file_name": file_name,
@@ -504,6 +542,7 @@ class Aria2PikpakDownloads:
 
                 record = self.store.insert(
                     {
+                        "batch_id": batch_id,
                         "account_id": account_id,
                         "file_id": file_id,
                         "file_name": file_name,
@@ -525,7 +564,7 @@ class Aria2PikpakDownloads:
             refreshed = self.store.get(task_key)
             if refreshed is not None:
                 results.append(self._public_task(refreshed))
-        return {"items": results, "created_dirs": created_dirs}
+        return {"batch_id": batch_id, "items": results, "created_dirs": created_dirs}
 
     def tick(self) -> None:
         with self._tick_lock:
@@ -783,11 +822,218 @@ class Aria2PikpakDownloads:
             options["header"] = headers
         return options
 
-    def tasks(self) -> dict[str, Any]:
+    @staticmethod
+    def _task_target_dir(row: dict[str, Any]) -> str:
+        dest = str(row.get("destination") or "").replace("\\", "/")
+        parts = [p for p in dest.split("/") if p]
+        if not parts:
+            return "/workspace"
+        parts = parts[:-1]
+        rel_parts = [p for p in str(row.get("relative_dir") or "").replace("\\", "/").split("/") if p]
+        if rel_parts and len(parts) >= len(rel_parts) and parts[-len(rel_parts):] == rel_parts:
+            parts = parts[:-len(rel_parts)]
+        return "/" + "/".join(parts) if parts else "/"
+
+    @classmethod
+    def _task_batch_key(cls, row: dict[str, Any]) -> str:
+        batch_id = str(row.get("batch_id") or "").strip()
+        if batch_id:
+            return batch_id
+        return f"legacy:{cls._task_target_dir(row)}"
+
+    def _rows_for_batch(self, batch_id: str) -> list[dict[str, Any]]:
+        clean = str(batch_id or "").strip()
+        if not clean:
+            return []
+        if clean.startswith("legacy:"):
+            return [
+                row
+                for row in self.store.list_all_tasks()
+                if not str(row.get("batch_id") or "").strip()
+                and self._task_batch_key(row) == clean
+            ]
+        return self.store.list_by_batch(clean)
+
+    def batches(self) -> dict[str, Any]:
+        """Return lightweight per-batch summaries for Phase 1 UI rendering."""
         with self._tick_lock:
             self._sync_live_tasks()
-            rows = self.store.list_tasks()
+            rows = self.store.list_all_tasks()
+
+        groups: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            key = self._task_batch_key(row)
+            entry = groups.get(key)
+            if entry is None:
+                entry = {
+                    "batch_id": key,
+                    "target_dir": self._task_target_dir(row),
+                    "folders": set(),
+                    "total_files": 0,
+                    "done_tasks": 0,
+                    "total_bytes": 0,
+                    "completed_bytes": 0,
+                    "download_speed": 0,
+                    "has_active": False,
+                    "pausable_count": 0,
+                    "resumable_count": 0,
+                    "cancellable_count": 0,
+                    "all_terminal": True,
+                    "created_at": float(row.get("created_at") or 0),
+                    "updated_at": float(row.get("updated_at") or 0),
+                }
+                groups[key] = entry
+
+            entry["total_files"] += 1
+            rel = str(row.get("relative_dir") or "").replace("\\", "/").strip("/")
+            if rel:
+                acc = []
+                for part in rel.split("/"):
+                    if part:
+                        acc.append(part)
+                        entry["folders"].add("/".join(acc))
+
+            status = str(row.get("status") or "")
+            total = int(row.get("total_length") or row.get("expected_size") or 0)
+            completed = int(row.get("completed_length") or 0)
+            if status in {"complete", "skipped"} and total > 0:
+                completed = total
+            entry["total_bytes"] += total
+            entry["completed_bytes"] += min(completed, total) if total > 0 else completed
+            entry["download_speed"] += int(row.get("download_speed") or 0)
+            if status in {"pending", "queued", "active", "refreshing"}:
+                entry["has_active"] = True
+                entry["pausable_count"] += 1
+            if status in {"paused", "error", "captcha_blocked"}:
+                entry["resumable_count"] += 1
+            if status not in {"complete", "skipped", "cancelled"}:
+                entry["cancellable_count"] += 1
+                entry["all_terminal"] = False
+            else:
+                entry["done_tasks"] += 1
+            entry["created_at"] = max(entry["created_at"], float(row.get("created_at") or 0))
+            entry["updated_at"] = max(entry["updated_at"], float(row.get("updated_at") or 0))
+
+        summaries: list[dict[str, Any]] = []
+        for entry in groups.values():
+            total_b = entry["total_bytes"]
+            comp_b = entry["completed_bytes"]
+            if total_b > 0:
+                percent = min(100, round((comp_b / total_b) * 100))
+            elif entry["total_files"] > 0:
+                percent = round((entry["done_tasks"] / entry["total_files"]) * 100)
+            else:
+                percent = 0
+            summaries.append(
+                {
+                    "batch_id": entry["batch_id"],
+                    "target_dir": entry["target_dir"],
+                    "total_files": entry["total_files"],
+                    "total_folders": len(entry["folders"]),
+                    "done_tasks": entry["done_tasks"],
+                    "total_bytes": total_b,
+                    "completed_bytes": comp_b,
+                    "download_speed": entry["download_speed"],
+                    "percent": percent,
+                    "has_active": entry["has_active"],
+                    "pausable_count": entry["pausable_count"],
+                    "resumable_count": entry["resumable_count"],
+                    "cancellable_count": entry["cancellable_count"],
+                    "all_terminal": entry["all_terminal"],
+                    "created_at": entry["created_at"],
+                    "updated_at": entry["updated_at"],
+                }
+            )
+        summaries.sort(key=lambda b: (not b["has_active"], -b["created_at"]))
+        return {"items": summaries}
+
+    def tasks(self, *, batch_id: str | None = None) -> dict[str, Any]:
+        with self._tick_lock:
+            self._sync_live_tasks()
+            rows = (
+                self._rows_for_batch(batch_id)
+                if batch_id is not None and str(batch_id).strip()
+                else self.store.list_tasks()
+            )
         return {"items": [self._public_task(row) for row in rows]}
+
+    def _control_task_locked(self, task: dict[str, Any], clean_action: str) -> dict[str, Any]:
+        gid = task["gid"]
+        status = task["status"]
+
+        if clean_action == "pause":
+            if status in {"complete", "skipped", "cancelled"}:
+                raise PikpakDownloadError("Tugas sudah selesai dan tidak dapat dijeda.")
+            if gid and status in {"active", "queued"}:
+                try:
+                    self.rpc("forcePause", gid)
+                except Exception:
+                    pass
+            updated = self.store.update(
+                task["task_key"],
+                status="paused",
+                download_speed=0,
+                reason_code="OPERATOR_PAUSED",
+                reason_message="Dijeda operator.",
+            )
+            assert updated is not None
+            return self._public_task(updated)
+
+        if clean_action == "resume":
+            if status in {"complete", "skipped", "cancelled"}:
+                raise PikpakDownloadError("Tugas sudah selesai dan tidak dapat dilanjutkan.")
+            slot_available = (
+                self.store.count_in_flight(task["account_id"]) < self.max_active_per_account
+            )
+            if gid and status == "paused" and slot_available:
+                try:
+                    self.rpc("unpause", gid)
+                    updated = self.store.update(
+                        task["task_key"],
+                        status="queued",
+                        reason_code="",
+                        reason_message="",
+                    )
+                    self._sync_live_tasks()
+                    refreshed = self.store.get(task["task_key"])
+                    return self._public_task(refreshed or updated or task)
+                except Exception:
+                    pass
+            self.store.update(
+                task["task_key"],
+                status="pending",
+                reason_code="" if slot_available else "PIKPAK_WAITING_SLOT",
+                reason_message="" if slot_available else "Menunggu slot unduhan akun tersedia.",
+                captcha_url="",
+                refresh_attempts=0,
+                next_refresh_at=0,
+            )
+            if slot_available:
+                self.tick()
+            refreshed = self.store.get(task["task_key"])
+            return self._public_task(refreshed or task)
+
+        if status in {"complete", "skipped", "cancelled"}:
+            return self._public_task(task)
+        if gid:
+            try:
+                self.rpc("forceRemove", gid)
+            except Exception:
+                pass
+            try:
+                self.rpc("removeDownloadResult", gid)
+            except Exception:
+                pass
+        updated = self.store.update(
+            task["task_key"],
+            status="cancelled",
+            download_speed=0,
+            reason_code="OPERATOR_CANCELLED",
+            reason_message="Dibatalkan operator.",
+        )
+        self._dispatch_pending_tasks()
+        assert updated is not None
+        return self._public_task(updated)
 
     def control(self, task_key: str, action: str) -> dict[str, Any]:
         clean_action = str(action or "").strip().lower()
@@ -797,91 +1043,34 @@ class Aria2PikpakDownloads:
             task = self.store.get(task_key)
             if task is None:
                 raise PikpakDownloadError("Tugas PikPak tidak ditemukan.")
-            gid = task["gid"]
-            status = task["status"]
+            return {"item": self._control_task_locked(task, clean_action)}
 
-            if clean_action == "pause":
-                if status in {"complete", "skipped", "cancelled"}:
-                    raise PikpakDownloadError("Tugas sudah selesai dan tidak dapat dijeda.")
-                if gid and status in {"active", "queued"}:
-                    try:
-                        self.rpc("forcePause", gid)
-                    except Exception:
-                        pass
-                updated = self.store.update(
-                    task["task_key"],
-                    status="paused",
-                    download_speed=0,
-                    reason_code="OPERATOR_PAUSED",
-                    reason_message="Dijeda operator.",
-                )
-                assert updated is not None
-                return {"item": self._public_task(updated)}
-
-            if clean_action == "resume":
-                if status in {"complete", "skipped", "cancelled"}:
-                    raise PikpakDownloadError("Tugas sudah selesai dan tidak dapat dilanjutkan.")
-                # Enforce the per-account concurrency ceiling even when unpausing.
-                slot_available = (
-                    self.store.count_in_flight(task["account_id"]) < self.max_active_per_account
-                )
-                if gid and status == "paused" and slot_available:
-                    try:
-                        self.rpc("unpause", gid)
-                        updated = self.store.update(
-                            task["task_key"],
-                            status="queued",
-                            reason_code="",
-                            reason_message="",
-                        )
-                        self._sync_live_tasks()
-                        refreshed = self.store.get(task["task_key"])
-                        return {"item": self._public_task(refreshed or updated or task)}
-                    except Exception:
-                        # GID gone or unresumable — fall through to fresh link mint + continue=true
-                        pass
-                self.store.update(
-                    task["task_key"],
-                    status="pending",
-                    reason_code="" if slot_available else "PIKPAK_WAITING_SLOT",
-                    reason_message="" if slot_available else "Menunggu slot unduhan akun tersedia.",
-                    captcha_url="",
-                    refresh_attempts=0,
-                    next_refresh_at=0,
-                )
-                if slot_available:
-                    self.tick()
-                refreshed = self.store.get(task["task_key"])
-                return {"item": self._public_task(refreshed or task)}
-
-            # cancel
-            if status in {"complete", "skipped", "cancelled"}:
-                return {"item": self._public_task(task)}
-            if gid:
-                try:
-                    self.rpc("forceRemove", gid)
-                except Exception:
-                    pass
-                try:
-                    self.rpc("removeDownloadResult", gid)
-                except Exception:
-                    pass
-            updated = self.store.update(
-                task["task_key"],
-                status="cancelled",
-                download_speed=0,
-                reason_code="OPERATOR_CANCELLED",
-                reason_message="Dibatalkan operator.",
-            )
-            # Freeing an in-flight slot can immediately unblock a pending file.
-            self._dispatch_pending_tasks()
-            assert updated is not None
-            return {"item": self._public_task(updated)}
+    def control_batch(self, batch_id: str, action: str) -> dict[str, Any]:
+        clean_action = str(action or "").strip().lower()
+        if clean_action not in PIKPAK_TASK_ACTIONS:
+            raise PikpakDownloadError("Aksi tugas PikPak tidak dikenal.")
+        eligible_statuses = {
+            "pause": {"pending", "queued", "active", "refreshing"},
+            "resume": {"paused", "error", "captcha_blocked"},
+            "cancel": {"pending", "queued", "active", "paused", "refreshing", "error", "captcha_blocked"},
+        }[clean_action]
+        with self._tick_lock:
+            rows = self._rows_for_batch(batch_id)
+            if not rows:
+                raise PikpakDownloadError("Batch tugas PikPak tidak ditemukan.")
+            updated_count = 0
+            for task in rows:
+                if task["status"] not in eligible_statuses:
+                    continue
+                self._control_task_locked(task, clean_action)
+                updated_count += 1
+        return {"batch_id": batch_id, "action": clean_action, "updated": updated_count}
 
     @staticmethod
     def _public_task(row: dict[str, Any]) -> dict[str, Any]:
         return {
             "task_key": row["task_key"],
+            "batch_id": row.get("batch_id") or "",
             "gid": row["gid"],
             "account_id": row["account_id"],
             "file_id": row["file_id"],

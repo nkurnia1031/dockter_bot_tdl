@@ -10,6 +10,15 @@ Untuk tugas kesehatan, pengukuran, atau insiden Redis/RQ di gateway, baca
 insiden AOF 2026-10-30, akses yang tersedia, dan cakupan audit/no-op production
 yang disetujui pengguna.
 
+## Aturan Interaksi Pengguna
+
+- **Mode pertanyaan interaktif wajib**: Setiap kali mengajukan pertanyaan ke
+  pengguna (termasuk saat `/grilling`, klarifikasi desain, atau pengambilan
+  keputusan), **selalu** tampilkan dalam mode pilihan interaktif (`ask_question`),
+  bukan daftar pertanyaan teks biasa.
+- **Alur `/ask-matt` otomatis**: Setiap kali pengguna memanggil `/ask-matt`,
+  langsung jalankan skill berikutnya yang direkomendasikan oleh alur tersebut.
+
 ## Status handoff
 
 Diperbarui 2026-12-05 (UTC). Verifikasi awal setiap sesi tetap memakai `git status`,

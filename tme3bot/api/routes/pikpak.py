@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from fastapi import Depends
+from typing import Any
+
+from fastapi import Body, Depends
 
 from tme3bot.api.schemas import (
     PikpakAccountCreateRequest,
@@ -173,17 +175,58 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         return {
             "worker": worker_name,
             "account_id": manifest["account_id"],
+            "batch_id": worker_result.get("batch_id") or "",
             "items": worker_result.get("items") or [],
             "created_dirs": worker_result.get("created_dirs") or [],
         }
 
-    @app.get("/api/v1/pikpak/workers/{name}/tasks")
-    def list_pikpak_worker_tasks(name: str, actor=Depends(current_actor)):
+    @app.get("/api/v1/pikpak/workers/{name}/batches")
+    def list_pikpak_worker_batches(name: str, actor=Depends(current_actor)):
         del actor
         return _dispatch_worker_pikpak(
             context,
             name,
+            "aria2_pikpak_batches",
+            require_enabled=False,
+        )
+
+    @app.get("/api/v1/pikpak/workers/{name}/tasks")
+    def list_pikpak_worker_tasks(
+        name: str,
+        batch_id: str | None = None,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        args = (batch_id,) if batch_id else ()
+        return _dispatch_worker_pikpak(
+            context,
+            name,
             "aria2_pikpak_tasks",
+            *args,
+            require_enabled=False,
+        )
+
+    @app.post("/api/v1/pikpak/workers/{name}/batches/{action}")
+    def control_pikpak_worker_batch(
+        name: str,
+        action: str,
+        body: dict[str, Any] = Body(...),
+        actor=Depends(current_actor),
+    ):
+        del actor
+        if action not in PIKPAK_TASK_ACTIONS:
+            raise DomainError(
+                "PIKPAK_TASK_ACTION_INVALID",
+                "Aksi batch PikPak tidak dikenal.",
+                status_code=404,
+            )
+        batch_id = str((body or {}).get("batch_id") or "").strip()
+        return _dispatch_worker_pikpak(
+            context,
+            name,
+            "aria2_pikpak_batch_control",
+            batch_id,
+            action,
             require_enabled=False,
         )
 

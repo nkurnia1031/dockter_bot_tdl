@@ -397,11 +397,17 @@ class WorkerJobExecutor(
     def aria2_pikpak_enqueue(self, payload: object) -> dict[str, Any]:
         return self.aria2_runtime.pikpak_downloads_enqueue(payload)
 
-    def aria2_pikpak_tasks(self) -> dict[str, Any]:
-        return self.aria2_runtime.pikpak_downloads_tasks()
+    def aria2_pikpak_batches(self) -> dict[str, Any]:
+        return self.aria2_runtime.pikpak_downloads_batches()
+
+    def aria2_pikpak_tasks(self, batch_id: str | None = None) -> dict[str, Any]:
+        return self.aria2_runtime.pikpak_downloads_tasks(batch_id=batch_id)
 
     def aria2_pikpak_task_control(self, task_key: str, action: str) -> dict[str, Any]:
         return self.aria2_runtime.pikpak_download_control(task_key, action)
+
+    def aria2_pikpak_batch_control(self, batch_id: str, action: str) -> dict[str, Any]:
+        return self.aria2_runtime.pikpak_batch_control(batch_id, action)
 
     def storage_download_links(self) -> list[dict[str, str]]:
         return self.public_download_links.active_links()

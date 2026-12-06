@@ -300,6 +300,10 @@ _Avoid_: safe mode, mode lambat.
 **Mode CPU** yang memakai CPU worker sebanyak yang dibutuhkan konversi video. Satu worker hanya menjalankan satu **Job konversi media** Agresif pada satu waktu; job Agresif lain menunggu giliran.
 _Avoid_: aggressive mode, mode maksimal, turbo.
 
+**Batch unduhan PikPak**:
+Sekumpulan tugas unduhan PikPak pada satu worker yang berasal dari satu kali pengiriman unduhan (`batch_id`), atau pengelompokan fallback per direktori tujuan untuk tugas lama. Di UI, daftar tugas ditampilkan dalam dua fase: **Ringkasan** (progres, hitungan file dan folder, total ukuran, tanda worker, serta kontrol batch) dan **Detail** (pohon folder dan item file untuk satu batch terpilih).
+_Avoid_: antrean global lintas worker sebagai satu batch.
+
 ## Gateway
 
 **Gateway Normal**:

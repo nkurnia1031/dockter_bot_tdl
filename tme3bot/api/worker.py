@@ -726,12 +726,34 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
         except Exception:
             raise DomainError("PIKPAK_DOWNLOAD_FAILED", "Task Unduhan PikPak tidak dapat dibuat.", status_code=502) from None
 
+    @app.get("/internal/v1/aria2/pikpak/batches", dependencies=[Depends(authorize)])
+    def aria2_pikpak_batches():
+        call = getattr(context.executor, "aria2_pikpak_batches", None)
+        if not callable(call):
+            raise DomainError("WORKER_UPDATE_REQUIRED", "Worker belum mendukung ringkasan batch PikPak.", status_code=404)
+        return call()
+
     @app.get("/internal/v1/aria2/pikpak/tasks", dependencies=[Depends(authorize)])
-    def aria2_pikpak_tasks():
+    def aria2_pikpak_tasks(batch_id: str | None = None):
         call = getattr(context.executor, "aria2_pikpak_tasks", None)
         if not callable(call):
             raise DomainError("WORKER_UPDATE_REQUIRED", "Worker belum mendukung daftar task PikPak.", status_code=404)
-        return call()
+        return call(batch_id=batch_id) if batch_id else call()
+
+    @app.post("/internal/v1/aria2/pikpak/batches/{action}", dependencies=[Depends(authorize)])
+    def aria2_pikpak_batch_control(action: str, body: dict[str, Any] = Body(...)):
+        if action not in {"pause", "resume", "cancel"}:
+            raise DomainError("PIKPAK_TASK_ACTION_INVALID", "Aksi batch PikPak tidak dikenal.", status_code=404)
+        call = getattr(context.executor, "aria2_pikpak_batch_control", None)
+        if not callable(call):
+            raise DomainError("WORKER_UPDATE_REQUIRED", "Worker belum mendukung kontrol batch PikPak.", status_code=404)
+        batch_id = str((body or {}).get("batch_id") or "").strip()
+        try:
+            return call(batch_id, action)
+        except ValueError as exc:
+            raise DomainError("PIKPAK_TASK_ACTION_INVALID", str(exc)[:240], status_code=422) from exc
+        except Exception:
+            raise DomainError("PIKPAK_TASK_ACTION_FAILED", "Aksi batch PikPak gagal.", status_code=502) from None
 
     @app.post("/internal/v1/aria2/pikpak/tasks/{task_key}/{action}", dependencies=[Depends(authorize)])
     def aria2_pikpak_task_control(task_key: str, action: str):

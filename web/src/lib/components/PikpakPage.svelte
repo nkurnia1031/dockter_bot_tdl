@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import {
+    ArrowLeft,
     Check,
     ChevronDown,
     ChevronRight,
@@ -126,12 +127,36 @@
   let downloadSubmitting = $state(false);
   let downloadError = $state('');
 
-  // Task panel state (per worker)
-  let taskWorker = $state('');
+  type PikpakBatchSummary = {
+    worker: string;
+    batch_id: string;
+    target_dir: string;
+    total_files: number;
+    total_folders: number;
+    done_tasks: number;
+    total_bytes: number;
+    completed_bytes: number;
+    download_speed: number;
+    percent: number;
+    has_active: boolean;
+    pausable_count: number;
+    resumable_count: number;
+    cancellable_count: number;
+    all_terminal: boolean;
+    created_at: number;
+    updated_at: number;
+  };
+
+  // Task panel state (2-phase: Ringkasan lintas worker -> Detail 1 batch)
+  let taskWorkerFilter = $state('');
+  let batchSummaries = $state<PikpakBatchSummary[]>([]);
+  let loadingBatches = $state(false);
+  let selectedDetailBatch = $state<PikpakBatchSummary | null>(null);
   let tasks = $state<PikpakTask[]>([]);
   let loadingTasks = $state(false);
   let busyTaskKey = $state('');
   let busyGroupId = $state('');
+  let busyBatchKey = $state('');
   let tasksError = $state('');
   let taskPollTimer: ReturnType<typeof setInterval> | null = null;
   let expandedTaskNodes = $state<Record<string, boolean>>({});
@@ -262,12 +287,25 @@
   }
 
   function syncTaskPolling() {
-    const hasActive = tasks.some((t) => ACTIVE_TASK_STATUSES.has(t.status));
-    if (hasActive && taskWorker && taskPollTimer === null) {
+    if (selectedDetailBatch) {
+      const hasActive = tasks.some((t) => ACTIVE_TASK_STATUSES.has(t.status));
+      if (hasActive && taskPollTimer === null) {
+        taskPollTimer = setInterval(() => {
+          if (selectedDetailBatch) void loadDetailTasks(selectedDetailBatch, true);
+        }, 3000);
+      } else if (!hasActive) {
+        stopTaskPolling();
+      }
+      return;
+    }
+    const activeWorkers = [
+      ...new Set(batchSummaries.filter((b) => b.has_active).map((b) => b.worker)),
+    ];
+    if (activeWorkers.length > 0 && taskPollTimer === null) {
       taskPollTimer = setInterval(() => {
-        void loadTasks(taskWorker, true);
+        void loadBatches(true, activeWorkers);
       }, 3000);
-    } else if (!hasActive) {
+    } else if (activeWorkers.length === 0) {
       stopTaskPolling();
     }
   }
@@ -279,38 +317,114 @@
       workers = list;
       const firstEnabled = list.find((w) => w.enabled !== false)?.name || list[0]?.name || '';
       if (!downloadWorker && firstEnabled) downloadWorker = firstEnabled;
-      if (!taskWorker && firstEnabled) {
-        taskWorker = firstEnabled;
-        await loadTasks(taskWorker);
-      }
+      await loadBatches();
     } catch {
       workers = [];
     }
   }
 
-  async function loadTasks(workerName: string, quiet = false) {
-    if (!workerName) {
-      tasks = [];
+  function batchTargetWorkers(onlyWorkers?: string[]): string[] {
+    if (onlyWorkers && onlyWorkers.length > 0) return onlyWorkers;
+    if (taskWorkerFilter) return [taskWorkerFilter];
+    return workers.filter((w) => w.enabled !== false).map((w) => w.name);
+  }
+
+  async function loadBatches(quiet = false, onlyWorkers?: string[]) {
+    const targets = batchTargetWorkers(onlyWorkers);
+    if (!targets.length) {
+      if (!onlyWorkers) batchSummaries = [];
       stopTaskPolling();
       return;
     }
+    if (!quiet) loadingBatches = true;
+    if (!quiet) tasksError = '';
+    try {
+      const settled = await Promise.allSettled(
+        targets.map(async (workerName) => {
+          const data = await api<{ items: Array<Omit<PikpakBatchSummary, 'worker'>> }>(
+            `/pikpak/workers/${encodeURIComponent(workerName)}/batches`,
+            { quiet }
+          );
+          return (data.items || []).map((item) => ({ ...item, worker: workerName }));
+        })
+      );
+      const fetched: PikpakBatchSummary[] = [];
+      const failedWorkers: string[] = [];
+      settled.forEach((res, idx) => {
+        if (res.status === 'fulfilled') {
+          fetched.push(...res.value);
+        } else {
+          failedWorkers.push(targets[idx]);
+        }
+      });
+      if (onlyWorkers) {
+        const refreshedSet = new Set(targets);
+        const kept = batchSummaries.filter((b) => !refreshedSet.has(b.worker));
+        batchSummaries = [...kept, ...fetched].sort(
+          (a, b) => Number(b.has_active) - Number(a.has_active) || b.created_at - a.created_at
+        );
+      } else {
+        batchSummaries = fetched.sort(
+          (a, b) => Number(b.has_active) - Number(a.has_active) || b.created_at - a.created_at
+        );
+        if (failedWorkers.length === targets.length) {
+          tasksError = 'Daftar batch tugas PikPak tidak dapat dimuat.';
+        } else if (failedWorkers.length > 0) {
+          tasksError = `Sebagian worker tidak terjangkau: ${failedWorkers.join(', ')}`;
+        }
+      }
+      syncTaskPolling();
+    } finally {
+      if (!quiet) loadingBatches = false;
+    }
+  }
+
+  async function loadDetailTasks(batch: PikpakBatchSummary, quiet = false) {
     if (!quiet) loadingTasks = true;
     tasksError = '';
     try {
       const data = await api<{ items: PikpakTask[] }>(
-        `/pikpak/workers/${encodeURIComponent(workerName)}/tasks`,
+        `/pikpak/workers/${encodeURIComponent(batch.worker)}/tasks?batch_id=${encodeURIComponent(batch.batch_id)}`,
         { quiet }
       );
-      if (workerName !== taskWorker) return;
+      if (
+        !selectedDetailBatch ||
+        selectedDetailBatch.worker !== batch.worker ||
+        selectedDetailBatch.batch_id !== batch.batch_id
+      ) {
+        return;
+      }
       tasks = data.items || [];
       syncTaskPolling();
     } catch (cause) {
-      if (workerName !== taskWorker) return;
-      tasksError = cause instanceof Error ? cause.message : 'Daftar tugas PikPak tidak dapat dimuat.';
+      if (
+        !selectedDetailBatch ||
+        selectedDetailBatch.worker !== batch.worker ||
+        selectedDetailBatch.batch_id !== batch.batch_id
+      ) {
+        return;
+      }
+      tasksError = cause instanceof Error ? cause.message : 'Detail tugas PikPak tidak dapat dimuat.';
       stopTaskPolling();
     } finally {
       if (!quiet) loadingTasks = false;
     }
+  }
+
+  function openBatchDetail(batch: PikpakBatchSummary) {
+    stopTaskPolling();
+    selectedDetailBatch = batch;
+    tasks = [];
+    expandedTaskNodes = {};
+    void loadDetailTasks(batch);
+  }
+
+  function closeBatchDetail() {
+    stopTaskPolling();
+    selectedDetailBatch = null;
+    tasks = [];
+    expandedTaskNodes = {};
+    void loadBatches(true);
   }
 
   function safeCaptchaUrl(raw?: string): string {
@@ -319,14 +433,15 @@
   }
 
   async function controlTask(task: PikpakTask, action: 'pause' | 'resume' | 'cancel') {
-    if (!taskWorker || busyTaskKey || busyGroupId) return;
+    const detail = selectedDetailBatch;
+    if (!detail || busyTaskKey || busyGroupId) return;
     busyTaskKey = task.task_key;
     tasksError = '';
     try {
       await post<{ item: PikpakTask }>(
-        `/pikpak/workers/${encodeURIComponent(taskWorker)}/tasks/${encodeURIComponent(task.task_key)}/${action}`
+        `/pikpak/workers/${encodeURIComponent(detail.worker)}/tasks/${encodeURIComponent(task.task_key)}/${action}`
       );
-      await loadTasks(taskWorker, true);
+      await loadDetailTasks(detail, true);
     } catch (cause) {
       tasksError =
         cause instanceof Error ? cause.message : 'Gagal menjalankan aksi tugas PikPak.';
@@ -335,9 +450,31 @@
     }
   }
 
+  async function controlBatchSummary(
+    batch: PikpakBatchSummary,
+    action: 'pause' | 'resume' | 'cancel',
+  ) {
+    const key = `${batch.worker}:${batch.batch_id}`;
+    if (busyBatchKey) return;
+    busyBatchKey = key;
+    tasksError = '';
+    try {
+      await post<{ batch_id: string; action: string; updated: number }>(
+        `/pikpak/workers/${encodeURIComponent(batch.worker)}/batches/${action}`,
+        { batch_id: batch.batch_id }
+      );
+      await loadBatches(true, [batch.worker]);
+    } catch (cause) {
+      tasksError =
+        cause instanceof Error ? cause.message : 'Gagal menjalankan aksi batch PikPak.';
+    } finally {
+      busyBatchKey = '';
+    }
+  }
+
   function isBatchExpanded(batch: PikpakTaskBatch<PikpakTask>): boolean {
     if (batch.id in expandedTaskNodes) return expandedTaskNodes[batch.id];
-    return !batch.summary.allTerminal;
+    return true;
   }
 
   function isFolderExpanded(folder: PikpakTaskFolderNode<PikpakTask>): boolean {
@@ -350,8 +487,11 @@
   }
 
   function changeTaskWorker() {
+    stopTaskPolling();
+    selectedDetailBatch = null;
+    tasks = [];
     expandedTaskNodes = {};
-    void loadTasks(taskWorker);
+    void loadBatches();
   }
 
   async function controlTaskGroup(
@@ -360,7 +500,8 @@
     groupTasks: PikpakTask[],
     action: 'pause' | 'resume' | 'cancel',
   ) {
-    if (!taskWorker || busyTaskKey || busyGroupId) return;
+    const detail = selectedDetailBatch;
+    if (!detail || busyTaskKey || busyGroupId) return;
     const eligible =
       action === 'pause'
         ? pausablePikpakTasks(groupTasks)
@@ -382,7 +523,7 @@
       for (const task of eligible) {
         try {
           await post<{ item: PikpakTask }>(
-            `/pikpak/workers/${encodeURIComponent(taskWorker)}/tasks/${encodeURIComponent(task.task_key)}/${action}`
+            `/pikpak/workers/${encodeURIComponent(detail.worker)}/tasks/${encodeURIComponent(task.task_key)}/${action}`
           );
         } catch (cause) {
           if (!firstError) {
@@ -391,7 +532,7 @@
           }
         }
       }
-      await loadTasks(taskWorker, true);
+      await loadDetailTasks(detail, true);
       if (firstError) tasksError = firstError;
     } finally {
       busyGroupId = '';
@@ -445,8 +586,8 @@
       downloadDialogOpen = false;
       downloadTargets = [];
       selectedIds = [];
-      taskWorker = res.worker;
-      await loadTasks(taskWorker);
+      selectedDetailBatch = null;
+      await loadBatches();
     } catch (cause) {
       downloadError =
         cause instanceof Error ? cause.message : 'Unduhan PikPak gagal dikirim ke Worker.';
@@ -1156,28 +1297,49 @@
           sama juga muncul di tab AriaNg.
         </p>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <select
-          class="field w-56 text-xs"
-          aria-label="Worker tugas PikPak"
-          bind:value={taskWorker}
-          onchange={changeTaskWorker}
-        >
-          {#each workers as w (w.name)}
-            <option value={w.name}>
-              {w.name}{w.enabled === false ? ' (nonaktif)' : ''}
-            </option>
-          {/each}
-        </select>
-        <button
-          type="button"
-          class="button text-xs"
-          disabled={!taskWorker || loadingTasks}
-          onclick={() => void loadTasks(taskWorker)}
-        >
-          <RefreshCw size={14} /> Muat ulang
-        </button>
-      </div>
+      {#if selectedDetailBatch}
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="button secondary text-xs"
+            onclick={closeBatchDetail}
+          >
+            <ArrowLeft size={14} /> Kembali ke Ringkasan
+          </button>
+          <button
+            type="button"
+            class="button text-xs"
+            disabled={loadingTasks}
+            onclick={() => selectedDetailBatch && void loadDetailTasks(selectedDetailBatch)}
+          >
+            <RefreshCw size={14} /> Muat ulang
+          </button>
+        </div>
+      {:else}
+        <div class="flex flex-wrap items-center gap-2">
+          <select
+            class="field w-56 text-xs"
+            aria-label="Filter worker tugas PikPak"
+            bind:value={taskWorkerFilter}
+            onchange={changeTaskWorker}
+          >
+            <option value="">Semua worker</option>
+            {#each workers as w (w.name)}
+              <option value={w.name}>
+                {w.name}{w.enabled === false ? ' (nonaktif)' : ''}
+              </option>
+            {/each}
+          </select>
+          <button
+            type="button"
+            class="button text-xs"
+            disabled={loadingBatches}
+            onclick={() => void loadBatches()}
+          >
+            <RefreshCw size={14} /> Muat ulang
+          </button>
+        </div>
+      {/if}
     </div>
 
     {#if tasksError}
@@ -1189,10 +1351,95 @@
       </p>
     {/if}
 
-    {#if loadingTasks}
-      <p class="muted text-sm">Memuat tugas unduhan…</p>
+    {#if !selectedDetailBatch}
+      {#if loadingBatches}
+        <p class="muted text-sm">Memuat ringkasan batch unduhan…</p>
+      {:else if !batchSummaries.length}
+        <p class="muted text-sm">Belum ada tugas Unduhan PikPak.</p>
+      {:else}
+        <div class="space-y-3">
+          {#each batchSummaries as batch (`${batch.worker}:${batch.batch_id}`)}
+            {@const batchKey = `${batch.worker}:${batch.batch_id}`}
+            {@const batchBusy = busyBatchKey === batchKey}
+            <section class="space-y-2.5 rounded-2xl border border-[var(--line)] bg-[var(--surface-soft)]/30 p-3.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex min-w-0 flex-wrap items-center gap-2">
+                  <Folder size={16} class="shrink-0 text-sky-500" />
+                  <span class="break-all font-mono text-xs font-extrabold sm:text-sm">{batch.target_dir}</span>
+                  <span class="rounded bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-800 dark:bg-sky-950 dark:text-sky-200">
+                    {batch.worker}
+                  </span>
+                  {#if batch.all_terminal}
+                    <span class="rounded bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                      Selesai
+                    </span>
+                  {/if}
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-xs font-bold">{batch.percent}%</span>
+                  {#if batch.pausable_count > 0}
+                    <button
+                      type="button"
+                      class="button text-xs"
+                      aria-label="Jeda batch {batch.worker} {batch.target_dir}"
+                      disabled={Boolean(busyBatchKey) && !batchBusy ? true : batchBusy}
+                      onclick={() => void controlBatchSummary(batch, 'pause')}
+                    >
+                      <Pause size={13} /> Jeda
+                    </button>
+                  {/if}
+                  {#if batch.resumable_count > 0}
+                    <button
+                      type="button"
+                      class="button text-xs"
+                      aria-label="Lanjutkan batch {batch.worker} {batch.target_dir}"
+                      disabled={Boolean(busyBatchKey) && !batchBusy ? true : batchBusy}
+                      onclick={() => void controlBatchSummary(batch, 'resume')}
+                    >
+                      <Play size={13} /> Lanjutkan
+                    </button>
+                  {/if}
+                  {#if batch.cancellable_count > 0}
+                    <button
+                      type="button"
+                      class="button text-xs text-rose-700 dark:text-rose-300"
+                      aria-label="Batalkan batch {batch.worker} {batch.target_dir}"
+                      disabled={Boolean(busyBatchKey) && !batchBusy ? true : batchBusy}
+                      onclick={() => void controlBatchSummary(batch, 'cancel')}
+                    >
+                      <X size={13} /> Batalkan
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="button secondary text-xs"
+                    aria-label="Detail batch {batch.worker} {batch.target_dir}"
+                    onclick={() => openBatchDetail(batch)}
+                  >
+                    Detail
+                  </button>
+                </div>
+              </div>
+              <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel)]">
+                <div class="h-full bg-sky-500 transition-all" style="width: {batch.percent}%"></div>
+              </div>
+              <div class="muted flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span>{batch.total_files} file · {batch.total_folders} folder</span>
+                <span>
+                  {formatBytes(batch.completed_bytes)} / {formatBytes(batch.total_bytes)}
+                  {#if batch.download_speed > 0}
+                    · {formatBytes(batch.download_speed)}/s
+                  {/if}
+                </span>
+              </div>
+            </section>
+          {/each}
+        </div>
+      {/if}
+    {:else if loadingTasks}
+      <p class="muted text-sm">Memuat detail batch {selectedDetailBatch.target_dir}…</p>
     {:else if !tasks.length}
-      <p class="muted text-sm">Belum ada tugas Unduhan PikPak pada worker ini.</p>
+      <p class="muted text-sm">Tidak ada tugas di batch ini.</p>
     {:else}
       {#snippet groupControls(
         nodeId: string,
@@ -1404,7 +1651,7 @@
             <div class="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
-                class="flex min-w-0 items-center gap-2 text-left text-sm font-extrabold hover:opacity-80"
+                class="flex min-w-0 flex-wrap items-center gap-2 text-left text-sm font-extrabold hover:opacity-80"
                 aria-expanded={batchExpanded}
                 aria-label="Toggle batch {batch.targetDir}"
                 onclick={() => toggleTaskNode(batch.id, batchExpanded)}
@@ -1416,6 +1663,11 @@
                 {/if}
                 <Folder size={16} class="shrink-0 text-sky-500" />
                 <span class="break-all font-mono text-xs sm:text-sm">{batch.targetDir}</span>
+                {#if selectedDetailBatch}
+                  <span class="rounded bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-800 dark:bg-sky-950 dark:text-sky-200">
+                    {selectedDetailBatch.worker}
+                  </span>
+                {/if}
                 <span class="rounded bg-[var(--panel)] px-2 py-0.5 text-xs font-semibold text-[var(--muted)]">
                   {formatDirectFolderCounts(batch.summary)}
                 </span>

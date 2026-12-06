@@ -588,11 +588,17 @@ class Aria2Runtime:
     def pikpak_downloads_enqueue(self, payload: object) -> dict[str, Any]:
         return self.pikpak_downloads.enqueue(payload)
 
-    def pikpak_downloads_tasks(self) -> dict[str, Any]:
-        return self.pikpak_downloads.tasks()
+    def pikpak_downloads_batches(self) -> dict[str, Any]:
+        return self.pikpak_downloads.batches()
+
+    def pikpak_downloads_tasks(self, *, batch_id: str | None = None) -> dict[str, Any]:
+        return self.pikpak_downloads.tasks(batch_id=batch_id)
 
     def pikpak_download_control(self, task_key: str, action: str) -> dict[str, Any]:
         return self.pikpak_downloads.control(task_key, action)
+
+    def pikpak_batch_control(self, batch_id: str, action: str) -> dict[str, Any]:
+        return self.pikpak_downloads.control_batch(batch_id, action)
 
     def _managed_rpc(self, method: str, *params: object) -> object:
         secret = self.secret_file.read_text(encoding="utf-8").strip()

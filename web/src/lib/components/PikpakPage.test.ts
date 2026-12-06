@@ -84,11 +84,36 @@ describe('PikpakPage', () => {
           folders: [{ path: '/workspace/aria2', name: 'aria2', directories: 0, files: 0 }],
         });
       }
-      if (path.startsWith('/pikpak/workers/') && path.endsWith('/tasks')) {
+      if (path.startsWith('/pikpak/workers/') && path.endsWith('/batches')) {
+        return Promise.resolve({
+          items: [
+            {
+              batch_id: 'batch-1',
+              target_dir: '/workspace/aria2',
+              total_files: 1,
+              total_folders: 0,
+              done_tasks: 0,
+              total_bytes: 4096,
+              completed_bytes: 2048,
+              download_speed: 512,
+              percent: 50,
+              has_active: true,
+              pausable_count: 1,
+              resumable_count: 0,
+              cancellable_count: 1,
+              all_terminal: false,
+              created_at: 100,
+              updated_at: 100,
+            },
+          ],
+        });
+      }
+      if (path.startsWith('/pikpak/workers/') && path.includes('/tasks')) {
         return Promise.resolve({
           items: [
             {
               task_key: 'pk-1',
+              batch_id: 'batch-1',
               gid: '0000000000000001',
               account_id: 'pp-user-1',
               file_id: 'file-t1',
@@ -264,8 +289,12 @@ describe('PikpakPage', () => {
     });
     render(PikpakPage);
     expect(await screen.findByText('Beta.mkv')).toBeTruthy();
-    // Task panel shows active task progress (batch header + item row)
+    // Phase 1 batch summary shows 50% + worker badge, and Detail reveals ActiveTask.mkv
     expect((await screen.findAllByText('50%')).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('bot.worker1.naufix.space').length).toBeGreaterThanOrEqual(2);
+    await fireEvent.click(screen.getByRole('button', { name: 'Detail batch bot.worker1.naufix.space /workspace/aria2' }));
+    expect(await screen.findByText('ActiveTask.mkv')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: /Kembali ke Ringkasan/ }));
 
     // Click download on single file Beta.mkv
     await fireEvent.click(screen.getByRole('button', { name: 'Unduh Beta.mkv' }));
@@ -331,11 +360,36 @@ describe('PikpakPage', () => {
       if (path === '/workers') {
         return Promise.resolve({ items: [{ name: 'bot.worker1.naufix.space', enabled: true }] });
       }
-      if (path === '/pikpak/workers/bot.worker1.naufix.space/tasks') {
+      if (path === '/pikpak/workers/bot.worker1.naufix.space/batches') {
+        return Promise.resolve({
+          items: [
+            {
+              batch_id: 'b-ctrl',
+              target_dir: '/workspace/aria2',
+              total_files: 2,
+              total_folders: 0,
+              done_tasks: 0,
+              total_bytes: 6144,
+              completed_bytes: 1024,
+              download_speed: 256,
+              percent: 17,
+              has_active: true,
+              pausable_count: 1,
+              resumable_count: 1,
+              cancellable_count: 2,
+              all_terminal: false,
+              created_at: 100,
+              updated_at: 100,
+            },
+          ],
+        });
+      }
+      if (path === '/pikpak/workers/bot.worker1.naufix.space/tasks?batch_id=b-ctrl') {
         return Promise.resolve({
           items: [
             {
               task_key: 'pk-act',
+              batch_id: 'b-ctrl',
               gid: '0000000000000001',
               account_id: 'pp-user-1',
               file_id: 'f1',
@@ -353,6 +407,7 @@ describe('PikpakPage', () => {
             },
             {
               task_key: 'pk-cap',
+              batch_id: 'b-ctrl',
               gid: '',
               account_id: 'pp-user-1',
               file_id: 'f2',
@@ -376,6 +431,9 @@ describe('PikpakPage', () => {
     postMock.mockResolvedValue({ item: { task_key: 'pk-act', status: 'paused' } });
 
     render(PikpakPage);
+    await fireEvent.click(
+      await screen.findByRole('button', { name: 'Detail batch bot.worker1.naufix.space /workspace/aria2' })
+    );
     expect(await screen.findByText('Running.mkv')).toBeTruthy();
     expect(screen.getByText('Tertahan captcha')).toBeTruthy();
     const verifyLink = screen.getByRole('link', { name: /Buka verifikasi PikPak/ }) as HTMLAnchorElement;
@@ -403,7 +461,7 @@ describe('PikpakPage', () => {
     );
   });
 
-  it('renders tasks grouped into batches with collapsible nested folders, direct counts, and group controls', async () => {
+  it('renders 2-phase task summary across workers with worker badges and drills down to 1 batch detail', async () => {
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
     apiMock.mockImplementation((path: string) => {
       if (path === '/pikpak/accounts') {
@@ -416,13 +474,67 @@ describe('PikpakPage', () => {
         return Promise.resolve({ account_id: 'pp-user-1', parent_id: '', items: [] });
       }
       if (path === '/workers') {
-        return Promise.resolve({ items: [{ name: 'bot.worker1.naufix.space', enabled: true }] });
+        return Promise.resolve({
+          items: [
+            { name: 'bot.worker1.naufix.space', enabled: true },
+            { name: 'bot.worker5.naufix.space', enabled: true },
+          ],
+        });
       }
-      if (path === '/pikpak/workers/bot.worker1.naufix.space/tasks') {
+      if (path === '/pikpak/workers/bot.worker1.naufix.space/batches') {
+        return Promise.resolve({
+          items: [
+            {
+              batch_id: 'b-w1',
+              target_dir: '/workspace/aria2',
+              total_files: 4,
+              total_folders: 3,
+              done_tasks: 1,
+              total_bytes: 4000,
+              completed_bytes: 1700,
+              download_speed: 100,
+              percent: 43,
+              has_active: true,
+              pausable_count: 2,
+              resumable_count: 1,
+              cancellable_count: 3,
+              all_terminal: false,
+              created_at: 200,
+              updated_at: 200,
+            },
+          ],
+        });
+      }
+      if (path === '/pikpak/workers/bot.worker5.naufix.space/batches') {
+        return Promise.resolve({
+          items: [
+            {
+              batch_id: 'b-w5',
+              target_dir: '/workspace/biasa',
+              total_files: 1,
+              total_folders: 1,
+              done_tasks: 1,
+              total_bytes: 500,
+              completed_bytes: 500,
+              download_speed: 0,
+              percent: 100,
+              has_active: false,
+              pausable_count: 0,
+              resumable_count: 0,
+              cancellable_count: 0,
+              all_terminal: true,
+              created_at: 100,
+              updated_at: 100,
+            },
+          ],
+        });
+      }
+      if (path === '/pikpak/workers/bot.worker1.naufix.space/tasks?batch_id=b-w1') {
         return Promise.resolve({
           items: [
             {
               task_key: 'pk-1',
+              batch_id: 'b-w1',
               gid: 'g1',
               account_id: 'pp-user-1',
               file_id: 'f1',
@@ -439,6 +551,7 @@ describe('PikpakPage', () => {
             },
             {
               task_key: 'pk-2',
+              batch_id: 'b-w1',
               gid: 'g2',
               account_id: 'pp-user-1',
               file_id: 'f2',
@@ -455,6 +568,7 @@ describe('PikpakPage', () => {
             },
             {
               task_key: 'pk-3',
+              batch_id: 'b-w1',
               gid: 'g3',
               account_id: 'pp-user-1',
               file_id: 'f3',
@@ -471,6 +585,7 @@ describe('PikpakPage', () => {
             },
             {
               task_key: 'pk-4',
+              batch_id: 'b-w1',
               gid: 'g4',
               account_id: 'pp-user-1',
               file_id: 'f4',
@@ -485,40 +600,41 @@ describe('PikpakPage', () => {
               total_length: 1000,
               download_speed: 0,
             },
-            {
-              task_key: 'pk-5',
-              gid: 'g5',
-              account_id: 'pp-user-1',
-              file_id: 'f5',
-              file_name: 'done.zip',
-              relative_dir: 'Arsip',
-              destination: '/workspace/biasa/Arsip/done.zip',
-              expected_size: 500,
-              status: 'complete',
-              reason_code: '',
-              reason_message: '',
-              completed_length: 500,
-              total_length: 500,
-              download_speed: 0,
-            },
           ],
         });
       }
       return Promise.resolve({ items: [] });
     });
-    postMock.mockResolvedValue({ item: { status: 'paused' } });
+    postMock.mockResolvedValue({ item: { status: 'paused' }, updated: 2 });
 
     render(PikpakPage);
-    // Active batch /workspace/aria2 is expanded, Folder A is visible with direct count "2 file · 2 folder"
+    // Phase 1 shows batches from BOTH workers with worker badges, counts, and no inner folder tree yet
     expect(await screen.findByText('/workspace/aria2')).toBeTruthy();
-    expect(screen.getByText('Folder A')).toBeTruthy();
-    expect(screen.getByText('2 file · 2 folder')).toBeTruthy();
-    // Collapsed by default -> direct files inside Folder A are hidden
-    expect(screen.queryByText('a1.mp4')).toBeNull();
-    expect(screen.queryByText('Sub1')).toBeNull();
-    // Terminal batch /workspace/biasa is collapsed by default
     expect(screen.getByText('/workspace/biasa')).toBeTruthy();
-    expect(screen.queryByText('Arsip')).toBeNull();
+    expect(screen.getAllByText('bot.worker1.naufix.space').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText('bot.worker5.naufix.space').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('4 file · 3 folder')).toBeTruthy();
+    expect(screen.getByText('1 file · 1 folder')).toBeTruthy();
+    expect(screen.queryByText('Folder A')).toBeNull();
+
+    // Phase 1 batch pause calls the batch endpoint directly
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Jeda batch bot.worker1.naufix.space /workspace/aria2' })
+    );
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith('/pikpak/workers/bot.worker1.naufix.space/batches/pause', {
+        batch_id: 'b-w1',
+      })
+    );
+
+    // Click Detail -> Phase 2 shows ONLY the selected batch (/workspace/aria2), hiding /workspace/biasa
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Detail batch bot.worker1.naufix.space /workspace/aria2' })
+    );
+    expect(await screen.findByText('Folder A')).toBeTruthy();
+    expect(screen.queryByText('/workspace/biasa')).toBeNull();
+    expect(screen.getByText('2 file · 2 folder')).toBeTruthy();
+    expect(screen.queryByText('a1.mp4')).toBeNull();
 
     // Expand Folder A -> shows its 2 direct files and 2 collapsed subfolders
     await fireEvent.click(screen.getByRole('button', { name: 'Toggle folder Folder A' }));
@@ -540,7 +656,7 @@ describe('PikpakPage', () => {
     });
     expect(postMock).not.toHaveBeenCalledWith('/pikpak/workers/bot.worker1.naufix.space/tasks/pk-1/pause');
 
-    // Bulk cancel on Folder A prompts confirmation first (wait until group action finishes refreshing)
+    // Bulk cancel on Folder A prompts confirmation first
     const cancelFolderBtn = screen.getByRole('button', { name: 'Batalkan folder Folder A' }) as HTMLButtonElement;
     await waitFor(() => expect(cancelFolderBtn.disabled).toBe(false));
     await fireEvent.click(cancelFolderBtn);
@@ -548,5 +664,9 @@ describe('PikpakPage', () => {
     await waitFor(() => {
       expect(postMock).toHaveBeenCalledWith('/pikpak/workers/bot.worker1.naufix.space/tasks/pk-4/cancel');
     });
+
+    // Back to Phase 1 summary
+    await fireEvent.click(screen.getByRole('button', { name: /Kembali ke Ringkasan/ }));
+    expect(await screen.findByText('/workspace/biasa')).toBeTruthy();
   });
 });
