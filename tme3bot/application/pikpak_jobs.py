@@ -504,29 +504,33 @@ def sync_active_pikpak_jobs(
     *,
     dispatch_fn: Callable[..., dict[str, Any]],
     service: Any,
+    active_jobs: list[Job] | None = None,
     min_interval_seconds: float = 2.0,
-) -> None:
+) -> bool:
     """Sync active non-preparing pikpak_download Gateway jobs from their workers."""
     store = _job_store(context)
     if store is None:
-        return
-    try:
-        active_jobs = store.list(
-            kind="pikpak_download",
-            statuses=(JobStatus.RUNNING.value, JobStatus.PAUSED.value),
-            limit=50,
-        )
-    except Exception:
-        return
+        return False
+    if active_jobs is None:
+        try:
+            active_jobs = store.list(
+                kind="pikpak_download",
+                statuses=(JobStatus.RUNNING.value, JobStatus.PAUSED.value),
+                limit=50,
+            )
+        except Exception:
+            return False
     workers_to_sync: set[str] = set()
     for job in active_jobs:
+        if job.kind != "pikpak_download" or job.status.terminal:
+            continue
         pikpak_meta = (job.progress or {}).get("pikpak") or {}
         if bool(pikpak_meta.get("preparing")):
             continue
         if job.worker:
             workers_to_sync.add(job.worker)
     if not workers_to_sync:
-        return
+        return False
 
     now = time.monotonic()
     due_workers: list[str] = []
@@ -537,6 +541,7 @@ def sync_active_pikpak_jobs(
                 _LAST_WORKER_SYNC[worker_name] = now
                 due_workers.append(worker_name)
 
+    synced = False
     for worker_name in due_workers:
         try:
             res = dispatch_fn(
@@ -551,8 +556,10 @@ def sync_active_pikpak_jobs(
                 res.get("items") or [],
                 service=service,
             )
+            synced = True
         except Exception:
             continue
+    return synced
 
 
 def control_pikpak_job(

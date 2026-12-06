@@ -102,18 +102,6 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
             filter_kwargs["statuses"] = status_values
         else:
             filter_kwargs["status"] = None
-        if not kind_values or "pikpak_download" in kind_values:
-            try:
-                from tme3bot.api.routes.pikpak import _dispatch_worker_pikpak
-                from tme3bot.application.pikpak_jobs import sync_active_pikpak_jobs
-
-                sync_active_pikpak_jobs(
-                    context,
-                    dispatch_fn=_dispatch_worker_pikpak,
-                    service=getattr(context, "pikpak_service", None),
-                )
-            except Exception:
-                pass
         if ids is not None:
             filter_kwargs["job_ids"] = id_values
             filter_kwargs["actor_user_id"] = actor.telegram_user_id
@@ -137,6 +125,32 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
             offset=offset,
             limit=limit,
         )
+        active_pikpak = [
+            item
+            for item in items
+            if item.kind == "pikpak_download"
+            and not item.status.terminal
+            and not bool(((item.progress or {}).get("pikpak") or {}).get("preparing"))
+        ]
+        if active_pikpak:
+            try:
+                from tme3bot.api.routes.pikpak import _dispatch_worker_pikpak
+                from tme3bot.application.pikpak_jobs import sync_active_pikpak_jobs
+
+                if sync_active_pikpak_jobs(
+                    context,
+                    dispatch_fn=_dispatch_worker_pikpak,
+                    service=getattr(context, "pikpak_service", None),
+                    active_jobs=active_pikpak,
+                ):
+                    items = [
+                        (context.control_plane.jobs.get(item.id) or item)
+                        if item.kind == "pikpak_download" and not item.status.terminal
+                        else item
+                        for item in items
+                    ]
+            except Exception:
+                pass
         count_kwargs = dict(filter_kwargs)
         total = context.control_plane.jobs.count(**count_kwargs)
         compact = view == "summary"
