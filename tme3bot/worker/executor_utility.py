@@ -35,6 +35,34 @@ class UtilityExecutorMixin:
             raise ValueError(f"Folder utility tidak ditemukan: {', '.join(missing)}")
         utility_name = str(payload["utility"])
         media_mode = utility_name in MEDIA_UTILITIES
+        is_media_utility = media_mode
+        milestone_phases = (
+            {"item_failed", "archive_failed"}
+            if is_media_utility
+            else {
+                "item_completed",
+                "item_failed",
+                "item_skipped",
+                "archive_completed",
+                "archive_failed",
+            }
+        )
+        force_phases = {
+            "item_completed",
+            "item_failed",
+            "item_skipped",
+            "archive_completed",
+            "archive_failed",
+            "media_archive_completed",
+            "media_archive_failed",
+            "media_scan_completed",
+            "media_preflight_started",
+            "item_started",
+            "extract_folder_completed",
+            "extract_folder_failed",
+            "flatten_preview_completed",
+            "flatten_folder_completed",
+        }
         counters = {"succeeded": 0, "failed": 0, "skipped": 0}
         media_counters: dict[str, Any] | None = None
         active_media_items: dict[str, set[str]] = {"video": set(), "image": set()}
@@ -215,17 +243,9 @@ class UtilityExecutorMixin:
                 ),
                 counters=progress_counters,
                 indeterminate=bool(value.get("indeterminate", percent is None)),
-                force=phase.endswith("_starting") or phase in {
-                    "item_completed", "item_failed", "item_skipped", "archive_completed", "archive_failed",
-                    "media_archive_completed", "media_archive_failed",
-                    "media_scan_completed", "media_preflight_started", "item_started",
-                    "extract_folder_completed", "extract_folder_failed",
-                    "flatten_preview_completed", "flatten_folder_completed",
-                },
+                force=phase.endswith("_starting") or phase in force_phases,
             )
-            if phase in {
-                "item_completed", "item_failed", "item_skipped", "archive_completed", "archive_failed"
-            }:
+            if phase in milestone_phases:
                 reporter.milestone(
                     phase,
                     progress=progress_payload,
@@ -243,7 +263,7 @@ class UtilityExecutorMixin:
         runner = UtilityRunner(
             Path("/app/utility") if Path("/app/utility").exists() else Path("utility"),
             log_callback=self._append_job_log,
-            command_callback=self._command_callback(),
+            command_callback=None if is_media_utility else self._command_callback(),
             stall_timeout_seconds=getattr(
                 self.config, "job_stall_timeout_seconds", 600
             ),

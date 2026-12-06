@@ -380,6 +380,10 @@ class UtilityMediaJobTests(unittest.TestCase):
 
             self.assertEqual(owners, ["media-job-17"])
             self.assertEqual(result["summary"]["files_total"], 1)
+            event_types = [args[2] for args, _ in executor.publisher.events]
+            self.assertNotIn("command.started", event_types)
+            self.assertNotIn("command.completed", event_types)
+            self.assertNotIn("item_completed", event_types)
             progress = [kwargs.get("progress") for _, kwargs in executor.publisher.events]
             self.assertTrue(any(
                 isinstance(item, dict)
