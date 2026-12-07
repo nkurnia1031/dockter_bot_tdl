@@ -360,7 +360,7 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
     from tme3bot.application.fleet_reconciler import FleetReconciler
 
     fleet_reconciler = FleetReconciler(
-        worker_registry=worker_registry,
+        worker_registry=registry,
         worker_dispatcher=dispatcher,
         profile_provisioner=profile_provisioner,
         profile_distribution_store=profile_distribution_store,
