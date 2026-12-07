@@ -161,6 +161,16 @@
     return jobMessage(job);
   }
 
+  function expectedMediaBytes(job: Job): number | null {
+    if (!['export', 'download'].includes(String(job?.kind || ''))) return null;
+    const raw =
+      job?.result?.expected_media_bytes ??
+      job?.payload?.expected_media_bytes ??
+      job?.progress?.expected_media_bytes;
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  }
+
   function utilityFolderTitle(job: Job): string {
     return utilityFolders(job).join('\n');
   }
@@ -692,6 +702,7 @@
       {@const stageId = job.payload?.quick_retry?.stage_job_id || (job.payload?.quick_mode ? job.id : null)}
       {@const mediaSummary = isMediaUtilityJob(job) ? normalizeJobProgress(job).media : undefined}
       {@const cpuMode = utilityCpuMode(job)}
+      {@const estBytes = expectedMediaBytes(job)}
       <article class="grid gap-3 py-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
         <div class="min-w-0">
           {#if job.kind === 'tts'}
@@ -706,6 +717,7 @@
               <span class="rounded bg-violet-100 px-1.5 py-0.5 text-xs font-bold text-violet-800 dark:bg-violet-950 dark:text-violet-200" title="Akun PikPak">{job.progress?.pikpak?.account_label || job.payload?.account_label}</span>
             {/if}
             {#if cpuMode}<span class={utilityCpuModeBadgeClass(cpuMode)} title="Mode CPU">{utilityCpuModeLabel(cpuMode)}</span>{/if}
+            {#if estBytes}<span class="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-bold text-sky-800 dark:bg-sky-950 dark:text-sky-200" title="Estimasi ukuran media">Est. {formatBytes(estBytes)}</span>{/if}
             {#if job.payload?.quick_mode}<span class="badge running">Quick Mode</span>{/if}
             {#if stageId}
               <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300" title="Staging folder: {stageId}">📁 {String(stageId).slice(0, 8)}</span>

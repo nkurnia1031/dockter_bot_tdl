@@ -5868,6 +5868,47 @@ class BackendApiTests(unittest.TestCase):
             {("default", "local"), ("archive", "remote-1")},
         )
 
+    def test_download_submission_includes_total_expected_media_bytes_in_job_payload(self):
+        headers = self.login()
+        first = self.export_catalog.upsert(
+            profile="default",
+            worker="local",
+            filename="day1.json",
+            artifact_key="day1.json",
+            status="pending",
+            media_count=2,
+            expected_media_bytes=1_500_000,
+        )
+        second = self.export_catalog.upsert(
+            profile="default",
+            worker="local",
+            filename="day2.json",
+            artifact_key="day2.json",
+            status="pending",
+            media_count=3,
+            expected_media_bytes=2_500_000,
+        )
+
+        batch_resp = self.client.post(
+            "/api/v1/downloads/batch",
+            headers=headers,
+            json={"artifact_ids": [first["id"], second["id"]]},
+        )
+        self.assertEqual(batch_resp.status_code, 200, batch_resp.text)
+        batch_job = batch_resp.json()["jobs"][0]
+        self.assertEqual(batch_job["payload"].get("expected_media_bytes"), 4_000_000)
+        self.assertEqual(batch_job["payload"].get("media_count"), 5)
+
+        single_resp = self.client.post(
+            "/api/v1/downloads",
+            headers=headers,
+            json={"artifact_ids": [first["id"]]},
+        )
+        self.assertEqual(single_resp.status_code, 200, single_resp.text)
+        single_job = single_resp.json()
+        self.assertEqual(single_job["payload"].get("expected_media_bytes"), 1_500_000)
+        self.assertEqual(single_job["payload"].get("media_count"), 2)
+
     def test_global_artifact_reconcile_uses_all_unarchived_origins_and_filters(self):
         headers = self.login()
         self.workers.values["remote-1"] = {"url": "http://remote-1", "token": "secret"}

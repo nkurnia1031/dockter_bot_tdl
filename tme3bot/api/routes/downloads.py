@@ -8,6 +8,26 @@ from tme3bot.domain.models import DomainError
 from typing import Any
 import uuid
 
+def _artifact_size_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
+    total_bytes = 0
+    has_bytes = False
+    total_media = 0
+    for item in items:
+        raw_bytes = item.get("expected_media_bytes")
+        if isinstance(raw_bytes, (int, float)) and not isinstance(raw_bytes, bool) and raw_bytes > 0:
+            total_bytes += int(raw_bytes)
+            has_bytes = True
+        raw_media = item.get("media_count")
+        if isinstance(raw_media, (int, float)) and not isinstance(raw_media, bool) and raw_media > 0:
+            total_media += int(raw_media)
+    summary: dict[str, Any] = {}
+    if has_bytes:
+        summary["expected_media_bytes"] = total_bytes
+    if total_media > 0:
+        summary["media_count"] = total_media
+    return summary
+
+
 def register_downloads(app, context, *, _model_dict, _profile_artifact, current_actor, job_dict):
 
     @app.post("/api/v1/downloads", response_model=JobResponse)
@@ -23,6 +43,7 @@ def register_downloads(app, context, *, _model_dict, _profile_artifact, current_
         selected_profile = None
         artifact_keys: list[str] = []
         artifact_refs: list[dict[str, str]] = []
+        selected_items: list[dict[str, Any]] = []
         for artifact_id in artifact_ids:
             artifact = context.export_catalog.get(str(artifact_id))
             if artifact is None:
@@ -56,6 +77,7 @@ def register_downloads(app, context, *, _model_dict, _profile_artifact, current_
                 raise DomainError("ARTIFACT_ORIGIN_MIXED", "Gunakan endpoint batch untuk artifact dari origin berbeda.", status_code=409)
             selected_profile = str(artifact["profile"])
             worker = str(artifact["worker"])
+            selected_items.append(artifact)
             artifact_keys.append(str(artifact["artifact_key"]))
             artifact_refs.append(
                 {
@@ -71,6 +93,7 @@ def register_downloads(app, context, *, _model_dict, _profile_artifact, current_
                 "artifact_keys": artifact_keys,
                 "artifacts": artifact_refs,
                 "priority": values.get("priority", "normal"),
+                **_artifact_size_summary(selected_items),
             },
             profile=selected_profile or actor.profile,
             worker=worker,
@@ -110,6 +133,7 @@ def register_downloads(app, context, *, _model_dict, _profile_artifact, current_
                     "artifact_keys": [str(item["artifact_key"]) for item in items],
                     "artifacts": [{"key": str(item["artifact_key"]), "status": str(item["status"])} for item in items],
                     "priority": body.priority,
+                    **_artifact_size_summary(items),
                 },
                 profile=profile,
                 worker=worker,

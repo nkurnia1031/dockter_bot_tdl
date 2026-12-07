@@ -1058,4 +1058,40 @@ describe('JobTable', () => {
     expect(screen.getByText('Hemat')).toBeTruthy();
     expect(screen.getAllByTitle('Mode CPU')).toHaveLength(2);
   });
+
+  it('shows estimated media size badges for export and download jobs in active and history views', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.includes('/jobs/metrics?')) {
+        return new Response(JSON.stringify({ active_jobs: 1, queued_jobs: 0, workers: [] }), { status: 200 });
+      }
+      if (url.includes('/jobs?')) {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'dl-active-1',
+              kind: 'download',
+              status: 'running',
+              profile: 'ruth2',
+              worker: 'bot.worker3.naufix.space',
+              payload: { artifact_keys: ['Media_mantan_2023-08-08.json'], expected_media_bytes: 2 * 1024 * 1024 * 1024 }
+            },
+            {
+              id: 'exp-done-1',
+              kind: 'export',
+              status: 'succeeded',
+              profile: 'ruth2',
+              worker: 'bot.worker3.naufix.space',
+              result: { exported_count: 50, expected_media_bytes: 512 * 1024 * 1024 }
+            }
+          ]
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    render(JobTable, { title: 'Activity' });
+    expect(await screen.findByText('Est. 2.0 GB')).toBeTruthy();
+    expect(await screen.findByText('Est. 512.0 MB')).toBeTruthy();
+  });
 });

@@ -68,6 +68,15 @@
       : []
   );
   const cancelRequest = $derived(job.progress?.cancel_request || null);
+  const expectedMediaBytes = $derived.by(() => {
+    if (!['export', 'download'].includes(String(job?.kind || ''))) return null;
+    const raw =
+      job?.result?.expected_media_bytes ??
+      job?.payload?.expected_media_bytes ??
+      job?.progress?.expected_media_bytes;
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  });
   const liteWorkerRefresh = $derived(job.progress?.lite_worker_refresh || null);
   const liteOverallSummary = $derived(liteWorkerRefresh ? formatLiteOverallSummary(liteWorkerRefresh) : null);
   const liteProgressUpdatedAt = $derived(liteWorkerRefresh?.worker_updated_at || liteWorkerRefresh?.progress_updated_at);
@@ -111,6 +120,7 @@
           <b class="block truncate text-sm font-extrabold text-[var(--ink)]">{liteTitle}</b>
           <div class="flex flex-wrap items-center gap-1.5">
             {#if cpuMode}<span class={utilityCpuModeBadgeClass(cpuMode)} title="Mode CPU">{utilityCpuModeLabel(cpuMode)}</span>{/if}
+            {#if expectedMediaBytes}<span class="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-bold text-sky-800 dark:bg-sky-950 dark:text-sky-200" title="Estimasi ukuran media">Est. {formatBytes(expectedMediaBytes)}</span>{/if}
             <span class="muted text-xs">{job.profile || '—'} · {job.worker || '—'}</span>
           </div>
         </div>
@@ -187,6 +197,9 @@
           {/if}
           {#if pikpakAccountLabel}
             <span class="rounded bg-violet-100 px-1.5 py-0.5 text-xs font-bold text-violet-800 dark:bg-violet-950 dark:text-violet-200" title="Akun PikPak">{pikpakAccountLabel}</span>
+          {/if}
+          {#if expectedMediaBytes}
+            <span class="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-bold text-sky-800 dark:bg-sky-950 dark:text-sky-200" title="Estimasi ukuran media">Est. {formatBytes(expectedMediaBytes)}</span>
           {/if}
           <span class="muted hidden text-xs sm:inline">{job.profile} / {job.worker}</span>
         </div>

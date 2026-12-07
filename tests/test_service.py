@@ -563,6 +563,80 @@ class ServiceTests(unittest.TestCase):
             self.assertFalse(failed.exists())
             self.assertEqual(service.clear_failed_exports(), 0)
 
+    def test_export_requests_raw_extracts_exact_media_sizes_and_strips_raw_payload(
+        self,
+    ) -> None:
+        import json
+        from tme3bot.export_catalog import inspect_export_json
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = self.make_config(root)
+            store = StateStore(config.state_file, config.legacy_max_json)
+            raw_messages = [
+                {
+                    "id": 10,
+                    "type": "message",
+                    "file": "clip.mp4",
+                    "raw": {"Media": {"Document": {"Size": 7_272_007}}},
+                },
+                {
+                    "id": 11,
+                    "type": "message",
+                    "file": "photo.jpg",
+                    "raw": {
+                        "Media": {
+                            "Photo": {
+                                "Sizes": [
+                                    {"Size": 12_000},
+                                    {"Sizes": [45_000, 185_000]},
+                                ]
+                            }
+                        }
+                    },
+                },
+            ]
+
+            class RawCapableExportClient:
+                def __init__(self) -> None:
+                    self.last_raw: bool | None = None
+
+                def export_messages(
+                    self,
+                    chat_ref: str,
+                    start_id: int,
+                    export_path: Path,
+                    *,
+                    end_id: int | None = None,
+                    raw: bool = False,
+                ) -> ExportResult:
+                    self.last_raw = raw
+                    export_path.parent.mkdir(parents=True, exist_ok=True)
+                    export_path.write_text(
+                        json.dumps({"id": 1934574266, "messages": raw_messages}),
+                        encoding="utf-8",
+                    )
+                    return ExportResult(
+                        export_path=export_path,
+                        messages=raw_messages,
+                        exported_count=2,
+                        max_message_id=11,
+                        has_media=True,
+                    )
+
+            client = RawCapableExportClient()
+            result = ExportService(config, store, client).export_from_url(
+                "https://t.me3/c/1934574266/1"
+            )
+
+            self.assertTrue(client.last_raw)
+            saved = json.loads(result.export_path.read_text(encoding="utf-8"))
+            self.assertTrue(all("raw" not in msg for msg in saved["messages"]))
+            self.assertEqual(saved["messages"][0]["size"], 7_272_007)
+            self.assertEqual(saved["messages"][1]["size"], 185_000)
+            stats = inspect_export_json(result.export_path)
+            self.assertEqual(stats["expected_media_bytes"], 7_272_007 + 185_000)
+
 
 if __name__ == "__main__":
     unittest.main()

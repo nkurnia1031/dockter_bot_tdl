@@ -210,7 +210,7 @@ describe('DownloadsPage profile filter', () => {
           cells: [{ worker: 'local', profile: 'default', runtime: 'download', status: 'not_ready', checked_at: '2026-10-24T10:00:00Z', reason_code: 'PROFILE_CANARY_DOWNLOAD_FAILED' }]
         }
       }), { status: 200 });
-      if (url.includes('/downloads/artifacts?') && url.includes('archived=false')) return new Response(JSON.stringify({ items: [
+      if (url.includes('/downloads/artifacts?') && url.includes('status=pending')) return new Response(JSON.stringify({ items: [
         { id: 'artifact-1', filename: 'backup.json', profile: 'default', worker: 'local', status: 'pending', available: true }
       ], total: 1 }), { status: 200 });
       if (url.includes('/downloads/artifacts?')) return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 });
@@ -227,5 +227,35 @@ describe('DownloadsPage profile filter', () => {
     expect((screen.getByRole('checkbox') as HTMLInputElement).disabled).toBe(false);
     await fireEvent.click(screen.getByRole('button', { name: 'Mulai' }));
     await waitFor(() => expect(requests.some(({ url, method }) => url.endsWith('/downloads/batch') && method === 'POST')).toBe(true));
+  });
+
+  it('shows combined estimated media size in selection bar when artifacts are selected', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true,
+        actor: { telegram_user_id: 42, profile: 'ruth2', worker_route: 'bot.worker3.naufix.space' },
+        profiles: ['ruth2']
+      }), { status: 200 });
+      if (url.endsWith('/workers')) return new Response(JSON.stringify({ items: [
+        { name: 'bot.worker3.naufix.space', enabled: true }
+      ] }), { status: 200 });
+      if (url.endsWith('/profiles/local')) return new Response(JSON.stringify({
+        profiles: [{ name: 'ruth2', workers: ['bot.worker3.naufix.space'] }]
+      }), { status: 200 });
+      if (url.includes('/downloads/artifacts?') && url.includes('status=pending')) return new Response(JSON.stringify({ items: [
+        { id: 'a1', filename: 'Media_mantan_2023-08-08.json', profile: 'ruth2', worker: 'bot.worker3.naufix.space', status: 'pending', available: true, expected_media_bytes: 1024 * 1024 * 1024, json_bytes: 4096 },
+        { id: 'a2', filename: 'Media_mantan_2023-08-09.json', profile: 'ruth2', worker: 'bot.worker3.naufix.space', status: 'pending', available: true, expected_media_bytes: 512 * 1024 * 1024, json_bytes: 2048 }
+      ], total: 2 }), { status: 200 });
+      return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 });
+    }));
+
+    await restoreFullSession();
+    render(DownloadsPage);
+
+    expect(await screen.findByText('Media_mantan_2023-08-08.json')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Select all' }));
+
+    expect(screen.getByText(/2 artifact dipilih · Est\. 1\.5 GB/)).toBeTruthy();
   });
 });

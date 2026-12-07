@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import shutil
@@ -107,19 +108,21 @@ class ExportService:
             else self._next_temp_path(export_path.name)
         )
 
-        if export_end_id is None:
-            # Keep compatibility with lightweight/fake TDL clients that still
-            # implement the original three-argument method.
-            export_result = client.export_messages(
-                parsed.chat_ref, start_id, temp_path
-            )
-        else:
-            export_result = client.export_messages(
-                parsed.chat_ref,
-                start_id,
-                temp_path,
-                end_id=max(start_id, int(export_end_id)),
-            )
+        export_kwargs: dict[str, Any] = {}
+        if export_end_id is not None:
+            export_kwargs["end_id"] = max(start_id, int(export_end_id))
+        try:
+            params = inspect.signature(client.export_messages).parameters
+            if "raw" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                export_kwargs["raw"] = True
+        except (TypeError, ValueError):
+            pass
+
+        export_result = client.export_messages(
+            parsed.chat_ref, start_id, temp_path, **export_kwargs
+        )
         warmup_url = (
             self._select_warmup_url(parsed, export_result) if is_new_source else None
         )
@@ -225,7 +228,40 @@ class ExportService:
         return min(media_messages, key=lambda message: int(message.get("id", 0)))
 
     @staticmethod
+    def _extract_raw_media_size(raw: Any) -> int | None:
+        if not isinstance(raw, dict):
+            return None
+        media = raw.get("Media")
+        if not isinstance(media, dict):
+            return None
+        doc = media.get("Document")
+        if isinstance(doc, dict):
+            raw_size = doc.get("Size")
+            if isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool) and raw_size > 0:
+                return int(raw_size)
+        photo = media.get("Photo")
+        if isinstance(photo, dict):
+            sizes = photo.get("Sizes")
+            if isinstance(sizes, list):
+                best = 0
+                for entry in sizes:
+                    if not isinstance(entry, dict):
+                        continue
+                    direct = entry.get("Size")
+                    if isinstance(direct, (int, float)) and not isinstance(direct, bool) and direct > best:
+                        best = int(direct)
+                    progressive = entry.get("Sizes")
+                    if isinstance(progressive, list):
+                        for item in progressive:
+                            if isinstance(item, (int, float)) and not isinstance(item, bool) and item > best:
+                                best = int(item)
+                if best > 0:
+                    return best
+        return None
+
+    @classmethod
     def _write_export_metadata(
+        cls,
         export_path: Path,
         parsed: ParsedTme3Url,
         warmup_required: bool,
@@ -233,6 +269,16 @@ class ExportService:
     ) -> None:
         payload = json.loads(export_path.read_text(encoding="utf-8"))
         if isinstance(payload, dict):
+            messages = payload.get("messages")
+            if isinstance(messages, list):
+                for message in messages:
+                    if not isinstance(message, dict) or "raw" not in message:
+                        continue
+                    raw_blob = message.pop("raw", None)
+                    if message.get("size") is None:
+                        extracted = cls._extract_raw_media_size(raw_blob)
+                        if extracted is not None:
+                            message["size"] = extracted
             payload["tme3bot"] = {
                 "chat_ref": parsed.chat_ref,
                 "label": parsed.canonical_label if parsed.requested_label else None,
