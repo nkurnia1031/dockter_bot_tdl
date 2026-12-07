@@ -239,6 +239,24 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
             )
         return probe(body["rclone_destination"])
 
+    @app.get("/internal/v1/storage/rclone-remotes", dependencies=[Depends(authorize)])
+    def rclone_storage_remotes():
+        listing = getattr(context.executor, "rclone_storage_remotes", None)
+        if not callable(listing):
+            raise DomainError(
+                "WORKER_UPDATE_REQUIRED",
+                "Worker belum mendukung daftar remote rclone.",
+                status_code=404,
+            )
+        try:
+            return listing()
+        except RcloneError as exc:
+            raise DomainError(
+                exc.code or "RCLONE_REMOTES_FAILED",
+                "Worker tidak dapat membaca daftar remote rclone.",
+                status_code=503,
+            ) from exc
+
     @app.post("/internal/v1/storage/rclone-browser", dependencies=[Depends(authorize)])
     def rclone_storage_browser(body: dict[str, Any]):
         allowed = {"rclone_destination", "path", "q", "sort", "order", "limit", "offset"}

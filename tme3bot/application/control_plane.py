@@ -2046,11 +2046,11 @@ class ControlPlane:
             "storage_upload": {
                 "folder_path", "folder", "destination_folder_id",
                 "preserve_structure", "keywords", "provider", "rclone_path",
-                "transfer_mode", "move_confirmed",
+                "rclone_destination", "transfer_mode", "move_confirmed",
             },
             "storage_download": {
                 "provider", "item_ids", "folder_ids", "rclone_sources",
-                "destination_path", "publish_public_links",
+                "rclone_destination", "destination_path", "publish_public_links",
             },
             "backup_verify": {"run_id"},
             "tts": {"title", "text"},
@@ -2196,7 +2196,8 @@ class ControlPlane:
                     raise DomainError("STORAGE_SELECTION_EMPTY", "Pilihan rclone kosong.", status_code=422)
                 values["rclone_sources"] = sources
                 values["rclone_destination"] = str(
-                    self._utility_settings_snapshot().get("rclone_destination", "googledrive:backup")
+                    payload.get("rclone_destination")
+                    or self._utility_settings_snapshot().get("rclone_destination", "googledrive:backup")
                 ).strip()
                 try:
                     validate_rclone_destination(values["rclone_destination"])
@@ -2487,7 +2488,10 @@ class ControlPlane:
                 if len(remote_path) > 2048 or "\0" in remote_path or any(not part or part in {".", ".."} for part in parts):
                     raise DomainError("RCLONE_BROWSER_PATH_INVALID", "Path rclone harus berada di bawah root yang dikonfigurasi.", status_code=422)
                 values["rclone_path"] = remote_path
-                values["rclone_destination"] = self._utility_settings_snapshot().get("rclone_destination", "googledrive:backup")
+                values["rclone_destination"] = str(
+                    payload.get("rclone_destination")
+                    or self._utility_settings_snapshot().get("rclone_destination", "googledrive:backup")
+                ).strip()
                 try:
                     validate_rclone_destination(str(values["rclone_destination"] or "").strip())
                 except ValueError as exc:

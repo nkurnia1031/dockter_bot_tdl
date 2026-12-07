@@ -509,6 +509,7 @@ class StorageUploadRequest(BaseModel):
     provider: Literal["telegram", "rclone"] = "telegram"
     folder: str = ""
     destination_folder_id: int | None = None
+    rclone_remote: str | None = Field(default=None, max_length=128)
     rclone_path: str = ""
     preserve_structure: bool = True
     keywords: str = ""
@@ -528,6 +529,7 @@ class StorageDownloadRequest(BaseModel):
     profile: str | None = Field(default=None, min_length=1, max_length=48)
     item_ids: list[int] = Field(default_factory=list, max_length=500)
     folder_ids: list[int] = Field(default_factory=list, max_length=100)
+    rclone_remote: str | None = Field(default=None, max_length=128)
     rclone_sources: list[StorageRcloneDownloadSource] = Field(default_factory=list, max_length=500)
     destination_path: str = Field(min_length=9, max_length=4096)
     publish_public_links: bool = False
@@ -535,6 +537,7 @@ class StorageDownloadRequest(BaseModel):
 
 class RcloneStorageActionRequest(BaseModel):
     worker: str = Field(min_length=1, max_length=253)
+    remote: str | None = Field(default=None, max_length=128)
     action: Literal["create_folder", "rename"]
     path: str = Field(default="", max_length=2048)
     name: str = Field(min_length=1, max_length=120)
@@ -548,6 +551,7 @@ class RcloneStorageManageSource(BaseModel):
 
 class RcloneStorageManageRequest(BaseModel):
     worker: str = Field(min_length=1, max_length=253)
+    remote: str | None = Field(default=None, max_length=128)
     action: Literal["copy", "move", "trash", "restore", "purge"]
     sources: list[RcloneStorageManageSource] = Field(min_length=1, max_length=200)
     destination_path: str = Field(default="", max_length=2048)

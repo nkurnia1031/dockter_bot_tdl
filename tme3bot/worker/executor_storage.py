@@ -29,6 +29,7 @@ from tme3bot.rclone import (
     RCLONE_RATE_LIMITED_CODE,
     RcloneError,
     RcloneRunner,
+    list_rclone_remotes,
 )
 from tme3bot.storage_catalog import (
     build_storage_caption,
@@ -907,6 +908,16 @@ class StorageExecutorMixin:
         return runner.probe_access(
             str(destination or ""), config_path, config_root=config_root
         )
+
+    def rclone_storage_remotes(self) -> dict[str, object]:
+        """Return configured rclone remote names and types without secrets."""
+        config_path = Path(
+            getattr(self.config, "rclone_config_path", "/data/.config/rclone.conf")
+        ).resolve()
+        config_root = Path(getattr(self.config, "profile_root", "/data")).resolve()
+        return {
+            "items": list_rclone_remotes(config_path, config_root=config_root),
+        }
 
     def rclone_storage_browse(
         self, destination: str, relative_path: str = "", *, query: str = "",

@@ -361,9 +361,9 @@ def _validate_password(value: str) -> None:
 
 def validate_rclone_destination(value: str) -> None:
     """Validate a remote destination before it reaches a worker command."""
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*:[^\x00-\x1f]+", value):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*:[^\x00-\x1f]*", value):
         raise ValueError(
-            "Tujuan rclone harus berupa remote:path, misalnya googledrive:backup."
+            "Tujuan rclone harus berupa remote: atau remote:path, misalnya googledrive: atau googledrive:backup."
         )
 
 

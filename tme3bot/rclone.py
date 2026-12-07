@@ -168,6 +168,41 @@ class RcloneError(RuntimeError):
         super().__init__(message)
 
 
+_RCLONE_REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def list_rclone_remotes(
+    config_path: Path,
+    *,
+    config_root: Path | None = None,
+) -> list[dict[str, str]]:
+    """Return configured rclone remote names and backend types without secrets."""
+    config = Path(config_path).resolve()
+    if config_root is not None:
+        try:
+            config.relative_to(Path(config_root).resolve())
+        except ValueError as exc:
+            raise RcloneError(
+                "Konfigurasi rclone tidak tersedia untuk worker ini.",
+                code="RCLONE_RUNTIME_UNAVAILABLE",
+            ) from exc
+    if not config.is_file():
+        return []
+    parser = configparser.RawConfigParser(interpolation=None)
+    try:
+        parser.read(config, encoding="utf-8")
+    except (configparser.Error, UnicodeError, OSError):
+        return []
+    remotes: list[dict[str, str]] = []
+    for section in parser.sections():
+        name = str(section or "").strip()
+        if not _RCLONE_REMOTE_NAME_RE.fullmatch(name):
+            continue
+        backend_type = str(parser.get(section, "type", fallback="") or "").strip().casefold()
+        remotes.append({"name": name, "type": backend_type})
+    return remotes
+
+
 class RcloneRunner:
     """Small, cancellable rclone adapter for files already in the workspace."""
 
@@ -314,7 +349,10 @@ class RcloneRunner:
                 "Path rclone harus berada di bawah root yang dikonfigurasi.",
                 code="RCLONE_BROWSER_PATH_INVALID",
             )
-        return root + ("/" + "/".join(parts) if parts else ""), relative
+        if not parts:
+            return root, relative
+        joined = "/".join(parts)
+        return (root + joined if root.endswith(":") else f"{root}/{joined}"), relative
 
     def list_directory(
         self,

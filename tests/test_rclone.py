@@ -1765,6 +1765,51 @@ class RcloneRunnerTests(unittest.TestCase):
             self.assertEqual(result["missing"], [])
             self.assertTrue(any(command[0][1] == "lsjson" for command in runner.commands))
 
+    def test_list_rclone_remotes_returns_only_names_and_types_without_secrets(self):
+        from tme3bot.rclone import list_rclone_remotes
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = root / ".config" / "rclone.conf"
+            config.parent.mkdir()
+            config.write_text(
+                "[googledrive]\n"
+                "type = drive\n"
+                "token = {\"access_token\":\"super-secret\"}\n\n"
+                "[pikpak]\n"
+                "type = webdav\n"
+                "pass = top-secret-pass\n\n"
+                "[aapanel.naufix.space]\n"
+                "type = ftp\n"
+                "host = 1.2.3.4\n",
+                encoding="utf-8",
+            )
+            remotes = list_rclone_remotes(config, config_root=root)
+
+        self.assertEqual(
+            remotes,
+            [
+                {"name": "googledrive", "type": "drive"},
+                {"name": "pikpak", "type": "webdav"},
+                {"name": "aapanel.naufix.space", "type": "ftp"},
+            ],
+        )
+        serialized = json.dumps(remotes)
+        self.assertNotIn("super-secret", serialized)
+        self.assertNotIn("top-secret-pass", serialized)
+        self.assertNotIn("1.2.3.4", serialized)
+
+    def test_remote_path_handles_bare_remote_root_without_extra_slash(self):
+        self.assertEqual(RcloneRunner._remote_path("googledrive:", ""), ("googledrive:", ""))
+        self.assertEqual(
+            RcloneRunner._remote_path("googledrive:", "photos/2026"),
+            ("googledrive:photos/2026", "photos/2026"),
+        )
+        self.assertEqual(
+            RcloneRunner._remote_path("googledrive:backup", "photos/2026"),
+            ("googledrive:backup/photos/2026", "photos/2026"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

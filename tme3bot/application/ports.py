@@ -160,6 +160,8 @@ class WorkerDispatcher(Protocol):
 
     def quickmode_scan(self, worker: str) -> dict[str, Any]: ...
 
+    def rclone_storage_remotes(self, worker: str) -> dict[str, Any]: ...
+
     def rclone_storage_browse(
         self, worker: str, rclone_destination: str, *, path: str = "", q: str = "",
         sort: str = "name", order: str = "asc", limit: int = 100, offset: int = 0,

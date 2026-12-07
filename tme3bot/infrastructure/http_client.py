@@ -839,6 +839,18 @@ class WorkerHttpDispatcher:
             timeout=45,
         )
 
+    def rclone_storage_remotes(self, worker: str) -> dict[str, Any]:
+        record = self.worker_registry.get(worker)
+        if not record:
+            raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
+        return request_json(
+            str(record["url"]),
+            str(record["token"]),
+            "GET",
+            "/internal/v1/storage/rclone-remotes",
+            timeout=30,
+        )
+
     def rclone_storage_browse(
         self, worker: str, rclone_destination: str, *, path: str = "", q: str = "",
         sort: str = "name", order: str = "asc", limit: int = 100, offset: int = 0,

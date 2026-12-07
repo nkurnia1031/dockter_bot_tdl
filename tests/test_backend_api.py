@@ -245,6 +245,17 @@ class FakeDispatcher:
         snapshots = self.progress_snapshots.get(worker, {})
         return [dict(snapshots[job_id]) for job_id in selected if job_id in snapshots]
 
+    def rclone_storage_remotes(self, worker):
+        self.rclone_remotes_calls = getattr(self, "rclone_remotes_calls", [])
+        self.rclone_remotes_calls.append(worker)
+        return {
+            "items": [
+                {"name": "googledrive", "type": "drive"},
+                {"name": "pikpak", "type": "webdav"},
+                {"name": "drive", "type": "drive"},
+            ]
+        }
+
     def rclone_storage_browse(self, worker, destination, **kwargs):
         self.rclone_browse_calls.append((worker, destination, kwargs))
         return {"path": kwargs.get("path", ""), "breadcrumbs": [], "items": [],
@@ -7248,6 +7259,103 @@ class BackendApiTests(unittest.TestCase):
             unconfirmed_purge.json()["error"]["code"],
             "RCLONE_PURGE_CONFIRMATION_REQUIRED",
         )
+
+    def test_rclone_remotes_listing_and_remote_override_across_storage_endpoints(self):
+        headers = self.login()
+        self.context.utility_settings.set("rclone_destination", "googledrive:backup")
+
+        remotes = self.client.get("/api/v1/storage/rclone/remotes?worker=local", headers=headers)
+        self.assertEqual(remotes.status_code, 200, remotes.text)
+        body = remotes.json()
+        self.assertEqual(body["worker"], "local")
+        self.assertEqual(body["default_remote"], "googledrive")
+        self.assertEqual(
+            body["items"],
+            [
+                {"name": "googledrive", "type": "drive"},
+                {"name": "pikpak", "type": "webdav"},
+                {"name": "drive", "type": "drive"},
+            ],
+        )
+
+        browse = self.client.get(
+            "/api/v1/storage/rclone/browser?worker=local&remote=pikpak&path=movies",
+            headers=headers,
+        )
+        self.assertEqual(browse.status_code, 200, browse.text)
+        self.assertEqual(self.dispatcher.rclone_browse_calls[-1][0:2], ("local", "pikpak:"))
+
+        summary = self.client.get(
+            "/api/v1/storage/rclone/folder-summaries?worker=local&remote=pikpak&path=movies",
+            headers=headers,
+        )
+        self.assertEqual(summary.status_code, 200, summary.text)
+        self.assertEqual(self.dispatcher.rclone_summary_calls[-1], ("local", "pikpak:", "movies"))
+
+        action = self.client.post(
+            "/api/v1/storage/rclone/actions",
+            headers=headers,
+            json={"worker": "local", "remote": "pikpak", "action": "create_folder", "path": "", "name": "clips"},
+        )
+        self.assertEqual(action.status_code, 200, action.text)
+        self.assertEqual(self.dispatcher.rclone_mutation_calls[-1][0:2], ("local", "pikpak:"))
+
+        trash = self.client.get(
+            "/api/v1/storage/rclone/trash?worker=local&remote=googledrive",
+            headers=headers,
+        )
+        self.assertEqual(trash.status_code, 200, trash.text)
+        self.assertEqual(self.dispatcher.rclone_trash_calls[-1][0:2], ("local", "googledrive:"))
+
+        manage = self.client.post(
+            "/api/v1/storage/rclone/jobs",
+            headers=headers,
+            json={
+                "worker": "local",
+                "remote": "pikpak",
+                "action": "copy",
+                "sources": [{"path": "movies/a.mp4", "is_dir": False}],
+                "destination_path": "clips",
+            },
+        )
+        self.assertEqual(manage.status_code, 200, manage.text)
+        self.assertEqual(self.dispatcher.commands[-1][1]["payload"]["rclone_destination"], "pikpak:")
+
+        upload = self.client.post(
+            "/api/v1/storage/uploads",
+            headers=headers,
+            json={
+                "folder_path": "/workspace/biasa",
+                "worker": "local",
+                "provider": "rclone",
+                "rclone_remote": "drive",
+                "rclone_path": "inbox",
+            },
+        )
+        self.assertEqual(upload.status_code, 200, upload.text)
+        upload_payload = self.jobs.command_payload(upload.json()["id"])
+        self.assertEqual(upload_payload["rclone_destination"], "drive:")
+
+        download = self.client.post(
+            "/api/v1/storage/downloads",
+            headers=headers,
+            json={
+                "provider": "rclone",
+                "worker": "local",
+                "rclone_remote": "pikpak",
+                "rclone_sources": [{"path": "movies/a.mp4", "is_dir": False}],
+                "destination_path": "/workspace/downloads",
+            },
+        )
+        self.assertEqual(download.status_code, 200, download.text)
+        download_payload = self.jobs.command_payload(download.json()["id"])
+        self.assertEqual(download_payload["rclone_destination"], "pikpak:")
+
+        invalid = self.client.get(
+            "/api/v1/storage/rclone/browser?worker=local&remote=../bad",
+            headers=headers,
+        )
+        self.assertEqual(invalid.status_code, 422)
         self.assertEqual(len(self.dispatcher.commands), 1)
 
         confirmed_purge = self.client.post(

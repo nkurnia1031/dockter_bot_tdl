@@ -44,10 +44,69 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
             )
         return normalized
 
+    def _rclone_destination_for_remote(remote: str | None) -> str:
+        clean_remote = str(remote or "").strip()
+        if clean_remote:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", clean_remote):
+                raise DomainError(
+                    "RCLONE_REMOTE_INVALID",
+                    "Nama remote rclone tidak valid.",
+                    status_code=422,
+                )
+            return f"{clean_remote}:"
+        settings = context.utility_settings.get()
+        return str(settings.get("rclone_destination") or "googledrive:backup").strip()
+
+    @app.get("/api/v1/storage/rclone/remotes", response_model=ObjectResponse)
+    def rclone_storage_remotes(
+        worker: str,
+        actor=Depends(current_actor),
+    ):
+        _, selected_worker = context.control_plane.resolve_target(
+            actor, worker=worker
+        )
+        listing = getattr(context.worker_dispatcher, "rclone_storage_remotes", None)
+        if not callable(listing):
+            raise DomainError(
+                "WORKER_UPDATE_REQUIRED",
+                "Worker belum mendukung daftar remote rclone.",
+                status_code=503,
+            )
+        try:
+            raw = listing(selected_worker)
+        except Exception as exc:
+            raise DomainError(
+                "RCLONE_REMOTES_FAILED",
+                "Worker tidak dapat memuat daftar remote rclone.",
+                status_code=503,
+            ) from exc
+        raw_items = raw.get("items") if isinstance(raw, dict) else []
+        items: list[dict[str, str]] = []
+        for entry in raw_items if isinstance(raw_items, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name):
+                continue
+            backend_type = str(entry.get("type") or "").strip().casefold()
+            items.append({"name": name, "type": backend_type})
+        settings = context.utility_settings.get()
+        configured_dest = str(settings.get("rclone_destination") or "googledrive:backup").strip()
+        default_remote = configured_dest.split(":", 1)[0].strip() if ":" in configured_dest else ""
+        names = {item["name"] for item in items}
+        if default_remote not in names:
+            default_remote = items[0]["name"] if items else default_remote
+        return {
+            "worker": selected_worker,
+            "default_remote": default_remote,
+            "items": items,
+        }
+
     @app.get("/api/v1/storage/rclone/browser", response_model=ObjectResponse)
     def rclone_storage_browser(
         worker: str,
         path: str = "",
+        remote: str | None = None,
         q: str = "",
         sort: str = Query("name", pattern="^(name|updated_at|size|type)$"),
         order: str = Query("asc", pattern="^(asc|desc)$"),
@@ -59,8 +118,7 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
         _, selected_worker = context.control_plane.resolve_target(
             actor, worker=worker
         )
-        settings = context.utility_settings.get()
-        destination = str(settings.get("rclone_destination") or "googledrive:backup").strip()
+        destination = _rclone_destination_for_remote(remote)
         gate = getattr(context.control_plane, "runtime_readiness_gate", None)
         browser = getattr(context.worker_dispatcher, "rclone_storage_browse", None)
         if not callable(browser):
@@ -87,13 +145,17 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
             raise DomainError("RCLONE_BROWSER_FAILED", "Worker tidak dapat memuat folder rclone.", status_code=503) from exc
 
     @app.get("/api/v1/storage/rclone/folder-summaries", response_model=ObjectResponse)
-    def rclone_storage_folder_summaries(worker: str, path: str = "", actor=Depends(current_actor)):
+    def rclone_storage_folder_summaries(
+        worker: str,
+        path: str = "",
+        remote: str | None = None,
+        actor=Depends(current_actor),
+    ):
         normalized_path = _rclone_relative_path(path)
         _, selected_worker = context.control_plane.resolve_target(
             actor, worker=worker
         )
-        settings = context.utility_settings.get()
-        destination = str(settings.get("rclone_destination") or "googledrive:backup").strip()
+        destination = _rclone_destination_for_remote(remote)
         gate = getattr(context.control_plane, "runtime_readiness_gate", None)
         summarize = getattr(context.worker_dispatcher, "rclone_storage_folder_summaries", None)
         if not callable(summarize):
@@ -129,8 +191,7 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
         _, selected_worker = context.control_plane.resolve_target(
             actor, worker=body.worker
         )
-        settings = context.utility_settings.get()
-        destination = str(settings.get("rclone_destination") or "googledrive:backup").strip()
+        destination = _rclone_destination_for_remote(body.remote)
         mutate = getattr(context.worker_dispatcher, "rclone_storage_mutate", None)
         if not callable(mutate):
             raise DomainError(
@@ -194,6 +255,7 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
     @app.get("/api/v1/storage/rclone/trash", response_model=ObjectResponse)
     def rclone_storage_trash(
         worker: str,
+        remote: str | None = None,
         limit: int = Query(100, ge=1, le=200),
         offset: int = Query(0, ge=0),
         actor=Depends(current_actor),
@@ -201,8 +263,7 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
         _, selected_worker = context.control_plane.resolve_target(
             actor, worker=worker
         )
-        settings = context.utility_settings.get()
-        destination = str(settings.get("rclone_destination") or "googledrive:backup").strip()
+        destination = _rclone_destination_for_remote(remote)
         listing = getattr(context.worker_dispatcher, "rclone_storage_trash", None)
         if not callable(listing):
             raise DomainError(
@@ -292,15 +353,12 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
         _, selected_worker = context.control_plane.resolve_target(
             actor, worker=body.worker
         )
-        settings = context.utility_settings.get()
         payload = {
             "action": action,
             "sources": sources,
             "destination_path": destination_path,
             "trashed": body.trashed,
-            "rclone_destination": str(
-                settings.get("rclone_destination") or "googledrive:backup"
-            ).strip(),
+            "rclone_destination": _rclone_destination_for_remote(body.remote),
         }
         job = context.control_plane.submit_job(
             actor,
@@ -468,6 +526,7 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
     @app.post("/api/v1/storage/uploads", response_model=JobResponse)
     def submit_storage_upload(body: StorageUploadRequest, request: Request, actor=Depends(current_actor)):
         payload = _model_dict(body)
+        rclone_remote = payload.pop("rclone_remote", None)
         provider = payload.get("provider", "telegram")
         if provider == "rclone":
             if payload.get("destination_folder_id") is not None or payload.get("folder"):
@@ -480,10 +539,10 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
             ):
                 raise DomainError("RCLONE_BROWSER_PATH_INVALID", "Path rclone harus berada di bawah root yang dikonfigurasi.", status_code=422)
             payload["rclone_path"] = remote_path
-            # Snapshot the configured root. Config contents and local path never
-            # enter the browser or the job payload.
-            payload["rclone_destination"] = context.utility_settings.get().get(
-                "rclone_destination", "googledrive:backup"
+            # Snapshot the selected remote root or configured root. Config contents
+            # and local path never enter the browser or the job payload.
+            payload["rclone_destination"] = _rclone_destination_for_remote(
+                rclone_remote
             )
         elif payload.get("rclone_path"):
             raise DomainError("STORAGE_TARGET_INVALID", "Path rclone hanya berlaku untuk tujuan rclone.", status_code=422)
@@ -542,6 +601,9 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
                 raise DomainError("STORAGE_SELECTION_INVALID", "Profil dan pilihan katalog Telegram tidak berlaku untuk provider rclone.", status_code=422)
             _, selected_worker = context.control_plane.resolve_target(
                 actor, worker=body.worker
+            )
+            payload["rclone_destination"] = _rclone_destination_for_remote(
+                body.rclone_remote
             )
         try:
             job = context.control_plane.submit_job(

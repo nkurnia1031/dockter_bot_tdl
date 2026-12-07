@@ -669,4 +669,91 @@ describe('Storage file manager', () => {
     expect((moveConfirmation as HTMLInputElement).checked).toBe(true);
     expect(requests.every(item=>item.method==='GET'||item.path.endsWith('/auth/browser/session')||item.path.endsWith('/profiles/local'))).toBe(true);
   },15000);
+
+  it('lists rclone remotes with type badges, switches remote at root, and syncs remote with upload modal', async () => {
+    enableDialogMethods();
+    const browserCalls: { remote: string | null; path: string | null }[] = [];
+    const uploadBodies: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://ui.test');
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.pathname.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true, profiles: ['default'], actor: { telegram_user_id: 1, profile: 'default', worker_route: 'local' },
+      }), { status: 200 });
+      if (url.pathname.endsWith('/workers')) return new Response(JSON.stringify({ items: [{ name: 'local', url: 'http://worker', enabled: true }] }), { status: 200 });
+      if (url.pathname.endsWith('/profiles/local')) return new Response(JSON.stringify({
+        profiles: [{ name: 'default', workers: ['local'] }],
+        runtime_readiness: {
+          checked_at: 'now',
+          workers: [{ name: 'local', status: 'success', checked_at: 'now', reason_code: '' }],
+          cells: [{ worker: 'local', profile: null, runtime: 'rclone_storage', status: 'ready', checked_at: 'now', reason_code: '' }],
+        },
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/browser')) return new Response(JSON.stringify({ current_folder: null, breadcrumbs: [], folders: [], items: [], total_folders: 0, total_items: 0 }), { status: 200 });
+      if (url.pathname.endsWith('/storage/folders/tree')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      if (url.pathname.endsWith('/utility/tree')) return new Response(JSON.stringify({
+        path: '/workspace',
+        items: [{ name: 'clip', path: '/workspace/clip', kind: 'directory', files: 1, directories: 0 }],
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/rclone/remotes')) return new Response(JSON.stringify({
+        worker: 'local',
+        default_remote: 'googledrive',
+        items: [
+          { name: 'googledrive', type: 'drive' },
+          { name: 'pikpak', type: 'webdav' },
+          { name: 'worker1', type: 'ftp' },
+        ],
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/rclone/browser')) {
+        const remote = url.searchParams.get('remote');
+        const path = url.searchParams.get('path');
+        browserCalls.push({ remote, path });
+        return new Response(JSON.stringify({
+          path: path || '',
+          breadcrumbs: [],
+          items: remote === 'pikpak'
+            ? [{ name: 'Movies', path: 'Movies', is_dir: true, size: 0, updated_at: 'now' }]
+            : [{ name: 'DriveRoot', path: 'DriveRoot', is_dir: true, size: 0, updated_at: 'now' }],
+          total: 1, limit: 100, offset: 0,
+        }), { status: 200 });
+      }
+      if (url.pathname.endsWith('/storage/rclone/folder-summaries')) return new Response(JSON.stringify({ path: '', summaries: [] }), { status: 200 });
+      if (url.pathname.endsWith('/storage/uploads') && method === 'POST') {
+        uploadBodies.push(JSON.parse(String(init?.body || '{}')));
+        return new Response(JSON.stringify({ id: 'upload-1' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    await restoreFullSession();
+    render(StoragePage);
+    await fireEvent.click(await screen.findByRole('tab', { name: 'Rclone' }));
+
+    const remoteSelect = await screen.findByLabelText('Pilih cloud Rclone') as HTMLSelectElement;
+    await waitFor(() => expect(remoteSelect.value).toBe('googledrive'));
+    expect(remoteSelect.textContent).toContain('Google Drive');
+    expect(remoteSelect.textContent).toContain('WebDAV');
+    expect(remoteSelect.textContent).toContain('FTP');
+    expect(await screen.findByText('DriveRoot')).toBeTruthy();
+
+    await fireEvent.change(remoteSelect, { target: { value: 'pikpak' } });
+    expect(await screen.findByText('Movies')).toBeTruthy();
+    expect(browserCalls.some((call) => call.remote === 'pikpak' && call.path === '')).toBe(true);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Upload ke folder ini' }));
+    const uploadRemoteSelect = await screen.findByLabelText('Cloud tujuan Rclone') as HTMLSelectElement;
+    expect(uploadRemoteSelect.value).toBe('pikpak');
+    await fireEvent.change(uploadRemoteSelect, { target: { value: 'worker1' } });
+    expect(remoteSelect.value).toBe('worker1');
+
+    await fireEvent.click(await screen.findByRole('radio', { name: 'Pilih clip' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Mulai upload' }));
+    await waitFor(() => expect(uploadBodies).toHaveLength(1));
+    expect(uploadBodies[0]).toMatchObject({
+      provider: 'rclone',
+      rclone_remote: 'worker1',
+      rclone_path: '',
+      worker: 'local',
+    });
+  }, 15000);
 });
