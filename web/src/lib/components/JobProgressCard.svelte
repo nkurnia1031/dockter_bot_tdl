@@ -201,7 +201,10 @@
           {#if expectedMediaBytes}
             <span class="rounded bg-sky-100 px-1.5 py-0.5 text-xs font-bold text-sky-800 dark:bg-sky-950 dark:text-sky-200" title="Estimasi ukuran media">Est. {formatBytes(expectedMediaBytes)}</span>
           {/if}
-          <span class="muted hidden text-xs sm:inline">{job.profile} / {job.worker}</span>
+          {#if job.profile}
+            <span class="badge shrink-0" title="Profil">{job.profile}</span>
+          {/if}
+          <span class="muted hidden text-xs sm:inline">{job.worker || '-'}</span>
         </div>
 
         <!-- Progress Bar, Percentage, Speed, ETA, Counters -->

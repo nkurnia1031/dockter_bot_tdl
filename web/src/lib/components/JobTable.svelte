@@ -15,7 +15,7 @@
   type Job = Record<string, any>;
   type JobEvent = Record<string, any>;
   type PollingMode = 'active' | 'activity';
-  let { kind = '', title = 'Aktivitas terbaru', worker = '', profile = '', scope = 'current', status = '', quickMode = false, retryable = false, view = 'all', pollingMode = 'active' }: { kind?: string; title?: string; worker?: string; profile?: string; scope?: 'current'|'global'; status?: string; quickMode?: boolean; retryable?: boolean; view?: 'all'|'active'|'history'; pollingMode?: PollingMode } = $props();
+  let { kind = '', title = 'Aktivitas terbaru', worker = '', profile = '', scope = 'global', status = '', quickMode = false, retryable = false, view = 'all', pollingMode = 'active' }: { kind?: string; title?: string; worker?: string; profile?: string; scope?: 'current'|'global'; status?: string; quickMode?: boolean; retryable?: boolean; view?: 'all'|'active'|'history'; pollingMode?: PollingMode } = $props();
   let jobs = $state<Job[]>([]);
   let monitorMetrics = $state<Record<string, any> | null>(null);
   let error = $state('');
@@ -723,6 +723,7 @@
               <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300" title="Staging folder: {stageId}">📁 {String(stageId).slice(0, 8)}</span>
             {/if}
             <span class={`badge ${job.status}`}>{isLite ? liteStatusLabel(job.status) : job.status}</span>
+            {#if job.profile}<span class="badge" title="Profil">{job.profile}</span>{/if}
             <span class="muted text-xs">{job.worker || '-'}</span>
           </div>
           {#if job.kind === 'pikpak_download'}

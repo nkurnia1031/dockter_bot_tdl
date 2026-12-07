@@ -1094,4 +1094,44 @@ describe('JobTable', () => {
     expect(await screen.findByText('Est. 2.0 GB')).toBeTruthy();
     expect(await screen.findByText('Est. 512.0 MB')).toBeTruthy();
   });
+
+  it('defaults to global scope across profiles and renders profile badges on active and history jobs', async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/jobs/metrics?')) {
+        return new Response(JSON.stringify({ active_jobs: 1, queued_jobs: 0, workers: [] }), { status: 200 });
+      }
+      if (url.includes('/jobs?')) {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'job-default-1',
+              kind: 'export',
+              status: 'running',
+              profile: 'default',
+              worker: 'bot.worker3.naufix.space',
+              payload: { chat_ref: '@demo' }
+            },
+            {
+              id: 'job-ruth2-1',
+              kind: 'download',
+              status: 'succeeded',
+              profile: 'ruth2',
+              worker: 'bot.worker3.naufix.space',
+              payload: { artifact_keys: ['a.json'] }
+            }
+          ]
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    render(JobTable, { title: 'Activity' });
+    const badges = await screen.findAllByTitle('Profil');
+    expect(badges.map((el) => el.textContent?.trim())).toEqual(expect.arrayContaining(['default', 'ruth2']));
+    expect(requestedUrls.some((u) => u.includes('/jobs?') && u.includes('scope=global'))).toBe(true);
+    expect(requestedUrls.some((u) => u.includes('/jobs/metrics?') && u.includes('scope=global'))).toBe(true);
+  });
 });

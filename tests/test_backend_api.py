@@ -7356,6 +7356,46 @@ class BackendApiTests(unittest.TestCase):
             "dispatched",
         )
 
+    def test_jobs_metrics_summary_and_terminate_default_to_global_across_profiles(self):
+        headers = self.login()
+        j_default = self.client.post(
+            "/api/v1/exports",
+            headers=headers,
+            json={"url": "https://t.me/c/123/4", "profile": "default"},
+        )
+        self.assertEqual(j_default.status_code, 200, j_default.text)
+        j_archive = self.client.post(
+            "/api/v1/exports",
+            headers=headers,
+            json={"url": "https://t.me/c/456/5", "profile": "archive"},
+        )
+        self.assertEqual(j_archive.status_code, 200, j_archive.text)
+        self.export_catalog.upsert(
+            profile="default", worker="local", filename="a.json", artifact_key="a.json", status="pending"
+        )
+        self.export_catalog.upsert(
+            profile="archive", worker="local", filename="b.json", artifact_key="b.json", status="pending"
+        )
+
+        jobs_resp = self.client.get("/api/v1/jobs", headers=headers)
+        self.assertEqual(jobs_resp.status_code, 200)
+        profiles_seen = {item["profile"] for item in jobs_resp.json()["items"]}
+        self.assertEqual(profiles_seen, {"default", "archive"})
+
+        metrics_resp = self.client.get("/api/v1/jobs/metrics", headers=headers)
+        self.assertEqual(metrics_resp.status_code, 200)
+        self.assertEqual(metrics_resp.json()["active_jobs"], 2)
+
+        summary_resp = self.client.get("/api/v1/dashboard/summary", headers=headers)
+        self.assertEqual(summary_resp.status_code, 200)
+        self.assertEqual(summary_resp.json()["jobs"]["active"], 2)
+        self.assertEqual(summary_resp.json()["artifacts"].get("pending"), 2)
+
+        term_resp = self.client.post("/api/v1/jobs/terminate-active", headers=headers)
+        self.assertEqual(term_resp.status_code, 200)
+        body = term_resp.json()
+        self.assertEqual(body["total"], 2)
+
     def test_quick_manager_filters_terminate_and_retries_without_exposing_password(self):
         headers = self.login()
         self.seed_tdl_access(worker="local", purpose="storage")

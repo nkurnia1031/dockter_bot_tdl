@@ -19,7 +19,7 @@ describe('Overview operations dashboard', () => {
       if (path.includes('status=failed')) return { items: [{
         id: 'job-failed', kind: 'download', worker: 'remote-1', status: 'failed', error: { code: 'TDL_DOWNLOAD_FAILED' }, finished_at: '2026-11-10T14:00:00Z'
       }] };
-      if (path === '/jobs/metrics?scope=current') return { workers: [{ worker: 'local', status: 'busy', active_jobs: 1, enabled: true }] };
+      if (path === '/jobs/metrics?scope=global') return { workers: [{ worker: 'local', status: 'busy', active_jobs: 1, enabled: true }] };
       if (path === '/profiles/local') return { runtime_readiness: {
         workers: [{ name: 'local', status: 'success' }],
         cells: [{ worker: 'local', profile: 'default', runtime: 'tts_helper', status: 'ready' }]
@@ -62,7 +62,7 @@ describe('Overview operations dashboard', () => {
       if (path === '/dashboard/summary') return { jobs: { active: 1, failed: 0 }, profile: 'default', worker: 'local' };
       if (path.includes('status=queued')) return { items: [{ id: 'remote-active', kind: 'download', worker: 'remote-1', status: 'running' }] };
       if (path.includes('status=failed')) return { items: [] };
-      if (path === '/jobs/metrics?scope=current') return { workers: [{ worker: 'remote-1', status: 'busy', active_jobs: 1, enabled: true }] };
+      if (path === '/jobs/metrics?scope=global') return { workers: [{ worker: 'remote-1', status: 'busy', active_jobs: 1, enabled: true }] };
       if (path === '/workers') return { items: [
         { name: 'remote-1', enabled: true, health_status: 'ready' },
         { name: 'local', enabled: true, health_status: 'unknown' },
@@ -88,7 +88,7 @@ describe('Overview operations dashboard', () => {
       if (path === '/dashboard/summary') return { jobs: { active: active ? 1 : 0, failed: 0 }, profile: 'default', worker: 'local' };
       if (path.includes('status=queued')) return { items: active ? [{ id: 'remote-active', kind: 'download', worker: 'remote-1', status: 'running' }] : [] };
       if (path.includes('status=failed')) return { items: [] };
-      if (path === '/jobs/metrics?scope=current') return { workers: [{ worker: 'remote-1', status: active ? 'busy' : 'idle', active_jobs: active ? 1 : 0, enabled: true }] };
+      if (path === '/jobs/metrics?scope=global') return { workers: [{ worker: 'remote-1', status: active ? 'busy' : 'idle', active_jobs: active ? 1 : 0, enabled: true }] };
       if (path === '/workers') return { items: [{ name: 'remote-1', enabled: true, health_status: 'ready' }] };
       throw new Error(`Unexpected API request in Lite: ${path}`);
     });
@@ -115,7 +115,7 @@ describe('Overview operations dashboard', () => {
       if (path === '/dashboard/summary') return { jobs: { active: 1, failed: 0 }, profile: 'default', worker: 'local' };
       if (path.includes('status=queued')) return { items: [{ id: 'remote-active', kind: 'download', worker: 'remote-1', status: 'running' }] };
       if (path.includes('status=failed')) return { items: [] };
-      if (path === '/jobs/metrics?scope=current') return { workers: [{ worker: 'remote-1', status: 'busy', active_jobs: 1, enabled: true }] };
+      if (path === '/jobs/metrics?scope=global') return { workers: [{ worker: 'remote-1', status: 'busy', active_jobs: 1, enabled: true }] };
       if (path === '/workers') return { items: [{ name: 'remote-1', enabled: true, health_status: 'ready' }] };
       throw new Error(`Unexpected API request in Lite: ${path}`);
     });

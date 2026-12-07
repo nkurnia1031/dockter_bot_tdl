@@ -49,7 +49,7 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
         worker: str | None = None,
         profile: str | None = None,
         quick_mode: bool | None = None,
-        scope: str = Query("current", pattern="^(current|global)$"),
+        scope: str = Query("global", pattern="^(current|global)$"),
         view: str = Query("full", pattern="^(full|summary)$"),
         archived: bool | None = False,
         limit: int = Query(50, ge=1, le=200),
@@ -172,7 +172,7 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
     def job_metrics(
         request: Request,
         response: Response,
-        scope: str = Query("current", pattern="^(current|global)$"),
+        scope: str = Query("global", pattern="^(current|global)$"),
         profile: str | None = None,
         worker: str | None = None,
         actor=Depends(current_actor),
@@ -768,7 +768,7 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
     @app.post("/api/v1/jobs/terminate-active", response_model=ObjectResponse)
     def terminate_active_jobs(
         request: Request,
-        scope: str = Query("current", pattern="^(current|global)$"),
+        scope: str = Query("global", pattern="^(current|global)$"),
         profile: str | None = None,
         kind: str | None = None,
         quick_mode: bool | None = None,

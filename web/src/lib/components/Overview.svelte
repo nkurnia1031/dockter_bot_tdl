@@ -115,7 +115,7 @@
       api<Record<string, unknown>>('/dashboard/summary'),
       api<{ items: Job[] }>(`/jobs?status=queued,dispatched,running,paused&limit=${isLite ? 30 : 6}`),
       api<{ items: Job[] }>(`/jobs?status=failed&limit=${isLite ? 30 : 5}`),
-      api<{ workers: WorkerMetric[] }>('/jobs/metrics?scope=current'),
+      api<{ workers: WorkerMetric[] }>('/jobs/metrics?scope=global'),
       readinessRequest
     ] as const);
     const problems = results.flatMap((result, index) => result.status === 'rejected' ? [`Bagian ${index + 1} gagal dimuat`] : []);

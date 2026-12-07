@@ -276,10 +276,10 @@ def register_downloads(app, context, *, _model_dict, _profile_artifact, current_
     def dashboard_summary(actor=Depends(current_actor)):
         jobs = context.control_plane.jobs
         active = sum(
-            jobs.count(profile=actor.profile, status=status, archived=False)
+            jobs.count(profile=None, status=status, archived=False)
             for status in ("queued", "dispatched", "running", "paused")
         )
-        artifact_counts = context.export_catalog.summary(actor.profile)
+        artifact_counts = context.export_catalog.summary(None)
         storage_items = context.storage_catalog.search("", limit=1, offset=0)
         backups = context.storage_catalog.backup_runs(limit=1)
         return {
@@ -288,7 +288,7 @@ def register_downloads(app, context, *, _model_dict, _profile_artifact, current_
             "jobs": {
                 "active": active,
                 "failed": jobs.count(
-                    profile=actor.profile, status="failed", archived=False
+                    profile=None, status="failed", archived=False
                 ),
             },
             "artifacts": artifact_counts,
