@@ -839,6 +839,36 @@ class WorkerHttpDispatcher:
             timeout=45,
         )
 
+    def request_worker_upgrade(
+        self, worker: str, target_tag: str, *, force: bool = False
+    ) -> dict[str, Any]:
+        record = self.worker_registry.get(worker)
+        if not record:
+            raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
+        return request_json(
+            str(record["url"]),
+            str(record["token"]),
+            "POST",
+            "/internal/v1/system/upgrade",
+            {"target_tag": str(target_tag or "").strip().lower(), "force": bool(force)},
+            timeout=20,
+        )
+
+    def sync_worker_rclone_config(
+        self, worker: str, content_b64: str, sha256: str
+    ) -> dict[str, Any]:
+        record = self.worker_registry.get(worker)
+        if not record:
+            raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
+        return request_json(
+            str(record["url"]),
+            str(record["token"]),
+            "POST",
+            "/internal/v1/storage/rclone-config",
+            {"content_b64": str(content_b64 or ""), "sha256": str(sha256 or "").strip().lower()},
+            timeout=30,
+        )
+
     def rclone_storage_remotes(self, worker: str) -> dict[str, Any]:
         record = self.worker_registry.get(worker)
         if not record:

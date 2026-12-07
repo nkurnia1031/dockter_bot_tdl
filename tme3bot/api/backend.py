@@ -114,6 +114,7 @@ class BackendContext:
     profile_provisioner: Any = None
     profile_distribution_store: Any = None
     profile_distribution_service: Any = None
+    fleet_reconciler: Any = None
     device_auth: Any = None
     source_repository: Any = None
     operation_service: Any = None

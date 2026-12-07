@@ -21,6 +21,8 @@ COPY pkg_resources.py /app/pkg_resources.py
 COPY tools/verify_profile_backup.py /app/tools/verify_profile_backup.py
 COPY tme3bot /app/tme3bot
 COPY utility /app/utility
+ARG APP_BUILD_SHA=unknown
+ENV APP_BUILD_SHA=${APP_BUILD_SHA}
 CMD ["python3", "/app/bot.py"]
 
 FROM runtime-base AS worker
@@ -61,4 +63,6 @@ COPY bot.py /app/bot.py
 COPY pkg_resources.py /app/pkg_resources.py
 COPY tme3bot /app/tme3bot
 COPY utility /app/utility
+ARG APP_BUILD_SHA=unknown
+ENV APP_BUILD_SHA=${APP_BUILD_SHA}
 CMD ["python3", "/app/bot.py"]

@@ -251,6 +251,7 @@ jobs:
           push: true
           build-args: |
             TME3BOT_BASE_IMAGE=${{ needs.base.outputs.base_ref }}
+            APP_BUILD_SHA=${{ needs.base.outputs.tag }}
           tags: |
             ghcr.io/${{ needs.base.outputs.owner }}/tme3bot-${{ matrix.image }}:${{ needs.base.outputs.tag }}
             ghcr.io/${{ needs.base.outputs.owner }}/tme3bot-${{ matrix.image }}:latest

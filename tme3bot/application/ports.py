@@ -160,6 +160,14 @@ class WorkerDispatcher(Protocol):
 
     def quickmode_scan(self, worker: str) -> dict[str, Any]: ...
 
+    def request_worker_upgrade(
+        self, worker: str, target_tag: str, *, force: bool = False
+    ) -> dict[str, Any]: ...
+
+    def sync_worker_rclone_config(
+        self, worker: str, content_b64: str, sha256: str
+    ) -> dict[str, Any]: ...
+
     def rclone_storage_remotes(self, worker: str) -> dict[str, Any]: ...
 
     def rclone_storage_browse(

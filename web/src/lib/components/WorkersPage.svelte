@@ -46,7 +46,33 @@
   type TtsHelperStatus = 'ready' | 'bootstrapping' | 'tor_unreachable' | 'helper_unreachable';
   type TtsHelper = { slot: number; status: TtsHelperStatus; bootstrap_percent: number | null; checked_at: string | null };
   type TtsHealth = { worker: string; ready: boolean; helpers_ready: boolean; capability_ready: boolean; profile_session_ready: boolean; verified_profiles?: string[]; reason_code: string; helpers: TtsHelper[] };
+  type FleetWorkerStatus = {
+    worker: string;
+    reachable: boolean;
+    error?: string;
+    build_sha?: string;
+    image_outdated?: boolean;
+    local_profiles?: string[];
+    missing_profiles?: string[];
+    rclone_outdated?: boolean;
+    active_jobs_count?: number;
+    busy?: boolean;
+    upgrade_agent?: { installed?: boolean; pending_target_tag?: string; last_status?: string; message?: string };
+    needs_remediation?: boolean;
+  };
+  type FleetStatus = {
+    desired_build_sha: string;
+    desired_profiles: string[];
+    rclone_config_sha256: string;
+    auto_reconcile_enabled: boolean;
+    auto_reconcile_interval_seconds: number;
+    last_auto_run_at: string;
+    workers: FleetWorkerStatus[];
+  };
   let workers = $state<Worker[]>([]);
+  let fleetStatus = $state<FleetStatus | null>(null);
+  let fleetLoading = $state(false);
+  let fleetReconciling = $state<string>('');
   let name = $state(''); let url = $state(''); let publicUrl = $state(''); let token = $state(''); let message = $state('');
   let editing = $state<Worker|null>(null); let deleting = $state<Worker|null>(null); let editOpen = $state(false); let deleteOpen = $state(false); let editUrl = $state(''); let editPublicUrl = $state(''); let editToken = $state('');
   let settingsOpen = $state('');
@@ -106,6 +132,40 @@
         scheduleRestartPoll(active.name, active.restart_operation_id);
       }
     } catch (cause) { message = cause instanceof Error ? cause.message : 'Worker gagal dimuat.'; }
+  }
+  async function loadFleetStatus() {
+    fleetLoading = true;
+    try {
+      const result = await api<FleetStatus>('/workers/fleet-status');
+      if (result && Array.isArray(result.workers)) fleetStatus = result;
+    } catch {
+      // Keep page functional even if fleet-status is unavailable.
+    } finally {
+      fleetLoading = false;
+    }
+  }
+  async function reconcileFleet(targetWorker = '') {
+    fleetReconciling = targetWorker || '__all__';
+    try {
+      const response = await post<{ results?: Array<{ worker: string; image_action?: string; rclone_action?: string; profiles_queued?: string[]; errors?: string[] }> }>(
+        '/workers/fleet-reconcile',
+        targetWorker ? { worker: targetWorker } : {}
+      );
+      const summary = (response.results || []).map((item) => {
+        const parts: string[] = [];
+        if (item.image_action && item.image_action !== 'skipped') parts.push(`image: ${item.image_action}`);
+        if (item.rclone_action && item.rclone_action !== 'skipped') parts.push(`rclone: ${item.rclone_action}`);
+        if (item.profiles_queued?.length) parts.push(`profil: ${item.profiles_queued.join(', ')}`);
+        if (item.errors?.length) parts.push(`error: ${item.errors.join('; ')}`);
+        return `${item.worker} (${parts.join(' · ') || 'sudah sinkron'})`;
+      });
+      message = summary.length ? `Reconcile selesai: ${summary.join(' | ')}` : 'Tidak ada perubahan yang diperlukan.';
+      await loadFleetStatus();
+    } catch (cause) {
+      message = cause instanceof Error ? cause.message : 'Reconcile fleet gagal dijalankan.';
+    } finally {
+      fleetReconciling = '';
+    }
   }
   async function prepareRestart(worker: Worker) {
     if (worker.restart_operation_id) {
@@ -354,6 +414,7 @@
     const refresh = () => load();
     window.addEventListener('tme3:context-changed', refresh);
     load();
+    void loadFleetStatus();
     return () => {
       window.removeEventListener('tme3:context-changed', refresh);
       clearRestartPoll();
@@ -363,7 +424,69 @@
 
 <header class="flex flex-wrap items-end justify-between gap-4"><div><p class="eyebrow">WORKERS</p><h1 class="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Worker & routing</h1><p class="muted mt-2">Route baru hanya berlaku untuk job berikutnya; job lama tetap pada worker asal.</p></div><div class="page-icon"><Server size={23}/></div></header>
 {#if message}<p class="mt-5 rounded-xl bg-[var(--brand-soft)] p-3 text-sm">{message}</p>{/if}
-<div class="mt-7 grid gap-5 xl:grid-cols-[.72fr_1.28fr]">
+
+<section class="card mt-5 p-4 sm:p-5" aria-label="Otomatisasi & Kesehatan Fleet">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="min-w-0">
+      <h2 class="font-extrabold">Otomatisasi Upgrade & Sinkronisasi Fleet</h2>
+      <p class="muted mt-1 text-xs sm:text-sm">
+        Target versi Gateway: <b>{fleetStatus?.desired_build_sha || '-'}</b> ·
+        {fleetStatus?.auto_reconcile_enabled ? `Otomatis aktif tiap ${Math.round((fleetStatus.auto_reconcile_interval_seconds || 600) / 60)} menit (saat idle)` : 'Otomatis nonaktif'}
+      </p>
+    </div>
+    <div class="flex flex-wrap gap-2">
+      <button class="button secondary !px-3 !py-1.5 text-xs sm:text-sm" disabled={fleetLoading} onclick={loadFleetStatus}>
+        <RefreshCw size={14} class={fleetLoading ? 'animate-spin' : ''}/>Periksa drift
+      </button>
+      <button class="button !px-3 !py-1.5 text-xs sm:text-sm" disabled={Boolean(fleetReconciling)} onclick={() => reconcileFleet()}>
+        {fleetReconciling === '__all__' ? 'Memproses...' : 'Upgrade & Sinkronkan Semua'}
+      </button>
+    </div>
+  </div>
+  {#if fleetStatus?.workers?.length}
+    <div class="mt-4 divide-y divide-[var(--line)] rounded-xl border border-[var(--line)]">
+      {#each fleetStatus.workers as item (item.worker)}
+        <div class="flex flex-wrap items-center justify-between gap-2.5 p-3 text-xs sm:text-sm">
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <b class="truncate">{item.worker}</b>
+              {#if !item.reachable}
+                <span class="badge failed">Tidak terjangkau</span>
+              {:else}
+                <span class={`badge ${item.image_outdated ? 'failed' : 'succeeded'}`}>
+                  {item.image_outdated ? `Image tertinggal (${item.build_sha || 'lama'})` : `Image ${item.build_sha || 'OK'}`}
+                </span>
+                <span class={`badge ${item.missing_profiles?.length ? 'failed' : 'succeeded'}`}>
+                  {item.missing_profiles?.length ? `Profil kurang: ${item.missing_profiles.join(', ')}` : 'Profil lengkap'}
+                </span>
+                <span class={`badge ${item.rclone_outdated ? 'failed' : 'succeeded'}`}>
+                  {item.rclone_outdated ? 'Rclone beda' : 'Rclone sinkron'}
+                </span>
+                {#if item.upgrade_agent?.installed}
+                  <span class="badge">Updater siap</span>
+                {/if}
+                {#if item.busy}
+                  <span class="badge">Sibuk ({item.active_jobs_count} job)</span>
+                {/if}
+              {/if}
+            </div>
+            {#if !item.reachable && item.error}<p class="muted mt-1 text-xs">{item.error}</p>{/if}
+            {#if item.upgrade_agent?.pending_target_tag}<p class="muted mt-1 text-xs">Antrean upgrade host: {item.upgrade_agent.pending_target_tag}</p>{/if}
+          </div>
+          {#if item.reachable && item.needs_remediation}
+            <button class="button secondary shrink-0 !px-3 !py-1.5 text-xs" disabled={Boolean(fleetReconciling)} onclick={() => reconcileFleet(item.worker)}>
+              {fleetReconciling === item.worker ? 'Mengirim...' : 'Perbaiki'}
+            </button>
+          {/if}
+        </div>
+      {/each}
+    </div>
+  {:else if fleetLoading}
+    <p class="muted mt-3 text-xs">Memeriksa versi, profil, dan rclone seluruh worker...</p>
+  {/if}
+</section>
+
+<div class="mt-5 grid gap-5 xl:grid-cols-[.72fr_1.28fr]">
   <section class="card p-5 sm:p-6"><h2 class="font-extrabold">Tambah worker</h2><div class="mt-4 space-y-3"><label class="block text-sm font-bold">Nama<input class="field mt-2" bind:value={name} placeholder="remote-1"/></label><label class="block text-sm font-bold">URL API<input class="field mt-2" bind:value={url} placeholder="https://worker.example.com"/></label><label class="block text-sm font-bold">Domain link publik<input class="field mt-2" bind:value={publicUrl} placeholder="https://worker.example.com"/><small class="muted mt-1 block font-normal">Origin HTTPS yang melayani route unduhan publik worker.</small></label><label class="block text-sm font-bold">Token<input class="field mt-2" type="password" bind:value={token} autocomplete="new-password"/></label></div><button class="button mt-5 w-full" onclick={add} disabled={!name || !url || !token}><Plus size={16}/>Tambahkan worker</button></section>
   <section class="card overflow-hidden"><div class="border-b border-[var(--line)] px-5 py-4"><h2 class="font-extrabold">Registry worker</h2><p class="muted mt-1 text-sm">Profile aktif: {session.current.actor?.profile || '-'}</p></div><div class="divide-y divide-[var(--line)]">
     {#each workers as worker}

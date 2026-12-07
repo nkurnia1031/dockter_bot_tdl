@@ -2342,6 +2342,73 @@ def register_workers(app, context, *, current_actor):
         )
         app.add_event_handler("shutdown", profile_scan_operations.close)
 
+    def _fleet_reconciler():
+        existing = getattr(context, "fleet_reconciler", None)
+        if existing is not None:
+            return existing
+        from pathlib import Path
+        from tme3bot.application.fleet_reconciler import FleetReconciler
+
+        return FleetReconciler(
+            worker_registry=context.worker_registry,
+            worker_dispatcher=context.worker_dispatcher,
+            profile_provisioner=getattr(context, "profile_provisioner", None),
+            profile_distribution_store=getattr(context, "profile_distribution_store", None),
+            profile_distribution_service=getattr(context, "profile_distribution_service", None),
+            rclone_config_path=Path(
+                getattr(context.config, "rclone_config_path", "/data/.config/rclone.conf")
+            ),
+            auto_enabled=False,
+        )
+
+    @app.get("/api/v1/workers/fleet-status", response_model=ObjectResponse)
+    def workers_fleet_status(actor=Depends(current_actor)):
+        del actor
+        return _fleet_reconciler().fleet_status()
+
+    @app.post("/api/v1/workers/fleet-reconcile", response_model=ObjectResponse)
+    def workers_fleet_reconcile(
+        body: dict[str, object] | None = None,
+        actor=Depends(current_actor),
+    ):
+        payload = body if isinstance(body, dict) else {}
+        allowed = {"worker", "apply_image", "apply_profiles", "apply_rclone", "force"}
+        if set(payload) - allowed:
+            raise DomainError(
+                "FLEET_RECONCILE_INVALID",
+                "Parameter reconcile fleet tidak valid.",
+                status_code=422,
+            )
+        reconciler = _fleet_reconciler()
+        apply_image = bool(payload.get("apply_image", True))
+        apply_profiles = bool(payload.get("apply_profiles", True))
+        apply_rclone = bool(payload.get("apply_rclone", True))
+        force = bool(payload.get("force", False))
+        target_worker = str(payload.get("worker") or "").strip()
+        actor_id = int(getattr(actor, "telegram_user_id", 0) or 0)
+        if target_worker:
+            result = reconciler.reconcile_worker(
+                target_worker,
+                apply_image=apply_image,
+                apply_profiles=apply_profiles,
+                apply_rclone=apply_rclone,
+                force=force,
+                actor_user_id=actor_id,
+                respect_cooldown=False,
+            )
+            return {
+                "desired_build_sha": reconciler._desired_build_sha(),
+                "results": [result],
+            }
+        return reconciler.reconcile_all(
+            apply_image=apply_image,
+            apply_profiles=apply_profiles,
+            apply_rclone=apply_rclone,
+            force=force,
+            actor_user_id=actor_id,
+            respect_cooldown=False,
+        )
+
     @app.get("/api/v1/workers", response_model=WorkerListResponse)
     def list_workers(actor=Depends(current_actor)):
         monitor = getattr(context, "worker_health_monitor", None)

@@ -8,6 +8,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fastapi import Body, Depends, FastAPI, Header, Path as ApiPath, Query, Request, Response
@@ -174,6 +175,9 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
 
     @app.get("/internal/v1/capabilities", dependencies=[Depends(authorize)])
     def capabilities():
+        from tme3bot.version import current_build_sha
+        from tme3bot.worker.fleet_agent import rclone_config_sha256, read_upgrade_agent_status
+
         details = context.executor.capabilities()
         contract = worker_contract_metadata()
         capabilities = list(contract["capabilities"])
@@ -188,7 +192,103 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
         if callable(cursor_ready) and cursor_ready():
             capabilities.append(CAP_SHARED_EXPORT_CURSOR)
         contract["capabilities"] = sorted(set(capabilities))
-        return {**details, **contract}
+        profile_root = Path(getattr(context.config, "profile_root", "/data")).resolve()
+        rclone_config_path = Path(
+            getattr(context.config, "rclone_config_path", "/data/.config/rclone.conf")
+        ).resolve()
+        active_snapshot_fn = getattr(context.executor, "active_jobs_snapshot", None)
+        active_jobs_count = 0
+        if callable(active_snapshot_fn):
+            try:
+                snap = active_snapshot_fn()
+                active_jobs_count = len(snap.get("active_job_ids") or [])
+            except Exception:
+                active_jobs_count = 0
+        return {
+            **details,
+            **contract,
+            "build_sha": current_build_sha(),
+            "rclone_config_sha256": rclone_config_sha256(
+                rclone_config_path, config_root=profile_root
+            ),
+            "active_jobs_count": active_jobs_count,
+            "upgrade_agent": read_upgrade_agent_status(profile_root),
+        }
+
+    @app.post("/internal/v1/system/upgrade", dependencies=[Depends(authorize)], status_code=202)
+    def request_system_upgrade(body: dict[str, Any]):
+        from tme3bot.version import current_build_sha
+        from tme3bot.worker.fleet_agent import queue_upgrade_request, read_upgrade_agent_status
+
+        allowed = {"target_tag", "force"}
+        if set(body) - allowed or not isinstance(body.get("target_tag"), str):
+            raise DomainError(
+                "WORKER_UPGRADE_REQUEST_INVALID",
+                "Permintaan upgrade worker tidak valid.",
+                status_code=422,
+            )
+        force = body.get("force", False)
+        if type(force) is not bool:
+            raise DomainError(
+                "WORKER_UPGRADE_REQUEST_INVALID",
+                "Parameter force harus boolean.",
+                status_code=422,
+            )
+        profile_root = Path(getattr(context.config, "profile_root", "/data")).resolve()
+        active_snapshot_fn = getattr(context.executor, "active_jobs_snapshot", None)
+        active_jobs_count = 0
+        if callable(active_snapshot_fn):
+            try:
+                snap = active_snapshot_fn()
+                active_jobs_count = len(snap.get("active_job_ids") or [])
+            except Exception:
+                active_jobs_count = 0
+        try:
+            queued = queue_upgrade_request(
+                profile_root,
+                target_tag=body["target_tag"],
+                current_sha=current_build_sha(),
+                active_jobs_count=active_jobs_count,
+                force=force,
+            )
+        except ValueError as exc:
+            raise DomainError("WORKER_UPGRADE_TAG_INVALID", str(exc), status_code=422) from exc
+        except RuntimeError as exc:
+            raise DomainError("WORKER_BUSY", str(exc), status_code=409) from exc
+        return {
+            "ok": True,
+            "queued": queued,
+            "upgrade_agent": read_upgrade_agent_status(profile_root),
+        }
+
+    @app.post("/internal/v1/storage/rclone-config", dependencies=[Depends(authorize)])
+    def update_rclone_config(body: dict[str, Any]):
+        from tme3bot.worker.fleet_agent import write_rclone_config
+
+        allowed = {"content_b64", "sha256"}
+        if (
+            set(body) != allowed
+            or not isinstance(body.get("content_b64"), str)
+            or not isinstance(body.get("sha256"), str)
+        ):
+            raise DomainError(
+                "RCLONE_CONFIG_REQUEST_INVALID",
+                "Permintaan sinkronisasi rclone.conf tidak valid.",
+                status_code=422,
+            )
+        profile_root = Path(getattr(context.config, "profile_root", "/data")).resolve()
+        rclone_config_path = Path(
+            getattr(context.config, "rclone_config_path", "/data/.config/rclone.conf")
+        ).resolve()
+        try:
+            return write_rclone_config(
+                rclone_config_path,
+                config_root=profile_root,
+                content_b64=body["content_b64"],
+                expected_sha256=body["sha256"],
+            )
+        except ValueError as exc:
+            raise DomainError("RCLONE_CONFIG_INVALID", str(exc), status_code=422) from exc
 
     @app.get("/internal/v1/utility/runtime-readiness", dependencies=[Depends(authorize)])
     def utility_runtime_readiness():

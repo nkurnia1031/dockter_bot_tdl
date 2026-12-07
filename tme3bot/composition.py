@@ -357,6 +357,18 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         include_local_in_lite=config.gateway_lite_local_stack_enabled,
         local_worker_urls=worker_local_urls(config),
     )
+    from tme3bot.application.fleet_reconciler import FleetReconciler
+
+    fleet_reconciler = FleetReconciler(
+        worker_registry=worker_registry,
+        worker_dispatcher=dispatcher,
+        profile_provisioner=profile_provisioner,
+        profile_distribution_store=profile_distribution_store,
+        profile_distribution_service=profile_distribution_service,
+        rclone_config_path=Path(getattr(config, "rclone_config_path", "/data/.config/rclone.conf")),
+        default_actor_user_id=int(getattr(config, "admin_user_id", 0) or 0),
+    )
+
     context = BackendContext(
         config=config,
         control_plane=control_plane,
@@ -381,6 +393,7 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         profile_provisioner=profile_provisioner,
         profile_distribution_store=profile_distribution_store,
         profile_distribution_service=profile_distribution_service,
+        fleet_reconciler=fleet_reconciler,
         device_auth=device_auth,
         source_repository=source_repository,
         operation_service=operation_service,
@@ -407,6 +420,8 @@ def run_backend(config: AppConfig) -> None:
             context.profile_provisioner.start()
         if context.profile_distribution_service is not None:
             context.profile_distribution_service.start()
+        if context.fleet_reconciler is not None:
+            context.fleet_reconciler.start()
         if context.queue_publisher is not None:
             context.queue_publisher.start()
         # Provisioning and distribution perform synchronous recovery writes
@@ -429,6 +444,8 @@ def run_backend(config: AppConfig) -> None:
             context.profile_provisioner.stop()
         if context.profile_distribution_service is not None:
             context.profile_distribution_service.stop()
+        if context.fleet_reconciler is not None:
+            context.fleet_reconciler.stop()
         if context.queue_publisher is not None:
             context.queue_publisher.stop()
 
