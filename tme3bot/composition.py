@@ -357,6 +357,7 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         include_local_in_lite=config.gateway_lite_local_stack_enabled,
         local_worker_urls=worker_local_urls(config),
     )
+    from pathlib import Path
     from tme3bot.application.fleet_reconciler import FleetReconciler
 
     fleet_reconciler = FleetReconciler(
