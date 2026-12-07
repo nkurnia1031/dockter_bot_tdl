@@ -420,8 +420,9 @@ def run_backend(config: AppConfig) -> None:
             context.profile_provisioner.start()
         if context.profile_distribution_service is not None:
             context.profile_distribution_service.start()
-        if context.fleet_reconciler is not None:
-            context.fleet_reconciler.start()
+        fleet_reconciler = getattr(context, "fleet_reconciler", None)
+        if fleet_reconciler is not None:
+            fleet_reconciler.start()
         if context.queue_publisher is not None:
             context.queue_publisher.start()
         # Provisioning and distribution perform synchronous recovery writes
@@ -444,8 +445,9 @@ def run_backend(config: AppConfig) -> None:
             context.profile_provisioner.stop()
         if context.profile_distribution_service is not None:
             context.profile_distribution_service.stop()
-        if context.fleet_reconciler is not None:
-            context.fleet_reconciler.stop()
+        fleet_reconciler = getattr(context, "fleet_reconciler", None)
+        if fleet_reconciler is not None:
+            fleet_reconciler.stop()
         if context.queue_publisher is not None:
             context.queue_publisher.stop()
 

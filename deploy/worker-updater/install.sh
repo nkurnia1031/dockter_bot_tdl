@@ -5,7 +5,10 @@ set -euo pipefail
 # Auto-detects the running tme3bot-worker container's compose metadata and /data mount.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CID="$(docker ps --format '{{.ID}} {{.Image}}' | awk '/tme3bot-worker/{print $1; exit}')"
+CID="$(docker ps --format '{{.ID}} {{.Names}} {{.Image}}' | awk '/tme3bot-worker/ && ($2 ~ /worker-local/ || $2 ~ /worker-1$/) {print $1; exit}')"
+if [ -z "$CID" ]; then
+  CID="$(docker ps --format '{{.ID}} {{.Image}}' | awk '/tme3bot-worker/{print $1; exit}')"
+fi
 if [ -z "$CID" ]; then
   echo "No running tme3bot-worker container found." >&2
   exit 1
