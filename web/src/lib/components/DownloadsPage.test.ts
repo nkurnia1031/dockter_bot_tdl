@@ -258,4 +258,40 @@ describe('DownloadsPage profile filter', () => {
 
     expect(screen.getByText(/2 artifact dipilih · Est\. 1\.5 GB/)).toBeTruthy();
   });
+
+  it('filters failed artifacts exclusively via the Failed tab', async () => {
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requests.push(url);
+      if (url.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true,
+        actor: { telegram_user_id: 42, profile: 'ruth2', worker_route: 'bot.worker3.naufix.space' },
+        profiles: ['ruth2']
+      }), { status: 200 });
+      if (url.endsWith('/workers')) return new Response(JSON.stringify({ items: [
+        { name: 'bot.worker3.naufix.space', enabled: true }
+      ] }), { status: 200 });
+      if (url.endsWith('/profiles/local')) return new Response(JSON.stringify({
+        profiles: [{ name: 'ruth2', workers: ['bot.worker3.naufix.space'] }]
+      }), { status: 200 });
+      if (url.includes('/downloads/artifacts?') && url.includes('status=pending')) return new Response(JSON.stringify({ items: [
+        { id: 'p1', filename: 'pending-only.json', profile: 'ruth2', worker: 'bot.worker3.naufix.space', status: 'pending', available: true }
+      ], total: 1 }), { status: 200 });
+      if (url.includes('/downloads/artifacts?') && url.includes('status=failed')) return new Response(JSON.stringify({ items: [
+        { id: 'f1', filename: 'Media_mantan_2023-10-22.json', profile: 'ruth2', worker: 'bot.worker3.naufix.space', status: 'failed', available: true, expected_media_bytes: 128357579 }
+      ], total: 1 }), { status: 200 });
+      return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 });
+    }));
+
+    await restoreFullSession();
+    render(DownloadsPage);
+
+    expect(await screen.findByText('pending-only.json')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Failed' }));
+
+    expect(await screen.findByText('Media_mantan_2023-10-22.json')).toBeTruthy();
+    expect(screen.queryByText('pending-only.json')).toBeNull();
+    expect(requests.some((u) => u.includes('/downloads/artifacts?') && u.includes('status=failed'))).toBe(true);
+  });
 });
