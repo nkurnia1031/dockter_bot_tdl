@@ -408,6 +408,48 @@ class DownloadStallAutoSkipTests(unittest.TestCase):
 
             self.assertEqual(tuple(sleeps), SOFT_THROTTLE_COOLDOWN_SECONDS)
 
+    def test_progress_tracker_exposes_per_file_stalled_retrying_skipped_and_done_states(
+        self,
+    ) -> None:
+        from tme3bot.progress import DownloadProgressTracker
+        from tme3bot.tdl_output import parse_tdl_progress_line
+        from dataclasses import replace
+
+        tracker = DownloadProgressTracker()
+        tracker.start_batch("download", 1)
+        tracker.start_json(1, 1, "Media_mantan_2025-10-15.json", [7560, 7569, 7575])
+
+        p_done = parse_tdl_progress_line(
+            "MEDIA VIP(1934574266):7560 -> /workspace/a/7560.mp4 ... done! [4.20 MB in 1.2s; 3.5 MB/s]",
+            "stdout",
+        )
+        p_stuck_t0 = replace(
+            parse_tdl_progress_line(
+                "MEDIA VIP(1934574266):7569 -> /workspace/a/7569.mp4 ... 86.5% [####.] [12.80 MB in 10s; 300 KB/s]",
+                "stdout",
+            ),
+            updated_at=1000.0,
+        )
+        p_stuck_t45 = replace(p_stuck_t0, updated_at=1045.0)
+
+        tracker.update_tdl_progress(p_done)
+        tracker.update_tdl_progress(p_stuck_t0)
+        tracker.update_tdl_progress(p_stuck_t45)
+
+        items = {item["message_id"]: item for item in tracker.snapshot().active_items}
+        self.assertEqual(items[7560]["status"], "done")
+        self.assertEqual(items[7569]["status"], "stalled")
+        self.assertEqual(items[7569]["stalled_seconds"], 45)
+        self.assertEqual(items[7569]["speed_bps"], 0.0)
+
+        tracker.mark_items_retrying([7569])
+        items = {item["message_id"]: item for item in tracker.snapshot().active_items}
+        self.assertEqual(items[7569]["status"], "retrying")
+
+        tracker.mark_items_skipped([7569])
+        items = {item["message_id"]: item for item in tracker.snapshot().active_items}
+        self.assertEqual(items[7569]["status"], "skipped")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -628,6 +628,7 @@ class BatchDownloadService:
 
                     if to_retry and not newly_skipped:
                         retried_ids.update(to_retry)
+                        self.progress_tracker.mark_items_retrying(to_retry)
                         LOGGER.warning(
                             "Download stalled on message ID(s) %s in %s; retrying once",
                             to_retry,
@@ -637,6 +638,7 @@ class BatchDownloadService:
 
                     ids_to_skip = newly_skipped or to_retry
                     skipped_ids.update(ids_to_skip)
+                    self.progress_tracker.mark_items_skipped(sorted(ids_to_skip))
                     if len(skipped_ids) > MAX_AUTOSKIP_IDS_PER_JSON:
                         LOGGER.error(
                             "Too many stalled message IDs (%d > %d) in %s; aborting auto-skip",

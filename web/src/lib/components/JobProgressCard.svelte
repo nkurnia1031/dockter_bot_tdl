@@ -23,6 +23,41 @@
   const uploadTelemetryMissing = $derived(
     job.kind === 'storage_upload' && progress.activeItems.some((active) => active.indeterminate)
   );
+  const downloadFileItems = $derived(
+    job.kind === 'download' ? progress.activeItems : []
+  );
+  const downloadStalledCount = $derived(
+    downloadFileItems.filter((item) => item.status === 'stalled').length
+  );
+  const downloadRetryingCount = $derived(
+    downloadFileItems.filter((item) => item.status === 'retrying').length
+  );
+  const downloadSkippedCount = $derived(
+    downloadFileItems.filter((item) => item.status === 'skipped').length
+  );
+  const downloadDoneCount = $derived(
+    downloadFileItems.filter((item) => item.status === 'done').length
+  );
+
+  function downloadItemStatusLabel(item: Record<string, any>): string {
+    const status = String(item.status || 'downloading');
+    if (status === 'stalled') {
+      return item.stalled_seconds ? `Stuck ${formatDuration(item.stalled_seconds)}` : 'Stuck';
+    }
+    if (status === 'retrying') return 'Retry 1x';
+    if (status === 'skipped') return 'Di-skip';
+    if (status === 'done') return 'Selesai';
+    return 'Downloading';
+  }
+
+  function downloadItemBadgeClass(status: unknown): string {
+    const key = String(status || 'downloading');
+    if (key === 'stalled') return 'bg-rose-500/15 text-rose-400 border-rose-500/30';
+    if (key === 'retrying') return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
+    if (key === 'skipped') return 'bg-slate-500/20 text-slate-300 border-slate-500/30';
+    if (key === 'done') return 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30';
+    return 'bg-sky-500/15 text-sky-300 border-sky-500/30';
+  }
   const showIndeterminate = $derived(
     progress.indeterminate && (activePercent === undefined || uploadTelemetryMissing)
   );
@@ -276,6 +311,36 @@
             <span class="block break-all">{progress.item.path}</span>
           </div>
         {/if}
+        {#if job.kind === 'download' && downloadFileItems.length}
+          <div class="mt-2.5 grid gap-2 sm:grid-cols-2" aria-label="Status download aktif per file">
+            {#each downloadFileItems.slice(0, 4) as fileItem (`${fileItem.message_id ?? fileItem.name ?? ''}`)}
+              <div class={`min-w-0 rounded-lg border p-2 ${fileItem.status === 'stalled' ? 'border-rose-500/40 bg-rose-500/5' : 'border-[var(--line)] bg-[var(--panel-strong)]'}`}>
+                <div class="flex items-center justify-between gap-2">
+                  <b class="min-w-0 truncate text-[11px] font-semibold text-[var(--ink)]" title={fileItem.name || `ID ${fileItem.message_id || ''}`}>
+                    {fileItem.name || `ID ${fileItem.message_id || '?'}`}
+                  </b>
+                  <span class={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${downloadItemBadgeClass(fileItem.status)}`}>
+                    {downloadItemStatusLabel(fileItem)}
+                  </span>
+                </div>
+                <div class="progress-track mt-1.5 !h-1.5">
+                  <div class="progress-fill" style={`width:${fileItem.percent ?? 0}%`}></div>
+                </div>
+                <div class="mt-1 flex justify-between gap-2 font-mono text-[10px] text-[var(--muted)]">
+                  <span>
+                    {formatBytes(fileItem.bytes_current || 0)}
+                    {#if fileItem.speed_bps && fileItem.status === 'downloading'}
+                      · {formatBytes(fileItem.speed_bps)}/dtk
+                    {:else if fileItem.status === 'stalled'}
+                      · 0 B/dtk
+                    {/if}
+                  </span>
+                  <span>{fileItem.percent !== undefined ? `${Number(fileItem.percent).toFixed(1)}%` : '0.0%'}</span>
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
         {#if job.kind === 'storage_upload' && progress.activeItems.length}
           <div class="mt-3 grid gap-2 sm:grid-cols-2" aria-label="Upload Storage aktif per profil">
             {#each progress.activeItems as active (String(active.profile || job.profile) + ':' + String(active.name || '') + ':' + String(active.attempt || 0))}
@@ -402,8 +467,57 @@
         </section>
       {/if}
 
+      {#if job.kind === 'download' && downloadFileItems.length}
+        <section class="mt-4" aria-label="Detail status download per file">
+          <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <b class="text-sm font-extrabold">Status per file</b>
+            <span class="muted text-xs">
+              {downloadFileItems.length} file terpantau
+              {#if downloadStalledCount} · <span class="font-semibold text-rose-400">{downloadStalledCount} stuck</span>{/if}
+              {#if downloadRetryingCount} · <span class="font-semibold text-amber-300">{downloadRetryingCount} retry</span>{/if}
+              {#if downloadSkippedCount} · {downloadSkippedCount} di-skip{/if}
+              {#if downloadDoneCount} · <span class="text-emerald-400">{downloadDoneCount} selesai</span>{/if}
+            </span>
+          </div>
+          <div class="grid max-h-72 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
+            {#each downloadFileItems as fileItem (`detail:${fileItem.message_id ?? fileItem.name ?? ''}`)}
+              <div class={`min-w-0 rounded-xl border p-3 ${fileItem.status === 'stalled' ? 'border-rose-500/40 bg-rose-500/5' : 'border-[var(--line)] bg-[var(--panel-strong)]'}`}>
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0">
+                    <b class="block truncate text-xs font-semibold text-[var(--ink)]" title={fileItem.name || `ID ${fileItem.message_id || ''}`}>
+                      {fileItem.name || `ID ${fileItem.message_id || '?'}`}
+                    </b>
+                    <small class="muted font-mono text-[10px]">
+                      {#if fileItem.message_id}#{fileItem.message_id}{/if}
+                      {#if fileItem.index}{fileItem.message_id ? ' · ' : ''}File {fileItem.index}/{fileItem.total || '?'}{/if}
+                    </small>
+                  </div>
+                  <span class={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-bold ${downloadItemBadgeClass(fileItem.status)}`}>
+                    {downloadItemStatusLabel(fileItem)}
+                  </span>
+                </div>
+                <div class="progress-track mt-2 !h-1.5">
+                  <div class="progress-fill" style={`width:${fileItem.percent ?? 0}%`}></div>
+                </div>
+                <div class="muted mt-1.5 flex flex-wrap justify-between gap-2 font-mono text-[11px]">
+                  <span>
+                    {formatBytes(fileItem.bytes_current || 0)}
+                    {#if fileItem.speed_bps && fileItem.status === 'downloading'}
+                      · {formatBytes(fileItem.speed_bps)}/dtk
+                    {:else if fileItem.status === 'stalled'}
+                      · 0 B/dtk
+                    {/if}
+                  </span>
+                  <span>{fileItem.percent !== undefined ? `${Number(fileItem.percent).toFixed(1)}%` : '0.0%'}</span>
+                </div>
+              </div>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
       <!-- Active File / Item Progress -->
-      {#if job.kind !== 'storage_upload' && progress.item.name}
+      {#if job.kind !== 'storage_upload' && !(job.kind === 'download' && downloadFileItems.length) && progress.item.name}
         <div class="mt-4 rounded-xl border border-[var(--line)] bg-[var(--panel-strong)] p-3.5">
           <div class="flex justify-between gap-3 text-sm">
             <b class="min-w-0 truncate font-semibold">{progress.item.name}</b>

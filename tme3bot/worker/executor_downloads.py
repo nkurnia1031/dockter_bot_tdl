@@ -137,6 +137,11 @@ class DownloadExecutorMixin:
                     "skipped": len(missing_keys),
                 },
                 indeterminate=item_percent is None and snapshot.active,
+                extra=(
+                    {"active_items": list(snapshot.active_items)}
+                    if getattr(snapshot, "active_items", None)
+                    else None
+                ),
                 force=force,
             )
 
