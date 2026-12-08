@@ -1,0 +1,138 @@
+name: Deploy to production
+
+on:
+  workflow_run:
+    workflows:
+      - Publish static web
+      - Build and publish Docker images
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: What to deploy
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - web
+          - gateway
+      sha:
+        description: Full 40-char commit SHA (leave empty for current main HEAD)
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: deploy-tme3bot-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Resolve deploy target and SHA
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WF_NAME: ${{ github.event.workflow_run.name }}
+          WF_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_SHA: ${{ inputs.sha }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            target="${INPUT_TARGET:-both}"
+            sha="${INPUT_SHA:-$GITHUB_SHA}"
+          elif [ "$WF_NAME" = "Publish static web" ]; then
+            target="web"
+            sha="$WF_SHA"
+          elif [ "$WF_NAME" = "Build and publish Docker images" ]; then
+            target="gateway"
+            sha="$WF_SHA"
+          else
+            echo "Unhandled workflow_run: $WF_NAME" >&2
+            exit 1
+          fi
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit SHA: $sha" >&2
+            exit 1
+          fi
+          short_sha="${sha:0:12}"
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "Deploying target=$target sha=$short_sha"
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Deploy static Web UI
+        if: steps.plan.outputs.target == 'web' || steps.plan.outputs.target == 'both'
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          FULL_SHA: ${{ steps.plan.outputs.sha }}
+          SHORT_SHA: ${{ steps.plan.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/deploy_key -p "${DEPLOY_SSH_PORT:-22}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
+            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            "FULL_SHA='${FULL_SHA}' SHORT_SHA='${SHORT_SHA}' bash -s" <<'EOF'
+          set -euo pipefail
+          cd /www/wwwroot/dockter_bot_tdl
+          ASSET="web-dist-${FULL_SHA}.tar.gz"
+          TMP_UI="$(mktemp -d "/www/wwwroot/.tme3bot-ui-releases/release-${SHORT_SHA}.XXXXXX")"
+          trap 'rm -rf "$TMP_UI"' EXIT
+          gh release download web-latest -p "$ASSET" -p "${ASSET}.sha256" -D "$TMP_UI" --clobber
+          (cd "$TMP_UI" && sha256sum -c "${ASSET}.sha256")
+          mkdir -p "$TMP_UI/dist"
+          tar -xzf "$TMP_UI/$ASSET" -C "$TMP_UI/dist"
+          rsync -a --delete --exclude='.user.ini' --exclude='.well-known' \
+            "$TMP_UI/dist/" /www/wwwroot/ui.utama.naufix.space/
+          chown -R www:www /www/wwwroot/ui.utama.naufix.space/
+          echo "Web UI deployed: ${SHORT_SHA}"
+          EOF
+
+      - name: Deploy Gateway and worker-local
+        if: steps.plan.outputs.target == 'gateway' || steps.plan.outputs.target == 'both'
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          SHORT_SHA: ${{ steps.plan.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/deploy_key -p "${DEPLOY_SSH_PORT:-22}" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
+            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            "SHORT_SHA='${SHORT_SHA}' bash -s" <<'EOF'
+          set -euo pipefail
+          cd /www/wwwroot/dockter_bot_tdl
+          sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG=${SHORT_SHA}/" .env
+          docker compose -p tme3bot-gateway --profile full -f docker-compose.gateway.yml pull
+          docker compose -p tme3bot-gateway --profile full -f docker-compose.gateway.yml up -d
+          docker ps --filter "name=tme3bot-gateway" --format "table {{.Names}}\t{{.Image}}\t{{.Status}}"
+          echo "Gateway deployed: ${SHORT_SHA} (FleetReconciler will auto-upgrade idle remote workers)"
+          EOF
