@@ -68,6 +68,8 @@
   let syncing = $state(false);
   let catalogRefreshing = $state(false);
   let advancedFiltersOpen = $state(false);
+  let pageSize = $state<number>(20);
+  let currentPage = $state<number>(1);
   let message = $state('');
   let profileFilter = $state('');
   let workerFilter = $state('');
@@ -122,6 +124,15 @@
     }, 0)
   );
   let allVisibleSelected = $derived(selectable.length > 0 && selectable.every((item) => selected.includes(item.id)));
+  let totalPages = $derived(pageSize <= 0 ? 1 : Math.max(1, Math.ceil(visible.length / pageSize)));
+  let safePage = $derived(Math.min(Math.max(1, currentPage), totalPages));
+  let paginated = $derived(
+    pageSize <= 0
+      ? visible
+      : visible.slice((safePage - 1) * pageSize, safePage * pageSize)
+  );
+  let pageStart = $derived(visible.length === 0 ? 0 : (safePage - 1) * (pageSize <= 0 ? visible.length : pageSize) + 1);
+  let pageEnd = $derived(visible.length === 0 ? 0 : Math.min(visible.length, pageStart + paginated.length - 1));
   let hasAdvancedFilterValues = $derived(Boolean(labelFilter.trim() || chatRefFilter.trim()));
   let leadActiveJob = $derived(activeDownloadJobs[0] || null);
 
@@ -307,6 +318,7 @@
   async function changeFilter() {
     const request = ++generation;
     selected = [];
+    currentPage = 1;
     syncing = false;
     pending = true;
     try {
@@ -340,7 +352,7 @@
   });
 </script>
 
-<div class="flex flex-col gap-3 lg:h-[calc(100vh-5.5rem)] lg:overflow-hidden">
+<div class="flex flex-col gap-2.5 md:h-[calc(100vh-5.5rem)] md:overflow-hidden">
   <!-- Compact 1-Row Header & Top-Level Workspace Tabs (PikPak / Rclone Principle) -->
   <header class="flex shrink-0 flex-wrap items-center justify-between gap-3">
     <div class="flex items-center gap-3">
@@ -586,107 +598,168 @@
         </div>
       {/if}
 
-      <!-- Internal Viewport-Locked Table Scroll -->
-      <div class="responsive-card-table min-h-0 flex-1 overflow-y-auto overflow-x-auto">
-        <table class="mobile-card-table w-full text-left text-xs sm:text-sm">
-          <thead class="sticky top-0 z-10 border-b border-[var(--line)] bg-[var(--panel-strong)] text-[11px] uppercase text-[var(--muted)]">
-            <tr>
-              <th class="w-10 px-3 py-2.5">Pilih</th>
-              <th class="px-2 py-2.5">Artifact</th>
-              <th class="px-2 py-2.5">Origin</th>
-              <th class="px-2 py-2.5">Media & Ukuran</th>
-              <th class="px-2 py-2.5">Status</th>
-              <th class="px-2 py-2.5">Waktu</th>
-              <th class="px-3 py-2.5 text-right">Aksi</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-[var(--line)]">
-            {#each visible as item (item.id)}
-              <tr class="hover:bg-[var(--brand-soft)]/35">
-                <td class="px-3 py-2.5" data-label="Pilih">
-                  <input
-                    type="checkbox"
-                    checked={selected.includes(item.id)}
-                    disabled={pending || syncing || !(item.available ?? true) || !['pending', 'failed'].includes(item.status)}
-                    onchange={() => toggle(item)}
-                  />
-                </td>
-                <td class="max-w-[280px] px-2 py-2.5" data-label="Artifact">
-                  <b class="block truncate" title={item.filename}>{item.filename}</b>
-                  <p class="muted truncate text-xs">{item.label || item.chat_ref || '-'}</p>
+      <!-- Internal Viewport-Locked Unified Responsive List (1-Row Grid >= md, Compact 2-Line < md) -->
+      <div class="min-h-0 flex-1 overflow-y-auto">
+        <div class="sticky top-0 z-10 hidden border-b border-[var(--line)] bg-[var(--panel-strong)] px-3 py-2 text-[11px] font-bold uppercase text-[var(--muted)] md:grid md:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] md:items-center md:gap-2">
+          <span class="sr-only">Pilih</span>
+          <span>Artifact</span>
+          <span>Origin</span>
+          <span>Media & Ukuran</span>
+          <span>Status</span>
+          <span class="text-right">Aksi</span>
+        </div>
+
+        <ul class="divide-y divide-[var(--line)]">
+          {#each paginated as item (item.id)}
+            <li class="px-3 py-2 text-xs hover:bg-[var(--brand-soft)]/35 md:grid md:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] md:items-center md:gap-2">
+              <!-- Checkbox + Filename (row 1 on narrow, col 1-2 on desktop) -->
+              <div class="flex items-center gap-2 md:contents">
+                <input
+                  type="checkbox"
+                  class="shrink-0"
+                  checked={selected.includes(item.id)}
+                  disabled={pending || syncing || !(item.available ?? true) || !['pending', 'failed'].includes(item.status)}
+                  onchange={() => toggle(item)}
+                />
+                <div class="min-w-0 flex-1">
+                  <b class="block truncate text-xs font-semibold text-[var(--ink)]" title={item.filename}>{item.filename}</b>
+                  <p class="muted truncate text-[11px]">
+                    {item.label || item.chat_ref || '-'} · {formatDate(item.completed_at || item.created_at)}
+                  </p>
                   {#if item.error}
-                    <p class="mt-0.5 max-w-64 truncate text-xs text-rose-500">{item.error}</p>
+                    <p class="mt-0.5 truncate text-[11px] text-rose-500" title={item.error}>{item.error}</p>
                   {/if}
-                </td>
-                <td class="px-2 py-2.5" data-label="Origin">
-                  <span class="badge">{item.profile || '-'}</span>
-                  <div class="muted mt-0.5 text-[11px]">{item.worker || 'local'}</div>
-                </td>
-                <td class="px-2 py-2.5" data-label="Media & Ukuran">
+                </div>
+              </div>
+
+              <!-- Origin + Media + Status + Action (compact row 2 on narrow, cols 3-6 on desktop) -->
+              <div class="mt-1.5 flex flex-wrap items-center justify-between gap-2 pl-6 md:contents">
+                <div class="flex min-w-0 items-center gap-1.5 md:block">
+                  <span class="badge !text-[10px]">{item.profile || '-'}</span>
+                  <div class="muted truncate text-[10px] md:mt-0.5" title={item.worker || 'local'}>
+                    {item.worker || 'local'}
+                  </div>
+                </div>
+
+                <div class="flex items-center gap-1.5 md:block">
                   <b class="font-mono text-xs">{formatBytes(item.actual_downloaded_bytes ?? item.expected_media_bytes ?? item.json_bytes)}</b>
-                  <div class="muted text-[11px]">
+                  <div class="muted text-[10px]">
                     {item.message_count ?? '?'} pesan · {item.media_count ?? '?'} media
                     {#if item.photo_count !== undefined || item.video_count !== undefined}
                       ({item.photo_count ?? 0}F/{item.video_count ?? 0}V)
                     {/if}
                   </div>
-                </td>
-                <td class="px-2 py-2.5" data-label="Status">
-                  <span class={`badge ${item.status}`}>{item.status}</span>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-1">
+                  <span class={`badge !text-[10px] ${item.status}`}>{item.status}</span>
                   {#if !(item.available ?? true)}
-                    <span class="badge failed ml-1">File tidak tersedia</span>
+                    <span class="badge failed !text-[10px]">File tidak tersedia</span>
                   {/if}
                   {#if ['pending', 'failed'].includes(item.status) && downloadReadiness(item).status !== 'ready'}
-                    <span class="badge ml-1" title={downloadReadiness(item).reason_code}>Scan terakhir: belum siap</span>
+                    <span class="badge !text-[10px]" title={downloadReadiness(item).reason_code}>Scan terakhir: belum siap</span>
                   {/if}
-                </td>
-                <td class="whitespace-nowrap px-2 py-2.5 text-xs" data-label="Waktu">
-                  {formatDate(item.completed_at || item.created_at)}
-                </td>
-                <td class="px-3 py-2.5" data-label="Aksi">
-                  <div class="flex justify-end gap-1">
-                    {#if activeTab === 'archived'}
-                      <button class="button secondary !px-2.5 !py-1 text-xs" onclick={() => restore(item)}>
-                        <RotateCcw size={13} /> Restore
-                      </button>
-                      <button
-                        class="button danger !px-2.5 !py-1 text-xs"
-                        onclick={() => {
-                          selected = [item.id];
-                          confirm = 'purge';
-                        }}
-                      >
-                        <Trash2 size={13} /> Purge
-                      </button>
-                    {:else if activeTab === 'history' && item.status === 'downloaded'}
-                      <button class="button secondary !px-2.5 !py-1 text-xs" onclick={() => archive(item)}>
-                        <Archive size={13} /> Archive
-                      </button>
-                    {:else if ['pending', 'failed'].includes(item.status) && Boolean(item.available ?? true)}
-                      <button
-                        class="button secondary !px-2.5 !py-1 text-xs"
-                        onclick={() => start([item.id])}
-                        disabled={pending || syncing}
-                      >
-                        <Play size={13} /> Mulai
-                      </button>
-                    {:else}
-                      <span class="muted text-xs">Tidak ada aksi</span>
-                    {/if}
-                  </div>
-                </td>
-              </tr>
-            {:else}
-              <tr>
-                <td colspan="7" class="empty-table-cell py-14 text-center">
-                  <History class="mx-auto mb-2 text-violet-400" />
-                  <b>Tidak ada artifact pada tab ini.</b>
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
+                </div>
+
+                <div class="flex justify-end gap-1">
+                  {#if activeTab === 'archived'}
+                    <button class="button secondary !px-2 !py-1 text-[11px]" onclick={() => restore(item)}>
+                      <RotateCcw size={12} /> Restore
+                    </button>
+                    <button
+                      class="button danger !px-2 !py-1 text-[11px]"
+                      onclick={() => {
+                        selected = [item.id];
+                        confirm = 'purge';
+                      }}
+                    >
+                      <Trash2 size={12} /> Purge
+                    </button>
+                  {:else if activeTab === 'history' && item.status === 'downloaded'}
+                    <button class="button secondary !px-2 !py-1 text-[11px]" onclick={() => archive(item)}>
+                      <Archive size={12} /> Archive
+                    </button>
+                  {:else if ['pending', 'failed'].includes(item.status) && Boolean(item.available ?? true)}
+                    <button
+                      class="button secondary !px-2.5 !py-1 text-[11px]"
+                      onclick={() => start([item.id])}
+                      disabled={pending || syncing}
+                    >
+                      <Play size={12} /> Mulai
+                    </button>
+                  {:else}
+                    <span class="muted text-[11px]">-</span>
+                  {/if}
+                </div>
+              </div>
+            </li>
+          {:else}
+            <li class="py-12 text-center">
+              <History class="mx-auto mb-2 text-violet-400" />
+              <b>Tidak ada artifact pada tab ini.</b>
+            </li>
+          {/each}
+        </ul>
       </div>
+
+      <!-- Pinned Pagination Footer (Always visible without page scroll) -->
+      {#if visible.length > 0}
+        <footer
+          class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--panel-strong)] px-3 py-2 text-xs"
+          aria-label="Navigasi halaman artifact"
+        >
+          <div class="flex items-center gap-2">
+            <span class="muted font-mono">
+              Menampilkan {pageStart}–{pageEnd} dari {visible.length}
+            </span>
+            <label class="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--muted)]">
+              <span>Per halaman</span>
+              <select
+                class="field !w-auto !px-2 !py-1 text-xs"
+                aria-label="Jumlah per halaman"
+                value={String(pageSize)}
+                onchange={(event) => {
+                  pageSize = Number(event.currentTarget.value);
+                  currentPage = 1;
+                }}
+              >
+                <option value="10">10</option>
+                <option value="20">20</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+                <option value="0">Semua</option>
+              </select>
+            </label>
+          </div>
+          {#if totalPages > 1}
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                class="button secondary !px-2.5 !py-1 text-xs"
+                disabled={safePage <= 1}
+                onclick={() => {
+                  currentPage = Math.max(1, safePage - 1);
+                }}
+              >
+                ← Sebelumnya
+              </button>
+              <span class="px-1.5 font-mono text-xs font-bold">
+                Hal {safePage} / {totalPages}
+              </span>
+              <button
+                type="button"
+                class="button secondary !px-2.5 !py-1 text-xs"
+                disabled={safePage >= totalPages}
+                onclick={() => {
+                  currentPage = Math.min(totalPages, safePage + 1);
+                }}
+              >
+                Berikutnya →
+              </button>
+            </div>
+          {/if}
+        </footer>
+      {/if}
     </section>
   {/if}
 

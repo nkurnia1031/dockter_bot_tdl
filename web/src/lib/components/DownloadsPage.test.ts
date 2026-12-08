@@ -338,4 +338,47 @@ describe('DownloadsPage profile filter', () => {
     const monitorTab = screen.getByRole('tab', { name: /Monitor Job/ });
     await waitFor(() => expect(monitorTab.getAttribute('aria-selected')).toBe('true'));
   });
+
+  it('paginates long artifact lists (20 per page by default) and navigates pages cleanly', async () => {
+    const items = Array.from({ length: 25 }, (_, index) => ({
+      id: `item-${index + 1}`,
+      filename: `Media_mantan_2025-${String(index + 1).padStart(2, '0')}.json`,
+      profile: 'ruth2',
+      worker: 'bot.worker3.naufix.space',
+      status: 'pending',
+      available: true,
+      created_at: `2026-12-08T00:${String(59 - index).padStart(2, '0')}:00Z`
+    }));
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true,
+        actor: { telegram_user_id: 42, profile: 'ruth2', worker_route: 'bot.worker3.naufix.space' },
+        profiles: ['ruth2']
+      }), { status: 200 });
+      if (url.endsWith('/workers')) return new Response(JSON.stringify({ items: [
+        { name: 'bot.worker3.naufix.space', enabled: true }
+      ] }), { status: 200 });
+      if (url.endsWith('/profiles/local')) return new Response(JSON.stringify({
+        profiles: [{ name: 'ruth2', workers: ['bot.worker3.naufix.space'] }]
+      }), { status: 200 });
+      if (url.includes('/downloads/artifacts?') && url.includes('status=pending')) {
+        return new Response(JSON.stringify({ items, total: items.length }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 });
+    }));
+
+    await restoreFullSession();
+    render(DownloadsPage);
+
+    expect(await screen.findByText('Media_mantan_2025-01.json')).toBeTruthy();
+    expect(screen.getByText('Menampilkan 1–20 dari 25')).toBeTruthy();
+    expect(screen.getByText('Hal 1 / 2')).toBeTruthy();
+    expect(screen.queryByText('Media_mantan_2025-21.json')).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Berikutnya →' }));
+    expect(await screen.findByText('Media_mantan_2025-21.json')).toBeTruthy();
+    expect(screen.getByText('Menampilkan 21–25 dari 25')).toBeTruthy();
+    expect(screen.getByText('Hal 2 / 2')).toBeTruthy();
+  });
 });
