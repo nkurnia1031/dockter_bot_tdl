@@ -331,6 +331,46 @@ class SubprocessRunner:
         self._last_progress_signature: tuple[Any, ...] | None = None
         self._last_transfer_progress_at: float | None = None
         self._last_transferred_bytes = 0
+        self._transferred_by_item: dict[str, int] = {}
+
+    def _reset_transfer_tracking(self, started_monotonic: float | None = None) -> None:
+        now = self._clock.monotonic() if started_monotonic is None else started_monotonic
+        with self._lock:
+            self._last_transfer_progress_at = now
+            self._last_transferred_bytes = 0
+            self._transferred_by_item = {}
+
+    def _record_transfer_progress(self, progress: CommandProgress) -> None:
+        line_lower = progress.line.lower()
+        is_terminal = "... done!" in line_lower or "... skip" in line_lower
+        item_key = (
+            f"msg:{progress.message_id}"
+            if progress.message_id is not None
+            else (f"file:{progress.file_name}" if progress.file_name else "__default__")
+        )
+        transferred_bytes = progress.transferred_bytes
+        with self._lock:
+            if is_terminal:
+                if transferred_bytes is not None:
+                    prev = self._transferred_by_item.get(item_key, -1)
+                    if transferred_bytes > prev:
+                        self._transferred_by_item[item_key] = transferred_bytes
+                    if transferred_bytes > self._last_transferred_bytes:
+                        self._last_transferred_bytes = transferred_bytes
+                self._last_transfer_progress_at = self._clock.monotonic()
+                return
+            if transferred_bytes is None:
+                return
+            prev = self._transferred_by_item.get(item_key, -1)
+            if transferred_bytes > prev:
+                self._transferred_by_item[item_key] = transferred_bytes
+                if transferred_bytes > self._last_transferred_bytes:
+                    self._last_transferred_bytes = transferred_bytes
+                # Only count positive byte advancement (or advancement beyond an
+                # initial 0 B registration) so a file stuck at 0 B cannot keep
+                # resetting the stall timer while other files are stalled.
+                if transferred_bytes > 0 or prev >= 0:
+                    self._last_transfer_progress_at = self._clock.monotonic()
 
     @staticmethod
     def _emit_raw_output(
@@ -417,8 +457,7 @@ class SubprocessRunner:
                 self._current_owner = command_owner
                 self._last_output_at = started_at
                 self._last_progress_signature = None
-                self._last_transfer_progress_at = started_monotonic
-                self._last_transferred_bytes = 0
+                self._reset_transfer_tracking(started_monotonic)
         except OSError as exc:
             self._emit_raw_output(
                 raw_output_callback,
@@ -489,7 +528,7 @@ class SubprocessRunner:
                     and self._is_transfer_stalled(transfer_stall_timeout_seconds)
                 ):
                     LOGGER.error(
-                        "%s upload made no byte progress for %ss; terminating process",
+                        "%s transfer made no byte progress for %ss; terminating process",
                         log_prefix,
                         transfer_stall_timeout_seconds,
                     )
@@ -525,6 +564,7 @@ class SubprocessRunner:
                     self._last_progress_signature = None
                     self._last_transfer_progress_at = None
                     self._last_transferred_bytes = 0
+                    self._transferred_by_item = {}
                     self._paused = False
                     self._pause_requested = False
                     self._pause_owner = None
@@ -771,12 +811,7 @@ class SubprocessRunner:
                 ):  # pragma: no cover - progress UI should never kill tdl
                     LOGGER.exception("Progress callback failed")
 
-            transferred_bytes = progress.transferred_bytes
-            if transferred_bytes is not None:
-                with self._lock:
-                    if transferred_bytes > self._last_transferred_bytes:
-                        self._last_transferred_bytes = transferred_bytes
-                        self._last_transfer_progress_at = self._clock.monotonic()
+            self._record_transfer_progress(progress)
 
             if stream_name == "stderr":
                 LOGGER.warning("%s stderr | %s", log_prefix, clean_line)
@@ -1539,6 +1574,7 @@ class TDLClient:
             env=self._command_env(),
             log_prefix=f"{self.log_prefix}:download",
             stall_timeout_seconds=self.stall_timeout_seconds,
+            transfer_stall_timeout_seconds=self.stall_timeout_seconds,
             progress_callback=self.progress_callback,
             output_callback=self.output_callback,
             **({"raw_output_callback": self.raw_output_callback} if self.raw_output_callback is not None else {}),
@@ -1568,6 +1604,7 @@ class TDLClient:
             env=self._command_env(),
             log_prefix=f"{self.log_prefix}:download-url",
             stall_timeout_seconds=self.stall_timeout_seconds,
+            transfer_stall_timeout_seconds=self.stall_timeout_seconds,
             progress_callback=self.progress_callback,
             output_callback=self.output_callback,
             **({"raw_output_callback": self.raw_output_callback} if self.raw_output_callback is not None else {}),

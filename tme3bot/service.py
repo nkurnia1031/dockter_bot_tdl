@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import re
 import shutil
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,8 +15,18 @@ from tme3bot.config import AppConfig
 from tme3bot.media import has_downloadable_media, is_image_message
 from tme3bot.progress import DownloadProgressTracker
 from tme3bot.state import SourceState, StateStore
-from tme3bot.tdl import ExportResult, TDLClient, TDLCommandError, TDLStalledError
+from tme3bot.tdl import (
+    ExportResult,
+    TDLClient,
+    TDLCommandError,
+    TDLStalledError,
+    TDLTransferStalledError,
+)
 from tme3bot.url_parser import ParsedTme3Url, parse_tme3_url, slugify_label
+
+LOGGER = logging.getLogger(__name__)
+_STALLED_ITEM_RE = re.compile(r":(\d+)\s*->\s*")
+MAX_AUTOSKIP_IDS_PER_JSON = 20
 
 
 @dataclass(frozen=True)
@@ -40,6 +52,7 @@ class DownloadedJsonResult:
     download_dir: Path
     status: str
     error: str | None = None
+    skipped_message_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -447,21 +460,16 @@ class BatchDownloadService:
                 download_dir = (download_dir_overrides or {}).get(
                     export_json, self._download_dir_for_export(export_json)
                 )
+                skipped_ids: list[int] = []
                 try:
                     download_dir.mkdir(parents=True, exist_ok=True)
                     self.progress_tracker.set_phase("warmup")
                     client = tdl_client or self.tdl_client
                     self._warmup_if_needed(export_json, download_dir, client=client)
                     self.progress_tracker.set_phase("downloading")
-                    try:
-                        client.download(export_json, download_dir)
-                    except TDLCommandError as exc:
-                        if not self._is_chat_id_invalid(exc):
-                            raise
-                        self.progress_tracker.set_phase("warmup")
-                        self._force_warmup(export_json, download_dir, exc, client=client)
-                        self.progress_tracker.set_phase("downloading")
-                        client.download(export_json, download_dir)
+                    skipped_ids = self._download_with_stall_recovery(
+                        client, export_json, download_dir
+                    )
                 except Exception as exc:
                     if retain_json_on_failure:
                         failed_path = export_json
@@ -485,7 +493,7 @@ class BatchDownloadService:
                             error=error,
                         )
                     )
-                    if isinstance(exc, TDLStalledError):
+                    if isinstance(exc, (TDLStalledError, TDLTransferStalledError)):
                         # A stalled TDL process must stop the batch so the
                         # worker can publish a cancelled/stalled terminal
                         # event instead of silently moving on to another JSON.
@@ -507,6 +515,7 @@ class BatchDownloadService:
                         json_path=done_path,
                         download_dir=download_dir,
                         status=result_status,
+                        skipped_message_ids=tuple(skipped_ids),
                     )
                 )
         finally:
@@ -522,6 +531,111 @@ class BatchDownloadService:
             failed_count=failed_count,
             results=results,
         )
+
+    def _download_with_stall_recovery(
+        self,
+        client: TDLClient,
+        export_json: Path,
+        download_dir: Path,
+    ) -> list[int]:
+        """Run ``tdl dl`` with retry-once + auto-skip for repeatedly stalled items.
+
+        When a transfer stalls on specific message ID(s):
+        1. First stall on an ID retries once (fresh connection, ``--continue --skip-same``).
+        2. Second stall on the same ID auto-skips that ID by writing a filtered
+           temporary export JSON without it and continuing the remaining messages.
+        """
+        retried_ids: set[int] = set()
+        skipped_ids: set[int] = set()
+        blind_retried = False
+        warmup_retried = False
+        temp_filtered_path: Path | None = None
+        active_json = export_json
+
+        try:
+            while True:
+                try:
+                    client.download(active_json, download_dir)
+                    return sorted(skipped_ids)
+                except (TDLTransferStalledError, TDLStalledError) as exc:
+                    stalled_ids = extract_stalled_message_ids(
+                        getattr(exc, "stdout", "") or "",
+                        getattr(exc, "stderr", "") or "",
+                    )
+                    if not stalled_ids:
+                        if isinstance(exc, TDLTransferStalledError) and not blind_retried:
+                            blind_retried = True
+                            LOGGER.warning(
+                                "Download transfer stalled in %s without identifiable message ID; retrying once",
+                                export_json.name,
+                            )
+                            continue
+                        raise
+
+                    newly_skipped = [
+                        mid for mid in stalled_ids if mid in retried_ids and mid not in skipped_ids
+                    ]
+                    to_retry = [mid for mid in stalled_ids if mid not in retried_ids]
+
+                    if to_retry and not newly_skipped:
+                        retried_ids.update(to_retry)
+                        LOGGER.warning(
+                            "Download stalled on message ID(s) %s in %s; retrying once",
+                            to_retry,
+                            export_json.name,
+                        )
+                        continue
+
+                    ids_to_skip = newly_skipped or to_retry
+                    skipped_ids.update(ids_to_skip)
+                    if len(skipped_ids) > MAX_AUTOSKIP_IDS_PER_JSON:
+                        LOGGER.error(
+                            "Too many stalled message IDs (%d > %d) in %s; aborting auto-skip",
+                            len(skipped_ids),
+                            MAX_AUTOSKIP_IDS_PER_JSON,
+                            export_json.name,
+                        )
+                        raise
+
+                    if temp_filtered_path is None:
+                        with tempfile.NamedTemporaryFile(
+                            mode="w",
+                            encoding="utf-8",
+                            prefix=f".{export_json.stem}.autoskip-",
+                            suffix=".json",
+                            dir=str(export_json.parent),
+                            delete=False,
+                        ) as handle:
+                            temp_filtered_path = Path(handle.name)
+
+                    remaining = filter_export_json_excluding_ids(
+                        export_json, temp_filtered_path, skipped_ids
+                    )
+                    LOGGER.warning(
+                        "Auto-skipping repeatedly stalled message ID(s) %s in %s (%d messages remaining)",
+                        sorted(ids_to_skip),
+                        export_json.name,
+                        remaining,
+                    )
+                    if remaining <= 0:
+                        return sorted(skipped_ids)
+                    active_json = temp_filtered_path
+                except TDLCommandError as exc:
+                    if warmup_retried or not self._is_chat_id_invalid(exc):
+                        raise
+                    warmup_retried = True
+                    self.progress_tracker.set_phase("warmup")
+                    self._force_warmup(export_json, download_dir, exc, client=client)
+                    self.progress_tracker.set_phase("downloading")
+        finally:
+            if temp_filtered_path is not None:
+                try:
+                    temp_filtered_path.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.warning(
+                        "Failed to remove temporary filtered export %s",
+                        temp_filtered_path,
+                    )
 
     def _download_dir_for_export(self, export_json: Path) -> Path:
         metadata = self._read_export_metadata(export_json)
@@ -662,6 +776,52 @@ def build_telegram_message_url(chat_ref: str, message_id: int) -> str:
         return f"https://t.me/c/{numeric}/{message_id}"
 
     return f"https://t.me/{cleaned}/{message_id}"
+
+
+def extract_stalled_message_ids(stdout: str, stderr: str = "") -> list[int]:
+    """Extract sorted message IDs that were actively downloading but never finished."""
+    active_ids: set[int] = set()
+    completed_ids: set[int] = set()
+    combined = f"{stdout or ''}\n{stderr or ''}"
+    for raw_line in combined.splitlines():
+        match = _STALLED_ITEM_RE.search(raw_line)
+        if not match:
+            continue
+        message_id = int(match.group(1))
+        lowered = raw_line.lower()
+        if "... done!" in lowered or "... skip" in lowered:
+            completed_ids.add(message_id)
+        elif "%" in raw_line or " in " in lowered:
+            active_ids.add(message_id)
+    return sorted(active_ids - completed_ids)
+
+
+def filter_export_json_excluding_ids(
+    src: Path, dst: Path, exclude_ids: set[int]
+) -> int:
+    """Write a copy of a TDL export JSON excluding ``exclude_ids``; return remaining count."""
+    payload = json.loads(src.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"Invalid export JSON payload in {src}")
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        messages = []
+    filtered_messages = [
+        message
+        for message in messages
+        if not (
+            isinstance(message, dict)
+            and isinstance(message.get("id"), int)
+            and message["id"] in exclude_ids
+        )
+    ]
+    filtered_payload = dict(payload)
+    filtered_payload["messages"] = filtered_messages
+    dst.write_text(
+        json.dumps(filtered_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return len(filtered_messages)
 
 
 def media_ids_in_export(export_json: Path) -> list[int]:
