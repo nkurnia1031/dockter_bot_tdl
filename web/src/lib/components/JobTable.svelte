@@ -15,7 +15,7 @@
   type Job = Record<string, any>;
   type JobEvent = Record<string, any>;
   type PollingMode = 'active' | 'activity';
-  let { kind = '', title = 'Aktivitas terbaru', worker = '', profile = '', scope = 'global', status = '', quickMode = false, retryable = false, view = 'all', pollingMode = 'active' }: { kind?: string; title?: string; worker?: string; profile?: string; scope?: 'current'|'global'; status?: string; quickMode?: boolean; retryable?: boolean; view?: 'all'|'active'|'history'; pollingMode?: PollingMode } = $props();
+  let { kind = '', title = 'Aktivitas terbaru', worker = '', profile = '', scope = 'global', status = '', quickMode = false, retryable = false, view = 'all', pollingMode = 'active', onActiveJobsChange }: { kind?: string; title?: string; worker?: string; profile?: string; scope?: 'current'|'global'; status?: string; quickMode?: boolean; retryable?: boolean; view?: 'all'|'active'|'history'; pollingMode?: PollingMode; onActiveJobsChange?: (jobs: Job[]) => void } = $props();
   let jobs = $state<Job[]>([]);
   let monitorMetrics = $state<Record<string, any> | null>(null);
   let error = $state('');
@@ -61,6 +61,9 @@
     }
     return String(left.id || '').localeCompare(String(right.id || ''));
   }));
+  $effect(() => {
+    onActiveJobsChange?.(activeJobs);
+  });
   const canRefreshLiteProgress = $derived(isLite && pollingMode === 'activity' && view !== 'history' && activeJobs.length > 0);
   const historyJobs = $derived(visibleJobs.filter((job) => !active(job)));
   const liteStatusLabel = (status: string) => ({

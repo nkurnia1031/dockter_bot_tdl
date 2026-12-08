@@ -294,4 +294,48 @@ describe('DownloadsPage profile filter', () => {
     expect(screen.queryByText('pending-only.json')).toBeNull();
     expect(requests.some((u) => u.includes('/downloads/artifacts?') && u.includes('status=failed'))).toBe(true);
   });
+
+  it('switches to Monitor Job automatically after starting a download and toggles advanced filters', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true,
+        actor: { telegram_user_id: 42, profile: 'ruth2', worker_route: 'bot.worker3.naufix.space' },
+        profiles: ['ruth2']
+      }), { status: 200 });
+      if (url.endsWith('/workers')) return new Response(JSON.stringify({ items: [
+        { name: 'bot.worker3.naufix.space', enabled: true }
+      ] }), { status: 200 });
+      if (url.endsWith('/profiles/local')) return new Response(JSON.stringify({
+        profiles: [{ name: 'ruth2', workers: ['bot.worker3.naufix.space'] }]
+      }), { status: 200 });
+      if (url.includes('/downloads/artifacts?') && url.includes('status=pending')) return new Response(JSON.stringify({ items: [
+        { id: 'a1', filename: 'Media_mantan_2025-10-15.json', profile: 'ruth2', worker: 'bot.worker3.naufix.space', status: 'pending', available: true }
+      ], total: 1 }), { status: 200 });
+      if (url.endsWith('/downloads/batch') && method === 'POST') return new Response(JSON.stringify({ groups: [{ profile: 'ruth2', worker: 'bot.worker3.naufix.space', job_id: 'job-1' }] }), { status: 200 });
+      if (url.includes('/jobs')) return new Response(JSON.stringify({ items: [
+        { id: 'job-1', kind: 'download', status: 'running', profile: 'ruth2', worker: 'bot.worker3.naufix.space', created_at: '2026-12-08T09:00:00Z', progress: { phase: 'downloading', batch: { name: 'Media_mantan_2025-10-15.json' } } }
+      ] }), { status: 200 });
+      return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 });
+    }));
+
+    await restoreFullSession();
+    render(DownloadsPage);
+
+    expect(await screen.findByText('Media_mantan_2025-10-15.json')).toBeTruthy();
+    // Active job 1-line summary bar should appear while on Antrean & Artifact tab
+    expect(await screen.findByText(/1 job download berjalan/)).toBeTruthy();
+
+    // Advanced filters collapsed by default, revealed on toggle
+    expect(screen.queryByLabelText('Label')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: /Filter lanjutan/ }));
+    expect(screen.getByLabelText('Label')).toBeTruthy();
+    expect(screen.getByLabelText('Referensi chat')).toBeTruthy();
+
+    // Clicking Mulai switches workspace tab to Monitor Job automatically
+    await fireEvent.click(screen.getByRole('button', { name: 'Mulai' }));
+    const monitorTab = screen.getByRole('tab', { name: /Monitor Job/ });
+    await waitFor(() => expect(monitorTab.getAttribute('aria-selected')).toBe('true'));
+  });
 });
