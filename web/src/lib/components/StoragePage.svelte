@@ -613,7 +613,10 @@
     } finally { revokeSubmitting = false; }
   }
   async function loadRcloneRemotes(selectedWorker = worker) {
-    if (!selectedWorker || provider !== 'rclone' || !rcloneWorkerAvailable) return;
+    if (!selectedWorker || provider !== 'rclone' || !rcloneWorkerAvailable) {
+      rcloneRemotesLoading = false;
+      return;
+    }
     const request = ++rcloneRemotesGeneration;
     rcloneRemotesLoading = true;
     try {
@@ -732,7 +735,6 @@
     storageScanMessage='';
     storageScanError='';
     storageScanProfiles=[];
-    rcloneRemotesGeneration++;
     rcloneRemotes=[];
     selectedRcloneRemote='';
     remoteGeneration++;
@@ -745,6 +747,10 @@
     clearRcloneSelection();
     publicLinks=[];
     remoteData={path:'',breadcrumbs:[],items:[],total:0,limit:100,offset:0};
+    if (provider !== 'rclone' || !rcloneWorkerAvailable) {
+      rcloneRemotesGeneration++;
+      rcloneRemotesLoading = false;
+    }
   }
   function openRemoteFolder(path:string) {
     rcloneView='active';
