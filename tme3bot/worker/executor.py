@@ -3674,11 +3674,213 @@ class WorkerJobExecutor(
         self._submit_cursor_commit(command, commit, request)
 
 
+    def _run_advanced_export(
+        self,
+        command: dict[str, Any],
+        runtime: Any,
+        reporter: ProgressReporter,
+    ) -> dict[str, Any]:
+        from tme3bot.tdl import TDLCommandError
+        from tme3bot.worker.advanced_export import (
+            build_date_artifact_filename,
+            build_post_artifact_filename,
+            extract_exact_media_message,
+            is_media_message,
+            parse_date_range_to_unix,
+            sanitize_label_prefix,
+            split_messages_by_date,
+            write_tdl_export_json,
+        )
+
+        payload = command["payload"]
+        job_id = str(command["job_id"])
+        execution_profile = str(command.get("profile") or getattr(runtime, "name", "")).strip().lower()
+        worker_name = str(command.get("worker") or self.config.backup_node_name)
+        export_mode = str(payload.get("export_mode") or "by_date").strip().lower()
+        date_from = payload.get("date_from")
+        date_to = payload.get("date_to")
+        include_channel_media = bool(payload.get("include_channel_media", False))
+        start_ts, end_ts = parse_date_range_to_unix(date_from, date_to)
+
+        chat_ref = str(payload.get("chat_ref") or "").strip()
+        if not chat_ref and payload.get("url"):
+            from tme3bot.names import normalize_tdl_chat_ref
+            chat_ref = normalize_tdl_chat_ref(str(payload["url"]))
+        if not chat_ref:
+            raise ValueError("Target chat_ref wajib diisi untuk Export Lanjutan.")
+
+        label = str(payload.get("label") or "").strip() or sanitize_label_prefix(chat_ref, fallback="Export")
+        pending_dir = Path(runtime.config.export_pending_dir)
+        pending_dir.mkdir(parents=True, exist_ok=True)
+        export_client = runtime.export_service.tdl_client
+
+        reporter.report(
+            phase="exporting",
+            message=f"Menyiapkan Export Lanjutan ({export_mode}) untuk {chat_ref}",
+            item={"name": chat_ref},
+            indeterminate=True,
+            force=True,
+        )
+
+        created_artifacts: list[dict[str, Any]] = []
+        total_media = 0
+
+        def register_json(out_path: Path, chat_id: int, msgs: list[dict[str, Any]]) -> None:
+            nonlocal total_media
+            if not msgs:
+                return
+            write_tdl_export_json(out_path, chat_id, msgs)
+            stats = inspect_export_json(out_path)
+            if int(stats.get("media_count") or 0) <= 0:
+                out_path.unlink(missing_ok=True)
+                return
+            total_media += int(stats.get("media_count") or 0)
+            artifact = {
+                **stats,
+                "profile": execution_profile,
+                "worker": worker_name,
+                "export_job_id": job_id,
+                "filename": out_path.name,
+                "artifact_key": out_path.name,
+                "status": "pending",
+            }
+            created_artifacts.append(artifact)
+            reporter.milestone(
+                "artifact.discovered",
+                progress=reporter.report(
+                    phase="exporting",
+                    message=f"JSON siap: {out_path.name} ({stats.get('media_count', 0)} media)",
+                    item={"name": out_path.name},
+                    force=True,
+                ),
+                result={"artifact": artifact},
+            )
+
+        with tempfile.TemporaryDirectory(prefix="tme3bot-adv-export-") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            with self._capture_tdl_output(
+                export_client,
+                command_callback=self._command_callback(profile=execution_profile, runtime="export"),
+            ):
+                if export_mode == "by_date":
+                    raw_path = tmp_root / "range.json"
+                    exported = export_client.export_messages_by_time_raw(
+                        chat_ref,
+                        start_ts,
+                        end_ts,
+                        raw_path,
+                        include_all=False,
+                        with_content=False,
+                    )
+                    source_data = json.loads(raw_path.read_text(encoding="utf-8")) if raw_path.is_file() else {}
+                    source_chat_id = int(source_data.get("id") or exported.chat_id or 0)
+                    grouped = split_messages_by_date(
+                        source_data.get("messages") or [],
+                        date_from=date_from,
+                        date_to=date_to,
+                    )
+                    total_days = len(grouped)
+                    for idx, (day, day_msgs) in enumerate(grouped.items(), start=1):
+                        if self._is_cancelled(job_id):
+                            raise RuntimeError("Export Lanjutan dibatalkan.")
+                        filename = build_date_artifact_filename(label, day)
+                        register_json(pending_dir / filename, source_chat_id, day_msgs)
+                        reporter.report(
+                            phase="exporting",
+                            message=f"Memecah per tanggal: {day} ({idx}/{total_days})",
+                            overall={"current": idx, "total": total_days, "percent": round(idx * 100 / max(1, total_days)), "unit": "tanggal"},
+                            item={"name": filename},
+                        )
+                else:
+                    # channel_discussion mode: list channel posts in date range, then export --reply per post
+                    posts_path = tmp_root / "channel_posts.json"
+                    exported_posts = export_client.export_messages_by_time_raw(
+                        chat_ref,
+                        start_ts,
+                        end_ts,
+                        posts_path,
+                        include_all=True,
+                        with_content=True,
+                    )
+                    posts_data = json.loads(posts_path.read_text(encoding="utf-8")) if posts_path.is_file() else {}
+                    channel_chat_id = int(posts_data.get("id") or exported_posts.chat_id or 0)
+                    raw_posts = [
+                        m for m in (posts_data.get("messages") or [])
+                        if isinstance(m, dict) and isinstance(m.get("id"), int) and m["id"] > 0
+                    ]
+                    raw_posts.sort(key=lambda m: int(m["id"]))
+                    total_posts = len(raw_posts)
+                    reporter.report(
+                        phase="exporting",
+                        message=f"Ditemukan {total_posts} post channel dalam rentang tanggal; mengambil media discussion...",
+                        overall={"current": 0, "total": total_posts, "percent": 0, "unit": "post"},
+                        item={"name": chat_ref},
+                        force=True,
+                    )
+                    for idx, post in enumerate(raw_posts, start=1):
+                        if self._is_cancelled(job_id):
+                            raise RuntimeError("Export Lanjutan dibatalkan.")
+                        post_id = int(post["id"])
+                        caption = str(post.get("text") or "")
+                        reply_path = tmp_root / f"reply_{post_id}.json"
+                        try:
+                            reply_res = export_client.export_reply_messages(
+                                chat_ref, post_id, reply_path
+                            )
+                        except (TDLCommandError, RuntimeError):
+                            reply_res = None
+                        if reply_res is not None and reply_path.is_file():
+                            try:
+                                reply_data = json.loads(reply_path.read_text(encoding="utf-8"))
+                            except (OSError, ValueError):
+                                reply_data = {}
+                            disc_chat_id = int(reply_data.get("id") or reply_res.chat_id or 0)
+                            disc_msgs = [
+                                extract_exact_media_message(m)
+                                for m in (reply_data.get("messages") or [])
+                                if isinstance(m, dict)
+                            ]
+                            disc_msgs = [m for m in disc_msgs if is_media_message(m)]
+                            disc_msgs.sort(key=lambda m: int(m.get("id") or 0))
+                            if disc_msgs and disc_chat_id:
+                                filename = build_post_artifact_filename(label, post_id, caption)
+                                register_json(pending_dir / filename, disc_chat_id, disc_msgs)
+                        if include_channel_media:
+                            cleaned_post = extract_exact_media_message(post)
+                            if is_media_message(cleaned_post) and channel_chat_id:
+                                post_filename = build_post_artifact_filename(
+                                    label, post_id, caption, suffix="_post"
+                                )
+                                register_json(pending_dir / post_filename, channel_chat_id, [cleaned_post])
+                        reporter.report(
+                            phase="exporting",
+                            message=f"Memproses post #{post_id} ({idx}/{total_posts}) · {len(created_artifacts)} JSON dibuat",
+                            overall={"current": idx, "total": total_posts, "percent": round(idx * 100 / max(1, total_posts)), "unit": "post"},
+                            item={"name": f"Post #{post_id}"},
+                        )
+
+        reporter.report(
+            phase="completed",
+            message=f"Export Lanjutan selesai: {len(created_artifacts)} file JSON ({total_media} media) siap di halaman Downloads.",
+            overall={"current": len(created_artifacts), "total": max(1, len(created_artifacts)), "percent": 100, "unit": "file"},
+            counters={"succeeded": len(created_artifacts), "failed": 0, "skipped": 0},
+            force=True,
+        )
+        return {
+            "export_mode": export_mode,
+            "artifacts_created": len(created_artifacts),
+            "media_count": total_media,
+            "filenames": [item["filename"] for item in created_artifacts],
+        }
+
     def _export(self, command: dict[str, Any]) -> Any:
         runtime = self.profile_manager.runtime(str(command["profile"]))
         execution_profile = str(command.get("profile") or getattr(runtime, "name", "")).strip().lower()
         payload = command["payload"]
         reporter = ProgressReporter(self.publisher, str(command["job_id"]))
+        export_mode = str(payload.get("export_mode") or "standard").strip().lower()
+        if export_mode in {"by_date", "channel_discussion"}:
+            return self._run_advanced_export(command, runtime, reporter)
         quick_mode = bool(payload.get("quick_mode"))
         stage_root: Path | None = None
         quick_manifest: dict[str, Any] = {}

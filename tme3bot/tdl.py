@@ -1236,6 +1236,49 @@ class TDLClient:
         ]
         return self._export_messages(export_path, export_args, require_content=True)
 
+    def export_messages_by_time_raw(
+        self,
+        chat_ref: str,
+        start_timestamp: int,
+        end_timestamp: int,
+        export_path: Path,
+        *,
+        include_all: bool = False,
+        with_content: bool = False,
+    ) -> ExportResult:
+        """Export messages in a Unix-time range with exact media sizes (--raw)."""
+        start = int(start_timestamp)
+        end = int(end_timestamp)
+        if start < 0 or end < start:
+            raise ValueError("TDL export time range is invalid")
+        export_args = [
+            "chat", "export", "-c", chat_ref,
+            "-T", "time", "-i", f"{start},{end}",
+            "-o", str(export_path), "--raw",
+        ]
+        if include_all:
+            export_args.append("--all")
+        if with_content:
+            export_args.append("--with-content")
+        return self._export_messages(export_path, export_args, require_content=with_content)
+
+    def export_reply_messages(
+        self,
+        chat_ref: str,
+        post_id: int,
+        export_path: Path,
+    ) -> ExportResult:
+        """Export discussion replies for one channel post via --reply with exact sizes."""
+        pid = int(post_id)
+        if pid < 1:
+            raise ValueError("Channel post ID must be positive")
+        export_args = [
+            "chat", "export", "-c", chat_ref,
+            "--reply", str(pid),
+            "-o", str(export_path), "--raw",
+        ]
+        return self._export_messages(export_path, export_args, require_content=False)
+
     def find_message_id_by_caption(
         self,
         chat_ref: str,

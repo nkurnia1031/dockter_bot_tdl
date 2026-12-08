@@ -267,4 +267,41 @@ describe('ExportPage labels', () => {
     expect((screen.getByRole('button', {name:'Tunggu sebentar...'}) as HTMLButtonElement).disabled).toBe(true);
     await waitFor(() => expect((screen.getByRole('button', {name:'Mulai export'}) as HTMLButtonElement).disabled).toBe(false), {timeout:1000});
   });
+
+  it('keeps standard Export tab default and submits channel_discussion export from Export Lanjutan tab', async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/profiles/local')) return localProfileCatalogResponse();
+      if (url.includes('/sources') || url.includes('/labels')) return new Response(JSON.stringify({items:[]}), {status:200});
+      if (url.endsWith('/exports') && init?.method === 'POST') {
+        requests.push(JSON.parse(String(init.body || '{}')));
+        return new Response(JSON.stringify({id:'adv-1',status:'queued',progress:{message:'Menunggu worker'}}), {status:200});
+      }
+      return new Response(JSON.stringify({items:[]}), {status:200});
+    }));
+    await restoreFullSessionForPage();
+    render(ExportPage);
+    await screen.findByText('Export baru');
+
+    await fireEvent.click(screen.getByRole('tab', { name: /Export Lanjutan/ }));
+    expect(screen.queryByText('Export baru')).toBeNull();
+    expect(screen.getByText(/Per Post Channel \(Discussion\)/)).toBeTruthy();
+
+    await fireEvent.input(screen.getByLabelText('Referensi channel / chat'), { target: { value: '3286739983' } });
+    await fireEvent.input(screen.getByLabelText('Label prefix file JSON'), { target: { value: 'Premium' } });
+    await fireEvent.input(screen.getByLabelText('Dari tanggal (opsional)'), { target: { value: '2026-12-01' } });
+    await fireEvent.input(screen.getByLabelText('Sampai tanggal (opsional)'), { target: { value: '2026-12-08' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Mulai Export Lanjutan' }));
+
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0]).toMatchObject({
+      chat_ref: '3286739983',
+      label: 'Premium',
+      export_mode: 'channel_discussion',
+      date_from: '2026-12-01',
+      date_to: '2026-12-08',
+      include_channel_media: false,
+    });
+  });
 });

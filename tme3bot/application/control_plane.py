@@ -2035,7 +2035,8 @@ class ControlPlane:
         allowed: dict[str, set[str]] = {
             "export": {
                 "url", "chat_ref", "start_id", "label", "use_url_message_id",
-                "save_source", "quick_mode",
+                "save_source", "quick_mode", "export_mode", "date_from",
+                "date_to", "include_channel_media",
             },
             "leave": {"chat_refs"},
             "download": {"artifact_ids", "priority"},
@@ -2070,9 +2071,22 @@ class ControlPlane:
 
         if kind == "export":
             values = dict(payload)
-            for flag in ("use_url_message_id", "save_source", "quick_mode"):
+            for flag in ("use_url_message_id", "save_source", "quick_mode", "include_channel_media"):
                 if flag in values and values[flag] is not None and type(values[flag]) is not bool:
                     raise DomainError("JOB_PAYLOAD_INVALID", "Flag export harus berupa boolean.", status_code=422)
+            export_mode = str(values.get("export_mode") or "standard").strip().lower()
+            if export_mode not in {"standard", "by_date", "channel_discussion"}:
+                raise DomainError("JOB_PAYLOAD_INVALID", "Mode export tidak valid.", status_code=422)
+            values["export_mode"] = export_mode
+            if export_mode != "standard" and bool(values.get("quick_mode")):
+                raise DomainError("EXPORT_MODE_CONFLICT", "Export Lanjutan tidak dapat digabungkan dengan Quick Mode.", status_code=422)
+            if values.get("date_from") or values.get("date_to"):
+                from tme3bot.worker.advanced_export import parse_date_range_to_unix
+
+                try:
+                    parse_date_range_to_unix(values.get("date_from"), values.get("date_to"))
+                except ValueError as exc:
+                    raise DomainError("EXPORT_DATE_RANGE_INVALID", str(exc), status_code=422) from exc
             url = str(values.get("url") or "").strip()
             chat_ref = str(values.get("chat_ref") or "").strip()
             if not url and not chat_ref:

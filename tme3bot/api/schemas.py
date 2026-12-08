@@ -336,6 +336,10 @@ class ExportRequest(BaseModel):
     quick_mode: bool = False
     quick_rclone_path: str = ""
     quick_rclone_create: bool = False
+    export_mode: Literal["standard", "by_date", "channel_discussion"] = "standard"
+    date_from: str | None = None
+    date_to: str | None = None
+    include_channel_media: bool = False
 
 
 class DownloadRequest(BaseModel):

@@ -73,6 +73,20 @@ def register_sources(app, context, *, _model_dict, current_actor, job_dict, veri
                 values["chat_ref"] = normalize_tdl_chat_ref(values["chat_ref"])
             except ValueError as exc:
                 raise DomainError("INVALID_CHAT_REF", str(exc), status_code=422) from exc
+        export_mode = str(values.get("export_mode") or "standard").strip().lower()
+        if export_mode != "standard" and bool(values.get("quick_mode")):
+            raise DomainError(
+                "EXPORT_MODE_CONFLICT",
+                "Export Lanjutan tidak dapat digabungkan dengan Quick Mode.",
+                status_code=422,
+            )
+        if values.get("date_from") or values.get("date_to"):
+            from tme3bot.worker.advanced_export import parse_date_range_to_unix
+
+            try:
+                parse_date_range_to_unix(values.get("date_from"), values.get("date_to"))
+            except ValueError as exc:
+                raise DomainError("EXPORT_DATE_RANGE_INVALID", str(exc), status_code=422) from exc
         if bool(values.get("quick_mode")):
             raw_rclone_path = str(values.get("quick_rclone_path") or "").replace("\\", "/")
             normalized_rclone_path = raw_rclone_path.strip("/")
