@@ -3,6 +3,11 @@ name: Build and publish Docker images
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'web/**'
+      - 'docs/**'
+      - '*.md'
+      - '.github/workflows/web-static.yml'
   workflow_dispatch:
 
 permissions:

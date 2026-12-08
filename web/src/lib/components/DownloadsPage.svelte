@@ -611,7 +611,7 @@
         </div>
 
         <!-- 1-Row Compact Filter Bar + Quick Search + Size + Sort (PikPak Style) -->
-        <div class="mt-2.5 grid gap-2 sm:grid-cols-2 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)_auto_auto_auto_auto]">
+        <div class="mt-2.5 grid gap-2 sm:grid-cols-2 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)_auto_auto_auto_auto_auto]">
           <label class="text-[11px] font-bold uppercase text-[var(--muted)]">
             Cari cepat
             <div class="relative mt-1">
@@ -691,6 +691,16 @@
           >
             <SlidersHorizontal size={14} />
             <span>Filter lanjutan{hasAdvancedFilterValues ? ' ●' : ''}</span>
+          </button>
+          <button
+            type="button"
+            class={`button secondary self-end !px-2.5 !py-1.5 text-xs ${
+              allPageSelected ? 'border-[var(--brand)] text-[var(--brand)]' : ''
+            }`}
+            onclick={toggleSelectPage}
+            disabled={pending || syncing || !pageSelectable.length}
+          >
+            <CheckSquare size={14} /> {allPageSelected ? 'Batal halaman ini' : `Pilih halaman ini (${pageSelectable.length})`}
           </button>
           <button
             class="button secondary self-end !px-2.5 !py-1.5 text-xs"
