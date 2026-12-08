@@ -4,6 +4,12 @@
   import { modalMotion } from '$lib/motion';
   import { api, post, remove } from '$lib/api';
   import { normalizeTdlChatRef } from '$lib/chatRef';
+  import {
+    applyPikpakRangeSelection,
+    comparePikpakNames,
+    type SizeFilter,
+    type SortMode
+  } from '$lib/pikpak-explorer-utils';
   import { formatBytes, formatDate } from '$lib/presentation';
   import { session } from '$lib/session.svelte';
   import { profileOptionLabel, runtimeReadinessFor } from '$lib/profile-catalog';
@@ -19,6 +25,7 @@
     Play,
     RefreshCw,
     RotateCcw,
+    Search,
     SlidersHorizontal,
     Trash2
   } from '@lucide/svelte';
@@ -57,6 +64,8 @@
     { key: 'archived', label: 'Archived' }
   ];
   const terminal = ['downloaded', 'failed', 'deleted'];
+  const MIB_100 = 100 * 1024 * 1024;
+  const GIB_1 = 1024 * 1024 * 1024;
   const wait = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
   let workspaceTab = $state<WorkspaceTab>('artifacts');
@@ -64,10 +73,18 @@
   let artifacts = $state<Artifact[]>([]);
   let activeDownloadJobs = $state<Record<string, any>[]>([]);
   let selected = $state<string[]>([]);
+  let lastAnchorId = $state<string | null>(null);
+  let dragging = $state(false);
+  let dragAnchorId: string | null = null;
+  let dragSelectState = true;
+  let dragBaseSelectedIds: string[] = [];
   let pending = $state(false);
   let syncing = $state(false);
   let catalogRefreshing = $state(false);
   let advancedFiltersOpen = $state(false);
+  let quickSearch = $state('');
+  let sizeFilter = $state<SizeFilter>('all');
+  let sortMode = $state<SortMode>('modified_desc');
   let pageSize = $state<number>(20);
   let currentPage = $state<number>(1);
   let message = $state('');
@@ -82,23 +99,46 @@
   let workerOptions = $derived(
     [...new Set([...session.workers.map((item) => item.name), ...artifacts.map((item) => item.worker || 'local')])].sort()
   );
+  function artifactSizeBytes(item: Artifact): number {
+    const value = Number(item.actual_downloaded_bytes ?? item.expected_media_bytes ?? item.json_bytes ?? 0);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  }
+
+  function artifactTimestamp(item: Artifact): number {
+    return Date.parse(item.completed_at || item.created_at || '') || 0;
+  }
+
+  function isArtifactSelectable(item: Artifact): boolean {
+    return Boolean(item.available ?? true) && ['pending', 'failed'].includes(item.status);
+  }
+
   let filtered = $derived(
     artifacts.filter((item) => {
       const label = (item.label || '').toLocaleLowerCase();
+      const filename = (item.filename || '').toLocaleLowerCase();
       const normalizedChatRef = normalizeTdlChatRef(item.chat_ref || '');
       const chatRef = (normalizedChatRef || (item.chat_ref || '').replace(/^@+/, '')).toLocaleLowerCase();
       const normalizedFilter =
         normalizeTdlChatRef(chatRefFilter) || chatRefFilter.trim().replace(/^@+/, '').toLocaleLowerCase();
+      const searchNeedle = quickSearch.trim().toLocaleLowerCase();
+      const sizeBytes = artifactSizeBytes(item);
+      const matchesSize =
+        sizeFilter === 'all' ||
+        (sizeFilter === 'small' && sizeBytes > 0 && sizeBytes < MIB_100) ||
+        (sizeFilter === 'medium' && sizeBytes >= MIB_100 && sizeBytes <= GIB_1) ||
+        (sizeFilter === 'large' && sizeBytes > GIB_1);
       return (
         (!profileFilter || item.profile === profileFilter) &&
         (!workerFilter || (item.worker || 'local') === workerFilter) &&
         (!labelFilter.trim() || label.includes(labelFilter.trim().toLocaleLowerCase())) &&
-        (!chatRefFilter.trim() || chatRef.includes(normalizedFilter))
+        (!chatRefFilter.trim() || chatRef.includes(normalizedFilter)) &&
+        (!searchNeedle || filename.includes(searchNeedle) || label.includes(searchNeedle) || chatRef.includes(searchNeedle)) &&
+        matchesSize
       );
     })
   );
-  let visible = $derived(
-    filtered.filter((item) =>
+  let visible = $derived.by(() => {
+    const matched = filtered.filter((item) =>
       activeTab === 'pending'
         ? Boolean(item.available ?? true) && ['pending', 'failed'].includes(item.status)
         : activeTab === 'failed'
@@ -108,22 +148,30 @@
             : activeTab === 'history'
               ? !item.archived_at && (terminal.includes(item.status) || item.available === false || item.available === 0)
               : Boolean(item.archived_at) || item.status === 'archived'
-    )
-  );
+    );
+    return [...matched].sort((left, right) => {
+      if (sortMode === 'name_asc') return comparePikpakNames(left.filename, right.filename);
+      if (sortMode === 'name_desc') return comparePikpakNames(right.filename, left.filename);
+      if (sortMode === 'size_desc') return artifactSizeBytes(right) - artifactSizeBytes(left) || comparePikpakNames(left.filename, right.filename);
+      if (sortMode === 'size_asc') return artifactSizeBytes(left) - artifactSizeBytes(right) || comparePikpakNames(left.filename, right.filename);
+      if (sortMode === 'modified_asc') return artifactTimestamp(left) - artifactTimestamp(right) || left.id.localeCompare(right.id);
+      return artifactTimestamp(right) - artifactTimestamp(left) || right.id.localeCompare(left.id);
+    });
+  });
   function downloadReadiness(item: Artifact) {
     return runtimeReadinessFor(session.runtimeReadiness, item.profile || null, item.worker || 'local', 'download');
   }
-  let selectable = $derived(
-    visible.filter((item) => Boolean(item.available ?? true) && ['pending', 'failed'].includes(item.status))
-  );
-  let selectedItems = $derived(artifacts.filter((item) => selected.includes(item.id)));
+  let selectable = $derived(visible.filter(isArtifactSelectable));
+  let selectableIds = $derived(selectable.map((item) => item.id));
+  let selectedIdSet = $derived(new Set(selected));
+  let selectedItems = $derived(artifacts.filter((item) => selectedIdSet.has(item.id)));
   let selectedEstimatedBytes = $derived(
     selectedItems.reduce((sum, item) => {
       const value = Number(item.actual_downloaded_bytes ?? item.expected_media_bytes ?? 0);
       return Number.isFinite(value) && value > 0 ? sum + value : sum;
     }, 0)
   );
-  let allVisibleSelected = $derived(selectable.length > 0 && selectable.every((item) => selected.includes(item.id)));
+  let allVisibleSelected = $derived(selectable.length > 0 && selectable.every((item) => selectedIdSet.has(item.id)));
   let totalPages = $derived(pageSize <= 0 ? 1 : Math.max(1, Math.ceil(visible.length / pageSize)));
   let safePage = $derived(Math.min(Math.max(1, currentPage), totalPages));
   let paginated = $derived(
@@ -131,6 +179,8 @@
       ? visible
       : visible.slice((safePage - 1) * pageSize, safePage * pageSize)
   );
+  let pageSelectable = $derived(paginated.filter(isArtifactSelectable));
+  let allPageSelected = $derived(pageSelectable.length > 0 && pageSelectable.every((item) => selectedIdSet.has(item.id)));
   let pageStart = $derived(visible.length === 0 ? 0 : (safePage - 1) * (pageSize <= 0 ? visible.length : pageSize) + 1);
   let pageEnd = $derived(visible.length === 0 ? 0 : Math.min(visible.length, pageStart + paginated.length - 1));
   let hasAdvancedFilterValues = $derived(Boolean(labelFilter.trim() || chatRefFilter.trim()));
@@ -200,11 +250,63 @@
     selected = allVisibleSelected
       ? selected.filter((id) => !selectable.some((item) => item.id === id))
       : [...new Set([...selected, ...selectable.map((item) => item.id)])];
+    lastAnchorId = null;
   }
 
-  function toggle(item: Artifact) {
-    if (!(item.available ?? true) || !['pending', 'failed'].includes(item.status)) return;
-    selected = selected.includes(item.id) ? selected.filter((id) => id !== item.id) : [...selected, item.id];
+  function toggleSelectPage() {
+    if (!pageSelectable.length) return;
+    const pageIds = new Set(pageSelectable.map((item) => item.id));
+    selected = allPageSelected
+      ? selected.filter((id) => !pageIds.has(id))
+      : [...new Set([...selected, ...pageSelectable.map((item) => item.id)])];
+    lastAnchorId = null;
+  }
+
+  function handleCheckboxClick(item: Artifact, event: MouseEvent) {
+    if (!isArtifactSelectable(item)) return;
+    const nextSelected = !selectedIdSet.has(item.id);
+    if (event.shiftKey && lastAnchorId) {
+      selected = applyPikpakRangeSelection(selected, selectableIds, lastAnchorId, item.id, nextSelected);
+    } else {
+      selected = nextSelected ? [...selected, item.id] : selected.filter((id) => id !== item.id);
+    }
+    lastAnchorId = item.id;
+  }
+
+  function handleRowPointerDown(item: Artifact, event: PointerEvent) {
+    if (!isArtifactSelectable(item) || pending || syncing) return;
+    if (event.pointerType === 'touch' || event.isPrimary === false) return;
+    if (typeof event.button === 'number' && event.button !== 0) return;
+    if (event.target instanceof Element && event.target.closest('button, input, a, select, textarea')) return;
+
+    const nextSelected = !selectedIdSet.has(item.id);
+    if (event.shiftKey && lastAnchorId) {
+      event.preventDefault();
+      selected = applyPikpakRangeSelection(selected, selectableIds, lastAnchorId, item.id, nextSelected);
+      lastAnchorId = item.id;
+      return;
+    }
+
+    event.preventDefault();
+    dragging = true;
+    dragAnchorId = item.id;
+    dragSelectState = nextSelected;
+    dragBaseSelectedIds = [...selected];
+    selected = nextSelected ? [...selected, item.id] : selected.filter((id) => id !== item.id);
+    lastAnchorId = item.id;
+  }
+
+  function handleRowPointerEnter(item: Artifact) {
+    if (!dragging || !dragAnchorId || !isArtifactSelectable(item)) return;
+    selected = applyPikpakRangeSelection(dragBaseSelectedIds, selectableIds, dragAnchorId, item.id, dragSelectState);
+    lastAnchorId = item.id;
+  }
+
+  function stopDragSelect() {
+    if (!dragging) return;
+    dragging = false;
+    dragAnchorId = null;
+    dragBaseSelectedIds = [];
   }
 
   async function start(ids: string[], priority: 'normal' | 'next' = 'normal') {
@@ -351,6 +453,8 @@
     };
   });
 </script>
+
+<svelte:window onpointerup={stopDragSelect} onpointercancel={stopDragSelect} onblur={stopDragSelect} />
 
 <div class="flex flex-col gap-2.5 md:h-[calc(100vh-5.5rem)] md:overflow-hidden">
   <!-- Compact 1-Row Header & Top-Level Workspace Tabs (PikPak / Rclone Principle) -->
@@ -506,8 +610,23 @@
           </div>
         </div>
 
-        <!-- 1-Row Compact Filter Bar + Collapsible Advanced Filters -->
-        <div class="mt-2.5 grid gap-2 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_auto_auto]">
+        <!-- 1-Row Compact Filter Bar + Quick Search + Size + Sort (PikPak Style) -->
+        <div class="mt-2.5 grid gap-2 sm:grid-cols-2 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)_auto_auto_auto_auto]">
+          <label class="text-[11px] font-bold uppercase text-[var(--muted)]">
+            Cari cepat
+            <div class="relative mt-1">
+              <Search size={13} class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
+              <input
+                class="field !py-1.5 !pl-7 text-xs"
+                aria-label="Cari cepat artifact"
+                bind:value={quickSearch}
+                oninput={() => {
+                  currentPage = 1;
+                }}
+                placeholder="Nama file, label, chat..."
+              />
+            </div>
+          </label>
           <label class="text-[11px] font-bold uppercase text-[var(--muted)]">
             Profile
             <select class="field mt-1 !py-1.5 text-xs" bind:value={profileFilter} onchange={changeFilter}>
@@ -524,6 +643,40 @@
               {#each workerOptions as value}
                 <option value={value}>{value}</option>
               {/each}
+            </select>
+          </label>
+          <label class="text-[11px] font-bold uppercase text-[var(--muted)]">
+            Ukuran
+            <select
+              class="field mt-1 !py-1.5 text-xs"
+              aria-label="Filter ukuran artifact"
+              bind:value={sizeFilter}
+              onchange={() => {
+                currentPage = 1;
+              }}
+            >
+              <option value="all">Semua</option>
+              <option value="small">&lt; 100 MB</option>
+              <option value="medium">100 MB – 1 GB</option>
+              <option value="large">&gt; 1 GB</option>
+            </select>
+          </label>
+          <label class="text-[11px] font-bold uppercase text-[var(--muted)]">
+            Urutkan
+            <select
+              class="field mt-1 !py-1.5 text-xs"
+              aria-label="Urutkan artifact"
+              bind:value={sortMode}
+              onchange={() => {
+                currentPage = 1;
+              }}
+            >
+              <option value="modified_desc">Terbaru</option>
+              <option value="modified_asc">Terlama</option>
+              <option value="name_asc">Nama A→Z</option>
+              <option value="name_desc">Nama Z→A</option>
+              <option value="size_desc">Ukuran Terbesar</option>
+              <option value="size_asc">Ukuran Terkecil</option>
             </select>
           </label>
           <button
@@ -599,9 +752,22 @@
       {/if}
 
       <!-- Internal Viewport-Locked Unified Responsive List (1-Row Grid >= md, Compact 2-Line < md) -->
-      <div class="min-h-0 flex-1 overflow-y-auto">
+      <div class={`min-h-0 flex-1 overflow-y-auto ${dragging ? 'select-none' : ''}`}>
         <div class="sticky top-0 z-10 hidden border-b border-[var(--line)] bg-[var(--panel-strong)] px-3 py-2 text-[11px] font-bold uppercase text-[var(--muted)] md:grid md:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] md:items-center md:gap-2">
-          <span class="sr-only">Pilih</span>
+          <button
+            type="button"
+            class={`inline-flex h-4 w-4 items-center justify-center rounded border text-[10px] font-bold transition-colors ${
+              allPageSelected
+                ? 'border-[var(--brand)] bg-[var(--brand)] text-white'
+                : 'border-[var(--line)] bg-[var(--panel)] text-transparent hover:border-[var(--brand)]'
+            }`}
+            aria-label="Pilih semua di halaman ini"
+            title="Pilih semua di halaman ini (tips: Shift+Klik atau klik & seret untuk pilih banyak)"
+            disabled={pending || syncing || !pageSelectable.length}
+            onclick={toggleSelectPage}
+          >
+            ✓
+          </button>
           <span>Artifact</span>
           <span>Origin</span>
           <span>Media & Ukuran</span>
@@ -611,15 +777,22 @@
 
         <ul class="divide-y divide-[var(--line)]">
           {#each paginated as item (item.id)}
-            <li class="px-3 py-2 text-xs hover:bg-[var(--brand-soft)]/35 md:grid md:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] md:items-center md:gap-2">
+            {@const isSelected = selectedIdSet.has(item.id)}
+            <li
+              class={`px-3 py-2 text-xs transition-colors md:grid md:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] md:items-center md:gap-2 ${
+                isSelected ? 'bg-violet-500/12' : 'hover:bg-[var(--brand-soft)]/35'
+              } ${isArtifactSelectable(item) ? 'cursor-pointer' : ''}`}
+              onpointerdown={(event) => handleRowPointerDown(item, event)}
+              onpointerenter={() => handleRowPointerEnter(item)}
+            >
               <!-- Checkbox + Filename (row 1 on narrow, col 1-2 on desktop) -->
               <div class="flex items-center gap-2 md:contents">
                 <input
                   type="checkbox"
                   class="shrink-0"
-                  checked={selected.includes(item.id)}
-                  disabled={pending || syncing || !(item.available ?? true) || !['pending', 'failed'].includes(item.status)}
-                  onchange={() => toggle(item)}
+                  checked={isSelected}
+                  disabled={pending || syncing || !isArtifactSelectable(item)}
+                  onclick={(event) => handleCheckboxClick(item, event)}
                 />
                 <div class="min-w-0 flex-1">
                   <b class="block truncate text-xs font-semibold text-[var(--ink)]" title={item.filename}>{item.filename}</b>

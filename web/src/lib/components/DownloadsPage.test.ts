@@ -381,4 +381,55 @@ describe('DownloadsPage profile filter', () => {
     expect(screen.getByText('Menampilkan 21–25 dari 25')).toBeTruthy();
     expect(screen.getByText('Hal 2 / 2')).toBeTruthy();
   });
+
+  it('supports PikPak-style Shift+Click range select, page select, quick search, size filter, and sorting', async () => {
+    const items = [
+      { id: 'i1', filename: 'alpha-small.json', profile: 'ruth2', worker: 'w3', status: 'pending', available: true, expected_media_bytes: 50 * 1024 * 1024, created_at: '2026-12-08T01:00:00Z' },
+      { id: 'i2', filename: 'beta-medium.json', profile: 'ruth2', worker: 'w3', status: 'pending', available: true, expected_media_bytes: 300 * 1024 * 1024, created_at: '2026-12-08T02:00:00Z' },
+      { id: 'i3', filename: 'gamma-large.json', profile: 'ruth2', worker: 'w3', status: 'pending', available: true, expected_media_bytes: 2 * 1024 * 1024 * 1024, created_at: '2026-12-08T03:00:00Z' },
+      { id: 'i4', filename: 'delta-small.json', profile: 'ruth2', worker: 'w3', status: 'pending', available: true, expected_media_bytes: 20 * 1024 * 1024, created_at: '2026-12-08T04:00:00Z' }
+    ];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true,
+        actor: { telegram_user_id: 42, profile: 'ruth2', worker_route: 'w3' },
+        profiles: ['ruth2']
+      }), { status: 200 });
+      if (url.endsWith('/workers')) return new Response(JSON.stringify({ items: [{ name: 'w3', enabled: true }] }), { status: 200 });
+      if (url.endsWith('/profiles/local')) return new Response(JSON.stringify({ profiles: [{ name: 'ruth2', workers: ['w3'] }] }), { status: 200 });
+      if (url.includes('/downloads/artifacts?') && url.includes('status=pending')) {
+        return new Response(JSON.stringify({ items, total: items.length }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 });
+    }));
+
+    await restoreFullSession();
+    render(DownloadsPage);
+
+    expect(await screen.findByText('alpha-small.json')).toBeTruthy();
+
+    // Shift+Click range select from checkbox 0 to checkbox 2 -> selects 3 items
+    const checkboxes = screen.getAllByRole('checkbox');
+    await fireEvent.click(checkboxes[0]);
+    await fireEvent.click(checkboxes[2], { shiftKey: true });
+    expect(screen.getByText(/3 artifact dipilih/)).toBeTruthy();
+
+    // Size filter: > 1 GB -> only gamma-large.json remains
+    await fireEvent.change(screen.getByLabelText('Filter ukuran artifact'), { target: { value: 'large' } });
+    expect(screen.getByText('gamma-large.json')).toBeTruthy();
+    expect(screen.queryByText('alpha-small.json')).toBeNull();
+
+    // Reset size filter + quick search
+    await fireEvent.change(screen.getByLabelText('Filter ukuran artifact'), { target: { value: 'all' } });
+    await fireEvent.input(screen.getByLabelText('Cari cepat artifact'), { target: { value: 'beta' } });
+    expect(screen.getByText('beta-medium.json')).toBeTruthy();
+    expect(screen.queryByText('gamma-large.json')).toBeNull();
+
+    // Clear quick search + sort by Nama A->Z
+    await fireEvent.input(screen.getByLabelText('Cari cepat artifact'), { target: { value: '' } });
+    await fireEvent.change(screen.getByLabelText('Urutkan artifact'), { target: { value: 'name_asc' } });
+    const renderedNames = screen.getAllByText(/\.json$/).map((el) => el.textContent);
+    expect(renderedNames).toEqual(['alpha-small.json', 'beta-medium.json', 'delta-small.json', 'gamma-large.json']);
+  });
 });
