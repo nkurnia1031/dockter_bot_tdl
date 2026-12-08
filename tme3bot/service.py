@@ -6,10 +6,11 @@ import logging
 import re
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from tme3bot.config import AppConfig
 from tme3bot.media import has_downloadable_media, is_image_message
@@ -22,11 +23,15 @@ from tme3bot.tdl import (
     TDLStalledError,
     TDLTransferStalledError,
 )
+from tme3bot.tdl_output import parse_speed_bps
 from tme3bot.url_parser import ParsedTme3Url, parse_tme3_url, slugify_label
 
 LOGGER = logging.getLogger(__name__)
 _STALLED_ITEM_RE = re.compile(r":(\d+)\s*->\s*")
 MAX_AUTOSKIP_IDS_PER_JSON = 20
+SOFT_THROTTLE_DISTINCT_ID_THRESHOLD = 10
+SOFT_THROTTLE_COOLDOWN_SECONDS: tuple[int, ...] = (180, 360, 720)
+SOFT_THROTTLE_HEALTHY_SPEED_BPS = 50_000.0
 
 
 @dataclass(frozen=True)
@@ -310,11 +315,14 @@ class BatchDownloadService:
         state_store: StateStore,
         tdl_client: TDLClient,
         progress_tracker: DownloadProgressTracker | None = None,
+        *,
+        cooldown_sleep: Callable[[float], None] | None = None,
     ) -> None:
         self.config = config
         self.state_store = state_store
         self.tdl_client = tdl_client
         self.progress_tracker = progress_tracker or DownloadProgressTracker()
+        self._cooldown_sleep = cooldown_sleep or time.sleep
 
     def download_pending_exports(self) -> BatchDownloadResult:
         pending_files = sorted(self.config.export_pending_dir.glob("*.json"))
@@ -547,6 +555,8 @@ class BatchDownloadService:
         """
         retried_ids: set[int] = set()
         skipped_ids: set[int] = set()
+        throttle_streak_ids: set[int] = set()
+        cooldown_attempts = 0
         blind_retried = False
         warmup_retried = False
         temp_filtered_path: Path | None = None
@@ -558,10 +568,9 @@ class BatchDownloadService:
                     client.download(active_json, download_dir)
                     return sorted(skipped_ids)
                 except (TDLTransferStalledError, TDLStalledError) as exc:
-                    stalled_ids = extract_stalled_message_ids(
-                        getattr(exc, "stdout", "") or "",
-                        getattr(exc, "stderr", "") or "",
-                    )
+                    stdout = getattr(exc, "stdout", "") or ""
+                    stderr = getattr(exc, "stderr", "") or ""
+                    stalled_ids = extract_stalled_message_ids(stdout, stderr)
                     if not stalled_ids:
                         if isinstance(exc, TDLTransferStalledError) and not blind_retried:
                             blind_retried = True
@@ -571,6 +580,46 @@ class BatchDownloadService:
                             )
                             continue
                         raise
+
+                    if has_healthy_completions(stdout):
+                        throttle_streak_ids.clear()
+                    else:
+                        throttle_streak_ids.update(stalled_ids)
+
+                    if len(throttle_streak_ids) >= SOFT_THROTTLE_DISTINCT_ID_THRESHOLD:
+                        if cooldown_attempts >= len(SOFT_THROTTLE_COOLDOWN_SECONDS):
+                            LOGGER.error(
+                                "Soft speed throttling persisted after %d cooldowns (%d distinct stalled files) in %s; aborting",
+                                cooldown_attempts,
+                                len(throttle_streak_ids),
+                                export_json.name,
+                            )
+                            raise
+                        wait_seconds = SOFT_THROTTLE_COOLDOWN_SECONDS[cooldown_attempts]
+                        cooldown_attempts += 1
+                        restored_count = len(throttle_streak_ids)
+                        skipped_ids.difference_update(throttle_streak_ids)
+                        retried_ids.difference_update(throttle_streak_ids)
+                        throttle_streak_ids.clear()
+                        if not skipped_ids:
+                            active_json = export_json
+                        elif temp_filtered_path is not None:
+                            filter_export_json_excluding_ids(
+                                export_json, temp_filtered_path, skipped_ids
+                            )
+                            active_json = temp_filtered_path
+                        LOGGER.warning(
+                            "Soft speed throttling detected across %d distinct files in %s; cooling down for %ds (attempt %d/%d)",
+                            restored_count,
+                            export_json.name,
+                            wait_seconds,
+                            cooldown_attempts,
+                            len(SOFT_THROTTLE_COOLDOWN_SECONDS),
+                        )
+                        self.progress_tracker.set_phase("throttled_cooldown")
+                        self._cooldown_sleep(wait_seconds)
+                        self.progress_tracker.set_phase("downloading")
+                        continue
 
                     newly_skipped = [
                         mid for mid in stalled_ids if mid in retried_ids and mid not in skipped_ids
@@ -776,6 +825,21 @@ def build_telegram_message_url(chat_ref: str, message_id: int) -> str:
         return f"https://t.me/c/{numeric}/{message_id}"
 
     return f"https://t.me/{cleaned}/{message_id}"
+
+
+def has_healthy_completions(
+    stdout: str, min_speed_bps: float = SOFT_THROTTLE_HEALTHY_SPEED_BPS
+) -> bool:
+    """Return True if at least one file completed at normal speed in ``stdout``."""
+    for raw_line in (stdout or "").splitlines():
+        if "... done!" not in raw_line.lower():
+            continue
+        if not _STALLED_ITEM_RE.search(raw_line):
+            continue
+        speed_bps = parse_speed_bps(raw_line)
+        if speed_bps is None or speed_bps >= min_speed_bps:
+            return True
+    return False
 
 
 def extract_stalled_message_ids(stdout: str, stderr: str = "") -> list[int]:

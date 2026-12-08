@@ -216,6 +216,198 @@ class DownloadStallAutoSkipTests(unittest.TestCase):
         self.assertLess(elapsed, 4.0, f"Stall watchdog starved: took {elapsed:.2f}s")
         self.assertEqual(extract_stalled_message_ids(ctx.exception.stdout), [7569, 7575])
 
+    def test_soft_throttle_triggers_graduated_cooldown_after_10_distinct_stalled_files(
+        self,
+    ) -> None:
+        from tme3bot.config import AppConfig
+        from tme3bot.service import (
+            BatchDownloadService,
+            SOFT_THROTTLE_COOLDOWN_SECONDS,
+        )
+        from tme3bot.state import StateStore
+        from tme3bot.tdl import TDLTransferStalledError
+
+        # 12 messages in JSON. First 10 stall 2-at-a-time (with NO healthy completions)
+        # until 10 distinct IDs have stalled -> triggers 1st cooldown (180s) and restores
+        # the throttle-streak IDs. After cooldown #1, account recovers and downloads all 12!
+        class FakeThrottledClient:
+            def __init__(self) -> None:
+                self.recovered = False
+                self.calls: list[list[int]] = []
+
+            def download(self, export_path: Path, download_dir: Path) -> None:
+                del download_dir
+                payload = json.loads(export_path.read_text(encoding="utf-8"))
+                msg_ids = [m["id"] for m in payload["messages"]]
+                self.calls.append(msg_ids)
+                if self.recovered:
+                    return
+                # Stall the first 2 remaining IDs with 0 B/s and no healthy completions
+                stuck = msg_ids[:2]
+                lines = [
+                    f"MEDIA VIP(1934574266):{mid} -> /workspace/a/{mid}.mp4 ... 0.0% [.....] [0 B in 5m0s; 0 B/s]"
+                    for mid in stuck
+                ]
+                raise TDLTransferStalledError(
+                    ["tdl", "dl"], -15, "\n".join(lines), "", 300, 0
+                )
+
+        sleeps: list[float] = []
+        client = FakeThrottledClient()
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            # Simulate Telegram speed limit lifting during the first cooldown
+            client.recovered = True
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = AppConfig(
+                bot_token="token",
+                profile_root=str(root),
+                profiles_root=root / "profiles",
+                default_profile="default",
+                tme3_host="t.me3",
+                download_root=root / "downloads",
+                export_pending_dir=root / "exports" / "pending",
+                export_processing_dir=root / "exports" / "processing",
+                export_done_dir=root / "exports" / "done",
+                export_failed_dir=root / "exports" / "failed",
+                state_file=root / "data" / "state.json",
+                legacy_max_json=root / "data" / "max.json",
+                database_root=root / "database",
+                tdl_export_home=root / "user1",
+                tdl_download_home=root / "root",
+                tdl_export_storage=root / "database" / "tdl" / "default" / "export" / ".tdl",
+                tdl_download_storage=root / "database" / "tdl" / "default" / "download" / ".tdl",
+                tdl_export_namespace="default",
+                tdl_download_namespace="default",
+                tdl_export_stall_timeout_seconds=300,
+                tdl_download_stall_timeout_seconds=300,
+                temp_root=root / "tmp",
+                log_level="INFO",
+            )
+            for folder in (
+                config.download_root,
+                config.export_pending_dir,
+                config.export_processing_dir,
+                config.export_done_dir,
+                config.export_failed_dir,
+                config.temp_root,
+                config.state_file.parent,
+            ):
+                folder.mkdir(parents=True, exist_ok=True)
+
+            all_ids = list(range(1001, 1013))
+            export_json = config.export_pending_dir / "Media_mantan_throttle.json"
+            export_json.write_text(
+                json.dumps({
+                    "id": 1934574266,
+                    "messages": [{"id": mid, "file": f"{mid}.mp4"} for mid in all_ids],
+                }),
+                encoding="utf-8",
+            )
+
+            service = BatchDownloadService(
+                config,
+                StateStore(config.state_file, config.legacy_max_json),
+                client,
+                cooldown_sleep=fake_sleep,
+            )
+            batch = service.download_pending_exports()
+
+            self.assertEqual(batch.success_count, 1)
+            self.assertEqual(batch.failed_count, 0)
+            # First cooldown must be 180s (3 min)
+            self.assertEqual(sleeps, [SOFT_THROTTLE_COOLDOWN_SECONDS[0]])
+            # After cooldown, all throttle-streak IDs must be restored (not skipped!)
+            self.assertEqual(client.calls[-1], all_ids)
+            self.assertEqual(batch.results[0].skipped_message_ids, ())
+
+    def test_soft_throttle_escalates_3m_6m_12m_then_aborts_if_still_throttled(
+        self,
+    ) -> None:
+        from tme3bot.config import AppConfig
+        from tme3bot.service import (
+            BatchDownloadService,
+            SOFT_THROTTLE_COOLDOWN_SECONDS,
+        )
+        from tme3bot.state import StateStore
+        from tme3bot.tdl import TDLTransferStalledError
+
+        class AlwaysThrottledClient:
+            def download(self, export_path: Path, download_dir: Path) -> None:
+                del download_dir
+                payload = json.loads(export_path.read_text(encoding="utf-8"))
+                msg_ids = [m["id"] for m in payload["messages"]]
+                stuck = msg_ids[:5]
+                lines = [
+                    f"MEDIA VIP(1934574266):{mid} -> /workspace/a/{mid}.mp4 ... 0.0% [.....] [0 B in 5m0s; 0 B/s]"
+                    for mid in stuck
+                ]
+                raise TDLTransferStalledError(
+                    ["tdl", "dl"], -15, "\n".join(lines), "", 300, 0
+                )
+
+        sleeps: list[float] = []
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = AppConfig(
+                bot_token="token",
+                profile_root=str(root),
+                profiles_root=root / "profiles",
+                default_profile="default",
+                tme3_host="t.me3",
+                download_root=root / "downloads",
+                export_pending_dir=root / "exports" / "pending",
+                export_processing_dir=root / "exports" / "processing",
+                export_done_dir=root / "exports" / "done",
+                export_failed_dir=root / "exports" / "failed",
+                state_file=root / "data" / "state.json",
+                legacy_max_json=root / "data" / "max.json",
+                database_root=root / "database",
+                tdl_export_home=root / "user1",
+                tdl_download_home=root / "root",
+                tdl_export_storage=root / "database" / "tdl" / "default" / "export" / ".tdl",
+                tdl_download_storage=root / "database" / "tdl" / "default" / "download" / ".tdl",
+                tdl_export_namespace="default",
+                tdl_download_namespace="default",
+                tdl_export_stall_timeout_seconds=300,
+                tdl_download_stall_timeout_seconds=300,
+                temp_root=root / "tmp",
+                log_level="INFO",
+            )
+            for folder in (
+                config.download_root,
+                config.export_pending_dir,
+                config.export_processing_dir,
+                config.export_done_dir,
+                config.export_failed_dir,
+                config.temp_root,
+                config.state_file.parent,
+            ):
+                folder.mkdir(parents=True, exist_ok=True)
+
+            export_json = config.export_pending_dir / "Media_mantan_always_throttled.json"
+            export_json.write_text(
+                json.dumps({
+                    "id": 1934574266,
+                    "messages": [{"id": mid, "file": f"{mid}.mp4"} for mid in range(2001, 2016)],
+                }),
+                encoding="utf-8",
+            )
+
+            service = BatchDownloadService(
+                config,
+                StateStore(config.state_file, config.legacy_max_json),
+                AlwaysThrottledClient(),
+                cooldown_sleep=sleeps.append,
+            )
+            with self.assertRaises(TDLTransferStalledError):
+                service.download_pending_exports()
+
+            self.assertEqual(tuple(sleeps), SOFT_THROTTLE_COOLDOWN_SECONDS)
+
 
 if __name__ == "__main__":
     unittest.main()
