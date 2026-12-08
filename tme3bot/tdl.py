@@ -511,6 +511,7 @@ class SubprocessRunner:
                     raw_output_callback,
                     output_filter,
                     quiet_output=quiet_output,
+                    max_duration_seconds=0.5,
                 )
                 if stall_timeout_seconds > 0 and self._is_stalled(
                     stall_timeout_seconds
@@ -549,6 +550,7 @@ class SubprocessRunner:
                 raw_output_callback,
                 output_filter,
                 quiet_output=quiet_output,
+                emit_progress=not (stalled or transfer_stalled),
             )
             returncode = process.poll()
             if returncode is None:
@@ -753,70 +755,98 @@ class SubprocessRunner:
         output_filter: OutputFilter | None,
         *,
         quiet_output: bool = False,
+        max_duration_seconds: float | None = None,
+        emit_progress: bool = True,
     ) -> None:
-        while True:
-            try:
-                stream_name, line = output_queue.get_nowait()
-            except queue.Empty:
+        drain_started = self._clock.monotonic()
+        pending_progress: CommandProgress | None = None
+
+        def _flush_progress(item: CommandProgress) -> None:
+            if not emit_progress or progress_callback is None:
                 return
+            try:
+                progress_callback(item)
+            except Exception:  # pragma: no cover - progress UI should never kill tdl
+                LOGGER.exception("Progress callback failed")
 
-            self._emit_raw_output(
-                raw_output_callback,
-                {
-                    "type": "output",
-                    "stream": stream_name,
-                    "text": line,
-                },
-            )
-
-            clean_line = clean_tdl_output_line(line)
-            if not clean_line:
-                continue
-
-            if output_callback is not None and not quiet_output:
-                output_callback(clean_line)
-
-            if output_filter is not None:
+        try:
+            while True:
                 try:
-                    if not output_filter(clean_line):
-                        continue
-                except Exception:
-                    LOGGER.exception("Output filter failed; retaining subprocess line")
+                    stream_name, line = output_queue.get_nowait()
+                except queue.Empty:
+                    return
 
-            target_lines = stderr_lines if stream_name == "stderr" else stdout_lines
-            target_lines.append(clean_line + "\n")
-            if quiet_output:
-                continue
-            if is_nonsemantic_tdl_output_line(clean_line):
-                LOGGER.debug(
-                    "%s %s skipped nonsemantic tdl line | %s",
-                    log_prefix,
-                    stream_name,
-                    clean_line,
+                has_backlog = not output_queue.empty()
+                self._emit_raw_output(
+                    raw_output_callback,
+                    {
+                        "type": "output",
+                        "stream": stream_name,
+                        "text": line,
+                    },
                 )
-                continue
 
-            progress = parse_tdl_progress_line(clean_line, stream_name)
-            signature = self._progress_signature(progress)
-            with self._lock:
-                if signature != self._last_progress_signature:
-                    self._last_progress_signature = signature
-                    self._last_output_at = progress.updated_at
+                clean_line = clean_tdl_output_line(line)
+                if not clean_line:
+                    continue
 
-            if progress_callback is not None:
-                try:
-                    progress_callback(progress)
-                except (
-                    Exception
-                ):  # pragma: no cover - progress UI should never kill tdl
-                    LOGGER.exception("Progress callback failed")
+                if output_callback is not None and not quiet_output:
+                    output_callback(clean_line)
 
-            self._record_transfer_progress(progress)
+                if output_filter is not None:
+                    try:
+                        if not output_filter(clean_line):
+                            continue
+                    except Exception:
+                        LOGGER.exception(
+                            "Output filter failed; retaining subprocess line"
+                        )
 
-            if stream_name == "stderr":
-                LOGGER.warning("%s stderr | %s", log_prefix, clean_line)
-            else:
-                LOGGER.info("%s stdout | %s", log_prefix, clean_line)
+                target_lines = stderr_lines if stream_name == "stderr" else stdout_lines
+                target_lines.append(clean_line + "\n")
+                if quiet_output:
+                    continue
+                if is_nonsemantic_tdl_output_line(clean_line):
+                    LOGGER.debug(
+                        "%s %s skipped nonsemantic tdl line | %s",
+                        log_prefix,
+                        stream_name,
+                        clean_line,
+                    )
+                    continue
+
+                progress = parse_tdl_progress_line(clean_line, stream_name)
+                signature = self._progress_signature(progress)
+                with self._lock:
+                    if signature != self._last_progress_signature:
+                        self._last_progress_signature = signature
+                        self._last_output_at = progress.updated_at
+
+                self._record_transfer_progress(progress)
+
+                line_lower = clean_line.lower()
+                is_terminal = "... done!" in line_lower or "... skip" in line_lower
+                if is_terminal or not has_backlog:
+                    pending_progress = None
+                    _flush_progress(progress)
+                else:
+                    # Coalesce intermediate progress callbacks while draining a burst
+                    # so slow HTTP progress reporters cannot starve the stall watchdog.
+                    pending_progress = progress
+
+                if stream_name == "stderr":
+                    LOGGER.warning("%s stderr | %s", log_prefix, clean_line)
+                elif is_terminal or not has_backlog:
+                    LOGGER.info("%s stdout | %s", log_prefix, clean_line)
+
+                if (
+                    max_duration_seconds is not None
+                    and self._clock.monotonic() - drain_started >= max_duration_seconds
+                ):
+                    return
+        finally:
+            if pending_progress is not None:
+                _flush_progress(pending_progress)
 
     @staticmethod
     def _log_failure_output(

@@ -168,6 +168,54 @@ class DownloadStallAutoSkipTests(unittest.TestCase):
             leftover = list(config.export_processing_dir.glob("*autoskip*"))
             self.assertEqual(leftover, [])
 
+    def test_subprocess_runner_stall_watchdog_not_starved_by_fast_output_and_slow_callback(
+        self,
+    ) -> None:
+        import sys
+        import time
+        from tme3bot.service import extract_stalled_message_ids
+        from tme3bot.tdl import SubprocessRunner, TDLTransferStalledError
+
+        # Subprocess emits 20 stalled lines/sec for up to 5s (100 lines total).
+        # With a 120ms progress_callback, an unbounded _drain_output() would take
+        # 100 * 0.12s = 12s and starve transfer_stall_timeout_seconds=1 completely.
+        script = (
+            "import sys, time\n"
+            "end = time.monotonic() + 5.0\n"
+            "i = 0\n"
+            "while time.monotonic() < end:\n"
+            "    if i % 2 == 0:\n"
+            "        sys.stdout.write('MEDIA VIP(1934574266):7569 -> /workspace/a/7569_x.mp4 ... 86.5% [####.] [12.80 MB in 10s; 6.70 KB/s]\\n')\n"
+            "    else:\n"
+            "        sys.stdout.write('MEDIA VIP(1934574266):7575 -> /workspace/a/7575_y.mp4 ... 0.0% [.....] [0 B in 10s; 0 B/s]\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    i += 1\n"
+            "    time.sleep(0.05)\n"
+        )
+        callback_calls = 0
+
+        def slow_progress_callback(_progress: object) -> None:
+            nonlocal callback_calls
+            callback_calls += 1
+            time.sleep(0.12)
+
+        runner = SubprocessRunner()
+        started = time.monotonic()
+        with self.assertRaises(TDLTransferStalledError) as ctx:
+            runner.run(
+                [sys.executable, "-u", "-c", script],
+                env={"TDL_FORCE_PTY": "0"},
+                log_prefix="test-starvation",
+                stall_timeout_seconds=30,
+                transfer_stall_timeout_seconds=1,
+                progress_callback=slow_progress_callback,
+            )
+        elapsed = time.monotonic() - started
+
+        # Must terminate promptly (~1-3s), NOT wait 5s+ or spend 12s draining backlog.
+        self.assertLess(elapsed, 4.0, f"Stall watchdog starved: took {elapsed:.2f}s")
+        self.assertEqual(extract_stalled_message_ids(ctx.exception.stdout), [7569, 7575])
+
 
 if __name__ == "__main__":
     unittest.main()
