@@ -38,11 +38,30 @@ from tme3bot.profile_provisioning import profile_transfer_is_secure
 WORKER_CLIENT_USER_AGENT = "tme3bot-worker-client/1"
 
 
-def gateway_client_ssl_context() -> ssl.SSLContext | None:
-    """Return an SSLContext with mTLS client cert/key when configured via env."""
+_DEFAULT_MTLS_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("/data/mtls/client.crt", "/data/mtls/client.key"),
+    ("/database/mtls/client.crt", "/database/mtls/client.key"),
+)
+
+
+def gateway_client_ssl_context(
+    *,
+    default_candidates: tuple[tuple[str, str], ...] = _DEFAULT_MTLS_CANDIDATES,
+) -> ssl.SSLContext | None:
+    """Return an SSLContext with mTLS client cert/key when configured via env or persistent volume."""
     cert_path = os.environ.get("GATEWAY_CLIENT_CERT", "").strip()
     key_path = os.environ.get("GATEWAY_CLIENT_KEY", "").strip()
     ca_path = os.environ.get("GATEWAY_CA_CERT", "").strip()
+    if not cert_path and not key_path and os.environ.get("BACKEND_API_URL", "").strip():
+        for cand_cert, cand_key in default_candidates:
+            if (
+                os.path.isfile(cand_cert)
+                and os.path.isfile(cand_key)
+                and os.access(cand_cert, os.R_OK)
+                and os.access(cand_key, os.R_OK)
+            ):
+                cert_path, key_path = cand_cert, cand_key
+                break
     if not cert_path and not key_path and not ca_path:
         return None
     context = ssl.create_default_context(cafile=ca_path or None)

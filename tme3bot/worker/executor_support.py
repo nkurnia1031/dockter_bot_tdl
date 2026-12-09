@@ -543,13 +543,14 @@ class WorkerEventPublisher:
                     f"duration={time.monotonic() - started:.3f}s",
                 )
             except JsonHttpError as exc:
-                if exc.status == 409:
+                if exc.status in {404, 409, 410}:
+                    drop_reason = "stale_terminal" if exc.status == 409 else "job_not_found"
                     try:
                         acknowledged = self._outbox.acknowledge_event(
                             event_id,
                             lease_token,
                             accepted=False,
-                            reason="stale_terminal",
+                            reason=drop_reason,
                         )
                     except Exception as ack_exc:
                         # A local journal lock must not kill the sole sender
@@ -567,7 +568,7 @@ class WorkerEventPublisher:
                         continue
                     self._audit(
                         job_id,
-                        f"[telemetry] ignored sequence={sequence} status=409 terminal "
+                        f"[telemetry] ignored sequence={sequence} status={exc.status} {drop_reason} "
                         f"claim_current={acknowledged}",
                     )
                 else:
