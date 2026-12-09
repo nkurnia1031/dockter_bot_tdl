@@ -536,5 +536,44 @@ class UtilityExtractE2ETests(unittest.TestCase):
         self.assertTrue(all(not part.exists() for part in parts))
 
 
+class ExtractMemberMatchingTests(unittest.TestCase):
+    def test_member_matching_handles_exact_suffix_basename_and_large_archives_fast(self) -> None:
+        import importlib.util
+        import time
+
+        spec = importlib.util.spec_from_file_location(
+            "extract_module_under_test",
+            Path("utility/extract/extract.py").resolve(),
+        )
+        assert spec is not None and spec.loader is not None
+        import sys
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        output = Path("/tmp/fake-extract-output")
+        files = [output / f"Starkylol/dir_{i // 100}/item_{i:04d}.jpg" for i in range(1500)]
+        members = [f"Starkylol/dir_{i // 100}/item_{i:04d}.jpg" for i in range(1500)]
+        # Also include suffix match, basename fallback, and a non-matching directory entry
+        members.extend([
+            "dir_0/item_0005.jpg",
+            "item_0007.jpg",
+            "Starkylol/dir_0",
+        ])
+
+        started = time.monotonic()
+        matched = mod._member_files(members, output, files)
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(len(matched), 1500)
+        self.assertIn(files[5], matched)
+        self.assertIn(files[7], matched)
+        self.assertLess(
+            elapsed,
+            0.25,
+            f"_member_files took {elapsed:.2f}s for 1500 files (O(N^2) regression)",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

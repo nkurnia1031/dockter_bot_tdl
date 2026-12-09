@@ -298,25 +298,39 @@ def _member_files(
     *,
     allow_basename_fallback: bool = True,
 ) -> set[Path]:
+    if not members or not files:
+        return set()
+    by_rel: dict[str, list[Path]] = {}
+    by_suffix: dict[str, list[Path]] = {}
+    by_basename: dict[str, list[Path]] = {}
+    for path in files:
+        rel = path.relative_to(output).as_posix()
+        by_rel.setdefault(rel, []).append(path)
+        by_basename.setdefault(path.name, []).append(path)
+        slash = rel.find("/")
+        while slash != -1:
+            suffix = rel[slash + 1 :]
+            if "/" in suffix:
+                by_suffix.setdefault(suffix, []).append(path)
+            slash = rel.find("/", slash + 1)
+
     matched: set[Path] = set()
     for raw_member in members:
         member = _member_name_relative_to_output(raw_member, output)
         if not member:
             continue
-        matches = [
-            path
-            for path in files
-            if (
-                path.relative_to(output).as_posix() == member
-                or (
-                    "/" in member
-                    and path.relative_to(output).as_posix().endswith("/" + member)
-                )
-            )
-        ]
+        matches: list[Path] = []
+        exact = by_rel.get(member)
+        if exact:
+            matches.extend(exact)
+        if "/" in member:
+            suffixed = by_suffix.get(member)
+            if suffixed:
+                matches.extend(suffixed)
         if not matches and allow_basename_fallback and "/" not in member:
-            basename = member.rsplit("/", 1)[-1]
-            matches = [path for path in files if path.name == basename]
+            basename_matches = by_basename.get(member)
+            if basename_matches:
+                matches.extend(basename_matches)
         matched.update(matches)
     return matched
 
@@ -342,8 +356,7 @@ def _extracted_file_results(
             if successful_match:
                 successful_members.append(successful_match.group("member"))
 
-    failed_member_matches = [_member_files([member], output, files) for member in failed_members]
-    failed_files = set().union(*failed_member_matches) if failed_member_matches else set()
+    failed_files = _member_files(failed_members, output, files)
     # Partial success must be explicit in the extractor's per-member output.
     # Inferring success from files merely present in output misclassifies
     # zero-byte placeholders left by bad passwords or corrupt archives.
