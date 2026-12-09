@@ -99,8 +99,36 @@ def _rclone_eta_seconds(value: str) -> int | None:
     return max(0, int(round(seconds)))
 
 
+_RCLONE_HUMAN_SEGMENT_BOUNDARY = re.compile(
+    r"(?=(?:Transferred|Checks|Elapsed time|Transferring):)",
+    re.IGNORECASE,
+)
+
+
 def _parse_rclone_human_progress(line: str) -> dict[str, object] | None:
     """Normalize rclone's human `-P` progress lines for job monitoring."""
+    parsed = _parse_rclone_human_progress_segment(line)
+    if parsed is not None:
+        return parsed
+    segments = _RCLONE_HUMAN_SEGMENT_BOUNDARY.split(line)
+    if len(segments) <= 1:
+        return None
+    merged: dict[str, object] = {}
+    for segment in segments:
+        candidate = segment.strip()
+        if not candidate:
+            continue
+        if candidate.lower().startswith("transferring:"):
+            candidate = candidate[len("transferring:"):].strip()
+            if not candidate:
+                continue
+        item = _parse_rclone_human_progress_segment(candidate)
+        if item is not None:
+            merged.update(item)
+    return merged or None
+
+
+def _parse_rclone_human_progress_segment(line: str) -> dict[str, object] | None:
     summary = _RCLONE_TRANSFER_SUMMARY.match(line)
     if summary:
         current = _rclone_quantity_bytes(summary.group("current"))

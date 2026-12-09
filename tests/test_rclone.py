@@ -843,6 +843,62 @@ class RcloneRunnerTests(unittest.TestCase):
         self.assertTrue(all(not output_filter(line) for line in progress_lines))
         self.assertTrue(output_filter(error_line))
 
+    def test_storage_folder_upload_parses_pty_concatenated_rclone_progress_lines(self):
+        progress = []
+        log_lines = []
+        glued_lines = [
+            "* yTMecbjI.7z.001: 93% / 5 GiB, 4.432 MiB/s, 1m12sTransferred: 4.688 GiB / 23.473 GiB, 20%, 4.155 MiB/s, ETA 1h17m9s",
+            "Elapsed time: 18m18.5sTransferred: 1 / 6, 17%",
+        ]
+
+        class GluedProgressRunner(FakeSubprocessRunner):
+            def run(self, command, **kwargs):
+                self.commands.append((command, kwargs))
+                for line in glued_lines:
+                    kwargs["output_callback"](line)
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "source"
+            source.mkdir()
+            (source / "yTMecbjI.7z.001").write_bytes(b"payload")
+            config = root / "rclone.conf"
+            config.write_text("[remote]\n", encoding="utf-8")
+            files_from0 = root / "files-from0.bin"
+            files_from0.write_bytes(b"yTMecbjI.7z.001\0")
+            fake = GluedProgressRunner()
+            with patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"):
+                RcloneRunner(
+                    fake, transfer_callback=progress.append, log_callback=log_lines.append
+                ).copy_folder(
+                    source,
+                    "remote:backup",
+                    config,
+                    workspace_root=root,
+                    config_root=root,
+                    files_from0=files_from0,
+                    expected_paths=["yTMecbjI.7z.001"],
+                )
+
+        self.assertEqual(len(progress), 2)
+        self.assertEqual(progress[0]["name"], "yTMecbjI.7z.001")
+        self.assertEqual(progress[0]["percent"], 93.0)
+        self.assertEqual(progress[0]["bytes_total"], round(5 * 1024**3))
+        self.assertEqual(progress[0]["bytes_current"], round(0.93 * 5 * 1024**3))
+        self.assertEqual(progress[0]["speed_bps"], round(4.432 * 1024**2))
+        self.assertEqual(progress[0]["eta_seconds"], 72)
+        self.assertEqual(progress[0]["batch_bytes_current"], round(4.688 * 1024**3))
+        self.assertEqual(progress[0]["batch_bytes_total"], round(23.473 * 1024**3))
+        self.assertEqual(progress[0]["batch_percent"], 20.0)
+        self.assertEqual(progress[0]["batch_speed_bps"], round(4.155 * 1024**2))
+        self.assertEqual(progress[0]["batch_eta_seconds"], 4629)
+        self.assertEqual(progress[1]["batch_transfers_complete"], 1)
+        self.assertEqual(progress[1]["batch_transfers_total"], 6)
+        self.assertEqual(log_lines, [])
+        output_filter = fake.commands[0][1]["output_filter"]
+        self.assertTrue(all(not output_filter(line) for line in glued_lines))
+
     def test_invalid_human_progress_does_not_interrupt_storage_upload(self):
         progress = []
         log_lines = []
