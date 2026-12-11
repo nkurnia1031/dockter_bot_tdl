@@ -88,6 +88,7 @@ class Aria2Runtime:
         rpc_url: str = DEFAULT_RPC_URL,
         cookie_relay_url: str | None = None,
         pikpak_link_provider: Any = None,
+        pikpak_trash_provider: Any = None,
     ) -> None:
         self.state_root = Path(state_root)
         self.workspace_root = Path(workspace_root)
@@ -123,6 +124,7 @@ class Aria2Runtime:
             state_root=self.state_root,
             rpc=self._managed_rpc,
             link_provider=pikpak_link_provider,
+            trash_provider=pikpak_trash_provider,
         )
         self._settings_lock = threading.Lock()
 

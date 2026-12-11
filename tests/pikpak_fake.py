@@ -42,9 +42,11 @@ class FakePikpakServer:
             200,
             {"file": {"id": "dir-new", "kind": "drive#folder", "name": "New", "parent_id": "", "size": "0"}},
         )
+        self.create_folder_by_key: dict[tuple[str, str], tuple[int, dict]] = {}
         self.rename_responses: dict[str, tuple[int, dict]] = {}
         self.move_response: tuple[int, dict] = (200, {"task_id": "task-move-1"})
         self.trash_response: tuple[int, dict] = (200, {"task_id": "task-trash-1"})
+        self.trash_by_first_id: dict[str, tuple[int, dict]] = {}
         self.task_responses: dict[str, list[tuple[int, dict]] | tuple[int, dict]] = {}
         self.share_pages: dict[tuple[str, str, str], tuple[int, dict]] = {}
         self.share_restore_response: tuple[int, dict] = (
@@ -131,11 +133,20 @@ class FakePikpakServer:
                 if path == "/v1/shield/captcha/init":
                     status, body = outer.captcha_init_response
                 elif path == "/drive/v1/files":
-                    status, body = outer.create_folder_response
+                    key = (str(req_body.get("parent_id") or ""), str(req_body.get("name") or ""))
+                    if key in outer.create_folder_by_key:
+                        status, body = outer.create_folder_by_key[key]
+                    else:
+                        status, body = outer.create_folder_response
                 elif path == "/drive/v1/files:batchMove":
                     status, body = outer.move_response
                 elif path == "/drive/v1/files:batchTrash":
-                    status, body = outer.trash_response
+                    ids = req_body.get("ids") or []
+                    first = str(ids[0]) if ids else ""
+                    if first and first in outer.trash_by_first_id:
+                        status, body = outer.trash_by_first_id[first]
+                    else:
+                        status, body = outer.trash_response
                 elif path == "/drive/v1/share/restore":
                     status, body = outer.share_restore_response
                 else:

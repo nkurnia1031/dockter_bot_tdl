@@ -225,16 +225,20 @@ Halaman penelusuran dan pengelolaan folder serta file pada Akun PikPak aktif, te
 _Avoid_: Storage, katalog Storage, hapus permanen lewat Token pribadi PikPak.
 
 **Import Share PikPak**:
-Penelusuran isi tautan berbagi PikPak (dengan dukungan kode ekstraksi, pencarian, filter ukuran, dan pengurutan) untuk menyalin file atau folder pilihan ke folder tujuan pada Akun PikPak aktif.
-_Avoid_: Unduhan PikPak ke Worker, Link unduhan publik.
+Penelusuran isi tautan berbagi PikPak (dengan dukungan kode ekstraksi, pencarian, filter ukuran, pengurutan, paginasi atas, dan lompat halaman) yang mengimpor item pilihan ke **Folder Staging Import PikPak** lalu langsung mengirim **Unduhan PikPak** ke Worker dan folder `/workspace` pilihan operator.
+_Avoid_: simpan ke Drive PikPak tanpa unduh, Link unduhan publik.
+
+**Folder Staging Import PikPak**:
+Subfolder sementara unik (`_tme3bot_import/imp-<id>`) pada **Akun PikPak** untuk mengisolasi item hasil **Import Share PikPak** sampai seluruh file selesai diunduh dan dipindahkan ke Trash; induk `_tme3bot_import` dipertahankan untuk import paralel.
+_Avoid_: folder tujuan unduhan `/workspace`, folder permanen Drive PikPak.
 
 **Pemilih Folder PikPak**:
-Dialog penelusuran folder pada Akun PikPak aktif yang dipakai bersama untuk memilih folder tujuan pemindahan item dan tujuan Import Share PikPak, dilengkapi pembuatan folder baru.
+Dialog penelusuran folder pada **Akun PikPak** aktif yang dipakai untuk memilih folder tujuan pemindahan item di **Explorer PikPak**, dilengkapi pembuatan folder baru.
 _Avoid_: WorkspaceExplorer (`/workspace` worker).
 
 **Unduhan PikPak**:
-Salinan file atau folder dari Akun PikPak ke folder `/workspace` pada Worker pilihan operator lewat Aria2. Folder diunduh rekursif dengan struktur relatif tetap; link unduh PikPak dibuat ulang oleh Gateway tepat sebelum dipakai karena cepat kedaluwarsa.
-_Avoid_: Unduhan Aria2 (link statis), Unduhan Storage.
+Salinan file atau folder dari **Akun PikPak** ke folder `/workspace` pilihan operator pada Worker lewat `aria2c` (wajib izin token `files:manage`, meneruskan path tujuan beserta subfolder opsional dan struktur relatif ke opsi `dir`). Setiap file yang selesai diunduh atau dilewati (`skipped`) langsung dipindahkan ke Trash PikPak, lalu **Folder Staging Import PikPak** atau folder sumber **Explorer PikPak** yang kosong ikut dipindahkan ke Trash setelah seluruh file batch beres.
+_Avoid_: Unduhan Aria2 (link statis), Unduhan Storage, fallback diam-diam ke `/workspace/aria2`.
 
 **Batch Unduhan PikPak**:
 Pengelompokan tampilan **Unduhan PikPak** pada satu folder tujuan `/workspace` di Worker yang berisi pohon folder bertingkat (collapsible) sesuai struktur relatif sumber. Setiap simpul folder menampilkan hitungan file langsung dan subfolder langsung di level tersebut serta ringkasan progres agregat.

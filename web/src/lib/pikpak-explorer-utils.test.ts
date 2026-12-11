@@ -8,6 +8,7 @@ import {
   formatPikpakEntrySize,
   formatPikpakSelectionSize,
   paginatePikpakEntries,
+  resolvePikpakWorkspaceTarget,
   type DriveEntry,
 } from './pikpak-explorer-utils';
 
@@ -196,5 +197,22 @@ describe('pikpak-explorer-utils', () => {
     // Missing anchor falls back to target only
     expect(applyPikpakRangeSelection(['a'], ordered, null, 'c', true)).toEqual(['a', 'c']);
     expect(applyPikpakRangeSelection(['a', 'c'], ordered, 'missing', 'c', false)).toEqual(['a']);
+  });
+
+  it('resolves exact /workspace target path with optional subfolder and rejects invalid paths', () => {
+    expect(resolvePikpakWorkspaceTarget('/workspace', '')).toEqual({
+      path: '/workspace',
+      error: '',
+    });
+    expect(resolvePikpakWorkspaceTarget('/workspace/biasa/', '  Anime/Season 1/ ')).toEqual({
+      path: '/workspace/biasa/Anime/Season 1',
+      error: '',
+    });
+    expect(resolvePikpakWorkspaceTarget('/workspace/tme3bot', '').error).toBeTruthy();
+    expect(resolvePikpakWorkspaceTarget('/workspace', 'tme3bot/secrets').error).toBeTruthy();
+    expect(resolvePikpakWorkspaceTarget('/tmp/bad', '').error).toBeTruthy();
+    expect(resolvePikpakWorkspaceTarget('/workspace/biasa', '../escape').error).toBeTruthy();
+    expect(resolvePikpakWorkspaceTarget('/workspace/biasa', 'bad\\slash').error).toBeTruthy();
+    expect(resolvePikpakWorkspaceTarget('', 'sub').error).toBeTruthy();
   });
 });

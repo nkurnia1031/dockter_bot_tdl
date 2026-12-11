@@ -1,12 +1,23 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { api } from '$lib/api';
   import { ChevronLeft, ChevronRight, Folder, FolderCheck, RefreshCw, ServerOff } from '@lucide/svelte';
 
   type TreeItem = { name: string; path: string; kind: 'directory'|'file'; files?: number; directories?: number; has_children?: boolean };
   type TreeResponse = { path: string; items: TreeItem[] };
-  let { selected = $bindable([]), single = false, worker = '' }: { selected?: string[]; single?: boolean; worker?: string } = $props();
-  let current = $state('/workspace');
+  let {
+    selected = $bindable([]),
+    current = $bindable('/workspace'),
+    initialPath = '',
+    single = false,
+    worker = '',
+  }: {
+    selected?: string[];
+    current?: string;
+    initialPath?: string;
+    single?: boolean;
+    worker?: string;
+  } = $props();
   let items = $state<TreeItem[]>([]);
   let loading = $state(false);
   let error = $state('');
@@ -14,7 +25,23 @@
   const folders = $derived(items.filter((item) => item.kind === 'directory'));
   const crumbs = $derived(current.split('/').filter(Boolean));
 
-  async function load(path = current) {
+  function normalizeInitialPath(path: string): string {
+    const clean = String(path || '').trim().replace(/\/+$/, '');
+    if (clean === '/workspace') return '/workspace';
+    if (clean.startsWith('/workspace/')) {
+      const rest = clean.slice('/workspace/'.length);
+      const segs = rest.split('/');
+      if (segs.every((s) => s && s !== '.' && s !== '..') && !clean.includes('\\')) {
+        const normalized = `/workspace/${segs.join('/')}`;
+        if (normalized !== '/workspace/tme3bot' && !normalized.startsWith('/workspace/tme3bot/')) {
+          return normalized;
+        }
+      }
+    }
+    return '/workspace';
+  }
+
+  async function load(path = current, fallbackToRoot = false) {
     if (!path.startsWith('/workspace')) return;
     loading = true;
     try {
@@ -24,6 +51,11 @@
       items = Array.isArray(result.items) ? result.items : [];
       error = '';
     } catch (cause) {
+      if (fallbackToRoot && path !== '/workspace') {
+        current = '/workspace';
+        await load('/workspace', false);
+        return;
+      }
       error = cause instanceof Error ? cause.message : 'Worker tidak dapat membaca workspace.';
     } finally { loading = false; }
   }
@@ -44,16 +76,30 @@
   }
 
   let lastWorker: string | null = null;
+  let lastInitialPath = '';
   $effect(() => {
-    if (worker && worker !== lastWorker) {
-      const changingWorker = lastWorker !== null;
-      lastWorker = worker;
-      current = '/workspace';
-      if (changingWorker) selected = [];
-      load('/workspace');
+    const w = worker;
+    const init = initialPath;
+    if (!w) return;
+    if (w !== lastWorker || init !== lastInitialPath) {
+      const changingWorker = lastWorker !== null && w !== lastWorker;
+      lastWorker = w;
+      lastInitialPath = init;
+      const target = normalizeInitialPath(init);
+      untrack(() => {
+        current = target;
+        if (changingWorker) selected = [];
+        void load(target, target !== '/workspace');
+      });
     }
   });
-  onMount(() => { if (!worker) load(); });
+  onMount(() => {
+    if (!worker) {
+      const target = normalizeInitialPath(initialPath);
+      current = target;
+      void load(target, target !== '/workspace');
+    }
+  });
 </script>
 
 <div class="overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)]">

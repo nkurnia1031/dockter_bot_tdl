@@ -731,6 +731,91 @@ class PikpakAccountServiceTests(unittest.TestCase):
         self.assertEqual(res2["task_id"], "t-restore-1")
         self.assertEqual(res2["parent_id"], "")
 
+    def test_manage_scope_staging_folder_bottom_up_manifest_and_conditional_empty_trash(self):
+        self.service.add_account(make_jwt("pp-rw", scope="files:read files:write"), "RWOnly")
+        with self.assertRaises(DomainError) as denied:
+            self.service.require_manage_scope("pp-rw", action_label="hapus otomatis")
+        self.assertEqual(denied.exception.code, "PIKPAK_SCOPE_INSUFFICIENT")
+        self.assertEqual(denied.exception.status_code, 403)
+
+        self.service.add_account(make_jwt("pp-mgr", scope="files:read files:write files:manage"), "Mgr")
+        self.service.require_manage_scope("pp-mgr", action_label="hapus otomatis")
+
+        # 1) ensure_import_staging_folder creates _tme3bot_import then imp-<batch[:12]>
+        self.server.files_pages[("", "")] = (200, {"files": []})
+        self.server.create_folder_by_key[("", "_tme3bot_import")] = (
+            200,
+            {"file": {"id": "stg-root", "kind": "drive#folder", "name": "_tme3bot_import", "parent_id": "", "size": "0"}},
+        )
+        self.server.create_folder_by_key[("stg-root", "imp-abcdef123456")] = (
+            200,
+            {"file": {"id": "stg-batch", "kind": "drive#folder", "name": "imp-abcdef123456", "parent_id": "stg-root", "size": "0"}},
+        )
+        staging1 = self.service.ensure_import_staging_folder("pp-mgr", "abcdef1234567890")
+        self.assertEqual(staging1["id"], "stg-batch")
+        self.assertEqual(staging1["parent_id"], "stg-root")
+
+        # When _tme3bot_import already exists at root, reuse it without recreating
+        self.server.files_pages[("", "")] = (
+            200,
+            {"files": [{"id": "stg-root", "kind": "drive#folder", "name": "_tme3bot_import", "parent_id": "", "size": "0"}]},
+        )
+        self.server.create_folder_by_key[("stg-root", "imp-999988887777")] = (
+            200,
+            {"file": {"id": "stg-batch-2", "kind": "drive#folder", "name": "imp-999988887777", "parent_id": "stg-root", "size": "0"}},
+        )
+        self.server.requests.clear()
+        staging2 = self.service.ensure_import_staging_folder("pp-mgr", "9999888877776666")
+        self.assertEqual(staging2["id"], "stg-batch-2")
+        create_reqs = [r for r in self.server.requests if r["method"] == "POST" and r["path"] == "/drive/v1/files"]
+        self.assertEqual(len(create_reqs), 1)
+        self.assertEqual(create_reqs[0]["body"]["parent_id"], "stg-root")
+
+        # 2) build_download_manifest collects folder_ids_bottom_up (deepest first, parents last)
+        self.server.files_pages[("dir-top", "")] = (
+            200,
+            {
+                "files": [
+                    {"id": "dir-child", "kind": "drive#folder", "name": "Child", "size": "0"},
+                    {"id": "dir-empty", "kind": "drive#folder", "name": "Empty", "size": "0"},
+                ]
+            },
+        )
+        self.server.files_pages[("dir-child", "")] = (
+            200,
+            {"files": [{"id": "f-deep", "kind": "drive#file", "name": "Deep.mp4", "size": "123", "phase": "PHASE_TYPE_COMPLETE"}]},
+        )
+        self.server.files_pages[("dir-empty", "")] = (200, {"files": []})
+        manifest = self.service.build_download_manifest(
+            "pp-mgr",
+            [{"id": "dir-top", "kind": "drive#folder", "name": "Top"}],
+        )
+        self.assertEqual(manifest["folder_ids_bottom_up"], ["dir-child", "dir-empty", "dir-top"])
+
+        # 3) trash_entries(ignore_missing=True) handles 404 idempotently
+        self.server.trash_by_first_id["gone-1"] = (404, {"error": "file_not_found"})
+        gone_res = self.service.trash_entries("pp-mgr", ["gone-1"], ignore_missing=True)
+        self.assertEqual(gone_res["status"], "complete")
+
+        # 4) trash_entries_if_empty checks bottom-up and protects non-empty folders
+        self.server.files_pages[("dir-child", "")] = (200, {"files": []})
+        self.server.files_pages[("dir-empty", "")] = (
+            200,
+            {"files": [{"id": "f-new", "kind": "drive#file", "name": "NewArrival.mp4", "size": "99", "phase": "PHASE_TYPE_RUNNING"}]},
+        )
+        # dir-top still lists dir-empty inside it
+        self.server.files_pages[("dir-top", "")] = (
+            200,
+            {"files": [{"id": "dir-empty", "kind": "drive#folder", "name": "Empty", "size": "0"}]},
+        )
+        self.server.requests.clear()
+        empty_res = self.service.trash_entries_if_empty("pp-mgr", ["dir-child", "dir-empty", "dir-top"])
+        self.assertEqual(empty_res["trashed_ids"], ["dir-child"])
+        self.assertEqual(empty_res["skipped_non_empty_ids"], ["dir-empty", "dir-top"])
+        trash_reqs = [r for r in self.server.requests if r["path"] == "/drive/v1/files:batchTrash"]
+        self.assertEqual(len(trash_reqs), 1)
+        self.assertEqual(trash_reqs[0]["body"]["ids"], ["dir-child"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -703,6 +703,11 @@ class PikpakFileTrashRequest(BaseModel):
     ids: list[str] = Field(min_length=1, max_length=500)
 
 
+class InternalPikpakTrashRequest(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=500)
+    only_if_empty: bool = False
+
+
 class PikpakShareInspectRequest(BaseModel):
     url: str
     pass_code: str = Field(default="", max_length=128)
@@ -714,7 +719,9 @@ class PikpakShareImportRequest(BaseModel):
     share_id: str = Field(min_length=1, max_length=256)
     pass_code_token: str = Field(default="", max_length=8192)
     file_ids: list[str] = Field(min_length=1, max_length=500)
-    parent_id: str = Field(default="", max_length=256)
+    worker: str = Field(min_length=1, max_length=120)
+    directory: str = Field(min_length=1, max_length=500)
+    selected_names: list[str] = Field(default_factory=list, max_length=500)
 
 
 class WorkerEventRequest(BaseModel):

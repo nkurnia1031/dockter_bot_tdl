@@ -25,7 +25,7 @@
   import { api, patch, post, put, remove } from '$lib/api';
   import PikpakFolderPickerModal from '$lib/components/PikpakFolderPickerModal.svelte';
   import PikpakShareImportPanel from '$lib/components/PikpakShareImportPanel.svelte';
-  import WorkspaceExplorer from '$lib/components/WorkspaceExplorer.svelte';
+  import PikpakWorkerDownloadModal from '$lib/components/PikpakWorkerDownloadModal.svelte';
   import {
     canPikpakManage,
     canPikpakWrite,
@@ -84,6 +84,8 @@
     destination: string;
     expected_size: number;
     status: string;
+    cleanup_status?: string;
+    cleanup_message?: string;
     reason_code: string;
     reason_message: string;
     captcha_url?: string;
@@ -150,8 +152,6 @@
   let workers = $state<WorkerInfo[]>([]);
   let downloadDialogOpen = $state(false);
   let downloadTargets = $state<DriveEntry[]>([]);
-  let downloadWorker = $state('');
-  let downloadFolders = $state<string[]>(['/workspace/aria2']);
   let downloadSubmitting = $state(false);
   let downloadError = $state('');
 
@@ -162,6 +162,8 @@
     account_id?: string;
     account_label?: string;
     target_dir: string;
+    phase?: string;
+    message?: string;
     total_files: number;
     total_folders: number;
     done_tasks: number;
@@ -174,6 +176,11 @@
     resumable_count: number;
     cancellable_count: number;
     all_terminal: boolean;
+    cleaned_tasks?: number;
+    cleanup_pending_count?: number;
+    cleanup_error_count?: number;
+    folder_cleanup_status?: string;
+    folder_cleanup_message?: string;
     preparing?: boolean;
     error?: string;
     created_at: number;
@@ -215,15 +222,16 @@
     if (!activeAccount) return 'Pilih akun PikPak aktif terlebih dahulu.';
     if (!activeAccountValid) return 'Akun aktif memerlukan token baru.';
     if (!canPikpakManage(activeAccount.scope)) {
-      return 'Token akun aktif tidak memiliki izin files:manage untuk memindahkan item ke Trash.';
+      return 'Token akun aktif tidak memiliki izin files:manage untuk mengunduh/menghapus otomatis item ke Trash.';
     }
     return '';
   });
-  let activeBatchCount = $derived(batchSummaries.filter((b) => b.has_active).length);
+  let activeBatchCount = $derived(batchSummaries.filter(isBatchPollingNeeded).length);
   let currentFolder = $derived(breadcrumbs[breadcrumbs.length - 1] ?? { id: '', name: 'Root' });
-  let selectedDirectory = $derived(downloadFolders[0] || '/workspace/aria2');
-  let downloadWorkerEnabled = $derived(
-    workers.find((w) => w.name === downloadWorker)?.enabled !== false
+  let downloadSummary = $derived(
+    downloadTargets.length === 1
+      ? `Item: ${downloadTargets[0].name}`
+      : `${downloadTargets.length} item dipilih`
   );
   let selectedEntries = $derived(entries.filter((item) => selectedIds.includes(item.id)));
   let visibleEntries = $derived(
@@ -308,9 +316,21 @@
     }
   }
 
+  function isBatchPollingNeeded(batch: PikpakBatchSummary): boolean {
+    return (
+      Boolean(batch.has_active) ||
+      (batch.cleanup_pending_count || 0) > 0 ||
+      batch.folder_cleanup_status === 'pending'
+    );
+  }
+
   function syncTaskPolling() {
     if (selectedDetailBatch) {
-      const hasActive = tasks.some((t) => ACTIVE_TASK_STATUSES.has(t.status));
+      const hasActive = tasks.some(
+        (t) =>
+          ACTIVE_TASK_STATUSES.has(t.status) ||
+          (t.cleanup_status === 'pending' && (t.status === 'complete' || t.status === 'skipped'))
+      );
       if (hasActive && taskPollTimer === null) {
         taskPollTimer = setInterval(() => {
           if (selectedDetailBatch) void loadDetailTasks(selectedDetailBatch, true);
@@ -321,7 +341,7 @@
       return;
     }
     const activeWorkers = [
-      ...new Set(batchSummaries.filter((b) => b.has_active).map((b) => b.worker)),
+      ...new Set(batchSummaries.filter(isBatchPollingNeeded).map((b) => b.worker)),
     ];
     if (activeWorkers.length > 0 && taskPollTimer === null) {
       taskPollTimer = setInterval(() => {
@@ -337,8 +357,6 @@
       const data = await api<{ items?: WorkerInfo[]; workers?: WorkerInfo[] }>('/workers');
       const list = data.items || data.workers || [];
       workers = list;
-      const firstEnabled = list.find((w) => w.enabled !== false)?.name || list[0]?.name || '';
-      if (!downloadWorker && firstEnabled) downloadWorker = firstEnabled;
       await loadBatches();
       if (typeof window !== 'undefined') {
         const params = new URLSearchParams(window.location.search);
@@ -357,7 +375,7 @@
             openBatchDetail({
               worker: deepWorker,
               batch_id: deepBatch,
-              target_dir: '/workspace/aria2',
+              target_dir: '',
               total_files: 0,
               total_folders: 0,
               done_tasks: 0,
@@ -598,14 +616,9 @@
   }
 
   function openDownloadDialog(items: DriveEntry[]) {
-    if (!items.length || !activeAccountId) return;
+    if (!items.length || !activeAccountId || !canTrashDrive) return;
     downloadTargets = items;
     downloadError = '';
-    const firstEnabled = workers.find((w) => w.enabled !== false)?.name || '';
-    if (!downloadWorker || workers.find((w) => w.name === downloadWorker)?.enabled === false) {
-      downloadWorker = firstEnabled;
-    }
-    downloadFolders = ['/workspace/aria2'];
     downloadDialogOpen = true;
   }
 
@@ -616,8 +629,8 @@
     downloadError = '';
   }
 
-  async function confirmDownload() {
-    if (downloadSubmitting || !activeAccountId || !downloadWorker || !downloadWorkerEnabled) return;
+  async function confirmDownload(target: { worker: string; directory: string }) {
+    if (downloadSubmitting || !activeAccountId || !canTrashDrive) return;
     downloadSubmitting = true;
     downloadError = '';
     error = '';
@@ -627,13 +640,14 @@
         accepted?: boolean;
         job_id?: string;
         worker: string;
+        directory?: string;
         account_id: string;
         account_label?: string;
         batch_id?: string;
         items?: Array<{ file_name: string; status: string; reason_code?: string }>;
       }>(`/pikpak/accounts/${encodeURIComponent(activeAccountId)}/downloads`, {
-        worker: downloadWorker,
-        directory: selectedDirectory,
+        worker: target.worker,
+        directory: target.directory,
         items: downloadTargets.map((item) => ({
           id: item.id,
           kind: item.kind,
@@ -641,13 +655,15 @@
           size: item.size || 0,
         })),
       });
+      const outDir = res.directory || target.directory;
+      const outWorker = res.worker || target.worker;
       if (res.accepted) {
-        notice = `Permintaan unduhan diterima untuk ${res.worker}; menyiapkan daftar file di balik layar.`;
+        notice = `Permintaan unduhan diterima untuk ${outWorker} → ${outDir}; sumber PikPak otomatis masuk ke Trash setelah selesai.`;
       } else {
         const count = res.items?.length || 0;
         const skipped = (res.items || []).filter((i) => i.status === 'skipped').length;
         notice =
-          `Unduhan PikPak dikirim ke ${res.worker}: ${count} item` +
+          `Unduhan PikPak dikirim ke ${outWorker} (${outDir}): ${count} item` +
           (skipped ? ` (${skipped} dilewati karena sudah ada).` : '.');
       }
       downloadDialogOpen = false;
@@ -917,6 +933,19 @@
     if (activeAccountId && targetParentId === currentFolder.id) {
       void loadFolder(activeAccountId, currentFolder.id);
     }
+  }
+
+  function handleShareImportQueued() {
+    selectedDetailBatch = null;
+    void loadBatches();
+  }
+
+  function handleOpenWorkerDownloads(workerName: string) {
+    selectedDetailBatch = null;
+    taskWorkerFilter = workerName;
+    activeTab = 'downloads';
+    initialTabResolved = true;
+    void loadBatches();
   }
 
   async function submit() {
@@ -1252,9 +1281,10 @@
           disabled={submitting}
         />
         <p class="muted text-xs">
-          Token <code>files:read</code> cukup untuk melihat &amp; mengunduh. Tambahkan
-          <code>files:write</code>, <code>files:manage</code>, dan <code>share</code> untuk buat
-          folder, ganti nama, pindah, hapus ke Trash, dan import share. Akun yang sama (ID
+          Token <code>files:read</code> hanya untuk melihat isi folder. Unduhan PikPak kini
+          otomatis menghapus file selesai/terlewati ke Trash, sehingga mengunduh, buat folder, ganti
+          nama, pindah, dan hapus ke Trash memerlukan izin <code>files:manage</code> (tambahkan
+          <code>files:write</code> / <code>share</code> untuk import share). Akun yang sama (ID
           pengguna PikPak) diperbarui, bukan diduplikasi.
         </p>
         <button
@@ -1568,6 +1598,8 @@
             <button
               type="button"
               class="button primary text-xs"
+              disabled={!canTrashDrive}
+              title={trashDisabledReason || 'Unduh item terpilih ke Worker lalu hapus ke Trash'}
               onclick={() => openDownloadDialog(selectedEntries)}
             >
               <Download size={14} /> Unduh terpilih ({selectedEntries.length})
@@ -1673,6 +1705,8 @@
                         type="button"
                         class="button text-xs"
                         aria-label="Unduh {entry.name}"
+                        disabled={!canTrashDrive}
+                        title={trashDisabledReason || `Unduh ${entry.name} ke Worker lalu hapus ke Trash`}
                         onclick={() => openDownloadDialog([entry])}
                       >
                         <Download size={14} /> Download
@@ -1721,8 +1755,9 @@
   {#if activeTab === 'share'}
     <PikpakShareImportPanel
       {activeAccount}
-      defaultTargetBreadcrumbs={breadcrumbs}
-      onimported={handleDriveFolderMutated}
+      {workers}
+      onqueued={handleShareImportQueued}
+      onviewdownloads={handleOpenWorkerDownloads}
     />
   {/if}
 
@@ -1817,16 +1852,37 @@
                   {/if}
                   {#if batch.preparing}
                     <span class="rounded bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200">
-                      Menyiapkan daftar file…
+                      {batch.phase === 'importing_share'
+                        ? 'Mengimpor dari link share…'
+                        : 'Menyiapkan daftar file…'}
                     </span>
                   {:else if batch.error}
                     <span class="rounded bg-rose-100 px-2 py-0.5 text-xs font-semibold text-rose-800 dark:bg-rose-950 dark:text-rose-200">
                       Gagal
                     </span>
+                  {:else if !batch.has_active && ((batch.cleanup_error_count || 0) > 0 || batch.folder_cleanup_status === 'error' || batch.folder_cleanup_status === 'captcha_blocked')}
+                    <span
+                      class={batch.folder_cleanup_status === 'captcha_blocked'
+                        ? 'rounded bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200'
+                        : 'rounded bg-rose-100 px-2 py-0.5 text-xs font-semibold text-rose-800 dark:bg-rose-950 dark:text-rose-200'}
+                    >
+                      {batch.folder_cleanup_status === 'captcha_blocked'
+                        ? 'Hapus PikPak tertahan captcha'
+                        : 'Gagal hapus di PikPak'}
+                    </span>
+                  {:else if batch.done_tasks === batch.total_files && ((batch.cleanup_pending_count || 0) > 0 || batch.folder_cleanup_status === 'pending')}
+                    <span class="rounded bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                      Membersihkan PikPak…
+                    </span>
                   {:else if batch.all_terminal}
                     <span class="rounded bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
                       Selesai
                     </span>
+                    {#if batch.folder_cleanup_status === 'done' || (batch.cleaned_tasks || 0) > 0}
+                      <span class="rounded bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                        Dihapus ke Trash
+                      </span>
+                    {/if}
                   {/if}
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5">
@@ -1882,7 +1938,9 @@
                 ></div>
               </div>
               {#if batch.preparing}
-                <p class="muted text-xs">Memindai folder PikPak dan mengirim tugas ke worker di balik layar…</p>
+                <p class="muted text-xs">
+                  {batch.message || 'Memindai folder PikPak dan mengirim tugas ke worker di balik layar…'}
+                </p>
               {:else if batch.error}
                 <p class="text-xs text-rose-700 dark:text-rose-300">{batch.error}</p>
               {:else}
@@ -1895,6 +1953,15 @@
                     {/if}
                   </span>
                 </div>
+                {#if !batch.has_active && (batch.folder_cleanup_status === 'error' || batch.folder_cleanup_status === 'captcha_blocked') && batch.folder_cleanup_message}
+                  <p
+                    class={batch.folder_cleanup_status === 'captcha_blocked'
+                      ? 'text-xs text-amber-800 dark:text-amber-200'
+                      : 'text-xs text-rose-700 dark:text-rose-300'}
+                  >
+                    {batch.folder_cleanup_message}
+                  </p>
+                {/if}
               {/if}
             </section>
           {/each}
@@ -1993,6 +2060,23 @@
               >
                 {taskStatusLabel(task.status)}
               </span>
+              {#if task.cleanup_status === 'done'}
+                <span class="ml-1.5 rounded bg-emerald-100 px-1.5 py-0.5 text-xs font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                  Dihapus ke Trash
+                </span>
+              {:else if task.cleanup_status === 'pending' && (task.status === 'complete' || task.status === 'skipped')}
+                <span class="ml-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                  Menunggu hapus PikPak…
+                </span>
+              {:else if task.cleanup_status === 'captcha_blocked'}
+                <span class="ml-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                  Hapus PikPak tertahan captcha
+                </span>
+              {:else if task.cleanup_status === 'error'}
+                <span class="ml-1.5 rounded bg-rose-100 px-1.5 py-0.5 text-xs font-semibold text-rose-800 dark:bg-rose-950 dark:text-rose-200">
+                  Gagal hapus PikPak
+                </span>
+              {/if}
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="text-xs font-bold">{pct}%</span>
@@ -2057,6 +2141,15 @@
                   Buka verifikasi PikPak
                 </a>
               {/if}
+            </p>
+          {/if}
+          {#if task.cleanup_message}
+            <p
+              class={task.cleanup_status === 'captcha_blocked'
+                ? 'text-xs text-amber-800 dark:text-amber-200'
+                : 'text-xs text-rose-700 dark:text-rose-300'}
+            >
+              {task.cleanup_message}
             </p>
           {/if}
         </li>
@@ -2166,89 +2259,17 @@
   {/if}
 </div>
 
-{#if downloadDialogOpen}
-  <div
-    class="fixed inset-0 z-[100] flex items-center justify-center overflow-y-auto bg-black/55 p-3 sm:p-5"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="pikpak-download-title"
-  >
-    <section
-      class="max-h-[92vh] w-full max-w-xl space-y-4 overflow-y-auto rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4 shadow-2xl sm:p-5"
-    >
-      <header class="flex items-start justify-between gap-3">
-        <div>
-          <h2 id="pikpak-download-title" class="text-lg font-extrabold">Unduh ke Worker (Aria2)</h2>
-          <p class="muted mt-1 text-xs">
-            {downloadTargets.length === 1
-              ? `Item: ${downloadTargets[0].name}`
-              : `${downloadTargets.length} item dipilih`}
-          </p>
-        </div>
-        <button
-          type="button"
-          class="button secondary !p-2"
-          aria-label="Tutup dialog unduhan"
-          onclick={closeDownloadDialog}
-        >
-          <X size={16} />
-        </button>
-      </header>
-
-      <div class="space-y-1.5">
-        <label class="block text-sm font-bold" for="pikpak-download-worker">Worker tujuan</label>
-        <select
-          id="pikpak-download-worker"
-          class="field"
-          bind:value={downloadWorker}
-          disabled={downloadSubmitting}
-        >
-          {#each workers as w (w.name)}
-            <option value={w.name} disabled={w.enabled === false}>
-              {w.name}{w.enabled === false ? ' (nonaktif)' : ''}
-            </option>
-          {/each}
-        </select>
-      </div>
-
-      <div class="space-y-1.5">
-        <p class="text-sm font-bold">Folder tujuan di Workspace</p>
-        <p class="muted break-all font-mono text-xs">{selectedDirectory}</p>
-        {#if downloadWorker}
-          <WorkspaceExplorer bind:selected={downloadFolders} single worker={downloadWorker} />
-        {/if}
-      </div>
-
-      {#if downloadError}
-        <p
-          role="alert"
-          class="rounded-xl bg-rose-50 p-3 text-sm text-rose-800 dark:bg-rose-950 dark:text-rose-200"
-        >
-          {downloadError}
-        </p>
-      {/if}
-
-      <footer class="flex justify-end gap-2">
-        <button
-          type="button"
-          class="button secondary"
-          disabled={downloadSubmitting}
-          onclick={closeDownloadDialog}
-        >
-          Batal
-        </button>
-        <button
-          type="button"
-          class="button primary"
-          disabled={downloadSubmitting || !downloadWorker || !downloadWorkerEnabled}
-          onclick={() => void confirmDownload()}
-        >
-          {downloadSubmitting ? 'Mengirim…' : 'Mulai unduhan'}
-        </button>
-      </footer>
-    </section>
-  </div>
-{/if}
+<PikpakWorkerDownloadModal
+  open={downloadDialogOpen}
+  title="Unduh ke Worker (Aria2)"
+  confirmLabel="Mulai unduhan"
+  summaryText={downloadSummary}
+  {workers}
+  submitting={downloadSubmitting}
+  error={downloadError}
+  onclose={closeDownloadDialog}
+  onconfirm={confirmDownload}
+/>
 
 {#if createFolderDialogOpen}
   <div

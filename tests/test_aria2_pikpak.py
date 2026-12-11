@@ -9,6 +9,9 @@ from tme3bot.worker.aria2_pikpak import (
     PikpakLinkBlockedError,
     PikpakLinkRejectedError,
     PikpakLinkTransientError,
+    PikpakTrashBlockedError,
+    PikpakTrashRejectedError,
+    PikpakTrashTransientError,
     sanitize_pikpak_component,
 )
 from tme3bot.worker.aria2_runtime import Aria2Runtime
@@ -566,6 +569,365 @@ class Aria2PikpakSingleFileTests(unittest.TestCase):
                 )
             ],
         )
+
+    def test_workspace_base_dir_creates_missing_nested_folders_and_rejects_traversal_and_symlinks(self):
+        nested_target = self.workspace / "custom" / "sub" / "dir"
+        self.assertFalse(nested_target.exists())
+
+        res = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(nested_target),
+                "items": [{"file_id": "f-sub", "file_name": "Clip.mkv", "relative_dir": "Season 1", "size": 1024}],
+            }
+        )
+        self.assertTrue(nested_target.is_dir())
+        expected_dir = str((nested_target / "Season 1").resolve())
+        self.assertEqual(res["items"][0]["destination"], str(Path(expected_dir) / "Clip.mkv"))
+        add_calls = [call for call in self.rpc.calls if call[0] == "addUri"]
+        self.assertEqual(len(add_calls), 1)
+        self.assertEqual(add_calls[0][1][1]["dir"], expected_dir)
+        self.assertEqual(add_calls[0][1][1]["out"], "Clip.mkv")
+
+        # Logical /workspace/<subpath> maps into workspace_root and creates subfolders safely
+        logical_res = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": "/workspace/logical/Batch-02",
+                "items": [{"file_id": "f-log", "file_name": "Two.mkv", "relative_dir": "", "size": 1024}],
+            }
+        )
+        logical_dir = (self.workspace / "logical" / "Batch-02").resolve()
+        self.assertTrue(logical_dir.is_dir())
+        self.assertEqual(logical_res["items"][0]["destination"], str(logical_dir / "Two.mkv"))
+        add_calls = [call for call in self.rpc.calls if call[0] == "addUri"]
+        self.assertEqual(add_calls[1][1][1]["dir"], str(logical_dir))
+
+        # Traversal, backslash, empty string, and symlink in base directory must fail
+        for bad_dir in ("", "   ", str(self.workspace / "custom" / ".." / ".." / "outside"), "/workspace/../etc", "sub\\bad"):
+            with self.assertRaises(ValueError):
+                self.manager.enqueue(
+                    {
+                        "account_id": "acc-1",
+                        "directory": bad_dir,
+                        "items": [{"file_id": "f-bad", "file_name": "x.bin", "relative_dir": "", "size": 10}],
+                    }
+                )
+
+        outside = self.workspace.parent / "outside-base"
+        outside.mkdir()
+        (self.workspace / "symbase").symlink_to(outside)
+        with self.assertRaises(ValueError):
+            self.manager.enqueue(
+                {
+                    "account_id": "acc-1",
+                    "directory": str(self.workspace / "symbase" / "nested"),
+                    "items": [{"file_id": "f-sym", "file_name": "x.bin", "relative_dir": "", "size": 10}],
+                }
+            )
+
+
+class FakeTrashProvider:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, list[str], bool]] = []
+        self.failures_by_id: dict[str, Exception] = {}
+
+    def __call__(self, account_id: str, ids: list[str], only_if_empty: bool = False) -> dict:
+        self.calls.append((account_id, list(ids), bool(only_if_empty)))
+        for item_id in ids:
+            err = self.failures_by_id.get(item_id)
+            if err is not None:
+                raise err
+        return {"trashed_ids": list(ids), "skipped_non_empty_ids": []}
+
+
+class Aria2PikpakAutoTrashTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.workspace = root / "workspace"
+        self.state_root = root / "db" / "aria2"
+        self.target = self.workspace / "custom"
+        self.target.mkdir(parents=True)
+        self.state_root.mkdir(parents=True)
+        self.rpc = FakeRpc()
+        self.links = FakeLinkProvider()
+        self.trash = FakeTrashProvider()
+        self.now = 1000.0
+        self.manager = Aria2PikpakDownloads(
+            workspace_root=self.workspace,
+            state_root=self.state_root,
+            rpc=self.rpc,
+            link_provider=self.links,
+            trash_provider=self.trash,
+            clock=lambda: self.now,
+        )
+
+    def test_per_file_auto_trash_on_complete_zero_byte_and_skipped_retains_errors_and_retries_transient(self):
+        (self.target / "Already.mkv").write_bytes(b"keep-me")
+        # f-retry fails transiently on first trash attempt
+        self.trash.failures_by_id["f-retry"] = PikpakTrashTransientError("Gateway timeout")
+
+        res = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "items": [
+                    {"file_id": "f-skip", "file_name": "Already.mkv", "relative_dir": "", "size": 100},
+                    {"file_id": "f-zero", "file_name": "zero.txt", "relative_dir": "", "size": 0},
+                    {"file_id": "f-retry", "file_name": "retry.mkv", "relative_dir": "", "size": 1024},
+                    {"file_id": "f-err", "file_name": "fail.mkv", "relative_dir": "", "size": 1024},
+                    {"file_id": "f-can", "file_name": "cancel.mkv", "relative_dir": "", "size": 1024},
+                ],
+            }
+        )
+        by_fid = {item["file_id"]: item for item in res["items"]}
+        self.assertEqual(by_fid["f-skip"]["status"], "skipped")
+        self.assertEqual(by_fid["f-zero"]["status"], "complete")
+        # Both skipped and 0-byte must have been trashed immediately on enqueue
+        self.assertEqual(
+            self.trash.calls,
+            [("acc-1", ["f-skip"], False), ("acc-1", ["f-zero"], False)],
+        )
+        tasks_map = {t["file_id"]: t for t in self.manager.tasks()["items"]}
+        self.assertEqual(tasks_map["f-skip"]["cleanup_status"], "done")
+        self.assertEqual(tasks_map["f-zero"]["cleanup_status"], "done")
+
+        # Complete f-retry -> first trash fails transiently -> cleanup_status=pending with backoff
+        self.rpc.status[by_fid["f-retry"]["gid"]]["status"] = "complete"
+        # Error f-err with non-link-expiry error code
+        self.rpc.status[by_fid["f-err"]["gid"]] = {
+            "gid": by_fid["f-err"]["gid"],
+            "status": "error",
+            "errorCode": "1",
+            "errorMessage": "network error",
+            "completedLength": "10",
+            "totalLength": "1024",
+            "downloadSpeed": "0",
+        }
+        self.manager.tick()
+        self.assertIn(("acc-1", ["f-retry"], False), self.trash.calls)
+        tasks_map = {t["file_id"]: t for t in self.manager.tasks()["items"]}
+        self.assertEqual(tasks_map["f-retry"]["cleanup_status"], "pending")
+        self.assertEqual(tasks_map["f-err"]["status"], "error")
+        self.assertEqual(tasks_map["f-err"]["cleanup_status"], "")
+
+        # Cancel f-can while active -> must NOT trash
+        self.manager.control(by_fid["f-can"]["task_key"], "cancel")
+        self.assertNotIn(("acc-1", ["f-can"], False), self.trash.calls)
+
+        # Backoff not yet elapsed (1002 < 1005) -> does not retry yet
+        calls_before_backoff = len(self.trash.calls)
+        self.now = 1002.0
+        self.manager.tick()
+        self.assertEqual(len(self.trash.calls), calls_before_backoff)
+
+        # Clear transient error and advance clock past 5s backoff -> f-retry trash succeeds
+        self.trash.failures_by_id.pop("f-retry", None)
+        self.now = 1006.0
+        self.manager.tick()
+        tasks_map = {t["file_id"]: t for t in self.manager.tasks()["items"]}
+        self.assertEqual(tasks_map["f-retry"]["cleanup_status"], "done")
+
+        # Resume errored f-err and let it complete -> now f-err IS trashed!
+        self.manager.control(by_fid["f-err"]["task_key"], "resume")
+        err_gid = self.manager.store.get(by_fid["f-err"]["task_key"])["gid"]
+        self.rpc.status[err_gid]["status"] = "complete"
+        self.manager.tick()
+        self.assertIn(("acc-1", ["f-err"], False), self.trash.calls)
+        tasks_map = {t["file_id"]: t for t in self.manager.tasks()["items"]}
+        self.assertEqual(tasks_map["f-err"]["cleanup_status"], "done")
+        # f-can stayed cancelled and was never trashed
+        self.assertEqual(tasks_map["f-can"]["cleanup_status"], "")
+
+    def test_batch_folder_cleanup_staging_and_explorer_modes_wait_for_all_files_and_expose_summary(self):
+        # 1) staging_folder mode (Import Share): trashes staging folder once all files complete
+        staging_res = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "cleanup_mode": "staging_folder",
+                "cleanup_folder_ids": ["imp-stage-1"],
+                "items": [
+                    {"file_id": "sf-1", "file_name": "one.mp4", "relative_dir": "", "size": 512},
+                    {"file_id": "sf-2", "file_name": "two.mp4", "relative_dir": "", "size": 512},
+                ],
+            }
+        )
+        sf_batch_id = staging_res["batch_id"]
+        t1, t2 = staging_res["items"]
+        self.rpc.status[t1["gid"]]["status"] = "complete"
+        self.manager.tick()
+        # t1 trashed immediately, staging folder NOT trashed while t2 is still active
+        self.assertIn(("acc-1", ["sf-1"], False), self.trash.calls)
+        self.assertNotIn(("acc-1", ["imp-stage-1"], False), self.trash.calls)
+        batches_by_id = {b["batch_id"]: b for b in self.manager.batches()["items"]}
+        self.assertEqual(batches_by_id[sf_batch_id]["cleaned_tasks"], 1)
+        self.assertEqual(batches_by_id[sf_batch_id]["folder_cleanup_status"], "pending")
+        self.assertFalse(batches_by_id[sf_batch_id]["all_terminal"])
+
+        self.rpc.status[t2["gid"]]["status"] = "complete"
+        self.manager.tick()
+        self.assertIn(("acc-1", ["sf-2"], False), self.trash.calls)
+        self.assertIn(("acc-1", ["imp-stage-1"], False), self.trash.calls)
+        batches_by_id = {b["batch_id"]: b for b in self.manager.batches()["items"]}
+        self.assertEqual(batches_by_id[sf_batch_id]["cleaned_tasks"], 2)
+        self.assertEqual(batches_by_id[sf_batch_id]["folder_cleanup_status"], "done")
+        self.assertTrue(batches_by_id[sf_batch_id]["all_terminal"])
+
+        # 2) empty_folders_bottom_up mode (Explorer): waits on error and retries on resume
+        self.trash.calls.clear()
+        exp_res = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "cleanup_mode": "empty_folders_bottom_up",
+                "cleanup_folder_ids": ["sub-dir", "parent-dir"],
+                "items": [
+                    {"file_id": "ef-1", "file_name": "a.mp4", "relative_dir": "Parent/Sub", "size": 512},
+                    {"file_id": "ef-2", "file_name": "b.mp4", "relative_dir": "Parent", "size": 512},
+                ],
+            }
+        )
+        exp_batch_id = exp_res["batch_id"]
+        et1, et2 = exp_res["items"]
+        self.rpc.status[et1["gid"]]["status"] = "complete"
+        self.rpc.status[et2["gid"]] = {
+            "gid": et2["gid"],
+            "status": "error",
+            "errorCode": "1",
+            "errorMessage": "disk",
+            "completedLength": "0",
+            "totalLength": "512",
+            "downloadSpeed": "0",
+        }
+        self.manager.tick()
+        # ef-1 trashed, folders NOT trashed because ef-2 failed
+        self.assertEqual(self.trash.calls, [("acc-1", ["ef-1"], False)])
+
+        # Resume ef-2 and fail cleanup once with captcha, then resume batch to finish cleanup
+        self.trash.failures_by_id["ef-2"] = PikpakTrashBlockedError(
+            "Captcha trash", captcha_url="https://mypikpak.com/cap"
+        )
+        self.manager.control(et2["task_key"], "resume")
+        new_gid = self.manager.store.get(et2["task_key"])["gid"]
+        self.rpc.status[new_gid]["status"] = "complete"
+        self.manager.tick()
+
+        batches_by_id = {b["batch_id"]: b for b in self.manager.batches()["items"]}
+        self.assertEqual(batches_by_id[exp_batch_id]["cleanup_error_count"], 1)
+        self.assertEqual(batches_by_id[exp_batch_id]["resumable_count"], 1)
+        self.assertFalse(batches_by_id[exp_batch_id]["all_terminal"])
+        tasks_map = {t["file_id"]: t for t in self.manager.tasks(batch_id=exp_batch_id)["items"]}
+        self.assertEqual(tasks_map["ef-2"]["cleanup_status"], "captcha_blocked")
+        self.assertEqual(tasks_map["ef-2"]["captcha_url"], "https://mypikpak.com/cap")
+
+        # Operator resolves captcha and clicks Resume batch -> retries cleanup and then trashes folders with only_if_empty=True
+        self.trash.failures_by_id.pop("ef-2", None)
+        self.manager.control_batch(exp_batch_id, "resume")
+        self.assertIn(("acc-1", ["ef-2"], False), self.trash.calls)
+        self.assertIn(("acc-1", ["sub-dir", "parent-dir"], True), self.trash.calls)
+        batches_by_id = {b["batch_id"]: b for b in self.manager.batches()["items"]}
+        self.assertEqual(batches_by_id[exp_batch_id]["folder_cleanup_status"], "done")
+        self.assertEqual(batches_by_id[exp_batch_id]["cleanup_error_count"], 0)
+        self.assertTrue(batches_by_id[exp_batch_id]["all_terminal"])
+
+        # 3) Empty-folder-only batch still trashes empty folder cleanly
+        self.trash.calls.clear()
+        empty_res = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "cleanup_mode": "empty_folders_bottom_up",
+                "cleanup_folder_ids": ["only-empty-dir"],
+                "items": [],
+                "empty_dirs": ["OnlyEmpty"],
+            }
+        )
+        self.assertEqual(self.trash.calls, [("acc-1", ["only-empty-dir"], True)])
+        batches_by_id = {b["batch_id"]: b for b in self.manager.batches()["items"]}
+        self.assertEqual(batches_by_id[empty_res["batch_id"]]["folder_cleanup_status"], "done")
+        self.assertTrue(batches_by_id[empty_res["batch_id"]]["all_terminal"])
+
+        # 4) Batch with a cancelled task settles folder cleanup as skipped (not pending forever) and does not trash staging folder
+        self.trash.calls.clear()
+        cancel_res = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "cleanup_mode": "staging_folder",
+                "cleanup_folder_ids": ["imp-stage-cancel"],
+                "items": [
+                    {"file_id": "cf-1", "file_name": "kept-done.mp4", "relative_dir": "", "size": 256},
+                    {"file_id": "cf-2", "file_name": "cancelled.mp4", "relative_dir": "", "size": 256},
+                ],
+            }
+        )
+        c1, c2 = cancel_res["items"]
+        cancel_batch_id = cancel_res["batch_id"]
+        self.rpc.status[c1["gid"]]["status"] = "complete"
+        self.manager.tick()
+        self.manager.control(c2["task_key"], "cancel")
+        self.assertNotIn(("acc-1", ["cf-2"], False), self.trash.calls)
+        self.assertNotIn(("acc-1", ["imp-stage-cancel"], False), self.trash.calls)
+        batches_by_id = {b["batch_id"]: b for b in self.manager.batches()["items"]}
+        self.assertEqual(batches_by_id[cancel_batch_id]["folder_cleanup_status"], "skipped")
+        self.assertFalse(batches_by_id[cancel_batch_id]["has_active"])
+        self.assertTrue(batches_by_id[cancel_batch_id]["all_terminal"])
+
+    def test_executor_trash_pikpak_entries_calls_internal_mtls_and_maps_errors(self):
+        from unittest.mock import patch
+        from tme3bot.infrastructure.http_client import JsonHttpError
+        from tme3bot.worker.executor import WorkerJobExecutor
+
+        class _Config:
+            backend_api_url = "https://ui.utama.naufix.space"
+            backend_internal_token = "tok-secret"
+
+            def live_backend_origin(self) -> str:
+                return "https://ui.utama.naufix.space"
+
+        executor = object.__new__(WorkerJobExecutor)
+        executor.config = _Config()
+
+        calls: list[tuple] = []
+
+        def fake_request_json(base_url, token, method, path, payload=None, *, timeout=30):
+            calls.append((base_url, token, method, path, payload))
+            return {"trashed_ids": ["f1"], "skipped_non_empty_ids": []}
+
+        with patch("tme3bot.worker.executor.request_json", side_effect=fake_request_json):
+            res = executor._trash_pikpak_entries("acc-1", ["f1"], only_if_empty=True)
+        self.assertEqual(res["trashed_ids"], ["f1"])
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "https://ui.utama.naufix.space",
+                    "tok-secret",
+                    "POST",
+                    "/internal/v1/pikpak/accounts/acc-1/files/trash",
+                    {"ids": ["f1"], "only_if_empty": True},
+                )
+            ],
+        )
+
+        # Error mappings
+        for err_code, expected_exc in (
+            ("PIKPAK_CAPTCHA_REQUIRED", PikpakTrashBlockedError),
+            ("PIKPAK_SCOPE_INSUFFICIENT", PikpakTrashRejectedError),
+            ("PIKPAK_TOKEN_REJECTED", PikpakTrashRejectedError),
+            ("PIKPAK_UNAVAILABLE", PikpakTrashTransientError),
+        ):
+            exc = JsonHttpError(
+                409,
+                f"msg-{err_code}",
+                payload={"error": {"code": err_code, "message": f"msg-{err_code}", "details": {"captcha_url": "https://cap"}}},
+            )
+            with patch("tme3bot.worker.executor.request_json", side_effect=exc):
+                with self.assertRaises(expected_exc):
+                    executor._trash_pikpak_entries("acc-1", ["f1"])
 
 
 if __name__ == "__main__":

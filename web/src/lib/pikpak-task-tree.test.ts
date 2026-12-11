@@ -139,12 +139,14 @@ describe('pikpak-task-tree', () => {
       makeTask({ task_key: '3', file_name: 'c', status: 'paused' }),
       makeTask({ task_key: '4', file_name: 'd', status: 'captcha_blocked' }),
       makeTask({ task_key: '5', file_name: 'e', status: 'error' }),
-      makeTask({ task_key: '6', file_name: 'f', status: 'complete' }),
+      makeTask({ task_key: '6', file_name: 'f', status: 'complete', cleanup_status: 'done' }),
       makeTask({ task_key: '7', file_name: 'g', status: 'cancelled' }),
+      makeTask({ task_key: '8', file_name: 'h', status: 'complete', cleanup_status: 'error' }),
+      makeTask({ task_key: '9', file_name: 'i', status: 'skipped', cleanup_status: 'captcha_blocked' }),
     ];
 
     expect(pausablePikpakTasks(items).map((t) => t.task_key)).toEqual(['1', '2']);
-    expect(resumablePikpakTasks(items).map((t) => t.task_key)).toEqual(['3', '4', '5']);
+    expect(resumablePikpakTasks(items).map((t) => t.task_key)).toEqual(['3', '4', '5', '8', '9']);
     expect(cancellablePikpakTasks(items).map((t) => t.task_key)).toEqual(['1', '2', '3', '4', '5']);
   });
 });

@@ -3696,9 +3696,18 @@ class BackendApiTests(unittest.TestCase):
     def test_pikpak_download_submit_internal_link_and_disabled_worker_guard(self):
         client = TestClient(create_backend_app(self.context))
         auth = self.login(42)
-        token = make_jwt("pp-dl1")
+        token = make_jwt("pp-dl1", scope="files:read files:write files:manage")
         self.assertEqual(
             client.post("/api/v1/pikpak/accounts", headers=auth, json={"token": token, "label": "DL"}).status_code,
+            201,
+        )
+        token_write_only = make_jwt("pp-write-only", scope="files:read files:write share")
+        self.assertEqual(
+            client.post(
+                "/api/v1/pikpak/accounts",
+                headers=auth,
+                json={"token": token_write_only, "label": "WO"},
+            ).status_code,
             201,
         )
         # Internal link endpoint requires internal worker auth and never leaks personal token
@@ -3721,14 +3730,58 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(minted.json()["url"], "https://dl.example.test/raw/Clip.mp4?sign=s1")
         self.assertNotIn(token, minted.text)
 
-        # Submit single file download to active worker — returns 202 immediately, runs enqueue in background without token
+        # Downloads require files:manage upfront (files:write alone must fail before queuing)
+        scope_err = client.post(
+            "/api/v1/pikpak/accounts/pp-write-only/downloads",
+            headers=auth,
+            json={
+                "worker": "local",
+                "directory": "/workspace/biasa",
+                "items": [{"id": "f1", "kind": "drive#file", "name": "Clip.mp4", "size": 4096}],
+            },
+        )
+        self.assertEqual(scope_err.status_code, 403, scope_err.text)
+        self.assertEqual(scope_err.json()["error"]["code"], "PIKPAK_SCOPE_INSUFFICIENT")
+
+        # Invalid/reserved workspace directories are rejected cleanly (422)
+        for bad_dir in ("   ", "/tmp/evil", "/workspace/../etc", "/workspace/tme3bot"):
+            bad_resp = client.post(
+                "/api/v1/pikpak/accounts/pp-dl1/downloads",
+                headers=auth,
+                json={
+                    "worker": "local",
+                    "directory": bad_dir,
+                    "items": [{"id": "f1", "kind": "drive#file", "name": "Clip.mp4", "size": 4096}],
+                },
+            )
+            self.assertEqual(bad_resp.status_code, 422, f"{bad_dir}: {bad_resp.text}")
+            self.assertEqual(bad_resp.json()["error"]["code"], "PIKPAK_DIRECTORY_INVALID")
+
+        # Submit folder + file download to active worker — returns 202 immediately, forwards exact dir + bottom-up folder ids
+        self.fake_pikpak.files_pages[("dir-top", "")] = (
+            200,
+            {
+                "files": [
+                    {
+                        "id": "f-in-dir",
+                        "kind": "drive#file",
+                        "name": "Nested.mp4",
+                        "size": "1024",
+                        "phase": "PHASE_TYPE_COMPLETE",
+                    }
+                ]
+            },
+        )
         submitted = client.post(
             "/api/v1/pikpak/accounts/pp-dl1/downloads",
             headers=auth,
             json={
                 "worker": "local",
-                "directory": "/workspace/aria2",
-                "items": [{"id": "f1", "kind": "drive#file", "name": "Clip.mp4", "size": 4096}],
+                "directory": "/workspace/berlabel/Film/",
+                "items": [
+                    {"id": "dir-top", "kind": "drive#folder", "name": "Season1", "size": 0},
+                    {"id": "f1", "kind": "drive#file", "name": "Clip.mp4", "size": 4096},
+                ],
             },
         )
         self.assertEqual(submitted.status_code, 202, submitted.text)
@@ -3747,6 +3800,10 @@ class BackendApiTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(len(enqueue_calls), 1)
         self.assertNotIn(token, repr(enqueue_calls[0]))
+        enqueued_payload = enqueue_calls[0][2]
+        self.assertEqual(enqueued_payload["directory"], "/workspace/berlabel/Film")
+        self.assertEqual(enqueued_payload["cleanup_mode"], "empty_folders_bottom_up")
+        self.assertEqual(enqueued_payload["cleanup_folder_ids"], ["dir-top"])
 
         # Job appears in Activity (/api/v1/jobs) with kind=pikpak_download and account_label
         jobs_resp = client.get("/api/v1/jobs?kind=pikpak_download", headers=auth)
@@ -3754,6 +3811,34 @@ class BackendApiTests(unittest.TestCase):
         pk_jobs = [j for j in jobs_resp.json()["items"] if j["id"] == body["job_id"]]
         self.assertEqual(len(pk_jobs), 1)
         self.assertEqual(pk_jobs[0]["payload"]["account_label"], "DL")
+
+        # Internal trash endpoint: requires internal auth, supports direct trash & only_if_empty=True
+        self.assertEqual(
+            client.post("/internal/v1/pikpak/accounts/pp-dl1/files/trash", json={"ids": ["f1"]}).status_code,
+            401,
+        )
+        direct_trash = client.post(
+            "/internal/v1/pikpak/accounts/pp-dl1/files/trash",
+            headers={"Authorization": f"Bearer {self.context.config.backend_internal_token}"},
+            json={"ids": ["f1"], "only_if_empty": False},
+        )
+        self.assertEqual(direct_trash.status_code, 200, direct_trash.text)
+        self.assertEqual(direct_trash.json()["status"], "complete")
+        self.assertEqual(direct_trash.json()["ids"], ["f1"])
+
+        self.fake_pikpak.files_pages[("dir-empty", "")] = (200, {"files": []})
+        self.fake_pikpak.files_pages[("dir-nonempty", "")] = (
+            200,
+            {"files": [{"id": "still-here", "kind": "drive#file", "name": "Keep.bin", "size": "1", "phase": "PHASE_TYPE_RUNNING"}]},
+        )
+        cond_trash = client.post(
+            "/internal/v1/pikpak/accounts/pp-dl1/files/trash",
+            headers={"Authorization": f"Bearer {self.context.config.backend_internal_token}"},
+            json={"ids": ["dir-nonempty", "dir-empty"], "only_if_empty": True},
+        )
+        self.assertEqual(cond_trash.status_code, 200, cond_trash.text)
+        self.assertEqual(cond_trash.json()["trashed_ids"], ["dir-empty"])
+        self.assertEqual(cond_trash.json()["skipped_non_empty_ids"], ["dir-nonempty"])
 
         # Tasks proxy works
         tasks = client.get("/api/v1/pikpak/workers/local/tasks", headers=auth)
@@ -3767,7 +3852,7 @@ class BackendApiTests(unittest.TestCase):
             headers=auth,
             json={
                 "worker": "local",
-                "directory": "/workspace/aria2",
+                "directory": "/workspace/biasa",
                 "items": [{"id": "f1", "kind": "drive#file", "name": "Clip.mp4", "size": 4096}],
             },
         )
@@ -3923,6 +4008,70 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(inspected.json()["share_id"], "SH1")
         self.assertEqual(inspected.json()["items"][0]["id"], "sf-1")
 
+        # Share import requires files:manage (not just files:write share) and valid workspace dir
+        self.assertEqual(
+            client.post(
+                "/api/v1/pikpak/accounts",
+                headers=auth,
+                json={
+                    "token": make_jwt("pp-share-no-manage", scope="files:read files:write share"),
+                    "label": "NoManage",
+                },
+            ).status_code,
+            201,
+        )
+        no_manage_import = client.post(
+            "/api/v1/pikpak/accounts/pp-share-no-manage/shares/import",
+            headers=auth,
+            json={
+                "share_id": "SH1",
+                "pass_code_token": "pct-1",
+                "file_ids": ["sf-1"],
+                "worker": "local",
+                "directory": "/workspace/biasa/HasilShare",
+            },
+        )
+        self.assertEqual(no_manage_import.status_code, 403, no_manage_import.text)
+        self.assertEqual(no_manage_import.json()["error"]["code"], "PIKPAK_SCOPE_INSUFFICIENT")
+
+        bad_dir_import = client.post(
+            "/api/v1/pikpak/accounts/pp-full/shares/import",
+            headers=auth,
+            json={
+                "share_id": "SH1",
+                "pass_code_token": "pct-1",
+                "file_ids": ["sf-1"],
+                "worker": "local",
+                "directory": "/tmp/not-workspace",
+            },
+        )
+        self.assertEqual(bad_dir_import.status_code, 422, bad_dir_import.text)
+        self.assertEqual(bad_dir_import.json()["error"]["code"], "PIKPAK_DIRECTORY_INVALID")
+
+        # Share import stages into _tme3bot_import/imp-<id> and immediately downloads to chosen worker/folder
+        self.fake_pikpak.create_folder_by_key[("", "_tme3bot_import")] = (
+            200,
+            {"file": {"id": "dir-import-root", "kind": "drive#folder", "name": "_tme3bot_import"}},
+        )
+        self.fake_pikpak.create_folder_response = (
+            200,
+            {"file": {"id": "dir-imp-stage-1", "kind": "drive#folder", "name": "imp-stage"}},
+        )
+        self.fake_pikpak.files_pages[("dir-imp-stage-1", "")] = (
+            200,
+            {
+                "files": [
+                    {
+                        "id": "sf-staged-1",
+                        "kind": "drive#file",
+                        "name": "Video.mp4",
+                        "size": "2048",
+                        "phase": "PHASE_TYPE_COMPLETE",
+                    }
+                ]
+            },
+        )
+        before_calls = len([c for c in self.dispatcher.aria2_links_calls if c[0] == "pikpak_enqueue"])
         imported = client.post(
             "/api/v1/pikpak/accounts/pp-full/shares/import",
             headers=auth,
@@ -3930,12 +4079,31 @@ class BackendApiTests(unittest.TestCase):
                 "share_id": "SH1",
                 "pass_code_token": "pct-1",
                 "file_ids": ["sf-1"],
-                "parent_id": "dir-new-1",
+                "selected_names": ["Video.mp4"],
+                "worker": "local",
+                "directory": "/workspace/biasa/HasilShare",
             },
         )
-        self.assertEqual(imported.status_code, 200, imported.text)
-        self.assertEqual(imported.json()["status"], "complete")
-        self.assertEqual(imported.json()["count"], 1)
+        self.assertEqual(imported.status_code, 202, imported.text)
+        imp_body = imported.json()
+        self.assertTrue(imp_body["accepted"])
+        self.assertEqual(imp_body["worker"], "local")
+        self.assertEqual(imp_body["directory"], "/workspace/biasa/HasilShare")
+
+        deadline = time.monotonic() + 3.0
+        enqueue_calls = []
+        while time.monotonic() < deadline:
+            enqueue_calls = [c for c in self.dispatcher.aria2_links_calls if c[0] == "pikpak_enqueue"]
+            if len(enqueue_calls) > before_calls:
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(enqueue_calls), before_calls + 1)
+        payload = enqueue_calls[-1][2]
+        self.assertEqual(payload["directory"], "/workspace/biasa/HasilShare")
+        self.assertEqual(payload["cleanup_mode"], "staging_folder")
+        self.assertEqual(payload["cleanup_folder_ids"], ["dir-imp-stage-1"])
+        self.assertEqual([item["file_id"] for item in payload["items"]], ["sf-staged-1"])
+
 
     def test_decrypt_history_rejects_oversized_result_without_echoing_it(self):
         oversized = "private-" + ("x" * 65536)

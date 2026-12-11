@@ -11,6 +11,8 @@ export type PikpakTaskLike = {
   reason_code: string;
   reason_message: string;
   captcha_url?: string;
+  cleanup_status?: string;
+  cleanup_message?: string;
   completed_length: number;
   total_length: number;
   download_speed: number;
@@ -53,6 +55,7 @@ export type PikpakTaskBatch<T extends PikpakTaskLike = PikpakTaskLike> = {
 
 const PAUSABLE_STATUSES = new Set(['active', 'queued', 'pending', 'refreshing']);
 const RESUMABLE_STATUSES = new Set(['paused', 'captcha_blocked', 'error']);
+const RESUMABLE_CLEANUP_STATUSES = new Set(['error', 'captcha_blocked']);
 const DONE_STATUSES = new Set(['complete', 'skipped']);
 const TERMINAL_STATUSES = new Set(['complete', 'skipped', 'cancelled']);
 
@@ -255,7 +258,10 @@ export function isPikpakTaskPausable(task: PikpakTaskLike): boolean {
 }
 
 export function isPikpakTaskResumable(task: PikpakTaskLike): boolean {
-  return RESUMABLE_STATUSES.has(task.status);
+  return (
+    RESUMABLE_STATUSES.has(task.status) ||
+    RESUMABLE_CLEANUP_STATUSES.has(task.cleanup_status || '')
+  );
 }
 
 export function isPikpakTaskTerminal(task: PikpakTaskLike): boolean {

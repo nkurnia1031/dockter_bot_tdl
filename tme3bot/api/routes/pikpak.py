@@ -5,6 +5,7 @@ from typing import Any
 from fastapi import Body, Depends
 
 from tme3bot.api.schemas import (
+    InternalPikpakTrashRequest,
     PikpakAccountCreateRequest,
     PikpakAccountRenameRequest,
     PikpakAccountTokenReplaceRequest,
@@ -19,6 +20,7 @@ from tme3bot.api.schemas import (
 from tme3bot.application.pikpak_jobs import (
     control_pikpak_job,
     submit_pikpak_download_job,
+    submit_pikpak_share_import_download_job,
     sync_pikpak_worker_batches,
 )
 from tme3bot.domain.models import DomainError
@@ -200,19 +202,26 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
             pass_code_token=body.pass_code_token,
         )
 
-    @app.post("/api/v1/pikpak/accounts/{account_id}/shares/import")
+    @app.post("/api/v1/pikpak/accounts/{account_id}/shares/import", status_code=202)
     def import_pikpak_share(
         account_id: str,
         body: PikpakShareImportRequest,
         actor=Depends(current_actor),
     ):
-        del actor
-        return _service(context).import_share(
-            account_id,
+        worker_name = str(body.worker).strip()
+        _require_worker(context, worker_name, require_enabled=True)
+        return submit_pikpak_share_import_download_job(
+            context,
+            actor=actor,
+            account_id=account_id,
+            worker_name=worker_name,
+            directory=str(body.directory).strip(),
             share_id=body.share_id,
             pass_code_token=body.pass_code_token,
             file_ids=body.file_ids,
-            parent_id=body.parent_id,
+            selected_names=body.selected_names,
+            dispatch_fn=_dispatch_worker_pikpak,
+            service=_service(context),
         )
 
     @app.post("/api/v1/pikpak/accounts/{account_id}/downloads", status_code=202)
@@ -348,3 +357,17 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         )
         def internal_mint_pikpak_download_link(account_id: str, file_id: str):
             return _service(context).mint_download_link(account_id, file_id)
+
+        @app.post(
+            "/internal/v1/pikpak/accounts/{account_id}/files/trash",
+            include_in_schema=False,
+            dependencies=[Depends(require_internal)],
+        )
+        def internal_trash_pikpak_entries(
+            account_id: str,
+            body: InternalPikpakTrashRequest,
+        ):
+            svc = _service(context)
+            if body.only_if_empty:
+                return svc.trash_entries_if_empty(account_id, body.ids)
+            return svc.trash_entries(account_id, body.ids, ignore_missing=True)

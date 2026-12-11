@@ -20,4 +20,37 @@ describe('WorkspaceExplorer', () => {
     expect(await screen.findByText('/workspace/media')).toBeTruthy();
     expect(fetcher.mock.calls.some(([url]) => String(url).includes('path=%2Fworkspace%2Fmedia'))).toBe(true);
   });
+
+  it('loads initialPath and resets back to /workspace when initialPath no longer exists', async () => {
+    const { waitFor } = await import('@testing-library/svelte');
+    const fetcher = vi.fn(async (input: string) => {
+      const path = new URL(input, 'https://ui.test').searchParams.get('path');
+      if (path === '/workspace/missing') {
+        return new Response(JSON.stringify({ error: { message: 'Folder tidak ada' } }), { status: 404 });
+      }
+      if (path === '/workspace/biasa') {
+        return new Response(
+          JSON.stringify({
+            path: '/workspace/biasa',
+            items: [{ name: 'Sub', path: '/workspace/biasa/Sub', kind: 'directory', files: 1, directories: 0 }],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ path: '/workspace', items: [] }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetcher);
+
+    const view = render(WorkspaceExplorer, { props: { worker: 'w1', initialPath: '/workspace/biasa' } });
+    expect(await screen.findByText('/workspace/biasa')).toBeTruthy();
+    expect(await screen.findByText('Sub')).toBeTruthy();
+    view.unmount();
+
+    render(WorkspaceExplorer, { props: { worker: 'w2', initialPath: '/workspace/missing' } });
+    expect(await screen.findByText('/workspace')).toBeTruthy();
+    await waitFor(() => {
+      expect(fetcher.mock.calls.some(([url]) => String(url).includes('path=%2Fworkspace%2Fmissing'))).toBe(true);
+      expect(fetcher.mock.calls.some(([url]) => String(url).includes('path=%2Fworkspace&worker=w2'))).toBe(true);
+    });
+  });
 });

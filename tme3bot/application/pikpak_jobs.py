@@ -107,10 +107,23 @@ def _batch_to_progress(batch: dict[str, Any], *, account_label: str) -> dict[str
     has_active = bool(batch.get("has_active"))
     all_terminal = bool(batch.get("all_terminal"))
     resumable = int(batch.get("resumable_count") or 0)
+    cleaned_tasks = int(batch.get("cleaned_tasks") or 0)
+    cleanup_pending_count = int(batch.get("cleanup_pending_count") or 0)
+    cleanup_error_count = int(batch.get("cleanup_error_count") or 0)
+    folder_cleanup_status = str(batch.get("folder_cleanup_status") or "").strip()
+    folder_cleanup_message = str(batch.get("folder_cleanup_message") or "").strip()
 
     if all_terminal:
         phase = "complete"
         message = f"Selesai: {done_tasks}/{total_files} file"
+    elif not has_active and (
+        cleanup_error_count > 0 or folder_cleanup_status in {"error", "captcha_blocked"}
+    ):
+        phase = "cleanup_error"
+        message = folder_cleanup_message or f"Gagal hapus di PikPak ({cleanup_error_count} file)"
+    elif done_tasks == total_files and (cleanup_pending_count > 0 or folder_cleanup_status == "pending"):
+        phase = "cleaning"
+        message = "Membersihkan file/folder di PikPak…"
     elif has_active:
         phase = "downloading"
         message = f"Mengunduh {done_tasks}/{total_files} file ({percent}%)"
@@ -153,6 +166,11 @@ def _batch_to_progress(batch: dict[str, Any], *, account_label: str) -> dict[str
             "resumable_count": resumable,
             "cancellable_count": int(batch.get("cancellable_count") or 0),
             "all_terminal": all_terminal,
+            "cleaned_tasks": cleaned_tasks,
+            "cleanup_pending_count": cleanup_pending_count,
+            "cleanup_error_count": cleanup_error_count,
+            "folder_cleanup_status": folder_cleanup_status,
+            "folder_cleanup_message": folder_cleanup_message,
             "preparing": False,
         },
     }
@@ -161,11 +179,218 @@ def _batch_to_progress(batch: dict[str, Any], *, account_label: str) -> dict[str
 def _target_status_for_batch(batch: dict[str, Any]) -> JobStatus:
     if bool(batch.get("all_terminal")):
         return JobStatus.SUCCEEDED
+    cleanup_pending = int(batch.get("cleanup_pending_count") or 0)
+    cleanup_error = int(batch.get("cleanup_error_count") or 0)
+    folder_cleanup_status = str(batch.get("folder_cleanup_status") or "").strip()
+    done_tasks = int(batch.get("done_tasks") or 0)
+    total_files = int(batch.get("total_files") or 0)
+    folder_cleanup_active = (
+        folder_cleanup_status == "pending" and (total_files == 0 or done_tasks == total_files)
+    )
     if bool(batch.get("has_active")):
+        return JobStatus.RUNNING
+    if cleanup_error > 0 or folder_cleanup_status in {"error", "captcha_blocked"}:
+        return JobStatus.PAUSED
+    if cleanup_pending > 0 or folder_cleanup_active:
         return JobStatus.RUNNING
     if int(batch.get("resumable_count") or 0) > 0:
         return JobStatus.PAUSED
     return JobStatus.RUNNING
+
+
+def validate_pikpak_workspace_directory(directory: str) -> str:
+    raw = str(directory or "").strip()
+    if not raw or "\\" in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise DomainError(
+            "PIKPAK_DIRECTORY_INVALID",
+            "Folder tujuan harus berada di dalam /workspace dan bukan /workspace/tme3bot.",
+            status_code=422,
+        )
+    if raw == "/workspace/":
+        return "/workspace"
+    if raw == "/workspace":
+        return "/workspace"
+    if not raw.startswith("/workspace/"):
+        raise DomainError(
+            "PIKPAK_DIRECTORY_INVALID",
+            "Folder tujuan harus berada di dalam /workspace dan bukan /workspace/tme3bot.",
+            status_code=422,
+        )
+    trimmed = raw.rstrip("/")
+    rel = trimmed[len("/workspace") :].lstrip("/")
+    if not rel:
+        return "/workspace"
+    segments = rel.split("/")
+    for seg in segments:
+        if not seg or seg in {".", ".."}:
+            raise DomainError(
+                "PIKPAK_DIRECTORY_INVALID",
+                "Folder tujuan mengandung segmen path yang tidak valid.",
+                status_code=422,
+            )
+    normalized = "/workspace/" + "/".join(segments)
+    if normalized == "/workspace/tme3bot" or normalized.startswith("/workspace/tme3bot/"):
+        raise DomainError(
+            "PIKPAK_DIRECTORY_INVALID",
+            "Folder tujuan tidak boleh menggunakan direktori internal /workspace/tme3bot.",
+            status_code=422,
+        )
+    return normalized
+
+
+def _finalize_enqueued_job(
+    *,
+    store: Any,
+    job_id: str,
+    batch_id: str,
+    clean_dir: str,
+    account_id: str,
+    account_label: str,
+    manifest: dict[str, Any],
+    worker_result: dict[str, Any],
+    cleanup_folder_ids: list[str],
+) -> None:
+    enqueued_items = worker_result.get("items") or []
+    created_dirs = worker_result.get("created_dirs") or []
+    folders: set[str] = set()
+    total_bytes = 0
+    completed_bytes = 0
+    done_tasks = 0
+    has_active = False
+    pausable = 0
+    resumable = 0
+    cancellable = 0
+    cleanup_pending = 0
+    cleanup_error = 0
+    cleaned_tasks = 0
+    for item in enqueued_items:
+        rel = str(item.get("relative_dir") or "").replace("\\", "/").strip("/")
+        if rel:
+            acc: list[str] = []
+            for part in rel.split("/"):
+                if part:
+                    acc.append(part)
+                    folders.add("/".join(acc))
+        st = str(item.get("status") or "")
+        tb = int(item.get("total_length") or item.get("expected_size") or 0)
+        cb = int(item.get("completed_length") or 0)
+        if st in {"complete", "skipped"} and tb > 0:
+            cb = tb
+        total_bytes += tb
+        completed_bytes += min(cb, tb) if tb > 0 else cb
+        if st in {"pending", "queued", "active", "refreshing"}:
+            has_active = True
+            pausable += 1
+        if st in {"complete", "skipped", "cancelled"}:
+            done_tasks += 1
+        else:
+            cancellable += 1
+        cst = str(item.get("cleanup_status") or "")
+        if cst == "pending" and st in {"complete", "skipped"}:
+            cleanup_pending += 1
+        elif cst in {"error", "captcha_blocked"}:
+            cleanup_error += 1
+        elif cst == "done":
+            cleaned_tasks += 1
+        if st in {"paused", "error", "captcha_blocked"} or cst in {"error", "captcha_blocked"}:
+            resumable += 1
+
+    total_files = len(enqueued_items)
+    folder_cleanup_status = (
+        str(worker_result.get("folder_cleanup_status") or "").strip()
+        or ("pending" if cleanup_folder_ids else "done")
+    )
+    if folder_cleanup_status in {"error", "captcha_blocked"} and resumable == 0:
+        resumable = 1
+    all_terminal = (
+        (total_files == 0 or done_tasks == total_files)
+        and cleanup_pending == 0
+        and cleanup_error == 0
+        and folder_cleanup_status not in {"pending", "error", "captcha_blocked"}
+    )
+    folder_cleanup_active = (
+        folder_cleanup_status == "pending" and (total_files == 0 or done_tasks == total_files)
+    )
+    has_cleanup_error = cleanup_error > 0 or folder_cleanup_status in {"error", "captcha_blocked"}
+    has_active = has_active or ((cleanup_pending > 0 or folder_cleanup_active) and not has_cleanup_error)
+    percent = (
+        100
+        if all_terminal
+        else (min(100, round((completed_bytes / total_bytes) * 100)) if total_bytes > 0 else 0)
+    )
+    summary_batch = {
+        "batch_id": str(worker_result.get("batch_id") or batch_id),
+        "account_id": account_id,
+        "target_dir": clean_dir,
+        "total_files": total_files,
+        "total_folders": len(folders),
+        "done_tasks": done_tasks,
+        "total_bytes": total_bytes,
+        "completed_bytes": completed_bytes,
+        "download_speed": 0,
+        "percent": percent,
+        "has_active": has_active,
+        "pausable_count": pausable,
+        "resumable_count": resumable,
+        "cancellable_count": cancellable,
+        "all_terminal": all_terminal,
+        "cleaned_tasks": cleaned_tasks,
+        "cleanup_pending_count": cleanup_pending,
+        "cleanup_error_count": cleanup_error,
+        "folder_cleanup_status": folder_cleanup_status,
+        "folder_cleanup_message": str(worker_result.get("folder_cleanup_message") or ""),
+    }
+    if store is not None:
+        progress = _batch_to_progress(summary_batch, account_label=account_label)
+        target_status = _target_status_for_batch(summary_batch)
+        _append_state(
+            store,
+            job_id,
+            target_status,
+            "pikpak.enqueued",
+            progress=progress,
+            result={
+                "batch_id": summary_batch["batch_id"],
+                "total_files": total_files,
+                "total_folders": len(folders),
+                "created_dirs": len(created_dirs),
+            }
+            if target_status == JobStatus.SUCCEEDED
+            else None,
+        )
+
+
+def _mark_prepare_failed(
+    *,
+    store: Any,
+    job_id: str,
+    initial_progress: dict[str, Any],
+    exc: Exception,
+) -> None:
+    err_msg = str(exc)[:240] or "Gagal menyiapkan unduhan PikPak."
+    err_code = getattr(exc, "code", None) or "PIKPAK_PREPARE_FAILED"
+    if store is not None:
+        failed_progress = dict(initial_progress)
+        failed_progress["phase"] = "failed"
+        failed_progress["message"] = err_msg
+        failed_progress["indeterminate"] = False
+        pikpak_meta = dict(failed_progress.get("pikpak") or {})
+        pikpak_meta["preparing"] = False
+        pikpak_meta["has_active"] = False
+        pikpak_meta["all_terminal"] = True
+        pikpak_meta["error"] = err_msg
+        failed_progress["pikpak"] = pikpak_meta
+        try:
+            _append_state(
+                store,
+                job_id,
+                JobStatus.FAILED,
+                "pikpak.prepare_failed",
+                progress=failed_progress,
+                error={"code": str(err_code), "message": err_msg},
+            )
+        except Exception:
+            pass
 
 
 def submit_pikpak_download_job(
@@ -182,7 +407,11 @@ def submit_pikpak_download_job(
 ) -> dict[str, Any]:
     """Accept PikPak download immediately, run folder scan + worker enqueue in background."""
     clean_account = str(account_id).strip()
-    clean_dir = str(directory).strip() or "/workspace/aria2"
+    clean_dir = validate_pikpak_workspace_directory(directory)
+    service.require_manage_scope(
+        clean_account,
+        action_label="mengunduh dan menghapus otomatis file PikPak",
+    )
     labels = account_label_map(service)
     account_label = labels.get(clean_account) or clean_account
     batch_id = uuid.uuid4().hex
@@ -212,6 +441,11 @@ def submit_pikpak_download_job(
             "resumable_count": 0,
             "cancellable_count": 0,
             "all_terminal": False,
+            "cleaned_tasks": 0,
+            "cleanup_pending_count": 0,
+            "cleanup_error_count": 0,
+            "folder_cleanup_status": "",
+            "folder_cleanup_message": "",
             "preparing": True,
         },
     }
@@ -258,6 +492,7 @@ def submit_pikpak_download_job(
                 if current is not None and current.status == JobStatus.CANCELLED:
                     return
 
+            cleanup_folder_ids = list(manifest.get("folder_ids_bottom_up") or [])
             worker_result = dispatch_fn(
                 context,
                 worker_name,
@@ -268,109 +503,30 @@ def submit_pikpak_download_job(
                     "directory": clean_dir,
                     "items": manifest["items"],
                     "empty_dirs": manifest["empty_dirs"],
+                    "cleanup_mode": "empty_folders_bottom_up",
+                    "cleanup_folder_ids": cleanup_folder_ids,
                 },
                 require_enabled=True,
             )
-            enqueued_items = worker_result.get("items") or []
-            created_dirs = worker_result.get("created_dirs") or []
-            folders: set[str] = set()
-            total_bytes = 0
-            completed_bytes = 0
-            done_tasks = 0
-            has_active = False
-            pausable = 0
-            cancellable = 0
-            for item in enqueued_items:
-                rel = str(item.get("relative_dir") or "").replace("\\", "/").strip("/")
-                if rel:
-                    acc: list[str] = []
-                    for part in rel.split("/"):
-                        if part:
-                            acc.append(part)
-                            folders.add("/".join(acc))
-                st = str(item.get("status") or "")
-                tb = int(item.get("total_length") or item.get("expected_size") or 0)
-                cb = int(item.get("completed_length") or 0)
-                if st in {"complete", "skipped"} and tb > 0:
-                    cb = tb
-                total_bytes += tb
-                completed_bytes += min(cb, tb) if tb > 0 else cb
-                if st in {"pending", "queued", "active", "refreshing"}:
-                    has_active = True
-                    pausable += 1
-                if st in {"complete", "skipped", "cancelled"}:
-                    done_tasks += 1
-                else:
-                    cancellable += 1
-
-            total_files = len(enqueued_items)
-            all_terminal = total_files == 0 or done_tasks == total_files
-            percent = (
-                100
-                if all_terminal
-                else (min(100, round((completed_bytes / total_bytes) * 100)) if total_bytes > 0 else 0)
+            _finalize_enqueued_job(
+                store=store,
+                job_id=job_id,
+                batch_id=batch_id,
+                clean_dir=clean_dir,
+                account_id=manifest["account_id"],
+                account_label=account_label,
+                manifest=manifest,
+                worker_result=worker_result,
+                cleanup_folder_ids=cleanup_folder_ids,
             )
-            summary_batch = {
-                "batch_id": str(worker_result.get("batch_id") or batch_id),
-                "account_id": manifest["account_id"],
-                "target_dir": clean_dir,
-                "total_files": total_files,
-                "total_folders": len(folders),
-                "done_tasks": done_tasks,
-                "total_bytes": total_bytes,
-                "completed_bytes": completed_bytes,
-                "download_speed": 0,
-                "percent": percent,
-                "has_active": has_active,
-                "pausable_count": pausable,
-                "resumable_count": 0,
-                "cancellable_count": cancellable,
-                "all_terminal": all_terminal,
-            }
-            if store is not None:
-                progress = _batch_to_progress(summary_batch, account_label=account_label)
-                target_status = JobStatus.SUCCEEDED if all_terminal else JobStatus.RUNNING
-                _append_state(
-                    store,
-                    job_id,
-                    target_status,
-                    "pikpak.enqueued",
-                    progress=progress,
-                    result={
-                        "batch_id": summary_batch["batch_id"],
-                        "total_files": total_files,
-                        "total_folders": len(folders),
-                        "created_dirs": len(created_dirs),
-                    }
-                    if all_terminal
-                    else None,
-                )
         except Exception as exc:
             LOGGER.warning("Async PikPak download preparation failed (job=%s): %s", job_id, exc)
-            err_msg = str(exc)[:240] or "Gagal menyiapkan unduhan PikPak."
-            err_code = getattr(exc, "code", None) or "PIKPAK_PREPARE_FAILED"
-            if store is not None:
-                failed_progress = dict(initial_progress)
-                failed_progress["phase"] = "failed"
-                failed_progress["message"] = err_msg
-                failed_progress["indeterminate"] = False
-                pikpak_meta = dict(failed_progress.get("pikpak") or {})
-                pikpak_meta["preparing"] = False
-                pikpak_meta["has_active"] = False
-                pikpak_meta["all_terminal"] = True
-                pikpak_meta["error"] = err_msg
-                failed_progress["pikpak"] = pikpak_meta
-                try:
-                    _append_state(
-                        store,
-                        job_id,
-                        JobStatus.FAILED,
-                        "pikpak.prepare_failed",
-                        progress=failed_progress,
-                        error={"code": str(err_code), "message": err_msg},
-                    )
-                except Exception:
-                    pass
+            _mark_prepare_failed(
+                store=store,
+                job_id=job_id,
+                initial_progress=initial_progress,
+                exc=exc,
+            )
 
     if run_inline:
         _prepare_and_enqueue()
@@ -386,9 +542,258 @@ def submit_pikpak_download_job(
         "accepted": True,
         "job_id": job_id,
         "worker": worker_name,
+        "directory": clean_dir,
         "account_id": clean_account,
         "account_label": account_label,
         "batch_id": batch_id,
+        "items": [],
+        "created_dirs": [],
+    }
+
+
+def submit_pikpak_share_import_download_job(
+    context: Any,
+    *,
+    actor: Any,
+    account_id: str,
+    worker_name: str,
+    directory: str,
+    share_id: str,
+    pass_code_token: str,
+    file_ids: list[str],
+    selected_names: list[str] | None = None,
+    dispatch_fn: Callable[..., dict[str, Any]],
+    service: Any,
+    run_inline: bool = False,
+) -> dict[str, Any]:
+    """Import share selection into a dedicated PikPak staging folder then download to Worker."""
+    clean_account = str(account_id).strip()
+    clean_dir = validate_pikpak_workspace_directory(directory)
+    service.require_manage_scope(
+        clean_account,
+        action_label="mengimpor dari link share dan menghapus otomatis file PikPak",
+    )
+    clean_share_id, clean_ids, clean_pct = service.validate_share_import_inputs(
+        share_id=share_id,
+        file_ids=file_ids,
+        pass_code_token=pass_code_token,
+    )
+    clean_names = [str(name).strip() for name in (selected_names or []) if str(name).strip()]
+    labels = account_label_map(service)
+    account_label = labels.get(clean_account) or clean_account
+    batch_id = uuid.uuid4().hex
+    job_id = uuid.uuid4().hex
+    store = _job_store(context)
+
+    initial_progress = {
+        "phase": "importing_share",
+        "message": "Mengimpor dari link share ke folder staging PikPak…",
+        "indeterminate": True,
+        "overall": {"percent": 0, "current": 0, "total": len(clean_ids), "unit": "files"},
+        "pikpak": {
+            "batch_id": batch_id,
+            "target_dir": clean_dir,
+            "account_id": clean_account,
+            "account_label": account_label,
+            "total_files": 0,
+            "total_folders": 0,
+            "done_tasks": 0,
+            "total_bytes": 0,
+            "completed_bytes": 0,
+            "download_speed": 0,
+            "percent": 0,
+            "has_active": True,
+            "pausable_count": 0,
+            "resumable_count": 0,
+            "cancellable_count": 0,
+            "all_terminal": False,
+            "cleaned_tasks": 0,
+            "cleanup_pending_count": 0,
+            "cleanup_error_count": 0,
+            "folder_cleanup_status": "",
+            "folder_cleanup_message": "",
+            "preparing": True,
+        },
+    }
+
+    if store is not None:
+        profile = str(getattr(actor, "profile", "default") or "default")
+        actor_uid = int(getattr(actor, "telegram_user_id", 0) or 0)
+        job = Job(
+            id=job_id,
+            kind="pikpak_download",
+            profile=profile,
+            actor_user_id=actor_uid,
+            worker=worker_name,
+            status=JobStatus.QUEUED,
+            payload={
+                "source": "share_import",
+                "share_id": clean_share_id,
+                "account_id": clean_account,
+                "account_label": account_label,
+                "batch_id": batch_id,
+                "directory": clean_dir,
+                "selected_count": len(clean_ids),
+                "selected_names": clean_names[:5],
+            },
+            progress=initial_progress,
+        )
+        store.create(job)
+
+    def _is_cancelled() -> bool:
+        if store is None:
+            return False
+        current = store.get(job_id)
+        return current is not None and current.status == JobStatus.CANCELLED
+
+    def _import_and_enqueue() -> None:
+        staging_id = ""
+        enqueued = False
+        try:
+            if _is_cancelled():
+                return
+            if store is not None:
+                _append_state(
+                    store,
+                    job_id,
+                    JobStatus.RUNNING,
+                    "pikpak.importing_share",
+                    progress=initial_progress,
+                )
+
+            staging = service.ensure_import_staging_folder(clean_account, batch_id)
+            staging_id = str(staging.get("id") or "").strip()
+            if not staging_id:
+                raise DomainError(
+                    "PIKPAK_STAGING_FAILED",
+                    "Gagal membuat folder staging impor PikPak.",
+                    status_code=502,
+                )
+            if _is_cancelled():
+                try:
+                    service.trash_entries(clean_account, [staging_id], ignore_missing=True)
+                except Exception:
+                    pass
+                return
+
+            restore = service.import_share(
+                clean_account,
+                share_id=clean_share_id,
+                pass_code_token=clean_pct,
+                file_ids=clean_ids,
+                parent_id=staging_id,
+                wait_timeout=600.0,
+            )
+            if restore.get("status") != "complete":
+                raise DomainError(
+                    "PIKPAK_SHARE_IMPORT_TIMEOUT",
+                    "Impor share PikPak belum selesai dalam batas waktu.",
+                    status_code=504,
+                )
+            if _is_cancelled():
+                try:
+                    service.trash_entries(clean_account, [staging_id], ignore_missing=True)
+                except Exception:
+                    pass
+                return
+
+            if store is not None:
+                prep_progress = dict(initial_progress)
+                prep_progress["phase"] = "preparing"
+                prep_progress["message"] = "Menyiapkan daftar file hasil impor…"
+                _append_state(
+                    store,
+                    job_id,
+                    JobStatus.RUNNING,
+                    "pikpak.preparing",
+                    progress=prep_progress,
+                )
+
+            listing = service.list_files(clean_account, parent_id=staging_id)
+            staged_entries = [
+                entry for entry in (listing.get("items") or []) if isinstance(entry, dict) and entry.get("id")
+            ]
+            if not staged_entries:
+                try:
+                    service.trash_entries_if_empty(clean_account, [staging_id])
+                except Exception:
+                    pass
+                raise DomainError(
+                    "PIKPAK_SHARE_IMPORT_EMPTY",
+                    "Tidak ada file selesai di folder staging hasil impor.",
+                    status_code=422,
+                )
+
+            manifest = service.build_download_manifest(clean_account, staged_entries)
+            if _is_cancelled():
+                try:
+                    service.trash_entries(clean_account, [staging_id], ignore_missing=True)
+                except Exception:
+                    pass
+                return
+
+            cleanup_folder_ids = [staging_id]
+            worker_result = dispatch_fn(
+                context,
+                worker_name,
+                "aria2_pikpak_enqueue",
+                {
+                    "batch_id": batch_id,
+                    "account_id": manifest["account_id"],
+                    "directory": clean_dir,
+                    "items": manifest["items"],
+                    "empty_dirs": manifest["empty_dirs"],
+                    "cleanup_mode": "staging_folder",
+                    "cleanup_folder_ids": cleanup_folder_ids,
+                },
+                require_enabled=True,
+            )
+            enqueued = True
+            _finalize_enqueued_job(
+                store=store,
+                job_id=job_id,
+                batch_id=batch_id,
+                clean_dir=clean_dir,
+                account_id=manifest["account_id"],
+                account_label=account_label,
+                manifest=manifest,
+                worker_result=worker_result,
+                cleanup_folder_ids=cleanup_folder_ids,
+            )
+        except Exception as exc:
+            LOGGER.warning("Async PikPak share import failed (job=%s): %s", job_id, exc)
+            if staging_id and not enqueued:
+                try:
+                    service.trash_entries_if_empty(clean_account, [staging_id])
+                except Exception:
+                    pass
+            _mark_prepare_failed(
+                store=store,
+                job_id=job_id,
+                initial_progress=initial_progress,
+                exc=exc,
+            )
+
+    if run_inline:
+        _import_and_enqueue()
+    else:
+        worker_thread = threading.Thread(
+            target=_import_and_enqueue,
+            daemon=True,
+            name=f"pikpak-import-{batch_id[:8]}",
+        )
+        worker_thread.start()
+
+    return {
+        "accepted": True,
+        "job_id": job_id,
+        "worker": worker_name,
+        "directory": clean_dir,
+        "account_id": clean_account,
+        "account_label": account_label,
+        "batch_id": batch_id,
+        "share_id": clean_share_id,
+        "count": len(clean_ids),
         "items": [],
         "created_dirs": [],
     }
@@ -475,7 +880,9 @@ def sync_pikpak_worker_batches(
                 "job_id": job.id,
                 "account_id": acc_id,
                 "account_label": acc_label,
-                "target_dir": str((job.payload or {}).get("directory") or "/workspace/aria2"),
+                "target_dir": str((job.payload or {}).get("directory") or ""),
+                "phase": str((job.progress or {}).get("phase") or ""),
+                "message": str((job.progress or {}).get("message") or ""),
                 "total_files": 0,
                 "total_folders": 0,
                 "done_tasks": 0,
@@ -488,6 +895,11 @@ def sync_pikpak_worker_batches(
                 "resumable_count": 0,
                 "cancellable_count": 1 if is_preparing else 0,
                 "all_terminal": not is_preparing,
+                "cleaned_tasks": 0,
+                "cleanup_pending_count": 0,
+                "cleanup_error_count": 0,
+                "folder_cleanup_status": "",
+                "folder_cleanup_message": "",
                 "preparing": is_preparing,
                 "error": err_msg,
                 "created_at": created_ts,

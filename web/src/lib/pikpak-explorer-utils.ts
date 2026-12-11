@@ -202,3 +202,74 @@ export function applyPikpakRangeSelection(
   const removeSet = new Set(rangeIds);
   return selectedIds.filter((id) => !removeSet.has(id));
 }
+
+export function resolvePikpakWorkspaceTarget(
+  basePath: string,
+  subfolder: string
+): { path: string; error: string } {
+  const rawBase = String(basePath || '').trim();
+  if (!rawBase || rawBase.includes('\\') || /[\x00-\x1f\x7f]/.test(rawBase)) {
+    return {
+      path: '',
+      error: 'Pilih folder tujuan di dalam /workspace terlebih dahulu.',
+    };
+  }
+
+  const trimmedBase = rawBase === '/workspace/' ? '/workspace' : rawBase.replace(/\/+$/, '');
+  if (trimmedBase !== '/workspace' && !trimmedBase.startsWith('/workspace/')) {
+    return {
+      path: '',
+      error: 'Folder tujuan harus berada di dalam /workspace.',
+    };
+  }
+
+  const baseRest = trimmedBase === '/workspace' ? '' : trimmedBase.slice('/workspace/'.length);
+  const baseSegments = baseRest ? baseRest.split('/') : [];
+  for (const seg of baseSegments) {
+    if (!seg || seg === '.' || seg === '..') {
+      return {
+        path: '',
+        error: 'Folder dasar workspace mengandung segmen path yang tidak valid.',
+      };
+    }
+  }
+  const cleanBase = baseSegments.length ? `/workspace/${baseSegments.join('/')}` : '/workspace';
+  if (cleanBase === '/workspace/tme3bot' || cleanBase.startsWith('/workspace/tme3bot/')) {
+    return {
+      path: '',
+      error: 'Folder /workspace/tme3bot dicadangkan sistem dan tidak dapat dipilih.',
+    };
+  }
+
+  const rawSub = String(subfolder || '').trim();
+  if (!rawSub) {
+    return { path: cleanBase, error: '' };
+  }
+  if (rawSub.startsWith('/') || rawSub.includes('\\') || /[\x00-\x1f\x7f]/.test(rawSub)) {
+    return {
+      path: '',
+      error: 'Nama subfolder opsional tidak boleh diawali / atau memakai karakter ilegal.',
+    };
+  }
+  const strippedSub = rawSub.replace(/\/+$/, '');
+  const subSegments = strippedSub ? strippedSub.split('/') : [];
+  for (const seg of subSegments) {
+    if (!seg || seg === '.' || seg === '..') {
+      return {
+        path: '',
+        error: 'Subfolder tidak valid (hindari "..", ".", atau garis miring ganda).',
+      };
+    }
+  }
+
+  const finalPath = subSegments.length
+    ? `${cleanBase === '/workspace' ? '/workspace' : cleanBase}/${subSegments.join('/')}`
+    : cleanBase;
+  if (finalPath === '/workspace/tme3bot' || finalPath.startsWith('/workspace/tme3bot/')) {
+    return {
+      path: '',
+      error: 'Folder tujuan tidak boleh masuk ke /workspace/tme3bot.',
+    };
+  }
+  return { path: finalPath, error: '' };
+}

@@ -50,6 +50,7 @@ async function openTab(name: RegExp) {
 
 describe('PikpakPage', () => {
   beforeEach(() => {
+    localStorage.clear();
     vi.clearAllMocks();
     apiMock.mockImplementation((path: string) => {
       if (path === '/pikpak/accounts') {
@@ -115,10 +116,15 @@ describe('PikpakPage', () => {
         });
       }
       if (path.startsWith('/utility/tree')) {
+        if (path.includes('%2Fworkspace%2Fbiasa')) {
+          return Promise.resolve({ path: '/workspace/biasa', items: [] });
+        }
         return Promise.resolve({
           path: '/workspace',
-          parent: null,
-          folders: [{ path: '/workspace/aria2', name: 'aria2', directories: 0, files: 0 }],
+          items: [
+            { name: 'biasa', path: '/workspace/biasa', kind: 'directory', files: 0, directories: 0 },
+            { name: 'berlabel', path: '/workspace/berlabel', kind: 'directory', files: 0, directories: 0 },
+          ],
         });
       }
       if (path.startsWith('/pikpak/workers/') && path.endsWith('/batches')) {
@@ -324,9 +330,21 @@ describe('PikpakPage', () => {
     expect(await screen.findByText('Alpha.mkv')).toBeTruthy();
   });
 
-  it('opens Worker + folder dialog for single-file download and shows worker task progress', async () => {
+  it('opens Worker + folder dialog for single-file download with exact dir + subfolder and shows worker task progress', async () => {
+    const baseApi = apiMock.getMockImplementation();
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({
+          items: [{ ...fullAccount, link_check: undefined }, secondAccount],
+          active_account_id: 'pp-user-1',
+        });
+      }
+      return baseApi ? baseApi(path) : Promise.resolve({ items: [] });
+    });
     postMock.mockResolvedValue({
+      accepted: true,
       worker: 'bot.worker1.naufix.space',
+      directory: '/workspace/biasa/Film',
       account_id: 'pp-user-1',
       items: [{ task_key: 'pk-2', gid: '0000000000000002', file_name: 'Beta.mkv', status: 'active' }],
     });
@@ -343,11 +361,19 @@ describe('PikpakPage', () => {
     );
     expect(disabledOpt?.disabled).toBe(true);
 
+    await fireEvent.click(await screen.findByLabelText('Pilih biasa'));
+    await fireEvent.input(screen.getByLabelText('Subfolder baru (opsional)'), {
+      target: { value: 'Film' },
+    });
+    expect(screen.getByTestId('pikpak-aria2-target-dir').textContent?.trim()).toBe(
+      '/workspace/biasa/Film'
+    );
+
     await fireEvent.click(screen.getByRole('button', { name: 'Mulai unduhan' }));
     await waitFor(() =>
       expect(postMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1/downloads', {
         worker: 'bot.worker1.naufix.space',
-        directory: '/workspace/aria2',
+        directory: '/workspace/biasa/Film',
         items: [{ id: 'file-b', kind: 'drive#file', name: 'Beta.mkv', size: 1024 }],
       })
     );
@@ -362,8 +388,20 @@ describe('PikpakPage', () => {
   });
 
   it('supports downloading a folder directly and multi-selecting files + folders together', async () => {
+    const baseApi = apiMock.getMockImplementation();
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({
+          items: [{ ...fullAccount, link_check: undefined }, secondAccount],
+          active_account_id: 'pp-user-1',
+        });
+      }
+      return baseApi ? baseApi(path) : Promise.resolve({ items: [] });
+    });
     postMock.mockResolvedValue({
+      accepted: true,
       worker: 'bot.worker1.naufix.space',
+      directory: '/workspace/biasa',
       account_id: 'pp-user-1',
       items: [
         { task_key: 'pk-10', gid: '0000000000000010', file_name: 'SubEpisode.mp4', relative_dir: 'Koleksi', status: 'active' },
@@ -378,11 +416,12 @@ describe('PikpakPage', () => {
     await fireEvent.click(screen.getByLabelText('Pilih Beta.mkv'));
     const batchBtn = screen.getByRole('button', { name: /Unduh terpilih \(2\)/ });
     await fireEvent.click(batchBtn);
+    await fireEvent.click(await screen.findByLabelText('Pilih biasa'));
     await fireEvent.click(screen.getByRole('button', { name: 'Mulai unduhan' }));
     await waitFor(() =>
       expect(postMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1/downloads', {
         worker: 'bot.worker1.naufix.space',
-        directory: '/workspace/aria2',
+        directory: '/workspace/biasa',
         items: [
           { id: 'dir-1', kind: 'drive#folder', name: 'Koleksi', size: 0 },
           { id: 'file-b', kind: 'drive#file', name: 'Beta.mkv', size: 1024 },
@@ -720,14 +759,232 @@ describe('PikpakPage', () => {
     expect(await screen.findByText('/workspace/biasa')).toBeTruthy();
   });
 
-  it('disables write and trash actions for read-only accounts while explaining scope requirements', async () => {
+  it('disables write, download, and trash actions without files:manage while explaining scope requirements', async () => {
     render(PikpakPage);
     expect(await screen.findByText('Beta.mkv')).toBeTruthy();
     expect(screen.getByText(/izin baca \(files:read\)/)).toBeTruthy();
     expect((screen.getByRole('button', { name: /Buat Folder/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Unduh Beta.mkv' }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: 'Ganti nama Beta.mkv' }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: 'Pindahkan Beta.mkv' }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: 'Hapus ke Trash Beta.mkv' }) as HTMLButtonElement).disabled).toBe(true);
+
+    cleanup();
+    const writeOnlyAccount = { ...account, scope: ['files:read', 'files:write'] };
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({
+          items: [{ ...writeOnlyAccount, link_check: undefined }],
+          active_account_id: 'pp-user-1',
+        });
+      }
+      if (path === '/pikpak/accounts/pp-user-1/files?parent_id=') {
+        return Promise.resolve({
+          account_id: 'pp-user-1',
+          parent_id: '',
+          items: [{ id: 'file-b', kind: 'drive#file', name: 'Beta.mkv', size: 1024, phase: 'PHASE_TYPE_COMPLETE' }],
+        });
+      }
+      if (path === '/workers') return Promise.resolve({ items: [] });
+      return Promise.resolve({ items: [] });
+    });
+    render(PikpakPage);
+    expect(await screen.findByText('Beta.mkv')).toBeTruthy();
+    expect((screen.getByRole('button', { name: /Buat Folder/ }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('button', { name: 'Unduh Beta.mkv' }) as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.click(screen.getByLabelText('Pilih Beta.mkv'));
+    expect((screen.getByRole('button', { name: /Unduh terpilih \(1\)/ }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('displays auto-trash cleanup status badges across batch cards and detail tasks', async () => {
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({
+          items: [{ ...fullAccount, link_check: undefined }],
+          active_account_id: 'pp-user-1',
+        });
+      }
+      if (path.startsWith('/pikpak/accounts/pp-user-1/files')) {
+        return Promise.resolve({ account_id: 'pp-user-1', parent_id: '', items: [] });
+      }
+      if (path === '/workers') {
+        return Promise.resolve({ items: [{ name: 'bot.worker1.naufix.space', enabled: true }] });
+      }
+      if (path === '/pikpak/workers/bot.worker1.naufix.space/batches') {
+        return Promise.resolve({
+          items: [
+            {
+              batch_id: 'b-cleaning',
+              target_dir: '/workspace/biasa/Cleaning',
+              total_files: 1,
+              total_folders: 0,
+              done_tasks: 1,
+              total_bytes: 1024,
+              completed_bytes: 1024,
+              download_speed: 0,
+              percent: 100,
+              has_active: true,
+              pausable_count: 0,
+              resumable_count: 0,
+              cancellable_count: 0,
+              all_terminal: false,
+              cleanup_pending_count: 1,
+              cleanup_error_count: 0,
+              cleaned_tasks: 0,
+              folder_cleanup_status: 'pending',
+              created_at: 300,
+              updated_at: 300,
+            },
+            {
+              batch_id: 'b-clean-err',
+              target_dir: '/workspace/biasa/CleanErr',
+              total_files: 1,
+              total_folders: 0,
+              done_tasks: 1,
+              total_bytes: 1024,
+              completed_bytes: 1024,
+              download_speed: 0,
+              percent: 100,
+              has_active: false,
+              pausable_count: 0,
+              resumable_count: 0,
+              cancellable_count: 0,
+              all_terminal: false,
+              cleanup_pending_count: 0,
+              cleanup_error_count: 1,
+              cleaned_tasks: 0,
+              folder_cleanup_status: 'error',
+              folder_cleanup_message: 'Gagal memindahkan ke Trash.',
+              created_at: 200,
+              updated_at: 200,
+            },
+            {
+              batch_id: 'b-clean-captcha',
+              target_dir: '/workspace/biasa/CleanCaptcha',
+              total_files: 1,
+              total_folders: 0,
+              done_tasks: 1,
+              total_bytes: 1024,
+              completed_bytes: 1024,
+              download_speed: 0,
+              percent: 100,
+              has_active: false,
+              pausable_count: 0,
+              resumable_count: 1,
+              cancellable_count: 0,
+              all_terminal: false,
+              cleanup_pending_count: 0,
+              cleanup_error_count: 0,
+              cleaned_tasks: 0,
+              folder_cleanup_status: 'captcha_blocked',
+              folder_cleanup_message: 'Verifikasi captcha PikPak dibutuhkan.',
+              created_at: 150,
+              updated_at: 150,
+            },
+            {
+              batch_id: 'b-clean-done',
+              target_dir: '/workspace/biasa/CleanDone',
+              total_files: 1,
+              total_folders: 0,
+              done_tasks: 1,
+              total_bytes: 1024,
+              completed_bytes: 1024,
+              download_speed: 0,
+              percent: 100,
+              has_active: false,
+              pausable_count: 0,
+              resumable_count: 0,
+              cancellable_count: 0,
+              all_terminal: true,
+              cleanup_pending_count: 0,
+              cleanup_error_count: 0,
+              cleaned_tasks: 1,
+              folder_cleanup_status: 'done',
+              created_at: 100,
+              updated_at: 100,
+            },
+          ],
+        });
+      }
+      if (path === '/pikpak/workers/bot.worker1.naufix.space/tasks?batch_id=b-clean-captcha') {
+        return Promise.resolve({
+          items: [
+            {
+              task_key: 'pk-clean-captcha',
+              batch_id: 'b-clean-captcha',
+              gid: '0000000000000100',
+              account_id: 'pp-user-1',
+              file_id: 'f-captcha',
+              file_name: 'CaptchaBlocked.mp4',
+              relative_dir: '',
+              destination: '/workspace/biasa/CleanCaptcha/CaptchaBlocked.mp4',
+              expected_size: 1024,
+              status: 'complete',
+              cleanup_status: 'captcha_blocked',
+              cleanup_message: 'Verifikasi captcha PikPak dibutuhkan.',
+              reason_code: '',
+              reason_message: '',
+              captcha_url: '',
+              completed_length: 1024,
+              total_length: 1024,
+              download_speed: 0,
+            },
+          ],
+        });
+      }
+      if (path === '/pikpak/workers/bot.worker1.naufix.space/tasks?batch_id=b-clean-done') {
+        return Promise.resolve({
+          items: [
+            {
+              task_key: 'pk-cleaned',
+              batch_id: 'b-clean-done',
+              gid: '0000000000000099',
+              account_id: 'pp-user-1',
+              file_id: 'f-done',
+              file_name: 'Cleaned.mp4',
+              relative_dir: '',
+              destination: '/workspace/biasa/CleanDone/Cleaned.mp4',
+              expected_size: 1024,
+              status: 'complete',
+              cleanup_status: 'done',
+              cleanup_message: '',
+              reason_code: '',
+              reason_message: '',
+              captcha_url: '',
+              completed_length: 1024,
+              total_length: 1024,
+              download_speed: 0,
+            },
+          ],
+        });
+      }
+      return Promise.resolve({ items: [] });
+    });
+
+    render(PikpakPage);
+    await openTab(/Unduhan Worker/);
+    expect(await screen.findByText('Membersihkan PikPak…')).toBeTruthy();
+    expect(screen.getByText('Gagal hapus di PikPak')).toBeTruthy();
+    expect(screen.getByText('Hapus PikPak tertahan captcha')).toBeTruthy();
+    expect(screen.getByText('Verifikasi captcha PikPak dibutuhkan.')).toBeTruthy();
+    expect(screen.getAllByText('Dihapus ke Trash').length).toBeGreaterThanOrEqual(1);
+
+    await fireEvent.click(
+      screen.getByRole('button', { name: 'Detail batch bot.worker1.naufix.space /workspace/biasa/CleanDone' })
+    );
+    expect(await screen.findByText('Cleaned.mp4')).toBeTruthy();
+    expect(screen.getAllByText('Dihapus ke Trash').length).toBeGreaterThanOrEqual(1);
+
+    await fireEvent.click(screen.getByRole('button', { name: /Kembali ke Ringkasan/ }));
+    await fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Detail batch bot.worker1.naufix.space /workspace/biasa/CleanCaptcha',
+      })
+    );
+    expect(await screen.findByText('CaptchaBlocked.mp4')).toBeTruthy();
+    expect(screen.getByText('Hapus PikPak tertahan captcha')).toBeTruthy();
+    expect(screen.getByText('Verifikasi captcha PikPak dibutuhkan.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Lanjutkan CaptchaBlocked.mp4' })).toBeTruthy();
   });
 
   it('creates folder, renames, moves via Folder Picker, and trashes selected items for full-access account', async () => {
@@ -822,7 +1079,7 @@ describe('PikpakPage', () => {
     );
   });
 
-  it('browses PikPak share link with passcode, search, sort, and imports selected items via Folder Picker', async () => {
+  it('browses PikPak share link with passcode, imports directly to Worker + folder, stays on tab, and jumps to Worker Downloads', async () => {
     apiMock.mockImplementation((path: string) => {
       if (path === '/pikpak/accounts') {
         return Promise.resolve({
@@ -841,7 +1098,20 @@ describe('PikpakPage', () => {
         return Promise.resolve({ account_id: 'pp-user-1', parent_id: 'dir-1', items: [] });
       }
       if (path === '/workers') {
-        return Promise.resolve({ items: [] });
+        return Promise.resolve({
+          items: [{ name: 'bot.worker1.naufix.space', enabled: true }],
+        });
+      }
+      if (path.startsWith('/utility/tree')) {
+        if (path.includes('%2Fworkspace%2Fbiasa')) {
+          return Promise.resolve({ path: '/workspace/biasa', items: [] });
+        }
+        return Promise.resolve({
+          path: '/workspace',
+          items: [
+            { name: 'biasa', path: '/workspace/biasa', kind: 'directory', files: 0, directories: 0 },
+          ],
+        });
       }
       return Promise.resolve({ items: [] });
     });
@@ -906,11 +1176,11 @@ describe('PikpakPage', () => {
       }
       if (path === '/pikpak/accounts/pp-user-1/shares/import') {
         return Promise.resolve({
-          status: 'complete',
-          task_id: 't-imp-1',
-          share_id: 'SH_LOCKED',
-          parent_id: 'dir-1',
-          file_ids: ['sh-new'],
+          accepted: true,
+          job_id: 'job-imp-1',
+          batch_id: 'batch-imp-1',
+          worker: 'bot.worker1.naufix.space',
+          directory: '/workspace/biasa',
           count: 1,
         });
       }
@@ -949,18 +1219,28 @@ describe('PikpakPage', () => {
     expect(screen.queryByText('Old.mp4')).toBeNull();
     expect(postMock.mock.calls.length).toBe(postCallsBefore);
 
-    // Import New.mp4 into Koleksi via Folder Picker
-    await fireEvent.click(screen.getByRole('button', { name: 'Import New.mp4' }));
-    await fireEvent.click(await screen.findByRole('button', { name: 'Koleksi' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Import ke sini' }));
+    // Import & Download New.mp4 -> opens shared Worker + folder modal
+    await fireEvent.click(screen.getByRole('button', { name: 'Import & Unduh New.mp4' }));
+    await fireEvent.click(await screen.findByLabelText('Pilih biasa'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Import & Unduh ke Worker' }));
     await waitFor(() =>
       expect(postMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1/shares/import', {
         share_id: 'SH_LOCKED',
         pass_code_token: 'pct-ok',
         file_ids: ['sh-new'],
-        parent_id: 'dir-1',
+        selected_names: ['New.mp4'],
+        worker: 'bot.worker1.naufix.space',
+        directory: '/workspace/biasa',
       })
     );
-    expect(await screen.findByText(/Berhasil mengimpor 1 item/)).toBeTruthy();
+    const statusBanner = await screen.findByRole('status');
+    expect(statusBanner.textContent).toContain('/workspace/biasa');
+    expect(statusBanner.textContent).toContain('bot.worker1.naufix.space');
+
+    // Quick button switches to Unduhan Worker tab filtered to that worker
+    await fireEvent.click(screen.getByRole('button', { name: /Lihat Unduhan Worker/i }));
+    expect(await screen.findByText('Tugas Unduhan PikPak')).toBeTruthy();
+    const filterSelect = screen.getByLabelText('Filter worker tugas PikPak') as HTMLSelectElement;
+    expect(filterSelect.value).toBe('bot.worker1.naufix.space');
   });
 });

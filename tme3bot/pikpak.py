@@ -32,6 +32,7 @@ PIKPAK_DEFAULT_UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 PIKPAK_TASK_ACTIONS = frozenset({"pause", "resume", "cancel"})
+PIKPAK_IMPORT_STAGING_ROOT = "_tme3bot_import"
 PIKPAK_WEB_CAPTCHA_SALTS: tuple[str, ...] = (
     "C9qPpZLN8ucRTaTiUMWYS9cQvWOE",
     "+r6CQVxjzJV6LCV",
@@ -632,7 +633,13 @@ class PikpakAccountService:
         except (TypeError, ValueError):
             return 0
 
-    def list_files(self, account_id: str, parent_id: str = "") -> dict[str, Any]:
+    def list_files(
+        self,
+        account_id: str,
+        parent_id: str = "",
+        *,
+        include_incomplete: bool = False,
+    ) -> dict[str, Any]:
         clean_id = str(account_id or "").strip()
         token, device_id = self._require_credentials(clean_id)
         normalized_parent = self._normalize_parent_id(parent_id)
@@ -662,7 +669,12 @@ class PikpakAccountService:
                 if kind not in {"drive#folder", "drive#file"}:
                     continue
                 phase = str(entry.get("phase") or "").strip()
-                if kind == "drive#file" and phase and phase != "PHASE_TYPE_COMPLETE":
+                if (
+                    not include_incomplete
+                    and kind == "drive#file"
+                    and phase
+                    and phase != "PHASE_TYPE_COMPLETE"
+                ):
                     continue
                 items.append(self._normalize_entry(entry, fallback_parent=normalized_parent))
             next_token = str(result.body.get("next_page_token") or "").strip()
@@ -735,6 +747,8 @@ class PikpakAccountService:
         manifest_files: list[dict[str, Any]] = []
         empty_dirs: list[str] = []
         visited_folders: set[str] = set()
+        folder_ids_bottom_up: list[str] = []
+        seen_bottom_up: set[str] = set()
 
         def walk_folder(folder_id: str, rel_parts: list[str], depth: int) -> None:
             if depth > max_depth or folder_id in visited_folders:
@@ -745,30 +759,33 @@ class PikpakAccountService:
             if not children:
                 if rel_parts:
                     empty_dirs.append("/".join(rel_parts))
-                return
-            for child in children:
-                if len(manifest_files) >= max_files:
-                    raise DomainError(
-                        "PIKPAK_MANIFEST_TOO_LARGE",
-                        f"Jumlah file melebihi batas {max_files} file per permintaan.",
-                        status_code=422,
+            else:
+                for child in children:
+                    if len(manifest_files) >= max_files:
+                        raise DomainError(
+                            "PIKPAK_MANIFEST_TOO_LARGE",
+                            f"Jumlah file melebihi batas {max_files} file per permintaan.",
+                            status_code=422,
+                        )
+                    child_kind = str(child.get("kind") or "")
+                    child_name = sanitize_pikpak_component(
+                        str(child.get("name") or ""),
+                        fallback="folder" if child_kind == "drive#folder" else "download",
                     )
-                child_kind = str(child.get("kind") or "")
-                child_name = sanitize_pikpak_component(
-                    str(child.get("name") or ""),
-                    fallback="folder" if child_kind == "drive#folder" else "download",
-                )
-                if child_kind == "drive#folder":
-                    walk_folder(str(child["id"]), [*rel_parts, child_name], depth + 1)
-                elif child_kind == "drive#file":
-                    manifest_files.append(
-                        {
-                            "file_id": str(child["id"]),
-                            "file_name": child_name,
-                            "relative_dir": "/".join(rel_parts),
-                            "size": self._parse_int(child.get("size")),
-                        }
-                    )
+                    if child_kind == "drive#folder":
+                        walk_folder(str(child["id"]), [*rel_parts, child_name], depth + 1)
+                    elif child_kind == "drive#file":
+                        manifest_files.append(
+                            {
+                                "file_id": str(child["id"]),
+                                "file_name": child_name,
+                                "relative_dir": "/".join(rel_parts),
+                                "size": self._parse_int(child.get("size")),
+                            }
+                        )
+            if folder_id not in seen_bottom_up:
+                seen_bottom_up.add(folder_id)
+                folder_ids_bottom_up.append(folder_id)
 
         for raw in items:
             item_id = str(raw.get("id") or "").strip()
@@ -805,6 +822,7 @@ class PikpakAccountService:
             "account_id": clean_account,
             "items": manifest_files,
             "empty_dirs": empty_dirs,
+            "folder_ids_bottom_up": folder_ids_bottom_up,
         }
 
     @staticmethod
@@ -892,17 +910,32 @@ class PikpakAccountService:
             )
         return token, device_id
 
+    def require_manage_scope(
+        self,
+        account_id: str,
+        *,
+        action_label: str = "menghapus item PikPak secara otomatis",
+    ) -> tuple[str, str]:
+        return self._require_scope(
+            account_id,
+            ("files:manage",),
+            action_label=action_label,
+        )
+
     def _wait_for_task(
         self,
         account_id: str,
         token: str,
         device_id: str,
         task_id: str,
+        *,
+        timeout: float | None = None,
     ) -> str:
         clean_task = str(task_id or "").strip()
         if not clean_task:
             return "complete"
-        deadline = time.monotonic() + max(0.0, float(self.task_wait_timeout))
+        effective_timeout = self.task_wait_timeout if timeout is None else timeout
+        deadline = time.monotonic() + max(0.0, float(effective_timeout))
         poll_interval = max(0.01, float(self.task_poll_interval))
         while True:
             result = self.client.get(
@@ -948,6 +981,27 @@ class PikpakAccountService:
         self._raise_for_failure(result, clean_id)
         raw_entry = result.body.get("file") if isinstance(result.body.get("file"), dict) else result.body
         return self._normalize_entry(raw_entry, fallback_parent=normalized_parent)
+
+    def ensure_import_staging_folder(self, account_id: str, batch_id: str) -> dict[str, Any]:
+        clean_id = str(account_id or "").strip()
+        self.require_manage_scope(
+            clean_id, action_label="membuat folder staging import PikPak"
+        )
+        root_listing = self.list_files(clean_id, parent_id="")
+        staging_root_id = ""
+        for entry in root_listing.get("items") or []:
+            if (
+                entry.get("kind") == "drive#folder"
+                and str(entry.get("name") or "") == PIKPAK_IMPORT_STAGING_ROOT
+            ):
+                staging_root_id = str(entry.get("id") or "").strip()
+                if staging_root_id:
+                    break
+        if not staging_root_id:
+            created_root = self.create_folder(clean_id, "", PIKPAK_IMPORT_STAGING_ROOT)
+            staging_root_id = str(created_root.get("id") or "").strip()
+        clean_suffix = re.sub(r"[^A-Za-z0-9_-]", "", str(batch_id or ""))[:12] or uuid.uuid4().hex[:12]
+        return self.create_folder(clean_id, staging_root_id, f"imp-{clean_suffix}")
 
     def rename_entry(self, account_id: str, file_id: str, name: str) -> dict[str, Any]:
         clean_id = str(account_id or "").strip()
@@ -998,7 +1052,22 @@ class PikpakAccountService:
             "ids": clean_ids,
         }
 
-    def trash_entries(self, account_id: str, ids: list[str]) -> dict[str, Any]:
+    @staticmethod
+    def _is_missing_or_trashed_result(result: ProbeResult) -> bool:
+        if result.outcome != "client_error":
+            return False
+        if result.status == 404:
+            return True
+        err_key = str(result.body.get("error") or "").strip().lower()
+        return err_key in {"file_not_found", "file_in_recycle_bin", "not_found"}
+
+    def trash_entries(
+        self,
+        account_id: str,
+        ids: list[str],
+        *,
+        ignore_missing: bool = False,
+    ) -> dict[str, Any]:
         clean_id = str(account_id or "").strip()
         token, device_id = self._require_scope(
             clean_id, ("files:manage",), action_label="menghapus item ke Trash"
@@ -1011,6 +1080,8 @@ class PikpakAccountService:
             account_id=clean_id,
             json_body={"ids": clean_ids},
         )
+        if ignore_missing and self._is_missing_or_trashed_result(result):
+            return {"status": "complete", "task_id": "", "ids": clean_ids}
         self._raise_for_failure(result, clean_id)
         task_id = str(result.body.get("task_id") or "").strip()
         status = self._wait_for_task(clean_id, token, device_id, task_id) if task_id else "complete"
@@ -1018,6 +1089,35 @@ class PikpakAccountService:
             "status": status,
             "task_id": task_id,
             "ids": clean_ids,
+        }
+
+    def trash_entries_if_empty(self, account_id: str, folder_ids: list[str]) -> dict[str, Any]:
+        clean_id = str(account_id or "").strip()
+        self.require_manage_scope(
+            clean_id, action_label="memindahkan folder kosong ke Trash"
+        )
+        clean_ids = self._validate_entry_ids(folder_ids)
+        trashed_ids: list[str] = []
+        skipped_non_empty_ids: list[str] = []
+        for folder_id in clean_ids:
+            try:
+                listing = self.list_files(
+                    clean_id, parent_id=folder_id, include_incomplete=True
+                )
+            except DomainError as exc:
+                if exc.status_code == 404 or "not_found" in str(exc).lower() or "recycle" in str(exc).lower():
+                    trashed_ids.append(folder_id)
+                    continue
+                raise
+            if listing.get("items"):
+                skipped_non_empty_ids.append(folder_id)
+                continue
+            self.trash_entries(clean_id, [folder_id], ignore_missing=True)
+            trashed_ids.append(folder_id)
+        return {
+            "status": "complete",
+            "trashed_ids": trashed_ids,
+            "skipped_non_empty_ids": skipped_non_empty_ids,
         }
 
     @staticmethod
@@ -1222,33 +1322,18 @@ class PikpakAccountService:
             "items": items,
         }
 
-    def import_share(
+    def validate_share_import_inputs(
         self,
-        account_id: str,
         *,
         share_id: str,
-        pass_code_token: str = "",
         file_ids: list[str],
-        parent_id: str = "",
-    ) -> dict[str, Any]:
-        clean_account = str(account_id or "").strip()
-        token, device_id = self._require_scope(
-            clean_account,
-            ("files:write", "files:manage"),
-            action_label="mengimpor item dari link share",
-        )
+        pass_code_token: str = "",
+    ) -> tuple[str, list[str], str]:
         clean_share_id = str(share_id or "").strip()
         if not self._is_valid_pikpak_id(clean_share_id):
             raise DomainError(
                 "PIKPAK_SHARE_URL_INVALID",
                 "ID share PikPak tidak valid.",
-                status_code=422,
-            )
-        clean_parent = self._normalize_parent_id(parent_id)
-        if clean_parent and not self._is_valid_pikpak_id(clean_parent):
-            raise DomainError(
-                "PIKPAK_PARENT_INVALID",
-                "ID folder tujuan tidak valid.",
                 status_code=422,
             )
         clean_ids = self._validate_entry_ids(file_ids)
@@ -1259,6 +1344,42 @@ class PikpakAccountService:
                 status_code=422,
             )
         clean_pct = str(pass_code_token or "").strip()
+        if len(clean_pct) > 8192 or any(ord(ch) < 32 for ch in clean_pct):
+            raise DomainError(
+                "PIKPAK_SHARE_TOKEN_INVALID",
+                "Token akses share tidak valid.",
+                status_code=422,
+            )
+        return clean_share_id, clean_ids, clean_pct
+
+    def import_share(
+        self,
+        account_id: str,
+        *,
+        share_id: str,
+        pass_code_token: str = "",
+        file_ids: list[str],
+        parent_id: str = "",
+        wait_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        clean_account = str(account_id or "").strip()
+        token, device_id = self._require_scope(
+            clean_account,
+            ("files:write", "files:manage"),
+            action_label="mengimpor item dari link share",
+        )
+        clean_share_id, clean_ids, clean_pct = self.validate_share_import_inputs(
+            share_id=share_id,
+            file_ids=file_ids,
+            pass_code_token=pass_code_token,
+        )
+        clean_parent = self._normalize_parent_id(parent_id)
+        if clean_parent and not self._is_valid_pikpak_id(clean_parent):
+            raise DomainError(
+                "PIKPAK_PARENT_INVALID",
+                "ID folder tujuan tidak valid.",
+                status_code=422,
+            )
         payload: dict[str, Any] = {
             "parent_id": clean_parent,
             "share_id": clean_share_id,
@@ -1290,11 +1411,19 @@ class PikpakAccountService:
         if restore_status == "RESTORE_COMPLETE":
             status = "complete"
         elif restore_status == "RESTORE_START" and task_id:
-            status = self._wait_for_task(clean_account, token, device_id, task_id)
+            status = self._wait_for_task(
+                clean_account, token, device_id, task_id, timeout=wait_timeout
+            )
         elif restore_status == "RESTORE_START":
             status = "pending"
         else:
-            status = self._wait_for_task(clean_account, token, device_id, task_id) if task_id else "complete"
+            status = (
+                self._wait_for_task(
+                    clean_account, token, device_id, task_id, timeout=wait_timeout
+                )
+                if task_id
+                else "complete"
+            )
         return {
             "status": status,
             "task_id": task_id,

@@ -267,6 +267,7 @@ class WorkerJobExecutor(
             workspace_root=Path(getattr(config, "utility_workspace_root", "/workspace")),
             rpc_url=str(getattr(config, "aria2_rpc_url", "http://aria2:6800/jsonrpc")),
             pikpak_link_provider=self._fetch_pikpak_download_link,
+            pikpak_trash_provider=self._trash_pikpak_entries,
         )
         self._pikpak_stop = threading.Event()
         self._pikpak_thread: threading.Thread | None = None
@@ -290,14 +291,7 @@ class WorkerJobExecutor(
             thread_name_prefix="tme3-domain-worker",
         )
 
-    def _fetch_pikpak_download_link(self, account_id: str, file_id: str) -> dict[str, Any]:
-        from urllib.parse import quote
-        from tme3bot.worker.aria2_pikpak import (
-            PikpakLinkBlockedError,
-            PikpakLinkRejectedError,
-            PikpakLinkTransientError,
-        )
-
+    def _pikpak_internal_credentials(self) -> tuple[str, str]:
         live_origin = getattr(self.config, "live_backend_origin", None)
         resolved_origin = live_origin() if callable(live_origin) else live_origin
         backend_url = str(
@@ -306,6 +300,17 @@ class WorkerJobExecutor(
             or ""
         ).strip()
         internal_token = str(getattr(self.config, "backend_internal_token", "") or "").strip()
+        return backend_url, internal_token
+
+    def _fetch_pikpak_download_link(self, account_id: str, file_id: str) -> dict[str, Any]:
+        from urllib.parse import quote
+        from tme3bot.worker.aria2_pikpak import (
+            PikpakLinkBlockedError,
+            PikpakLinkRejectedError,
+            PikpakLinkTransientError,
+        )
+
+        backend_url, internal_token = self._pikpak_internal_credentials()
         if not backend_url or not internal_token:
             raise PikpakLinkTransientError("Gateway internal API belum dikonfigurasi pada worker.")
         path = (
@@ -335,6 +340,54 @@ class WorkerJobExecutor(
         except Exception as exc:
             raise PikpakLinkTransientError(
                 "Gateway tidak dapat dihubungi untuk membuat link PikPak."
+            ) from exc
+
+    def _trash_pikpak_entries(
+        self,
+        account_id: str,
+        ids: list[str],
+        only_if_empty: bool = False,
+    ) -> dict[str, Any]:
+        from urllib.parse import quote
+        from tme3bot.worker.aria2_pikpak import (
+            PikpakTrashBlockedError,
+            PikpakTrashRejectedError,
+            PikpakTrashTransientError,
+        )
+
+        backend_url, internal_token = self._pikpak_internal_credentials()
+        if not backend_url or not internal_token:
+            raise PikpakTrashTransientError("Gateway internal API belum dikonfigurasi pada worker.")
+        path = f"/internal/v1/pikpak/accounts/{quote(str(account_id), safe='')}/files/trash"
+        payload = {"ids": [str(item) for item in ids], "only_if_empty": bool(only_if_empty)}
+        try:
+            return request_json(backend_url, internal_token, "POST", path, payload, timeout=30)
+        except JsonHttpError as exc:
+            error = exc.payload.get("error") if isinstance(exc.payload, dict) else None
+            code = str(error.get("code") or "") if isinstance(error, dict) else ""
+            message = str(error.get("message") or "") if isinstance(error, dict) else ""
+            details = error.get("details") if isinstance(error, dict) else None
+            if code == "PIKPAK_CAPTCHA_REQUIRED":
+                captcha_url = str(details.get("captcha_url") or "") if isinstance(details, dict) else ""
+                raise PikpakTrashBlockedError(
+                    message or "PikPak meminta verifikasi captcha.",
+                    captcha_url=captcha_url,
+                ) from None
+            if code in {
+                "PIKPAK_TOKEN_REJECTED",
+                "PIKPAK_FORBIDDEN",
+                "PIKPAK_SCOPE_INSUFFICIENT",
+                "PIKPAK_ACCOUNT_NOT_FOUND",
+            }:
+                raise PikpakTrashRejectedError(
+                    message or "Token atau izin akun PikPak ditolak saat memindahkan ke Trash."
+                ) from None
+            raise PikpakTrashTransientError(
+                message or "Gagal sementara memindahkan item PikPak ke Trash lewat Gateway."
+            ) from None
+        except Exception as exc:
+            raise PikpakTrashTransientError(
+                "Gateway tidak dapat dihubungi untuk memindahkan item PikPak ke Trash."
             ) from exc
 
     def _pikpak_tick_loop(self) -> None:

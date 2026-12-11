@@ -10,6 +10,7 @@ materializes 0-byte files directly on disk, and refreshes expired CDN links
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -39,6 +40,7 @@ _EXPIRED_LINK_ERR = re.compile(r"\b(401|403)\b|status=40[13]|forbidden|unauthori
 
 _IN_FLIGHT_STATUSES = ("queued", "active", "refreshing")
 _ACTIVE_DEST_STATUSES = ("pending", "queued", "active", "paused", "refreshing", "captcha_blocked")
+_VALID_CLEANUP_MODES = ("none", "staging_folder", "empty_folders_bottom_up")
 
 
 class PikpakDownloadError(ValueError):
@@ -59,6 +61,18 @@ class PikpakLinkRejectedError(RuntimeError):
 
 class PikpakLinkTransientError(RuntimeError):
     """Temporary Gateway/PikPak failure while minting a link (safe to retry)."""
+
+
+class PikpakTrashBlockedError(PikpakLinkBlockedError):
+    """PikPak demanded interactive captcha verification while moving items to Trash."""
+
+
+class PikpakTrashRejectedError(RuntimeError):
+    """Definitive token/scope rejection while moving PikPak items to Trash."""
+
+
+class PikpakTrashTransientError(RuntimeError):
+    """Temporary Gateway/PikPak failure while moving items to Trash (safe to retry)."""
 
 
 def sanitize_relative_dir(relative_dir: str) -> list[str]:
@@ -134,6 +148,10 @@ class PikpakTaskStore:
                     download_speed INTEGER NOT NULL DEFAULT 0,
                     refresh_attempts INTEGER NOT NULL DEFAULT 0,
                     next_refresh_at REAL NOT NULL DEFAULT 0,
+                    cleanup_status TEXT NOT NULL DEFAULT '',
+                    cleanup_attempts INTEGER NOT NULL DEFAULT 0,
+                    next_cleanup_at REAL NOT NULL DEFAULT 0,
+                    cleanup_message TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -143,6 +161,19 @@ class PikpakTaskStore:
                     ON aria2_pikpak_tasks(destination);
                 CREATE INDEX IF NOT EXISTS idx_aria2_pikpak_account_status
                     ON aria2_pikpak_tasks(account_id, status);
+                CREATE TABLE IF NOT EXISTS aria2_pikpak_batches (
+                    batch_id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    target_dir TEXT NOT NULL,
+                    cleanup_mode TEXT NOT NULL DEFAULT 'none',
+                    cleanup_folder_ids TEXT NOT NULL DEFAULT '[]',
+                    cleanup_status TEXT NOT NULL DEFAULT '',
+                    cleanup_attempts INTEGER NOT NULL DEFAULT 0,
+                    next_cleanup_at REAL NOT NULL DEFAULT 0,
+                    cleanup_message TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             cols = {
@@ -153,9 +184,29 @@ class PikpakTaskStore:
                 db.execute(
                     "ALTER TABLE aria2_pikpak_tasks ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''"
                 )
+            if "cleanup_status" not in cols:
+                db.execute(
+                    "ALTER TABLE aria2_pikpak_tasks ADD COLUMN cleanup_status TEXT NOT NULL DEFAULT ''"
+                )
+            if "cleanup_attempts" not in cols:
+                db.execute(
+                    "ALTER TABLE aria2_pikpak_tasks ADD COLUMN cleanup_attempts INTEGER NOT NULL DEFAULT 0"
+                )
+            if "next_cleanup_at" not in cols:
+                db.execute(
+                    "ALTER TABLE aria2_pikpak_tasks ADD COLUMN next_cleanup_at REAL NOT NULL DEFAULT 0"
+                )
+            if "cleanup_message" not in cols:
+                db.execute(
+                    "ALTER TABLE aria2_pikpak_tasks ADD COLUMN cleanup_message TEXT NOT NULL DEFAULT ''"
+                )
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_aria2_pikpak_batch "
                 "ON aria2_pikpak_tasks(batch_id)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_aria2_pikpak_cleanup "
+                "ON aria2_pikpak_tasks(cleanup_status, next_cleanup_at)"
             )
 
     @staticmethod
@@ -179,6 +230,32 @@ class PikpakTaskStore:
             "download_speed": int(row["download_speed"] or 0),
             "refresh_attempts": int(row["refresh_attempts"] or 0),
             "next_refresh_at": float(row["next_refresh_at"] or 0),
+            "cleanup_status": str(row["cleanup_status"] or ""),
+            "cleanup_attempts": int(row["cleanup_attempts"] or 0),
+            "next_cleanup_at": float(row["next_cleanup_at"] or 0),
+            "cleanup_message": str(row["cleanup_message"] or ""),
+            "created_at": float(row["created_at"] or 0),
+            "updated_at": float(row["updated_at"] or 0),
+        }
+
+    @staticmethod
+    def _batch_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            folder_ids = json.loads(str(row["cleanup_folder_ids"] or "[]"))
+            if not isinstance(folder_ids, list):
+                folder_ids = []
+        except (TypeError, ValueError):
+            folder_ids = []
+        return {
+            "batch_id": str(row["batch_id"]),
+            "account_id": str(row["account_id"]),
+            "target_dir": str(row["target_dir"]),
+            "cleanup_mode": str(row["cleanup_mode"] or "none"),
+            "cleanup_folder_ids": [str(fid) for fid in folder_ids if str(fid).strip()],
+            "cleanup_status": str(row["cleanup_status"] or ""),
+            "cleanup_attempts": int(row["cleanup_attempts"] or 0),
+            "next_cleanup_at": float(row["next_cleanup_at"] or 0),
+            "cleanup_message": str(row["cleanup_message"] or ""),
             "created_at": float(row["created_at"] or 0),
             "updated_at": float(row["updated_at"] or 0),
         }
@@ -213,8 +290,10 @@ class PikpakTaskStore:
                     task_key, batch_id, gid, account_id, file_id, file_name, relative_dir,
                     destination, expected_size, status, reason_code, reason_message,
                     captcha_url, completed_length, total_length, download_speed,
-                    refresh_attempts, next_refresh_at, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    refresh_attempts, next_refresh_at,
+                    cleanup_status, cleanup_attempts, next_cleanup_at, cleanup_message,
+                    created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     task_key,
@@ -235,6 +314,10 @@ class PikpakTaskStore:
                     int(record.get("download_speed") or 0),
                     int(record.get("refresh_attempts") or 0),
                     float(record.get("next_refresh_at") or 0),
+                    str(record.get("cleanup_status") or ""),
+                    int(record.get("cleanup_attempts") or 0),
+                    float(record.get("next_cleanup_at") or 0),
+                    str(record.get("cleanup_message") or ""),
                     now,
                     now,
                 ),
@@ -267,6 +350,10 @@ class PikpakTaskStore:
             "download_speed",
             "refresh_attempts",
             "next_refresh_at",
+            "cleanup_status",
+            "cleanup_attempts",
+            "next_cleanup_at",
+            "cleanup_message",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         updates["updated_at"] = time.time()
@@ -327,6 +414,100 @@ class PikpakTaskStore:
             ).fetchall()
         return [self._row_to_dict(row) for row in rows]
 
+    def list_pending_cleanup_tasks(self) -> list[dict[str, Any]]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM aria2_pikpak_tasks WHERE cleanup_status='pending' "
+                "ORDER BY created_at ASC"
+            ).fetchall()
+        return [self._row_to_dict(row) for row in rows]
+
+    def upsert_batch(self, record: dict[str, Any]) -> dict[str, Any]:
+        batch_id = str(record["batch_id"])
+        now = float(record.get("created_at") or time.time())
+        folder_ids = json.dumps(list(record.get("cleanup_folder_ids") or []))
+        with self._db() as db:
+            db.execute(
+                """
+                INSERT INTO aria2_pikpak_batches(
+                    batch_id, account_id, target_dir, cleanup_mode, cleanup_folder_ids,
+                    cleanup_status, cleanup_attempts, next_cleanup_at, cleanup_message,
+                    created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(batch_id) DO UPDATE SET
+                    account_id=excluded.account_id,
+                    target_dir=excluded.target_dir,
+                    cleanup_mode=excluded.cleanup_mode,
+                    cleanup_folder_ids=excluded.cleanup_folder_ids,
+                    cleanup_status=excluded.cleanup_status,
+                    cleanup_attempts=excluded.cleanup_attempts,
+                    next_cleanup_at=excluded.next_cleanup_at,
+                    cleanup_message=excluded.cleanup_message,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    batch_id,
+                    str(record["account_id"]),
+                    str(record["target_dir"]),
+                    str(record.get("cleanup_mode") or "none"),
+                    folder_ids,
+                    str(record.get("cleanup_status") or ""),
+                    int(record.get("cleanup_attempts") or 0),
+                    float(record.get("next_cleanup_at") or 0),
+                    str(record.get("cleanup_message") or ""),
+                    now,
+                    now,
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM aria2_pikpak_batches WHERE batch_id=?", (batch_id,)
+            ).fetchone()
+        assert row is not None
+        return self._batch_row_to_dict(row)
+
+    def get_batch(self, batch_id: str) -> dict[str, Any] | None:
+        with self._db() as db:
+            row = db.execute(
+                "SELECT * FROM aria2_pikpak_batches WHERE batch_id=? LIMIT 1",
+                (str(batch_id or ""),),
+            ).fetchone()
+        return self._batch_row_to_dict(row) if row else None
+
+    def update_batch(self, batch_id: str, **fields: Any) -> dict[str, Any] | None:
+        if not fields:
+            return self.get_batch(batch_id)
+        allowed = {
+            "cleanup_status",
+            "cleanup_attempts",
+            "next_cleanup_at",
+            "cleanup_message",
+        }
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        updates["updated_at"] = time.time()
+        clauses = ", ".join(f"{col}=?" for col in updates)
+        params = list(updates.values()) + [str(batch_id)]
+        with self._db() as db:
+            db.execute(f"UPDATE aria2_pikpak_batches SET {clauses} WHERE batch_id=?", params)
+            row = db.execute(
+                "SELECT * FROM aria2_pikpak_batches WHERE batch_id=?", (str(batch_id),)
+            ).fetchone()
+        return self._batch_row_to_dict(row) if row else None
+
+    def list_pending_cleanup_batches(self) -> list[dict[str, Any]]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM aria2_pikpak_batches WHERE cleanup_status='pending' "
+                "ORDER BY created_at ASC"
+            ).fetchall()
+        return [self._batch_row_to_dict(row) for row in rows]
+
+    def list_all_batches(self) -> dict[str, dict[str, Any]]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM aria2_pikpak_batches ORDER BY created_at DESC"
+            ).fetchall()
+        return {str(row["batch_id"]): self._batch_row_to_dict(row) for row in rows}
+
     def count_in_flight(self, account_id: str) -> int:
         placeholders = ",".join("?" for _ in _IN_FLIGHT_STATUSES)
         with self._db() as db:
@@ -348,6 +529,7 @@ class Aria2PikpakDownloads:
         state_root: Path | str,
         rpc: Callable[..., Any],
         link_provider: Callable[[str, str], dict[str, Any]] | None = None,
+        trash_provider: Callable[[str, list[str], bool], dict[str, Any]] | None = None,
         clock: Callable[[], float] = time.time,
         max_active_per_account: int = PIKPAK_MAX_ACTIVE_PER_ACCOUNT,
     ) -> None:
@@ -355,6 +537,7 @@ class Aria2PikpakDownloads:
         self.state_root = Path(state_root)
         self.rpc = rpc
         self.link_provider = link_provider
+        self.trash_provider = trash_provider
         self.clock = clock
         self.max_active_per_account = max(1, int(max_active_per_account))
         self.store = PikpakTaskStore(self.state_root / "aria2-pikpak-tasks.sqlite3")
@@ -367,18 +550,49 @@ class Aria2PikpakDownloads:
         raw = str(raw_directory or "").strip()
         if not raw:
             raise PikpakDownloadError("Folder tujuan Workspace wajib dipilih.")
+        if "\\" in raw or any(ord(ch) < 32 for ch in raw):
+            raise PikpakDownloadError("Folder tujuan Workspace tidak valid.")
+        raw_parts = [part for part in raw.split("/") if part and part != "."]
+        if ".." in raw_parts:
+            raise PikpakDownloadError("Folder tujuan Workspace tidak boleh mengandung '..'.")
         workspace = self.workspace_root.resolve(strict=True)
+        raw_root = self.workspace_root
         candidate = Path(raw)
-        if not candidate.is_absolute():
-            candidate = workspace / candidate
-        try:
-            resolved = candidate.resolve(strict=True)
-            resolved.relative_to(workspace)
-        except (OSError, ValueError) as exc:
-            raise PikpakDownloadError("Folder tujuan harus berada di dalam Workspace.") from exc
-        if not resolved.is_dir():
-            raise PikpakDownloadError("Folder tujuan Workspace tidak ditemukan.")
-        return resolved
+        if candidate.is_absolute():
+            ws_parts = workspace.parts
+            raw_ws_parts = raw_root.parts
+            cand_parts = candidate.parts
+            if len(cand_parts) >= len(ws_parts) and cand_parts[: len(ws_parts)] == ws_parts:
+                segments = list(cand_parts[len(ws_parts) :])
+            elif len(cand_parts) >= len(raw_ws_parts) and cand_parts[: len(raw_ws_parts)] == raw_ws_parts:
+                segments = list(cand_parts[len(raw_ws_parts) :])
+            elif raw == "/workspace" or raw.startswith("/workspace/"):
+                segments = [part for part in raw[len("/workspace") :].split("/") if part and part != "."]
+            else:
+                raise PikpakDownloadError("Folder tujuan harus berada di dalam Workspace.")
+        else:
+            segments = raw_parts
+
+        if segments and segments[0] == "tme3bot":
+            raise PikpakDownloadError("Folder sistem /workspace/tme3bot tidak dapat dipakai sebagai tujuan unduhan.")
+
+        current = workspace
+        for segment in segments:
+            if segment in {"", ".", ".."}:
+                raise PikpakDownloadError("Folder tujuan Workspace tidak valid.")
+            step = current / segment
+            if step.is_symlink():
+                raise PikpakDownloadError("Folder tujuan tidak boleh berupa symlink.")
+            try:
+                step.mkdir(mode=0o755, exist_ok=True)
+                resolved = step.resolve(strict=True)
+                resolved.relative_to(workspace)
+            except (OSError, ValueError) as exc:
+                raise PikpakDownloadError("Folder tujuan harus berada di dalam Workspace.") from exc
+            if not resolved.is_dir():
+                raise PikpakDownloadError("Path folder tujuan bertabrakan dengan file.")
+            current = resolved
+        return current
 
     def _resolve_target_subdir(self, base_dir: Path, relative_dir: str) -> tuple[Path, str]:
         workspace = self.workspace_root.resolve(strict=True)
@@ -424,6 +638,7 @@ class Aria2PikpakDownloads:
                 "reason_code": "FILE_EXISTS",
                 "reason_message": "File tujuan sudah ada; dilewati tanpa menimpa.",
                 "total_length": size,
+                "cleanup_status": "pending",
                 "created_at": self.clock(),
             }
         )
@@ -463,6 +678,22 @@ class Aria2PikpakDownloads:
             raise PikpakDownloadError("Minimal satu item wajib dipilih untuk diunduh.")
         base_dir = self._workspace_base_dir(payload.get("directory"))
         batch_id = str(payload.get("batch_id") or "").strip() or uuid.uuid4().hex
+        cleanup_mode = str(payload.get("cleanup_mode") or "none").strip() or "none"
+        if cleanup_mode not in _VALID_CLEANUP_MODES:
+            raise PikpakDownloadError("Mode cleanup PikPak tidak valid.")
+        raw_folder_ids = payload.get("cleanup_folder_ids") or []
+        if not isinstance(raw_folder_ids, list):
+            raise PikpakDownloadError("Daftar ID folder cleanup PikPak tidak valid.")
+        cleanup_folder_ids: list[str] = []
+        seen_folder_ids: set[str] = set()
+        for fid in raw_folder_ids:
+            clean_fid = str(fid or "").strip()
+            if clean_fid and clean_fid not in seen_folder_ids:
+                seen_folder_ids.add(clean_fid)
+                cleanup_folder_ids.append(clean_fid)
+        batch_cleanup_status = (
+            "pending" if cleanup_mode != "none" and cleanup_folder_ids else ""
+        )
 
         # Create explicit empty directories from recursive folder walk if supplied.
         created_dirs: list[str] = []
@@ -470,9 +701,21 @@ class Aria2PikpakDownloads:
             created_path, _ = self._resolve_target_subdir(base_dir, empty_rel)
             created_dirs.append(str(created_path))
 
-        enqueued_keys: list[str] = []
-        results: list[dict[str, Any]] = []
+        recorded_keys: list[str] = []
         with self._tick_lock:
+            now = self.clock()
+            self.store.upsert_batch(
+                {
+                    "batch_id": batch_id,
+                    "account_id": account_id,
+                    "target_dir": str(base_dir),
+                    "cleanup_mode": cleanup_mode,
+                    "cleanup_folder_ids": cleanup_folder_ids,
+                    "cleanup_status": batch_cleanup_status,
+                    "created_at": now,
+                }
+            )
+            has_immediate_work = bool(batch_cleanup_status == "pending")
             for raw_item in items:
                 if not isinstance(raw_item, dict):
                     continue
@@ -490,17 +733,17 @@ class Aria2PikpakDownloads:
                     raise PikpakDownloadError("Nama file tujuan tidak valid.")
 
                 if destination.exists() or destination.is_symlink() or self.store.has_active_destination(str(destination)):
-                    results.append(
-                        self._insert_skipped(
-                            batch_id=batch_id,
-                            account_id=account_id,
-                            file_id=file_id,
-                            file_name=file_name,
-                            relative_dir=clean_rel,
-                            destination=destination,
-                            size=size,
-                        )
+                    skipped = self._insert_skipped(
+                        batch_id=batch_id,
+                        account_id=account_id,
+                        file_id=file_id,
+                        file_name=file_name,
+                        relative_dir=clean_rel,
+                        destination=destination,
+                        size=size,
                     )
+                    recorded_keys.append(skipped["task_key"])
+                    has_immediate_work = True
                     continue
 
                 if size == 0:
@@ -508,17 +751,17 @@ class Aria2PikpakDownloads:
                         with open(destination, "xb"):
                             pass
                     except FileExistsError:
-                        results.append(
-                            self._insert_skipped(
-                                batch_id=batch_id,
-                                account_id=account_id,
-                                file_id=file_id,
-                                file_name=file_name,
-                                relative_dir=clean_rel,
-                                destination=destination,
-                                size=0,
-                            )
+                        skipped = self._insert_skipped(
+                            batch_id=batch_id,
+                            account_id=account_id,
+                            file_id=file_id,
+                            file_name=file_name,
+                            relative_dir=clean_rel,
+                            destination=destination,
+                            size=0,
                         )
+                        recorded_keys.append(skipped["task_key"])
+                        has_immediate_work = True
                         continue
                     record = self.store.insert(
                         {
@@ -534,10 +777,12 @@ class Aria2PikpakDownloads:
                             "reason_message": "File 0-byte dibuat langsung di disk.",
                             "completed_length": 0,
                             "total_length": 0,
+                            "cleanup_status": "pending",
                             "created_at": self.clock(),
                         }
                     )
-                    results.append(self._public_task(record))
+                    recorded_keys.append(record["task_key"])
+                    has_immediate_work = True
                     continue
 
                 record = self.store.insert(
@@ -554,13 +799,15 @@ class Aria2PikpakDownloads:
                         "created_at": self.clock(),
                     }
                 )
-                enqueued_keys.append(record["task_key"])
+                recorded_keys.append(record["task_key"])
+                has_immediate_work = True
 
-            # Immediately dispatch up to the per-account concurrency ceiling.
-            if enqueued_keys:
+            # Immediately dispatch up to the per-account concurrency ceiling and run cleanups.
+            if has_immediate_work:
                 self.tick()
 
-        for task_key in enqueued_keys:
+        results: list[dict[str, Any]] = []
+        for task_key in recorded_keys:
             refreshed = self.store.get(task_key)
             if refreshed is not None:
                 results.append(self._public_task(refreshed))
@@ -571,6 +818,8 @@ class Aria2PikpakDownloads:
             self._sync_live_tasks()
             self._process_refreshing_tasks()
             self._dispatch_pending_tasks()
+            self._process_file_cleanups()
+            self._process_batch_folder_cleanups()
 
     def _sync_live_tasks(self) -> None:
         live = self.store.list_by_status(("queued", "active", "paused"))
@@ -589,15 +838,17 @@ class Aria2PikpakDownloads:
             total = _as_nonnegative_int(info.get("totalLength")) or task["expected_size"]
             speed = _as_nonnegative_int(info.get("downloadSpeed"))
             if aria_status == "complete":
-                self.store.update(
-                    task["task_key"],
-                    status="complete",
-                    completed_length=total or completed,
-                    total_length=total,
-                    download_speed=0,
-                    reason_code="",
-                    reason_message="",
-                )
+                fields: dict[str, Any] = {
+                    "status": "complete",
+                    "completed_length": total or completed,
+                    "total_length": total,
+                    "download_speed": 0,
+                    "reason_code": "",
+                    "reason_message": "",
+                }
+                if not task.get("cleanup_status"):
+                    fields["cleanup_status"] = "pending"
+                self.store.update(task["task_key"], **fields)
             elif aria_status == "active":
                 self.store.update(
                     task["task_key"],
@@ -677,6 +928,143 @@ class Aria2PikpakDownloads:
             if self.store.count_in_flight(task["account_id"]) >= self.max_active_per_account:
                 continue
             self._mint_and_start(task, is_refresh=False)
+
+    def _process_file_cleanups(self) -> None:
+        if self.trash_provider is None:
+            return
+        now = self.clock()
+        for task in self.store.list_pending_cleanup_tasks():
+            if task["next_cleanup_at"] > now:
+                continue
+            try:
+                self.trash_provider(task["account_id"], [task["file_id"]], False)
+            except PikpakTrashBlockedError as exc:
+                updates: dict[str, Any] = {
+                    "cleanup_status": "captcha_blocked",
+                    "cleanup_message": str(exc)
+                    or "PikPak meminta verifikasi captcha saat memindahkan file ke Trash.",
+                }
+                if exc.captcha_url and not task.get("captcha_url"):
+                    updates["captcha_url"] = exc.captcha_url
+                self.store.update(task["task_key"], **updates)
+            except PikpakTrashRejectedError as exc:
+                self.store.update(
+                    task["task_key"],
+                    cleanup_status="error",
+                    cleanup_message=str(exc)
+                    or "Gagal memindahkan file ke Trash PikPak: izin atau token ditolak.",
+                )
+            except PikpakTrashTransientError as exc:
+                attempts = int(task["cleanup_attempts"]) + 1
+                delay = min(300.0, float(5 * (2 ** min(attempts - 1, 6))))
+                self.store.update(
+                    task["task_key"],
+                    cleanup_status="pending",
+                    cleanup_attempts=attempts,
+                    next_cleanup_at=now + delay,
+                    cleanup_message=str(exc)
+                    or "Gagal sementara memindahkan file ke Trash PikPak; mencoba ulang…",
+                )
+            except Exception:
+                attempts = int(task["cleanup_attempts"]) + 1
+                delay = min(300.0, float(5 * (2 ** min(attempts - 1, 6))))
+                self.store.update(
+                    task["task_key"],
+                    cleanup_status="pending",
+                    cleanup_attempts=attempts,
+                    next_cleanup_at=now + delay,
+                    cleanup_message="Gagal sementara menghubungi Gateway untuk menghapus file PikPak.",
+                )
+            else:
+                self.store.update(
+                    task["task_key"],
+                    cleanup_status="done",
+                    cleanup_attempts=0,
+                    next_cleanup_at=0.0,
+                    cleanup_message="",
+                )
+
+    def _process_batch_folder_cleanups(self) -> None:
+        if self.trash_provider is None:
+            return
+        now = self.clock()
+        for batch in self.store.list_pending_cleanup_batches():
+            if batch["next_cleanup_at"] > now:
+                continue
+            folder_ids = list(batch.get("cleanup_folder_ids") or [])
+            cleanup_mode = str(batch.get("cleanup_mode") or "none")
+            if not folder_ids or cleanup_mode == "none":
+                self.store.update_batch(
+                    batch["batch_id"],
+                    cleanup_status="done",
+                    cleanup_attempts=0,
+                    next_cleanup_at=0.0,
+                    cleanup_message="",
+                )
+                continue
+            rows = self.store.list_by_batch(batch["batch_id"])
+            if any(
+                row["status"] not in {"complete", "skipped", "cancelled"}
+                for row in rows
+            ):
+                continue
+            if any(row["status"] == "cancelled" for row in rows):
+                self.store.update_batch(
+                    batch["batch_id"],
+                    cleanup_status="skipped",
+                    cleanup_attempts=0,
+                    next_cleanup_at=0.0,
+                    cleanup_message="",
+                )
+                continue
+            if any(row.get("cleanup_status") != "done" for row in rows):
+                continue
+            only_if_empty = cleanup_mode == "empty_folders_bottom_up"
+            try:
+                self.trash_provider(batch["account_id"], folder_ids, only_if_empty)
+            except PikpakTrashBlockedError as exc:
+                self.store.update_batch(
+                    batch["batch_id"],
+                    cleanup_status="captcha_blocked",
+                    cleanup_message=str(exc)
+                    or "PikPak meminta verifikasi captcha saat membersihkan folder sumber.",
+                )
+            except PikpakTrashRejectedError as exc:
+                self.store.update_batch(
+                    batch["batch_id"],
+                    cleanup_status="error",
+                    cleanup_message=str(exc)
+                    or "Gagal memindahkan folder ke Trash PikPak: izin atau token ditolak.",
+                )
+            except PikpakTrashTransientError as exc:
+                attempts = int(batch["cleanup_attempts"]) + 1
+                delay = min(300.0, float(5 * (2 ** min(attempts - 1, 6))))
+                self.store.update_batch(
+                    batch["batch_id"],
+                    cleanup_status="pending",
+                    cleanup_attempts=attempts,
+                    next_cleanup_at=now + delay,
+                    cleanup_message=str(exc)
+                    or "Gagal sementara membersihkan folder di PikPak; mencoba ulang…",
+                )
+            except Exception:
+                attempts = int(batch["cleanup_attempts"]) + 1
+                delay = min(300.0, float(5 * (2 ** min(attempts - 1, 6))))
+                self.store.update_batch(
+                    batch["batch_id"],
+                    cleanup_status="pending",
+                    cleanup_attempts=attempts,
+                    next_cleanup_at=now + delay,
+                    cleanup_message="Gagal sementara menghubungi Gateway untuk membersihkan folder PikPak.",
+                )
+            else:
+                self.store.update_batch(
+                    batch["batch_id"],
+                    cleanup_status="done",
+                    cleanup_attempts=0,
+                    next_cleanup_at=0.0,
+                    cleanup_message="",
+                )
 
     def _mint_and_start(self, task: dict[str, Any], *, is_refresh: bool) -> None:
         assert self.link_provider is not None
@@ -775,19 +1163,21 @@ class Aria2PikpakDownloads:
         except Exception:
             pass
 
-        self.store.update(
-            task["task_key"],
-            gid=gid,
-            status=initial_status,
-            reason_code="",
-            reason_message="",
-            captcha_url="",
-            completed_length=completed,
-            total_length=total,
-            download_speed=speed,
-            refresh_attempts=0,
-            next_refresh_at=0,
-        )
+        update_fields: dict[str, Any] = {
+            "gid": gid,
+            "status": initial_status,
+            "reason_code": "",
+            "reason_message": "",
+            "captcha_url": "",
+            "completed_length": completed,
+            "total_length": total,
+            "download_speed": speed,
+            "refresh_attempts": 0,
+            "next_refresh_at": 0,
+        }
+        if initial_status == "complete" and not task.get("cleanup_status"):
+            update_fields["cleanup_status"] = "pending"
+        self.store.update(task["task_key"], **update_fields)
 
     @staticmethod
     def _build_aria2_options(destination: Path, link_info: dict[str, Any]) -> dict[str, Any]:
@@ -859,19 +1249,24 @@ class Aria2PikpakDownloads:
         with self._tick_lock:
             self._sync_live_tasks()
             rows = self.store.list_all_tasks()
+            batch_records = self.store.list_all_batches()
 
         groups: dict[str, dict[str, Any]] = {}
         for row in rows:
             key = self._task_batch_key(row)
             entry = groups.get(key)
             if entry is None:
+                batch_meta = batch_records.get(key)
                 entry = {
                     "batch_id": key,
                     "account_id": str(row.get("account_id") or ""),
-                    "target_dir": self._task_target_dir(row),
+                    "target_dir": (batch_meta or {}).get("target_dir") or self._task_target_dir(row),
                     "folders": set(),
                     "total_files": 0,
                     "done_tasks": 0,
+                    "cleaned_tasks": 0,
+                    "cleanup_pending_count": 0,
+                    "cleanup_error_count": 0,
                     "total_bytes": 0,
                     "completed_bytes": 0,
                     "download_speed": 0,
@@ -895,6 +1290,7 @@ class Aria2PikpakDownloads:
                         entry["folders"].add("/".join(acc))
 
             status = str(row.get("status") or "")
+            cleanup_status = str(row.get("cleanup_status") or "")
             total = int(row.get("total_length") or row.get("expected_size") or 0)
             completed = int(row.get("completed_length") or 0)
             if status in {"complete", "skipped"} and total > 0:
@@ -905,18 +1301,72 @@ class Aria2PikpakDownloads:
             if status in {"pending", "queued", "active", "refreshing"}:
                 entry["has_active"] = True
                 entry["pausable_count"] += 1
-            if status in {"paused", "error", "captcha_blocked"}:
+            if status in {"paused", "error", "captcha_blocked"} or cleanup_status in {
+                "error",
+                "captcha_blocked",
+            }:
                 entry["resumable_count"] += 1
             if status not in {"complete", "skipped", "cancelled"}:
                 entry["cancellable_count"] += 1
                 entry["all_terminal"] = False
             else:
                 entry["done_tasks"] += 1
+            if cleanup_status == "done":
+                entry["cleaned_tasks"] += 1
+            elif cleanup_status == "pending" and status in {"complete", "skipped"}:
+                entry["cleanup_pending_count"] += 1
+            elif cleanup_status in {"error", "captcha_blocked"}:
+                entry["cleanup_error_count"] += 1
             entry["created_at"] = max(entry["created_at"], float(row.get("created_at") or 0))
             entry["updated_at"] = max(entry["updated_at"], float(row.get("updated_at") or 0))
 
+        for bid, meta in batch_records.items():
+            if bid in groups:
+                continue
+            if meta.get("cleanup_mode") == "none" and not meta.get("cleanup_status"):
+                continue
+            groups[bid] = {
+                "batch_id": bid,
+                "account_id": str(meta.get("account_id") or ""),
+                "target_dir": str(meta.get("target_dir") or ""),
+                "folders": set(),
+                "total_files": 0,
+                "done_tasks": 0,
+                "cleaned_tasks": 0,
+                "cleanup_pending_count": 0,
+                "cleanup_error_count": 0,
+                "total_bytes": 0,
+                "completed_bytes": 0,
+                "download_speed": 0,
+                "has_active": meta.get("cleanup_status") == "pending",
+                "pausable_count": 0,
+                "resumable_count": 1 if meta.get("cleanup_status") in {"error", "captcha_blocked"} else 0,
+                "cancellable_count": 0,
+                "all_terminal": meta.get("cleanup_status")
+                not in {"pending", "error", "captcha_blocked"},
+                "created_at": float(meta.get("created_at") or 0),
+                "updated_at": float(meta.get("updated_at") or 0),
+            }
+
         summaries: list[dict[str, Any]] = []
         for entry in groups.values():
+            batch_meta = batch_records.get(entry["batch_id"]) or {}
+            folder_cleanup_status = str(batch_meta.get("cleanup_status") or "")
+            folder_cleanup_message = str(batch_meta.get("cleanup_message") or "")
+            if folder_cleanup_status in {"error", "captcha_blocked"} and entry["resumable_count"] == 0:
+                entry["resumable_count"] = 1
+            downloads_settled = entry["cancellable_count"] == 0
+            has_pending_cleanup = entry["cleanup_pending_count"] > 0 or (
+                folder_cleanup_status == "pending" and downloads_settled
+            )
+            has_cleanup_error = (
+                entry["cleanup_error_count"] > 0
+                or folder_cleanup_status in {"error", "captcha_blocked"}
+            )
+            if has_pending_cleanup and not has_cleanup_error:
+                entry["has_active"] = True
+            if has_pending_cleanup or has_cleanup_error or folder_cleanup_status == "pending":
+                entry["all_terminal"] = False
             total_b = entry["total_bytes"]
             comp_b = entry["completed_bytes"]
             if total_b > 0:
@@ -924,7 +1374,7 @@ class Aria2PikpakDownloads:
             elif entry["total_files"] > 0:
                 percent = round((entry["done_tasks"] / entry["total_files"]) * 100)
             else:
-                percent = 0
+                percent = 100
             summaries.append(
                 {
                     "batch_id": entry["batch_id"],
@@ -933,6 +1383,11 @@ class Aria2PikpakDownloads:
                     "total_files": entry["total_files"],
                     "total_folders": len(entry["folders"]),
                     "done_tasks": entry["done_tasks"],
+                    "cleaned_tasks": entry["cleaned_tasks"],
+                    "cleanup_pending_count": entry["cleanup_pending_count"],
+                    "cleanup_error_count": entry["cleanup_error_count"],
+                    "folder_cleanup_status": folder_cleanup_status,
+                    "folder_cleanup_message": folder_cleanup_message,
                     "total_bytes": total_b,
                     "completed_bytes": comp_b,
                     "download_speed": entry["download_speed"],
@@ -982,6 +1437,20 @@ class Aria2PikpakDownloads:
             return self._public_task(updated)
 
         if clean_action == "resume":
+            if status in {"complete", "skipped"} and task.get("cleanup_status") in {
+                "error",
+                "captcha_blocked",
+            }:
+                self.store.update(
+                    task["task_key"],
+                    cleanup_status="pending",
+                    cleanup_attempts=0,
+                    next_cleanup_at=0.0,
+                    cleanup_message="",
+                )
+                self.tick()
+                refreshed = self.store.get(task["task_key"])
+                return self._public_task(refreshed or task)
             if status in {"complete", "skipped", "cancelled"}:
                 raise PikpakDownloadError("Tugas sudah selesai dan tidak dapat dilanjutkan.")
             slot_available = (
@@ -1034,6 +1503,7 @@ class Aria2PikpakDownloads:
             reason_message="Dibatalkan operator.",
         )
         self._dispatch_pending_tasks()
+        self._process_batch_folder_cleanups()
         assert updated is not None
         return self._public_task(updated)
 
@@ -1058,13 +1528,34 @@ class Aria2PikpakDownloads:
         }[clean_action]
         with self._tick_lock:
             rows = self._rows_for_batch(batch_id)
-            if not rows:
+            batch_meta = self.store.get_batch(batch_id)
+            if not rows and batch_meta is None:
                 raise PikpakDownloadError("Batch tugas PikPak tidak ditemukan.")
             updated_count = 0
             for task in rows:
-                if task["status"] not in eligible_statuses:
+                cleanup_stuck = clean_action == "resume" and task.get("cleanup_status") in {
+                    "error",
+                    "captcha_blocked",
+                }
+                if task["status"] not in eligible_statuses and not cleanup_stuck:
                     continue
                 self._control_task_locked(task, clean_action)
+                updated_count += 1
+            if clean_action == "cancel":
+                self._process_batch_folder_cleanups()
+            if (
+                clean_action == "resume"
+                and batch_meta is not None
+                and batch_meta.get("cleanup_status") in {"error", "captcha_blocked"}
+            ):
+                self.store.update_batch(
+                    batch_id,
+                    cleanup_status="pending",
+                    cleanup_attempts=0,
+                    next_cleanup_at=0.0,
+                    cleanup_message="",
+                )
+                self.tick()
                 updated_count += 1
         return {"batch_id": batch_id, "action": clean_action, "updated": updated_count}
 
@@ -1084,6 +1575,8 @@ class Aria2PikpakDownloads:
             "reason_code": row["reason_code"],
             "reason_message": row["reason_message"],
             "captcha_url": row["captcha_url"],
+            "cleanup_status": row.get("cleanup_status") or "",
+            "cleanup_message": row.get("cleanup_message") or "",
             "completed_length": row["completed_length"],
             "total_length": row["total_length"],
             "download_speed": row["download_speed"],

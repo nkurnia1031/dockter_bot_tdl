@@ -10,10 +10,10 @@
     RefreshCw,
   } from '@lucide/svelte';
   import { post } from '$lib/api';
-  import PikpakFolderPickerModal from '$lib/components/PikpakFolderPickerModal.svelte';
+  import PikpakWorkerDownloadModal from '$lib/components/PikpakWorkerDownloadModal.svelte';
   import {
     applyPikpakRangeSelection,
-    canPikpakWrite,
+    canPikpakManage,
     filterAndSortPikpakEntries,
     formatPikpakEntrySize,
     formatPikpakSelectionSize,
@@ -33,6 +33,19 @@
     scope?: string[];
   };
 
+  type WorkerSummary = {
+    name: string;
+    enabled?: boolean;
+  };
+
+  type QueuedShareImport = {
+    job_id?: string;
+    batch_id?: string;
+    worker: string;
+    directory: string;
+    count: number;
+  };
+
   type ShareInspectResponse = {
     share_id: string;
     url: string;
@@ -49,12 +62,14 @@
 
   let {
     activeAccount = null,
-    defaultTargetBreadcrumbs = [{ id: '', name: 'Root' }],
-    onimported,
+    workers = [],
+    onqueued,
+    onviewdownloads,
   }: {
     activeAccount?: AccountSummary | null;
-    defaultTargetBreadcrumbs?: Crumb[];
-    onimported?: (parentId: string) => void;
+    workers?: WorkerSummary[];
+    onqueued?: (result: QueuedShareImport) => void;
+    onviewdownloads?: (worker: string) => void;
   } = $props();
 
   let shareUrlInput = $state('');
@@ -62,7 +77,7 @@
   let showUrlForm = $state(true);
   let loadingShare = $state(false);
   let shareError = $state('');
-  let shareNotice = $state('');
+  let lastQueuedImport = $state<QueuedShareImport | null>(null);
 
   let loadedUrl = $state('');
   let shareId = $state('');
@@ -81,6 +96,7 @@
   let sizeFilter = $state<SizeFilter>('all');
   let sortMode = $state<SortMode>('name_asc');
   let currentPage = $state(1);
+  let jumpPageInput = $state<string | number>(1);
   let reqSeq = 0;
 
   // Pointer drag block-select state (non-rendered refs use plain let)
@@ -89,21 +105,21 @@
   let dragSelectState = true;
   let dragBaseSelectedIds: string[] = [];
 
-  // Import Folder Picker modal state
+  // Import -> Worker download modal state
   let importDialogOpen = $state(false);
   let importTargets = $state<DriveEntry[]>([]);
   let importSubmitting = $state(false);
   let importError = $state('');
 
   let isShareOpen = $derived(Boolean(shareId && !needsPassCode));
-  let hasWriteAccess = $derived(
-    Boolean(activeAccount && activeAccount.status === 'valid' && canPikpakWrite(activeAccount.scope))
+  let hasManageAccess = $derived(
+    Boolean(activeAccount && activeAccount.status === 'valid' && canPikpakManage(activeAccount.scope))
   );
   let importDisabledReason = $derived.by(() => {
-    if (!activeAccount) return 'Pilih akun PikPak aktif terlebih dahulu untuk mengimpor.';
+    if (!activeAccount) return 'Pilih akun PikPak aktif terlebih dahulu untuk mengimpor & mengunduh.';
     if (activeAccount.status !== 'valid') return 'Akun PikPak aktif memerlukan token baru.';
-    if (!canPikpakWrite(activeAccount.scope)) {
-      return 'Token akun aktif hanya read-only; butuh izin files:write atau files:manage untuk Import.';
+    if (!canPikpakManage(activeAccount.scope)) {
+      return 'Token akun aktif membutuhkan izin files:manage karena item hasil impor akan otomatis dihapus ke Trash PikPak setelah selesai diunduh ke worker.';
     }
     return '';
   });
@@ -128,7 +144,7 @@
         ? `Item: ${importTargets[0].name}`
         : `${importTargets.length} item dipilih`;
     const sizeLabel = formatPikpakSelectionSize(importTargets);
-    return `${prefix}${sizeLabel ? ` (${sizeLabel})` : ''} → akun ${activeAccount.label}`;
+    return `${prefix}${sizeLabel ? ` (${sizeLabel})` : ''} · akun ${activeAccount.label}`;
   });
   let allPageSelected = $derived(
     pageEntries.length > 0 && pageEntries.every((item) => selectedIdSet.has(item.id))
@@ -249,7 +265,7 @@
     shareError = '';
     selectedIds = [];
     lastAnchorId = null;
-    currentPage = 1;
+    resetPage();
     try {
       const res = await post<ShareInspectResponse>('/pikpak/shares/inspect', {
         url: cleanUrl,
@@ -297,10 +313,10 @@
   }
 
   async function submitShareInspect() {
-    shareNotice = '';
+    lastQueuedImport = null;
     filterText = '';
     sizeFilter = 'all';
-    currentPage = 1;
+    resetPage();
     passCodeToken = '';
     await fetchShareFolder(shareUrlInput, '', {
       resetBreadcrumbs: true,
@@ -313,7 +329,7 @@
     if (!loadedUrl) return;
     breadcrumbs = [...breadcrumbs, { id: folder.id, name: folder.name }];
     filterText = '';
-    currentPage = 1;
+    resetPage();
     await fetchShareFolder(loadedUrl, folder.id);
   }
 
@@ -321,13 +337,32 @@
     if (!loadedUrl) return;
     breadcrumbs = breadcrumbs.slice(0, index + 1);
     filterText = '';
-    currentPage = 1;
+    resetPage();
     const target = breadcrumbs[breadcrumbs.length - 1];
     await fetchShareFolder(loadedUrl, target?.id ?? '');
   }
 
+  function setPage(nextPage: number) {
+    const max = Math.max(1, pagination.totalPages);
+    const parsed = Number.isFinite(nextPage) ? Math.trunc(nextPage) : 1;
+    const clamped = Math.min(max, Math.max(1, parsed));
+    currentPage = clamped;
+    jumpPageInput = clamped;
+  }
+
+  function resetPage() {
+    currentPage = 1;
+    jumpPageInput = 1;
+  }
+
+  function handleJumpPageSubmit(event: SubmitEvent) {
+    event.preventDefault();
+    const parsed = Number.parseInt(String(jumpPageInput ?? '').trim(), 10);
+    setPage(Number.isNaN(parsed) ? 1 : parsed);
+  }
+
   function openImportDialog(items: DriveEntry[]) {
-    if (!items.length || !hasWriteAccess) return;
+    if (!items.length || !hasManageAccess) return;
     importTargets = items;
     importError = '';
     importDialogOpen = true;
@@ -340,34 +375,36 @@
     importError = '';
   }
 
-  async function confirmImport(destination: Crumb) {
+  async function confirmImport(target: { worker: string; directory: string }) {
     if (!activeAccount || !shareId || !importTargets.length || importSubmitting) return;
     importSubmitting = true;
     importError = '';
     shareError = '';
-    shareNotice = '';
+    lastQueuedImport = null;
     try {
-      const res = await post<{
-        status: string;
-        task_id?: string;
-        count: number;
-        parent_id: string;
-      }>(`/pikpak/accounts/${encodeURIComponent(activeAccount.id)}/shares/import`, {
-        share_id: shareId,
-        pass_code_token: passCodeToken,
-        file_ids: importTargets.map((item) => item.id),
-        parent_id: destination.id,
-      });
-      shareNotice =
-        res.status === 'pending'
-          ? `Import ${res.count} item ke "${destination.name}" diterima dan sedang diproses di server PikPak${res.task_id ? ` (ID tugas: ${res.task_id})` : ''}. Muat ulang Explorer setelah beberapa detik.`
-          : `Berhasil mengimpor ${res.count} item ke folder "${destination.name}" pada akun ${activeAccount.label}.`;
+      const res = await post<QueuedShareImport>(
+        `/pikpak/accounts/${encodeURIComponent(activeAccount.id)}/shares/import`,
+        {
+          share_id: shareId,
+          pass_code_token: passCodeToken,
+          file_ids: importTargets.map((item) => item.id),
+          selected_names: importTargets.map((item) => item.name),
+          worker: target.worker,
+          directory: target.directory,
+        }
+      );
+      const queuedInfo: QueuedShareImport = {
+        job_id: res.job_id,
+        batch_id: res.batch_id,
+        worker: res.worker || target.worker,
+        directory: res.directory || target.directory,
+        count: Number(res.count || importTargets.length),
+      };
+      lastQueuedImport = queuedInfo;
       importDialogOpen = false;
       importTargets = [];
       clearSelection();
-      if (res.status !== 'pending') {
-        onimported?.(destination.id);
-      }
+      onqueued?.(queuedInfo);
     } catch (cause) {
       importError =
         cause instanceof Error ? cause.message : 'Gagal mengimpor item dari link share PikPak.';
@@ -417,7 +454,8 @@
       <h2 class="text-lg font-extrabold">Import dari Link Share PikPak</h2>
       <p class="muted mt-1 text-xs">
         Tempel tautan berbagi PikPak (<code>https://mypikpak.com/s/...</code>) untuk menjelajahi
-        isi folder, menyaring/mengurutkan item, lalu mengimpor pilihan ke Akun PikPak aktif.
+        isi folder, memilih item, lalu langsung mengimpor melalui folder staging sementara dan
+        mengunduh ke Worker (sumber di PikPak otomatis masuk ke Trash).
       </p>
     </div>
   {/if}
@@ -471,8 +509,8 @@
 
   {#if importDisabledReason}
     <p class="rounded-xl bg-amber-50 p-2.5 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
-      {importDisabledReason} Anda tetap dapat menelusuri isi link share, namun tombol Import
-      dinonaktifkan hingga akun memiliki izin yang sesuai.
+      {importDisabledReason} Anda tetap dapat menelusuri isi link share, namun tombol Import &amp;
+      Unduh dinonaktifkan hingga akun memiliki izin <code>files:manage</code>.
     </p>
   {/if}
 
@@ -485,13 +523,26 @@
     </p>
   {/if}
 
-  {#if shareNotice}
-    <p
+  {#if lastQueuedImport}
+    <div
       role="status"
-      class="rounded-xl bg-emerald-50 p-2.5 text-sm text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 p-2.5 text-sm text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-200"
     >
-      {shareNotice}
-    </p>
+      <span>
+        Antrean impor &amp; unduhan <b>{lastQueuedImport.count} item</b> dikirim ke worker
+        <b>{lastQueuedImport.worker}</b> → <code class="font-mono">{lastQueuedImport.directory}</code>.
+        Setelah unduhan selesai, file di folder staging PikPak otomatis dipindahkan ke Trash.
+      </span>
+      {#if onviewdownloads}
+        <button
+          type="button"
+          class="button secondary shrink-0 px-2.5 py-1 text-xs"
+          onclick={() => lastQueuedImport && onviewdownloads?.(lastQueuedImport.worker)}
+        >
+          Lihat Unduhan Worker
+        </button>
+      {/if}
+    </div>
   {/if}
 
   {#if needsPassCode}
@@ -512,17 +563,13 @@
           aria-label="Cari nama di folder share"
           placeholder="Cari nama di folder share..."
           bind:value={filterText}
-          oninput={() => {
-            currentPage = 1;
-          }}
+          oninput={resetPage}
         />
         <select
           class="field !w-32 text-xs"
           aria-label="Filter ukuran share"
           bind:value={sizeFilter}
-          onchange={() => {
-            currentPage = 1;
-          }}
+          onchange={resetPage}
         >
           <option value="all">Semua ukuran</option>
           <option value="small">&lt; 100 MiB</option>
@@ -533,9 +580,7 @@
           class="field !w-36 text-xs"
           aria-label="Urutkan share"
           bind:value={sortMode}
-          onchange={() => {
-            currentPage = 1;
-          }}
+          onchange={resetPage}
         >
           <option value="name_asc">Nama A–Z</option>
           <option value="name_desc">Nama Z–A</option>
@@ -580,6 +625,49 @@
             : 'Folder share ini kosong.'}
         </p>
       {:else}
+        <div
+          data-testid="pikpak-share-pagination"
+          class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs"
+        >
+          <span class="muted">
+            Menampilkan {pagination.startIndex}–{pagination.endIndex} dari {pagination.totalItems}
+          </span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="button px-2 py-1 text-xs"
+              disabled={pagination.page <= 1}
+              onclick={() => setPage(pagination.page - 1)}
+            >
+              <ChevronLeft size={13} /> Sebelumnya
+            </button>
+            <span class="px-1.5 font-semibold">
+              Hal. {pagination.page} / {pagination.totalPages}
+            </span>
+            <button
+              type="button"
+              class="button px-2 py-1 text-xs"
+              disabled={pagination.page >= pagination.totalPages}
+              onclick={() => setPage(pagination.page + 1)}
+            >
+              Berikutnya <ChevronRight size={13} />
+            </button>
+            <form class="flex items-center gap-1" novalidate onsubmit={handleJumpPageSubmit}>
+              <input
+                type="number"
+                min="1"
+                max={pagination.totalPages}
+                class="field !w-16 px-2 py-1 text-center text-xs"
+                aria-label="Lompat ke halaman"
+                bind:value={jumpPageInput}
+              />
+              <button type="submit" class="button secondary px-2 py-1 text-xs">
+                Lompat
+              </button>
+            </form>
+          </div>
+        </div>
+
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div class="flex flex-wrap items-center gap-1.5">
             <button
@@ -603,6 +691,7 @@
         </div>
 
         <ul
+          data-testid="pikpak-share-list"
           class="divide-y divide-[var(--line)] overflow-hidden rounded-xl border border-[var(--line)]"
           class:select-none={dragging}
         >
@@ -663,47 +752,16 @@
               <button
                 type="button"
                 class="button shrink-0 px-2.5 py-1 text-xs"
-                aria-label="Import {entry.name}"
-                disabled={!hasWriteAccess}
-                title={importDisabledReason || `Import ${entry.name} ke Akun PikPak aktif`}
+                aria-label="Import & Unduh {entry.name}"
+                disabled={!hasManageAccess}
+                title={importDisabledReason || `Import & Unduh ${entry.name} ke Worker`}
                 onclick={() => openImportDialog([entry])}
               >
-                <Import size={13} /> Import
+                <Import size={13} /> Import &amp; Unduh
               </button>
             </li>
           {/each}
         </ul>
-
-        <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
-          <span class="muted">
-            Menampilkan {pagination.startIndex}–{pagination.endIndex} dari {pagination.totalItems}
-          </span>
-          <div class="flex items-center gap-1.5">
-            <button
-              type="button"
-              class="button px-2 py-1 text-xs"
-              disabled={pagination.page <= 1}
-              onclick={() => {
-                currentPage = Math.max(1, pagination.page - 1);
-              }}
-            >
-              <ChevronLeft size={13} /> Sebelumnya
-            </button>
-            <span class="px-1.5 font-semibold">
-              Hal. {pagination.page} / {pagination.totalPages}
-            </span>
-            <button
-              type="button"
-              class="button px-2 py-1 text-xs"
-              disabled={pagination.page >= pagination.totalPages}
-              onclick={() => {
-                currentPage = Math.min(pagination.totalPages, pagination.page + 1);
-              }}
-            >
-              Berikutnya <ChevronRight size={13} />
-            </button>
-          </div>
-        </div>
       {/if}
 
       {#if selectedEntries.length > 0}
@@ -720,11 +778,11 @@
             <button
               type="button"
               class="button primary px-2.5 py-1 text-xs"
-              disabled={!hasWriteAccess}
-              title={importDisabledReason || 'Import item terpilih ke Akun PikPak aktif'}
+              disabled={!hasManageAccess}
+              title={importDisabledReason || 'Import & Unduh item terpilih ke Worker'}
               onclick={() => openImportDialog(selectedEntries)}
             >
-              <Import size={13} /> Import terpilih ({selectedEntries.length})
+              <Import size={13} /> Import &amp; Unduh terpilih ({selectedEntries.length})
             </button>
             <button
               type="button"
@@ -741,18 +799,15 @@
 </section>
 
 {#if activeAccount}
-  <PikpakFolderPickerModal
+  <PikpakWorkerDownloadModal
     open={importDialogOpen}
-    accountId={activeAccount.id}
-    title="Import ke Akun PikPak"
-    subtitle={importSubtitle}
-    confirmLabel="Import ke sini"
+    title="Import & Unduh ke Worker"
+    confirmLabel="Import & Unduh ke Worker"
+    summaryText={importSubtitle}
+    {workers}
     submitting={importSubmitting}
-    externalError={importError}
-    initialBreadcrumbs={defaultTargetBreadcrumbs}
-    canCreateFolder={hasWriteAccess}
+    error={importError}
     onclose={closeImportDialog}
     onconfirm={confirmImport}
-    onfoldercreated={onimported}
   />
 {/if}
