@@ -70,6 +70,15 @@
     if (freePercent < 15) return 'low';
     return 'ok';
   }
+  const maxTotalBytes = $derived(
+    items.reduce((max, item) => (item.reachable ? Math.max(max, Number(item.total_bytes ?? 0)) : max), 0),
+  );
+  const sortedItems = $derived(
+    [...items].sort((a, b) => {
+      if (a.reachable !== b.reachable) return a.reachable ? -1 : 1;
+      return Number(b.free_bytes ?? 0) - Number(a.free_bytes ?? 0);
+    }),
+  );
 </script>
 
 <div class="workspace-disk-widget">
@@ -119,23 +128,30 @@
         <p class="muted text-xs">Tidak ada worker aktif terdaftar.</p>
       {:else}
         <ul class="max-h-72 space-y-2.5 overflow-y-auto pr-0.5">
-          {#each items as item (item.worker)}
+          {#each sortedItems as item (item.worker)}
             <li class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/50 p-2.5 text-xs">
               {#if item.reachable}
                 {@const severity = diskSeverity(item)}
                 {@const styles = SEVERITY_STYLES[severity]}
                 {@const pct = Math.min(100, Math.max(0, Number(item.used_percent ?? 0)))}
+                {@const trackPct = maxTotalBytes > 0 ? Math.max(6, Math.min(100, (Number(item.total_bytes ?? 0) / maxTotalBytes) * 100)) : 100}
                 <div class="flex items-center justify-between gap-2">
                   <strong class="truncate font-mono text-[11px]" title={item.worker}>{item.worker}</strong>
                   <span class="shrink-0 font-bold {styles.text}">
                     Sisa {formatBytes(item.free_bytes ?? 0)}
                   </span>
                 </div>
-                <div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel)]">
+                <div class="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-[var(--panel)]/40">
                   <div
-                    class="h-full transition-all {styles.bar}"
-                    style="width: {pct}%"
-                  ></div>
+                    class="flex h-full overflow-hidden rounded-full bg-emerald-500/35"
+                    style="width: {trackPct.toFixed(1)}%"
+                    title="Kapasitas relatif terhadap disk terbesar"
+                  >
+                    <div
+                      class="h-full transition-all {styles.bar}"
+                      style="width: {pct}%"
+                    ></div>
+                  </div>
                 </div>
                 <div class="muted mt-1 flex items-center justify-between gap-2 text-[11px]">
                   <span>{formatBytes(item.used_bytes ?? 0)} / {formatBytes(item.total_bytes ?? 0)} ({pct.toFixed(1)}%)</span>
