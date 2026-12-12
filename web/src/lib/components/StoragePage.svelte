@@ -688,7 +688,8 @@
       if (request!==remoteGeneration || provider!=='rclone' || worker!==selectedWorker || selectedRcloneRemote!==selectedRemote || rclonePath!==selectedPath || rcloneView!==selectedView) return;
       remoteData=response;
       message='';
-      if (refreshSummaries) void loadRcloneSummaries(selectedWorker, selectedPath, selectedRemote);
+      const remoteType = (rcloneRemotes.find((item) => item.name === selectedRemote)?.type || '').toLowerCase();
+      if (refreshSummaries && remoteType !== 'ftp') void loadRcloneSummaries(selectedWorker, selectedPath, selectedRemote);
     } catch (cause) { message=cause instanceof Error?cause.message:'Remote rclone tidak dapat dimuat.'; }
     finally { if (request===remoteGeneration) remoteLoading=false; }
   }
@@ -1032,6 +1033,17 @@
       <button role="tab" aria-selected={rcloneView==='active'} class={`rounded-lg px-3.5 py-1.5 text-xs sm:text-sm font-bold ${rcloneView==='active'?'bg-[var(--brand-soft)] text-[var(--brand)]':''}`} onclick={openRcloneActive}>Remote</button>
       <button role="tab" aria-selected={rcloneView==='trash'} class={`rounded-lg px-3.5 py-1.5 text-xs sm:text-sm font-bold ${rcloneView==='trash'?'bg-[var(--brand-soft)] text-[var(--brand)]':''}`} onclick={openRcloneTrash}>Trash</button>
     </div>
+    {#if rcloneView==='active' && (selectedRcloneRemoteInfo?.type || '').toLowerCase() === 'ftp'}
+      <button
+        type="button"
+        class="button secondary !px-3 !py-1.5 text-xs"
+        disabled={!rcloneWorkerAvailable || remoteLoading || remoteSummaryLoading}
+        onclick={() => void loadRcloneSummaries(worker, rclonePath, selectedRcloneRemote)}
+        title="Hitung ukuran dan jumlah file folder FTP ini"
+      >
+        <RefreshCw size={14} class={remoteSummaryLoading ? 'animate-spin' : ''}/>{remoteSummaryLoading ? 'Menghitung...' : 'Hitung ukuran'}
+      </button>
+    {/if}
     {#if rcloneView==='active' && remoteData.items.length}
       <button type="button" class="button ghost !px-2.5 !py-1 text-xs" onclick={selectAllRclone}>Pilih semua ({remoteData.items.length})</button>
     {/if}
