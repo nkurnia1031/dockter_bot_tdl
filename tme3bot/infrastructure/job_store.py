@@ -13,9 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from tme3bot.domain.models import Job, JobEvent, JobStatus
+from tme3bot.infrastructure.job_compaction import (
+    TERMINAL_ERROR_HISTORY_LIMIT,
+    TERMINAL_SUCCEEDED_HISTORY_LIMIT,
+    compact_job_result,
+    compact_terminal_job_events_in_transaction,
+)
 from tme3bot.resource_locks import first_resource_conflict
 
-TERMINAL_JOB_HISTORY_LIMIT = 20
+TERMINAL_JOB_HISTORY_LIMIT = TERMINAL_SUCCEEDED_HISTORY_LIMIT
 ACTIVE_OPERATION_TABLES = {
     "operations": "'succeeded','failed','cancelled'",
     "profile_scan_operations": "'succeeded','failed','cancelled'",
@@ -312,7 +318,8 @@ class SqliteJobRepository:
                 db.execute("ALTER TABLE job_tts_deliveries ADD COLUMN uploaded_at REAL")
             if "sender_profile" not in tts_delivery_columns:
                 db.execute("ALTER TABLE job_tts_deliveries ADD COLUMN sender_profile TEXT")
-            self._prune_terminal_history_in_transaction(db, TERMINAL_JOB_HISTORY_LIMIT)
+            self._compact_legacy_succeeded_jobs_in_transaction(db)
+            self._prune_terminal_history_in_transaction(db)
             db.execute(
                 """
                 UPDATE jobs
@@ -2295,12 +2302,90 @@ class SqliteJobRepository:
             return any(SqliteJobRepository._requires_reconciliation(item) for item in value)
         return False
 
+    @staticmethod
+    def _extract_referenced_reconcile_ids(result_value: Any) -> set[str]:
+        refs: set[str] = set()
+        if not isinstance(result_value, dict):
+            return refs
+        inner = result_value.get("value", result_value)
+        if not isinstance(inner, dict):
+            return refs
+        items = inner.get("items")
+        if not isinstance(items, list):
+            return refs
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            rec = item.get("reconciliation")
+            if isinstance(rec, dict):
+                jid = str(rec.get("job_id") or "").strip()
+                if jid:
+                    refs.add(jid)
+        return refs
+
+    @classmethod
+    def _compact_legacy_succeeded_jobs_in_transaction(
+        cls, db: sqlite3.Connection
+    ) -> None:
+        rows = db.execute(
+            """
+            SELECT id, kind, payload, result, error
+            FROM jobs
+            WHERE status = 'succeeded'
+            """
+        ).fetchall()
+        for row in rows:
+            job_id = str(row["id"])
+            kind = str(row["kind"] or "")
+            payload = _load(row["payload"], {})
+            result = _load(row["result"], None)
+            error = _load(row["error"], None)
+            if isinstance(result, dict):
+                compacted = compact_job_result(
+                    kind,
+                    JobStatus.SUCCEEDED,
+                    payload if isinstance(payload, dict) else {},
+                    result,
+                )
+                if compacted is not None and _dump(compacted) != _dump(result):
+                    db.execute(
+                        "UPDATE jobs SET result = ? WHERE id = ?",
+                        (_dump(compacted), job_id),
+                    )
+            compact_terminal_job_events_in_transaction(
+                db,
+                job_id,
+                kind=kind,
+                status=JobStatus.SUCCEEDED,
+                error=error if isinstance(error, dict) else None,
+            )
+
     @classmethod
     def _prune_terminal_history_in_transaction(
-        cls, db: sqlite3.Connection, retain: int
+        cls,
+        db: sqlite3.Connection,
+        retain: int | None = None,
+        *,
+        retain_succeeded: int | None = None,
+        retain_failed: int | None = None,
     ) -> int:
+        if retain is not None:
+            succeeded_limit = max(0, int(retain))
+            error_limit = max(0, int(retain))
+        else:
+            succeeded_limit = (
+                TERMINAL_SUCCEEDED_HISTORY_LIMIT
+                if retain_succeeded is None
+                else max(0, int(retain_succeeded))
+            )
+            error_limit = (
+                TERMINAL_ERROR_HISTORY_LIMIT
+                if retain_failed is None
+                else max(0, int(retain_failed))
+            )
+
         rows = db.execute(
-            """SELECT id, status, terminal_at, updated_at, progress, result
+            """SELECT id, kind, status, terminal_at, updated_at, progress, result
                FROM jobs WHERE status IN ('succeeded','failed','cancelled')
                ORDER BY COALESCE(terminal_at, updated_at) DESC, id DESC"""
         ).fetchall()
@@ -2311,20 +2396,49 @@ class SqliteJobRepository:
                    WHERE status NOT IN ('delivered', 'cancelled')"""
             ).fetchall()
         }
-        retained = 0
+        protected_reconcile_ids: set[str] = set()
+        for active_row in db.execute(
+            """SELECT result FROM jobs
+               WHERE kind = 'storage_upload'
+                 AND status NOT IN ('succeeded','failed','cancelled')"""
+        ).fetchall():
+            protected_reconcile_ids.update(
+                cls._extract_referenced_reconcile_ids(_load(active_row["result"], None))
+            )
+
+        retained_succeeded = 0
+        retained_errors = 0
         expired: list[str] = []
         for row in rows:
             job_id = str(row["id"])
-            if (
+            status_val = str(row["status"] or "")
+            kind_val = str(row["kind"] or "")
+            res = _load(row["result"], {})
+            prog = _load(row["progress"], {})
+            protected = (
                 job_id in unresolved_tts_jobs
-                or cls._requires_reconciliation(_load(row["result"], {}))
-                or cls._requires_reconciliation(_load(row["progress"], {}))
-            ):
-                continue
-            if retained < max(0, int(retain)):
-                retained += 1
+                or cls._requires_reconciliation(res)
+                or cls._requires_reconciliation(prog)
+            )
+            keep_row = protected
+            if not protected:
+                if status_val == "succeeded" and retained_succeeded < succeeded_limit:
+                    retained_succeeded += 1
+                    keep_row = True
+                elif status_val != "succeeded" and retained_errors < error_limit:
+                    retained_errors += 1
+                    keep_row = True
+            if keep_row:
+                if kind_val == "storage_upload":
+                    protected_reconcile_ids.update(
+                        cls._extract_referenced_reconcile_ids(res)
+                    )
             else:
                 expired.append(job_id)
+
+        if protected_reconcile_ids:
+            expired = [jid for jid in expired if jid not in protected_reconcile_ids]
+
         if not expired:
             return 0
         placeholders = ",".join("?" for _ in expired)
@@ -2339,10 +2453,21 @@ class SqliteJobRepository:
         db.execute(f"DELETE FROM jobs WHERE id IN ({placeholders})", expired)
         return len(expired)
 
-    def prune_terminal_history(self, retain: int = TERMINAL_JOB_HISTORY_LIMIT) -> int:
-        """Keep only the newest terminal job window; protect unfinished/uncertain work."""
+    def prune_terminal_history(
+        self,
+        retain: int | None = None,
+        *,
+        retain_succeeded: int | None = None,
+        retain_failed: int | None = None,
+    ) -> int:
+        """Keep separate terminal windows for succeeded and error jobs; protect unresolved work."""
         with self._db() as db:
-            return self._prune_terminal_history_in_transaction(db, retain)
+            return self._prune_terminal_history_in_transaction(
+                db,
+                retain,
+                retain_succeeded=retain_succeeded,
+                retain_failed=retain_failed,
+            )
 
     def compact_database_if_idle(
         self,
@@ -2556,8 +2681,13 @@ class SqliteJobRepository:
             # the previous snapshot so start/end timestamps and transfer
             # context survive a terminal event or a later progress update.
             progress = {**job.progress, **(event.progress or {})}
-            result = event.result if event.result is not None else job.result
+            raw_result = event.result if event.result is not None else job.result
             error = event.error if event.error is not None else job.error
+            result = (
+                compact_job_result(job.kind, event.status, job.payload, raw_result)
+                if event.status.terminal
+                else raw_result
+            )
             db.execute(
                 """
                 UPDATE jobs
@@ -2617,7 +2747,15 @@ class SqliteJobRepository:
                     (queued_at.isoformat(), event.job_id),
                 )
             if event.status.terminal:
-                self._prune_terminal_history_in_transaction(db, TERMINAL_JOB_HISTORY_LIMIT)
+                compact_terminal_job_events_in_transaction(
+                    db,
+                    event.job_id,
+                    kind=job.kind,
+                    status=event.status,
+                    error=error if isinstance(error, dict) else None,
+                    terminal_sequence=event.sequence,
+                )
+                self._prune_terminal_history_in_transaction(db)
             return (
                 replace(
                     job,
@@ -2706,9 +2844,18 @@ class SqliteJobRepository:
         """Update a terminal job's result without changing its lifecycle state."""
         now = datetime.now(timezone.utc).isoformat()
         with self._db() as db:
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (str(job_id),)).fetchone()
+            existing = self._job(row)
+            if existing is None:
+                raise KeyError(f"Unknown job: {job_id}")
+            compacted = (
+                compact_job_result(existing.kind, existing.status, existing.payload, result)
+                if existing.status.terminal
+                else result
+            )
             db.execute(
                 "UPDATE jobs SET result=?,updated_at=? WHERE id=?",
-                (_dump(result), now, str(job_id)),
+                (_dump(compacted) if compacted is not None else None, now, str(job_id)),
             )
             row = db.execute("SELECT * FROM jobs WHERE id=?", (str(job_id),)).fetchone()
         job = self._job(row)
@@ -2758,18 +2905,20 @@ class SqliteJobRepository:
                 error=None,
                 created_at=now,
             )
+            compacted_result = compact_job_result(
+                job.kind, JobStatus.SUCCEEDED, job.payload, result
+            )
             merged_progress = {**job.progress, **event.progress}
             db.execute(
                 """INSERT INTO job_events(
                     job_id, sequence, status, event_type, progress, result, error, created_at
-                ) VALUES(?, ?, ?, ?, ?, ?, NULL, ?)""",
+                ) VALUES(?, ?, ?, ?, ?, NULL, NULL, ?)""",
                 (
                     job_key,
                     sequence,
                     JobStatus.SUCCEEDED.value,
                     event.event_type,
                     _dump(event.progress),
-                    _dump(result),
                     now.isoformat(),
                 ),
             )
@@ -2779,7 +2928,7 @@ class SqliteJobRepository:
                 (
                     JobStatus.SUCCEEDED.value,
                     _dump(merged_progress),
-                    _dump(result),
+                    _dump(compacted_result) if compacted_result is not None else None,
                     sequence,
                     now.isoformat(),
                     now.isoformat(),
@@ -2787,7 +2936,15 @@ class SqliteJobRepository:
                 ),
             )
             db.execute("DELETE FROM job_quickmode_slots WHERE job_id = ?", (job_key,))
-            self._prune_terminal_history_in_transaction(db, TERMINAL_JOB_HISTORY_LIMIT)
+            compact_terminal_job_events_in_transaction(
+                db,
+                job_key,
+                kind=job.kind,
+                status=JobStatus.SUCCEEDED,
+                error=None,
+                terminal_sequence=sequence,
+            )
+            self._prune_terminal_history_in_transaction(db)
             updated = self._job(
                 db.execute("SELECT * FROM jobs WHERE id = ?", (job_key,)).fetchone()
             )

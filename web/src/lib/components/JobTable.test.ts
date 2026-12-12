@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import JobTable from './JobTable.svelte';
 import { setGatewayMode } from '$lib/gateway-mode.svelte';
+import { jobMonitor } from '$lib/job-monitor.svelte';
 
 describe('JobTable', () => {
   const dialogMethodDescriptors = Object.fromEntries(['showModal', 'close'].map((name) => [name, Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, name)]));
@@ -184,10 +185,7 @@ describe('JobTable', () => {
     expect(screen.getByText('Perlu verifikasi')).toBeTruthy();
     expect(screen.getByText('Upload: Perlu verifikasi')).toBeTruthy();
     expect(screen.getByText('Sumber: Dilewati · sumber berubah')).toBeTruthy();
-    expect(screen.getByText('exists.txt')).toBeTruthy();
-    expect(screen.getByText('Dilewati · target sudah ada')).toBeTruthy();
-    expect(screen.getByText('File sudah ada di tujuan; file dilewati tanpa menimpa.')).toBeTruthy();
-    expect(screen.getByText('Sumber: Sumber disimpan · target sudah ada')).toBeTruthy();
+    expect(screen.queryByText('exists.txt')).toBeNull();
   });
 
   it('verifies one Storage file, keeps incomplete results ambiguous, and retries only a confirmed missing file', async () => {
@@ -404,11 +402,9 @@ describe('JobTable', () => {
     render(JobTable, { kind: 'utility', view: 'history' });
     await fireEvent.click(await screen.findByRole('button', { name: 'Report' }));
 
-    expect(await screen.findByRole('region', { name: 'Hasil konversi media per file' })).toBeTruthy();
-    expect(screen.getByText('clip.mkv')).toBeTruthy();
-    expect(screen.getByText('Perkiraan hemat 35.0% · ambang 40%')).toBeTruthy();
-    expect(screen.getByText('Perkiraan penghematan 35.0% tidak melewati ambang 40%.')).toBeTruthy();
-    expect(screen.getByText('0 berhasil · 0 gagal · 1 dilewati')).toBeTruthy();
+    expect(await screen.findByRole('region', { name: 'Ringkasan Utility' })).toBeTruthy();
+    expect(screen.getAllByText(/0 file berhasil · 0 gagal · 1 dilewati/).length).toBeGreaterThan(0);
+    expect(screen.queryByText('clip.mkv')).toBeNull();
   });
 
   it('keeps the media category summary visible after a job enters Activity history', async () => {
@@ -1133,5 +1129,301 @@ describe('JobTable', () => {
     expect(badges.map((el) => el.textContent?.trim())).toEqual(expect.arrayContaining(['default', 'ruth2']));
     expect(requestedUrls.some((u) => u.includes('/jobs?') && u.includes('scope=global'))).toBe(true);
     expect(requestedUrls.some((u) => u.includes('/jobs/metrics?') && u.includes('scope=global'))).toBe(true);
+  });
+
+  it('renders error-focused Extract detail modal with deduplicated failed archive, cleaned error log excerpt, and collapsed Raw JSON Debug', async () => {
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.setAttribute('open', ''); },
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.removeAttribute('open'); },
+    });
+    const badArchive = {
+      name: 'bad.rar',
+      path: '/workspace/a/bad.rar',
+      status: 'failed',
+      pass: 'retry',
+      attempt_count: 2,
+      error: 'Password salah atau arsip rusak.'
+    };
+    const job = {
+      id: 'extract-err-ui-1',
+      kind: 'utility',
+      status: 'failed',
+      profile: 'default',
+      worker: 'remote-1',
+      payload: { utility: 'extract', folders: ['/workspace/a'] },
+      error: { code: 'UTILITY_EXTRACT_FAILED', message: '1 arsip gagal setelah semua kandidat password dicoba.' },
+      result: {
+        value: {
+          utility: 'extract',
+          outcome: 'partial_failure',
+          summary: {
+            archives_processed: 3,
+            archives_succeeded: 2,
+            archives_failed: 1,
+            failed_archives: [badArchive]
+          },
+          archive_results: [
+            { name: 'ok1.zip', path: '/workspace/a/ok1.zip', status: 'succeeded' },
+            { name: 'ok2.zip', path: '/workspace/a/ok2.zip', status: 'succeeded' },
+            badArchive
+          ],
+          details: [
+            {
+              folder: '/workspace/a',
+              archive_results: [
+                { name: 'ok1.zip', path: '/workspace/a/ok1.zip', status: 'succeeded' },
+                badArchive
+              ]
+            }
+          ]
+        }
+      }
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.includes('/jobs?')) return new Response(JSON.stringify({ items: [job] }), { status: 200 });
+      if (url.endsWith('/jobs/extract-err-ui-1')) return new Response(JSON.stringify(job), { status: 200 });
+      if (url.endsWith('/events?after_sequence=0')) {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              sequence: 4,
+              status: 'running',
+              event_type: 'command.completed',
+              created_at: '2026-12-01T00:00:02Z',
+              result: {
+                command: ['7z', 'x', '/workspace/a/bad.rar'],
+                returncode: 2,
+                duration_seconds: 1.5,
+                output_tail: [
+                  'TME3_PROGRESS {"phase":"extracting","percent":50}',
+                  'ERROR: Wrong password for bad.rar',
+                  'Sub items Errors: 1'
+                ]
+              }
+            }
+          ]
+        }), { status: 200 });
+      }
+      if (url.endsWith('/log-snapshot')) return new Response(JSON.stringify({ log: { lines: [] } }), { status: 200 });
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    const { container } = render(JobTable, { kind: 'utility', view: 'history' });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Report' }));
+
+    const failedRegion = await screen.findByRole('region', { name: 'Item gagal atau bermasalah' });
+    expect(within(failedRegion).getByText('bad.rar')).toBeTruthy();
+    expect(within(failedRegion).getAllByText('bad.rar')).toHaveLength(1);
+    expect(within(failedRegion).queryByText('ok1.zip')).toBeNull();
+    expect(within(failedRegion).queryByText('ok2.zip')).toBeNull();
+    expect(within(failedRegion).getByText('Password salah atau arsip rusak.')).toBeTruthy();
+
+    const excerptRegion = await screen.findByRole('region', { name: 'Cuplikan Log Error' });
+    expect(await within(excerptRegion).findByText(/ERROR: Wrong password for bad\.rar/)).toBeTruthy();
+    expect(excerptRegion.textContent).not.toContain('TME3_PROGRESS');
+    expect(within(excerptRegion).getByRole('button', { name: 'Buka Log Lengkap' })).toBeTruthy();
+    expect(within(excerptRegion).getByRole('button', { name: 'Salin' })).toBeTruthy();
+
+    expect(screen.queryByRole('button', { name: 'Raw JSON' })).toBeNull();
+    const rawSummary = screen.getByText('Raw JSON (Debug)');
+    const rawDetails = rawSummary.closest('details') as HTMLDetailsElement;
+    expect(rawDetails).toBeTruthy();
+    expect(rawDetails.open).toBe(false);
+    expect(container.textContent).not.toContain('[{"folder":');
+  });
+
+  it('hides the Log button on succeeded rows and skips log-snapshot fetch in Report', async () => {
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.setAttribute('open', ''); },
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.removeAttribute('open'); },
+    });
+    const job = {
+      id: 'ok-extract-row-1',
+      kind: 'utility',
+      status: 'succeeded',
+      profile: 'default',
+      worker: 'local',
+      payload: { utility: 'extract', folders: ['/workspace/done'] },
+      result: {
+        value: {
+          utility: 'extract',
+          outcome: 'succeeded',
+          summary: { archives_processed: 4, archives_succeeded: 4, archives_failed: 0 }
+        }
+      }
+    };
+    const fetchedUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = String(input);
+      fetchedUrls.push(url);
+      if (url.includes('/jobs?')) return new Response(JSON.stringify({ items: [job] }), { status: 200 });
+      if (url.endsWith('/jobs/ok-extract-row-1')) return new Response(JSON.stringify(job), { status: 200 });
+      if (url.endsWith('/events?after_sequence=0')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    render(JobTable, { kind: 'utility', view: 'history' });
+    const reportButton = await screen.findByRole('button', { name: 'Report' });
+    expect(screen.queryByRole('button', { name: 'Log' })).toBeNull();
+
+    await fireEvent.click(reportButton);
+    expect(await screen.findByRole('region', { name: 'Ringkasan Utility' })).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Cuplikan Log Error' })).toBeNull();
+    expect(fetchedUrls.some((url) => url.includes('/log-snapshot'))).toBe(false);
+  });
+
+  it('preserves original item_index when filtering succeeded stubs in storage_upload per-file actions', async () => {
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.setAttribute('open', ''); },
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.removeAttribute('open'); },
+    });
+    const job = {
+      id: 'storage-compacted-1',
+      kind: 'storage_upload',
+      status: 'failed',
+      profile: 'default',
+      worker: 'remote-1',
+      result: {
+        value: {
+          outcome: 'partial_failure',
+          total: 2,
+          succeeded: 1,
+          ambiguous: 1,
+          items: [
+            { status: 'succeeded', retryable: false },
+            { name: 'ambig.zip', path: 'ambig.zip', status: 'needs_reconciliation', retryable: false }
+          ]
+        }
+      }
+    };
+    const calls: { url: string; method?: string }[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, method: init?.method });
+      if (url.includes('/jobs?')) {
+        const kinds = (new URL(url, 'http://localhost').searchParams.get('kind') || '').split(',');
+        return new Response(JSON.stringify({ items: kinds.includes('storage_upload') ? [job] : [] }), { status: 200 });
+      }
+      if (url.endsWith('/jobs/storage-compacted-1')) return new Response(JSON.stringify(job), { status: 200 });
+      if (url.includes('/events') || url.includes('/log-snapshot')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      if (url.includes('/reconcile?item_index=')) return new Response(JSON.stringify({ id: 'rec-2', status: 'queued' }), { status: 200 });
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    render(JobTable, { kind: 'storage_upload', view: 'history' });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Report' }));
+    const verifyBtn = await screen.findByRole('button', { name: 'Verifikasi file' });
+    await fireEvent.click(verifyBtn);
+
+    expect(calls.some((c) => c.url.endsWith('/jobs/storage-compacted-1/reconcile?item_index=1') && c.method === 'POST')).toBe(true);
+  });
+
+  it('preserves mandatory functional outputs for safelink_resolve and succeeded storage_download public links', async () => {
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.setAttribute('open', ''); },
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.removeAttribute('open'); },
+    });
+    const safelinkJob = {
+      id: 'safelink-1',
+      kind: 'safelink_resolve',
+      status: 'succeeded',
+      profile: 'default',
+      worker: 'remote-1',
+      result: { value: { destination_url: 'https://download.example.test/resolved.mkv' } }
+    };
+    const downloadJob = {
+      id: 'dl-public-1',
+      kind: 'storage_download',
+      status: 'succeeded',
+      profile: 'default',
+      worker: 'remote-1',
+      result: {
+        value: {
+          outcome: 'succeeded',
+          total: 2,
+          succeeded: 2,
+          failed: 0,
+          items: [
+            { name: 'plain-ok.bin', download_status: 'succeeded', link_status: 'not_requested' },
+            { name: 'shared-ok.bin', download_status: 'succeeded', link_status: 'succeeded', public_url: 'https://files.example.test/public/download/share1' }
+          ]
+        }
+      }
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.includes('/jobs?') && url.includes('safelink_resolve')) return new Response(JSON.stringify({ items: [safelinkJob] }), { status: 200 });
+      if (url.includes('/jobs?') && url.includes('storage_download')) return new Response(JSON.stringify({ items: [downloadJob] }), { status: 200 });
+      if (url.endsWith('/jobs/safelink-1')) return new Response(JSON.stringify(safelinkJob), { status: 200 });
+      if (url.endsWith('/jobs/dl-public-1')) return new Response(JSON.stringify(downloadJob), { status: 200 });
+      if (url.includes('/events') || url.includes('/log-snapshot')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    const first = render(JobTable, { kind: 'safelink_resolve', view: 'history' });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Report' }));
+    const resolvedLink = await screen.findByRole('link', { name: 'https://download.example.test/resolved.mkv' });
+    expect(resolvedLink.getAttribute('href')).toBe('https://download.example.test/resolved.mkv');
+    first.unmount();
+
+    render(JobTable, { kind: 'storage_download', view: 'history' });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Report' }));
+    expect(await screen.findByRole('link', { name: /files\.example\.test\/public\/download\/share1/ })).toBeTruthy();
+    expect(screen.queryByText('plain-ok.bin')).toBeNull();
+  });
+
+  it('does not render Cuplikan Log Error on active healthy jobs inside Detail modal', async () => {
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.setAttribute('open', ''); },
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.removeAttribute('open'); },
+    });
+    const activeJob = {
+      id: 'running-job-1',
+      kind: 'export',
+      status: 'running',
+      profile: 'default',
+      worker: 'remote-1',
+      created_at: '2026-12-01T00:00:00Z',
+      updated_at: '2026-12-01T00:00:01Z'
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.includes('/jobs/metrics?')) return new Response(JSON.stringify({ active_jobs: 1, queued_jobs: 0, workers: [] }), { status: 200 });
+      if (url.includes('/jobs?')) return new Response(JSON.stringify({ items: [activeJob] }), { status: 200 });
+      if (url.endsWith('/jobs/running-job-1')) return new Response(JSON.stringify(activeJob), { status: 200 });
+      if (url.endsWith('/events?after_sequence=0')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      if (url.endsWith('/log-snapshot')) return new Response(JSON.stringify({ log: { order: 'newest_first', lines: ['running output line'] } }), { status: 200 });
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    jobMonitor.invalidate();
+    render(JobTable, { kind: 'export', view: 'active' });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Toggle detail progress' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Buka Report Lengkap' }));
+    expect(await screen.findByText('Masih berjalan')).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: 'Cuplikan Log Error' })).toBeNull();
+    });
   });
 });

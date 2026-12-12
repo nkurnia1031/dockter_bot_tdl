@@ -2932,8 +2932,8 @@ class WorkerJobExecutor(
                     job_id, cancelled_before_execute=cancelled_before_execute
                 )
             self._append_job_log("[job terminated]" if cancelled else "[job completed]")
-            self._publish_log_snapshot(job_id, snapshot)
             if cancelled:
+                self._publish_log_snapshot(job_id, snapshot)
                 phase = self._quick_terminal_phase(command, "cancelled")
                 staging_path = self._quick_staging_path(command)
                 self.publisher.emit(
@@ -2975,6 +2975,7 @@ class WorkerJobExecutor(
                     else ""
                 )
                 if isinstance(artifact_delete_failures, list) and artifact_delete_failures:
+                    self._publish_log_snapshot(job_id, snapshot)
                     deleted = result.get("deleted", []) if isinstance(result, dict) else []
                     missing = result.get("missing", []) if isinstance(result, dict) else []
                     completed_count = (
@@ -3018,6 +3019,7 @@ class WorkerJobExecutor(
                     )
                     command_terminal_status = "failed"
                 elif storage_outcome and storage_outcome != "succeeded":
+                    self._publish_log_snapshot(job_id, snapshot)
                     if kind == "storage_rclone_manage":
                         error_code = (
                             "RCLONE_MANAGE_PARTIAL"
@@ -3087,6 +3089,7 @@ class WorkerJobExecutor(
                     )
                     command_terminal_status = "failed"
                 elif utility_outcome in {"partial_failure", "failed"}:
+                    self._publish_log_snapshot(job_id, snapshot)
                     summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
                     utility_payload = command.get("payload") if isinstance(command.get("payload"), dict) else {}
                     utility_name = str(utility_payload.get("utility") or "")
@@ -3466,7 +3469,7 @@ class WorkerJobExecutor(
             job_id,
             "running",
             "log.snapshot",
-            result={"log": snapshot.value()},
+            result={"log": snapshot.tail_value()},
         )
 
     def job_log_snapshot(self, job_id: str) -> dict[str, Any] | None:

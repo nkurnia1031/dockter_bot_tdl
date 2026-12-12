@@ -1,3 +1,5 @@
+import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -337,6 +339,119 @@ class ProtectedWorkspaceTests(unittest.TestCase):
             self.assertIn("biasa", names)
             with self.assertRaises(ValueError):
                 dummy._workspace_path(str(ws / "tme3bot"))
+
+
+class WorkerUtilityCompactionTests(unittest.TestCase):
+    def test_command_filters_tme3_progress_from_logs_and_command_callback(self) -> None:
+        logs: list[str] = []
+        progress_updates: list[dict[str, object]] = []
+        completed_outputs: list[str] = []
+
+        class RecordingCommandCallback:
+            job_id = "utility-job-1"
+
+            def preflight(self) -> None:
+                return None
+
+            def command_started(self, command, log_prefix, context=None) -> str:
+                return "cmd-1"
+
+            def command_completed(
+                self,
+                command,
+                returncode,
+                output,
+                duration_seconds,
+                log_prefix,
+                command_id=None,
+                context=None,
+            ) -> None:
+                completed_outputs.append(output)
+
+        class FakeProcess:
+            pid = 1234
+
+            def __init__(self) -> None:
+                self.stdout = io.StringIO(
+                    "before\n"
+                    'TME3_PROGRESS {"phase":"converting","percent":10}\n'
+                    '  TME3_PROGRESS {"phase":"converting","percent":50}\n'
+                    "TME3_PROGRESS\n"
+                    "after\n"
+                )
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runner = UtilityRunner(
+                Path("utility"),
+                workspace_root=Path(temp_dir),
+                log_callback=logs.append,
+                progress_callback=progress_updates.append,
+                command_callback=RecordingCommandCallback(),
+            )
+            with patch("tme3bot.utility.subprocess.Popen", return_value=FakeProcess()):
+                result = runner._command(
+                    ["fake-ffmpeg", "-i", "clip.mkv"],
+                    Path(temp_dir),
+                    "utility-media",
+                    capture_output=True,
+                )
+
+        self.assertEqual(logs, ["before", "after"])
+        self.assertEqual(completed_outputs, ["before\nafter"])
+        self.assertEqual(result, {"stdout": "before\nafter", "returncode": 0})
+        self.assertEqual([item.get("percent") for item in progress_updates], [10, 50])
+
+    def test_extract_does_not_duplicate_archive_results_in_details_or_summary_failed_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            folder = root / "batch"
+            folder.mkdir()
+            (folder / "good.7z").write_bytes(b"good")
+            (folder / "bad.7z").write_bytes(b"bad")
+
+            bin_root = root / "bin"
+            bin_root.mkdir()
+            executable = bin_root / "7z"
+            executable.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "archive = next(arg for arg in args if arg.endswith('.7z'))\n"
+                "if Path(archive).name == 'bad.7z':\n"
+                "    print('ERROR: Wrong password')\n"
+                "    raise SystemExit(2)\n"
+                "output = Path(next(arg[2:] for arg in args if arg.startswith('-o')))\n"
+                "output.mkdir(parents=True, exist_ok=True)\n"
+                "(output / 'ok.bin').write_bytes(b'ok')\n",
+                encoding="utf-8",
+            )
+            executable.chmod(0o755)
+
+            runner = UtilityRunner(
+                Path(__file__).resolve().parents[1] / "utility",
+                workspace_root=root,
+            )
+            with patch.dict(
+                os.environ,
+                {"PATH": f"{bin_root}{os.pathsep}/usr/bin{os.pathsep}/bin"},
+            ):
+                result = runner.run("extract", [str(folder)])
+
+        self.assertEqual(result.outcome, "partial_failure")
+        self.assertEqual(
+            sorted(item["name"] for item in result.archive_results),
+            ["bad.7z", "good.7z"],
+        )
+        for detail in result.details:
+            self.assertNotIn("archive_results", detail)
+        self.assertNotIn("failed_archives", result.summary)
 
 
 if __name__ == "__main__":

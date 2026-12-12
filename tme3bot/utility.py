@@ -26,7 +26,10 @@ from tme3bot.tdl import (
     pause_process_group,
     resume_process_group,
 )
-from tme3bot.tdl_output import parse_tdl_progress_line
+from tme3bot.tdl_output import (
+    is_utility_progress_marker_line,
+    parse_tdl_progress_line,
+)
 from tme3bot.utility_flatten import (
     UtilityFlattenPreviewStaleError,
     apply_flatten_batch,
@@ -683,7 +686,6 @@ class UtilityRunner:
                     archive_failures = [
                         item for item in normalized_archives if item.get("status") == "failed"
                     ]
-                    detail["archive_results"] = normalized_archives
                     detail["archives_succeeded"] = sum(
                         item.get("status") == "succeeded" for item in normalized_archives
                     )
@@ -795,7 +797,6 @@ class UtilityRunner:
                         for item in archive_results
                     ),
                     "archives_failed": len(failed_archives),
-                    "failed_archives": failed_archives,
                 }
             )
             archive_successes = sum(
@@ -1243,6 +1244,20 @@ class UtilityRunner:
                 except json.JSONDecodeError:
                     LOGGER.warning("Invalid utility result marker for %s", prefix)
                 return
+            if is_utility_progress_marker_line(clean):
+                if clean.startswith("TME3_PROGRESS "):
+                    try:
+                        decoded = json.loads(clean.removeprefix("TME3_PROGRESS "))
+                        if isinstance(decoded, dict):
+                            marker = decoded
+                            signature = json.dumps(decoded, sort_keys=True, default=str)
+                            if signature != last_progress_signature:
+                                last_progress_signature = signature
+                                last_progress_at = time.monotonic()
+                            self._progress({"command": prefix, **decoded})
+                    except json.JSONDecodeError:
+                        LOGGER.warning("Invalid utility progress marker: %s", clean)
+                return
             if capture_output:
                 lines.append(clean)
             if capture_log:
@@ -1259,19 +1274,6 @@ class UtilityRunner:
                         last_progress_signature = signature
                         last_progress_at = time.monotonic()
                     self._progress({"command": prefix, **progress})
-            if clean.startswith("TME3_PROGRESS "):
-                try:
-                    decoded = json.loads(clean.removeprefix("TME3_PROGRESS "))
-                    if isinstance(decoded, dict):
-                        marker = decoded
-                        signature = json.dumps(decoded, sort_keys=True, default=str)
-                        if signature != last_progress_signature:
-                            last_progress_signature = signature
-                            last_progress_at = time.monotonic()
-                        self._progress({"command": prefix, **decoded})
-                except json.JSONDecodeError:
-                    LOGGER.warning("Invalid utility progress marker: %s", clean)
-                return
             parsed = parse_tdl_progress_line(clean, "stdout")
             if (
                 parsed.percent is not None

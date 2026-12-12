@@ -697,6 +697,16 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
     @app.get("/api/v1/jobs/{job_id}/log-snapshot", response_model=ObjectResponse)
     def get_job_log_snapshot(job_id: str, actor=Depends(current_actor)):
         job = _owned_job(context, actor, job_id)
+        if job.status == JobStatus.SUCCEEDED:
+            return {
+                "log": {
+                    "lines": [],
+                    "line_count": 0,
+                    "truncated": False,
+                    "order": "newest_first",
+                },
+                "source": "empty",
+            }
         if context.worker_dispatcher is not None:
             try:
                 worker_log = _newest_first_log_response(
@@ -882,9 +892,7 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
         if body.transient:
             job, accepted = context.control_plane.update_worker_progress_result(event)
         else:
-            before = len(context.control_plane.jobs.events(job_id))
-            job = context.control_plane.append_worker_event(event)
-            accepted = len(context.control_plane.jobs.events(job_id)) > before
+            job, accepted = context.control_plane.append_worker_event_result(event)
         if (
             accepted
             and not body.transient

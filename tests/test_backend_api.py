@@ -8737,5 +8737,60 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(after_limit_change.status_code, 200, after_limit_change.text)
         self.assertNotEqual(after_limit_change.headers.get("etag"), etag)
 
+    def test_terminal_succeeded_event_reports_accepted_true_and_compacts_logs_and_result(self):
+        headers = self.login(42)
+        job = Job(
+            id="compact-accept-1",
+            kind="utility",
+            profile="default",
+            actor_user_id=42,
+            worker="local",
+            status=JobStatus.RUNNING,
+            payload={"utility": "extract", "folders": ["/workspace/a"]},
+        )
+        self.jobs.create(job)
+        for seq, ev_type, res in (
+            (1, "started", None),
+            (2, "command.started", {"command": ["python3", "extract.py"]}),
+            (3, "log.snapshot", {"log": {"lines": ["ok 1", "ok 2"], "line_count": 2, "truncated": False, "order": "newest_first"}}),
+            (4, "command.completed", {"command": ["python3", "extract.py"], "returncode": 0, "output_tail": ["done"]}),
+        ):
+            r = self.client.post(
+                f"/internal/v1/jobs/{job.id}/events",
+                headers={"Authorization": "Bearer internal"},
+                json={"sequence": seq, "status": "running", "event_type": ev_type, "result": res},
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertTrue(r.json()["accepted"])
+
+        completed = self.client.post(
+            f"/internal/v1/jobs/{job.id}/events",
+            headers={"Authorization": "Bearer internal"},
+            json={
+                "sequence": 5,
+                "status": "succeeded",
+                "event_type": "completed",
+                "result": {
+                    "value": {
+                        "utility": "extract",
+                        "outcome": "succeeded",
+                        "succeeded": ["/workspace/a"],
+                        "details": [{"folder": "/workspace/a", "archive_results": [{"name": "ok.7z", "status": "succeeded"}]}],
+                        "summary": {"archives_succeeded": 1, "archives_failed": 0, "failed_archives": []},
+                        "archive_results": [{"name": "ok.7z", "status": "succeeded"}],
+                    }
+                },
+            },
+        )
+        self.assertEqual(completed.status_code, 200, completed.text)
+        self.assertTrue(completed.json()["accepted"])
+        stored_job = self.jobs.get(job.id)
+        self.assertNotIn("archive_results", stored_job.result["value"])
+        self.assertNotIn("details", stored_job.result["value"])
+        events = self.client.get(f"/api/v1/jobs/{job.id}/events", headers=headers).json()["items"]
+        self.assertEqual([e["event_type"] for e in events], ["started", "completed"])
+        snap = self.client.get(f"/api/v1/jobs/{job.id}/log-snapshot", headers=headers).json()
+        self.assertEqual(snap["log"]["lines"], [])
+
 if __name__ == "__main__":
     unittest.main()

@@ -223,7 +223,7 @@ class JobStoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             store = SqliteJobRepository(Path(temp_dir) / "app.db")
             job_ids = []
-            for index in range(22):
+            for index in range(32):
                 job_id = f"tts-terminal-{index:02d}"
                 job_ids.append(job_id)
                 store.create(replace(
@@ -1107,6 +1107,207 @@ class JobStoreTests(unittest.TestCase):
             )
             self.assertEqual(stable["terminal_notified_at"], "2026-01-01T00:00:00+00:00")
             self.assertEqual(len(store.pending_telegram_notifications()), 0)
+
+    def test_split_retention_separates_20_succeeded_and_30_error_jobs_and_protects_referenced_reconcile(self) -> None:
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SqliteJobRepository(Path(temp_dir) / "app.db")
+            reconcile_job_id = "reconcile-proof-old"
+            store.create(replace(
+                self.make_job(),
+                id=reconcile_job_id,
+                kind="storage_reconcile",
+                status=JobStatus.FAILED,
+                created_at=base - timedelta(days=5),
+                updated_at=base - timedelta(days=5),
+                result={"value": {"source_job_id": "upload-unresolved-1", "items": [{"index": 0, "name": "a.bin", "status": "failed", "match_count": 0, "retryable": True}]}},
+            ))
+            store.create(replace(
+                self.make_job(),
+                id="upload-unresolved-1",
+                kind="storage_upload",
+                status=JobStatus.FAILED,
+                created_at=base,
+                updated_at=base,
+                result={
+                    "value": {
+                        "outcome": "partial_failure",
+                        "items": [
+                            {
+                                "name": "a.bin",
+                                "status": "failed",
+                                "retryable": True,
+                                "reconciliation": {
+                                    "job_id": reconcile_job_id,
+                                    "status": "failed",
+                                    "match_count": 0,
+                                },
+                            },
+                            {"name": "ambig.bin", "status": "needs_reconciliation"},
+                        ],
+                    }
+                },
+            ))
+            failed_ids = []
+            for idx in range(32):
+                jid = f"err-{idx:02d}"
+                failed_ids.append(jid)
+                ts = base + timedelta(minutes=idx + 1)
+                store.create(replace(
+                    self.make_job(), id=jid, status=JobStatus.FAILED if idx % 2 == 0 else JobStatus.CANCELLED,
+                    created_at=ts, updated_at=ts,
+                ))
+                with store._db() as db:
+                    db.execute("UPDATE jobs SET terminal_at=? WHERE id=?", (ts.isoformat(), jid))
+
+            succeeded_ids = []
+            for idx in range(25):
+                jid = f"ok-{idx:02d}"
+                succeeded_ids.append(jid)
+                ts = base + timedelta(hours=1, minutes=idx)
+                store.create(replace(
+                    self.make_job(), id=jid, status=JobStatus.SUCCEEDED,
+                    created_at=ts, updated_at=ts,
+                ))
+                with store._db() as db:
+                    db.execute("UPDATE jobs SET terminal_at=? WHERE id=?", (ts.isoformat(), jid))
+
+            store.prune_terminal_history()
+            self.assertEqual(store.count(statuses=("succeeded",)), 20)
+            self.assertEqual(store.count(statuses=("failed", "cancelled")), 32)  # 30 failed + upload-unresolved-1 + reconcile-proof-old
+            self.assertIsNotNone(store.get(reconcile_job_id))
+            self.assertIsNotNone(store.get("upload-unresolved-1"))
+            self.assertTrue(all(store.get(fid) is None for fid in failed_ids[:2]))
+            self.assertTrue(all(store.get(fid) is not None for fid in failed_ids[2:]))
+            self.assertTrue(all(store.get(sid) is None for sid in succeeded_ids[:5]))
+            self.assertTrue(all(store.get(sid) is not None for sid in succeeded_ids[5:]))
+
+    def test_append_event_compacts_succeeded_and_preserves_bounded_error_debug_history(self) -> None:
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SqliteJobRepository(Path(temp_dir) / "app.db")
+            ok_job = replace(self.make_job(), id="ok-extract", kind="utility", payload={"utility": "extract"})
+            store.create(ok_job)
+            for seq, ev_type, res, err in (
+                (1, "started", None, None),
+                (2, "retry_started", None, None),
+                (3, "archive_completed", {"name": "a.7z"}, None),
+                (4, "command.started", {"command": ["7z"]}, None),
+                (5, "command.completed", {"command": ["7z"], "returncode": 0, "output_tail": ["Ok"]}, None),
+                (6, "log.snapshot", {"log": {"lines": ["log line"], "line_count": 1, "truncated": False, "order": "newest_first"}}, None),
+            ):
+                store.append_event(JobEvent(ok_job.id, seq, JobStatus.RUNNING, ev_type, result=res, error=err, created_at=base + timedelta(seconds=seq)))
+
+            done_ok, _ = store.append_event(
+                JobEvent(
+                    ok_job.id, 7, JobStatus.SUCCEEDED, "completed",
+                    result={"value": {
+                        "utility": "extract",
+                        "outcome": "succeeded",
+                        "succeeded": ["/workspace/a"],
+                        "details": [{"folder": "/workspace/a", "archive_results": [{"name": "a.7z", "status": "succeeded"}]}],
+                        "summary": {"archives_succeeded": 1, "archives_failed": 0, "failed_archives": []},
+                        "archive_results": [{"name": "a.7z", "status": "succeeded"}],
+                    }},
+                    created_at=base + timedelta(seconds=7),
+                )
+            )
+            self.assertNotIn("archive_results", done_ok.result["value"])
+            self.assertNotIn("details", done_ok.result["value"])
+            ok_events = store.events(ok_job.id)
+            self.assertEqual([e.event_type for e in ok_events], ["started", "retry_started", "completed"])
+            self.assertIsNone(ok_events[-1].result)
+
+            err_job = replace(self.make_job(), id="err-extract", kind="utility", payload={"utility": "extract"})
+            store.create(err_job)
+            lines_raw = ['TME3_PROGRESS {"percent":10}', *[f"log-{i:03d}" for i in range(350)]]
+            for seq, ev_type, res, err in (
+                (1, "started", None, None),
+                (2, "retry_started", None, None),
+                (3, "archive_completed", {"name": "good.7z"}, None),
+                (4, "archive_failed", None, {"message": "Bad password", "item": "bad.7z"}),
+                (5, "command.completed", {"command": ["python3", "extract.py"], "returncode": 1, "output_tail": ['TME3_PROGRESS {"percent":50}', "Wrong password"]}, None),
+                (6, "log.snapshot", {"log": {"lines": lines_raw, "line_count": len(lines_raw), "truncated": False, "order": "oldest_first"}}, None),
+            ):
+                store.append_event(JobEvent(err_job.id, seq, JobStatus.RUNNING, ev_type, result=res, error=err, created_at=base + timedelta(seconds=seq)))
+
+            done_err, _ = store.append_event(
+                JobEvent(
+                    err_job.id, 7, JobStatus.FAILED, "utility.completed",
+                    result={"value": {
+                        "utility": "extract",
+                        "outcome": "partial_failure",
+                        "succeeded": ["/workspace/good"],
+                        "failed": {"/workspace/bad": "1 arsip gagal"},
+                        "details": [{"folder": "/workspace/bad", "archive_results": [{"name": "good.7z", "status": "succeeded"}, {"name": "bad.7z", "status": "failed", "error": "Wrong password"}]}],
+                        "summary": {"archives_succeeded": 1, "archives_failed": 1, "failed_archives": [{"name": "bad.7z", "status": "failed", "error": "Wrong password"}]},
+                        "archive_results": [{"name": "good.7z", "status": "succeeded"}, {"name": "bad.7z", "status": "failed", "error": "Wrong password"}],
+                    }},
+                    error={"code": "UTILITY_EXTRACT_FAILED", "message": "1 arsip gagal"},
+                    created_at=base + timedelta(seconds=7),
+                )
+            )
+            self.assertEqual([item["name"] for item in done_err.result["value"]["archive_results"]], ["bad.7z"])
+            err_events = {e.event_type: e for e in store.events(err_job.id)}
+            self.assertIn("retry_started", err_events)
+            self.assertIn("archive_failed", err_events)
+            self.assertNotIn("archive_completed", err_events)
+            self.assertEqual(err_events["command.completed"].result["output_tail"], ["Wrong password"])
+            self.assertEqual(err_events["log.snapshot"].result["log"]["line_count"], 300)
+            self.assertTrue(all("TME3_PROGRESS" not in line for line in err_events["log.snapshot"].result["log"]["lines"]))
+
+    def test_startup_compacts_legacy_succeeded_jobs_and_keeps_legacy_failed_untouched(self) -> None:
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "app.db"
+            store = SqliteJobRepository(db_path)
+            ok_legacy = replace(
+                self.make_job(),
+                id="legacy-ok",
+                kind="utility",
+                status=JobStatus.SUCCEEDED,
+                payload={"utility": "extract"},
+                result={"value": {
+                    "utility": "extract",
+                    "outcome": "succeeded",
+                    "details": [{"folder": "/workspace/x", "archive_results": [{"name": "a.7z", "status": "succeeded"}]}],
+                    "summary": {"archives_succeeded": 1, "archives_failed": 0},
+                    "archive_results": [{"name": "a.7z", "status": "succeeded"}],
+                }},
+                created_at=base,
+                updated_at=base,
+            )
+            err_legacy = replace(
+                self.make_job(),
+                id="legacy-err",
+                kind="utility",
+                status=JobStatus.FAILED,
+                payload={"utility": "extract"},
+                result={"value": {
+                    "utility": "extract",
+                    "outcome": "failed",
+                    "archive_results": [{"name": "ok.7z", "status": "succeeded"}, {"name": "bad.7z", "status": "failed", "error": "boom"}],
+                }},
+                error={"code": "UTILITY_EXTRACT_FAILED", "message": "boom"},
+                created_at=base,
+                updated_at=base,
+            )
+            store.create(ok_legacy)
+            store.create(err_legacy)
+            with store._db() as db:
+                db.execute("INSERT INTO job_events(job_id,sequence,status,event_type,result,created_at) VALUES(?,?,?,?,?,?)", ("legacy-ok", 1, "running", "log.snapshot", '{"log":{"lines":["noise"],"line_count":1,"order":"newest_first"}}', base.isoformat()))
+                db.execute("INSERT INTO job_events(job_id,sequence,status,event_type,result,created_at) VALUES(?,?,?,?,?,?)", ("legacy-ok", 2, "succeeded", "completed", '{"value":{"archive_results":[1]}}', base.isoformat()))
+                db.execute("INSERT INTO job_events(job_id,sequence,status,event_type,result,created_at) VALUES(?,?,?,?,?,?)", ("legacy-err", 1, "running", "log.snapshot", '{"log":{"lines":["keep err"],"line_count":1,"order":"newest_first"}}', base.isoformat()))
+
+            # Re-open repository (simulates Gateway startup)
+            reopened = SqliteJobRepository(db_path)
+            migrated_ok = reopened.get("legacy-ok")
+            migrated_err = reopened.get("legacy-err")
+            self.assertNotIn("archive_results", migrated_ok.result["value"])
+            self.assertEqual([e.event_type for e in reopened.events("legacy-ok")], ["completed"])
+            # Legacy failed job and its existing events remain untouched
+            self.assertEqual(len(migrated_err.result["value"]["archive_results"]), 2)
+            self.assertEqual([e.event_type for e in reopened.events("legacy-err")], ["log.snapshot"])
 
 
 if __name__ == "__main__":

@@ -30,6 +30,12 @@ def is_nonsemantic_tdl_output_line(line: str) -> bool:
     return is_tdl_telemetry_line(line) or is_standalone_tdl_progress_bar(line)
 
 
+def is_utility_progress_marker_line(line: str) -> bool:
+    """Return True when a stdout line is an internal TME3_PROGRESS telemetry marker."""
+    stripped = str(line).lstrip()
+    return stripped == "TME3_PROGRESS" or stripped.startswith("TME3_PROGRESS ")
+
+
 def is_tdl_telemetry_line(line: str) -> bool:
     return bool(re.match(r"^CPU:\s+\d", line))
 

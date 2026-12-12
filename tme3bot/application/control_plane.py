@@ -23,6 +23,7 @@ from tme3bot.application.worker_health import probe_worker_health
 from tme3bot.application.job_scheduler import build_execution_plan
 from tme3bot.background_schedule import run_event_driven_loop
 from tme3bot.domain.models import Actor, DomainError, Job, JobEvent, JobStatus, utc_now
+from tme3bot.infrastructure.job_compaction import compact_job_result
 from tme3bot.domain.worker_contract import (
     CAP_QUICKMODE_STAGING,
     CAP_DURABLE_COMMANDS_V1,
@@ -4714,6 +4715,14 @@ class ControlPlane:
     def append_worker_event(
         self, event: JobEvent, *, dispatch_pending: bool = True
     ) -> Job:
+        job, _ = self.append_worker_event_result(
+            event, dispatch_pending=dispatch_pending
+        )
+        return job
+
+    def append_worker_event_result(
+        self, event: JobEvent, *, dispatch_pending: bool = True
+    ) -> tuple[Job, bool]:
         current = self.jobs.get(event.job_id)
         if current is None:
             raise DomainError("JOB_NOT_FOUND", "Job tidak ditemukan.", status_code=404)
@@ -4806,11 +4815,11 @@ class ControlPlane:
                     self.jobs.release_execution(event.job_id)
                     if current.error.get("code") == "WORKER_UNRESPONSIVE":
                         self._refresh_worker_unresponsive_state(current.worker)
-                return self.jobs.get(event.job_id) or current
+                return self.jobs.get(event.job_id) or current, bool(accepted)
             persisted = self._persisted_worker_event(current, event)
             if persisted is not None:
-                self._replay_persisted_worker_event(current, persisted)
-                return self.jobs.get(event.job_id) or current
+                self._replay_persisted_worker_event(current, persisted, incoming=event)
+                return self.jobs.get(event.job_id) or current, False
             # A worker can finish an interrupt race after the backend already
             # forced a terminal state.  Do not turn that harmless late event
             # into an INTERNAL_ERROR or resurrect the lane.
@@ -4819,7 +4828,7 @@ class ControlPlane:
                 event.event_type,
                 event.job_id,
             )
-            return current
+            return current, False
         # Serialize persisted worker events with transient heartbeats and the
         # watchdog's final revalidation. This prevents a fresh event from
         # landing between the stale-age check and its terminal JOB_STALLED row.
@@ -4859,13 +4868,15 @@ class ControlPlane:
                     self._high_latency_cancel_attempts.pop(event.job_id, None)
         if terminal_race:
             # Re-enter the terminal path to preserve late-event reconciliation.
-            return self.append_worker_event(event, dispatch_pending=dispatch_pending)
+            return self.append_worker_event_result(event, dispatch_pending=dispatch_pending)
         if stale_current is not None:
             if stale_persisted is not None:
                 # The event row may have committed before the prior API call
                 # crashed while applying its catalog/readiness side effect.
-                self._replay_persisted_worker_event(stale_current, stale_persisted)
-            return stale_current
+                self._replay_persisted_worker_event(
+                    stale_current, stale_persisted, incoming=event
+                )
+            return stale_current, False
         # Side effects are idempotent and intentionally replayed when a worker
         # retries an already persisted event after a transient API failure.
         self._apply_event_side_effects(
@@ -4925,7 +4936,7 @@ class ControlPlane:
                 self._dispatch_pending_jobs()
             elif dispatch_pending and event.status == JobStatus.PAUSED:
                 self._dispatch_pending_jobs()
-        return job
+        return job, inserted
 
     def _persisted_worker_event(
         self, job: Job, event: JobEvent
@@ -4933,16 +4944,24 @@ class ControlPlane:
         for stored in self.jobs.events(job.id, after_sequence=event.sequence - 1):
             if stored.sequence != event.sequence:
                 continue
+            stored_result = stored.result
+            incoming_result = event.result
+            if stored_result is None and stored.status.terminal and incoming_result is not None:
+                stored_result = job.result
+                incoming_result = compact_job_result(
+                    job.kind, job.status, job.payload, incoming_result
+                )
             result_matches = _stored_worker_result_matches(
-                stored.result, event.result
+                stored_result, incoming_result
             )
             if (
                 not result_matches
                 and job.kind == "storage_sync"
                 and event.event_type == "completed"
             ):
+                sync_stored = stored.result if stored.result is not None else job.result
                 result_matches = _storage_sync_terminal_result_matches(
-                    stored.result, event.result
+                    sync_stored, event.result
                 )
             stored_progress = stored.progress if isinstance(stored.progress, dict) else {}
             cancelled_after_stop_matches = bool(
@@ -4967,9 +4986,20 @@ class ControlPlane:
             return None
         return None
 
-    def _replay_persisted_worker_event(self, job: Job, event: JobEvent) -> None:
+    def _replay_persisted_worker_event(
+        self, job: Job, event: JobEvent, *, incoming: JobEvent | None = None
+    ) -> None:
         """Repair idempotent post-commit effects for an exact worker retry."""
-        worker_terminal = event
+        replay_result = (
+            incoming.result
+            if (incoming is not None and incoming.result is not None and event.result is None)
+            else event.result
+        )
+        worker_terminal = (
+            replace(event, result=replay_result)
+            if replay_result is not event.result
+            else event
+        )
         progress = event.progress if isinstance(event.progress, dict) else {}
         if progress.get("cancelled_after_stop") is True:
             try:
@@ -4986,6 +5016,7 @@ class ControlPlane:
                     event,
                     status=worker_status,
                     event_type=worker_event_type,
+                    result=replay_result,
                     error=progress.get("worker_terminal_error"),
                 )
         self._apply_event_side_effects(job, worker_terminal)

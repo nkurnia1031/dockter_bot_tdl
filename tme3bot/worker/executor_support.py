@@ -28,7 +28,7 @@ from tme3bot.rclone import RcloneRunner
 from tme3bot.service import ExportJobResult
 from tme3bot.storage_catalog import build_storage_caption
 from tme3bot.tdl import ProcessStalledError, TDLStalledError
-from tme3bot.tdl_output import is_tdl_telemetry_line
+from tme3bot.tdl_output import is_tdl_telemetry_line, is_utility_progress_marker_line
 from tme3bot.utility import DEFAULT_UTILITY_SETTINGS, UtilityRunner
 from tme3bot.worker.quick_export import (
     QUICK_PHASES,
@@ -185,6 +185,8 @@ class JobLogSnapshot:
                 line = raw_line.rstrip()
                 if not line:
                     continue
+                if is_utility_progress_marker_line(line):
+                    continue
                 if line.startswith("$ "):
                     retained = [
                         existing
@@ -240,6 +242,36 @@ class JobLogSnapshot:
                 "lines": list(reversed(self._lines)),
                 "line_count": len(self._lines),
                 "truncated": self.truncated,
+                "order": "newest_first",
+            }
+
+    def tail_value(
+        self,
+        *,
+        max_lines: int = 300,
+        max_characters: int = 131_072,
+    ) -> dict[str, Any]:
+        with self._lock:
+            bounded_lines: list[str] = []
+            total_chars = 0
+            trimmed = False
+            for raw in reversed(self._lines):
+                line = raw
+                line_size = len(line) + 1
+                if not bounded_lines and line_size > max_characters:
+                    line = line[-max(1, max_characters - 1) :]
+                    bounded_lines.append(line)
+                    trimmed = True
+                    break
+                if len(bounded_lines) >= max_lines or total_chars + line_size > max_characters:
+                    trimmed = True
+                    break
+                bounded_lines.append(line)
+                total_chars += line_size
+            return {
+                "lines": bounded_lines,
+                "line_count": len(bounded_lines),
+                "truncated": bool(self.truncated or trimmed),
                 "order": "newest_first",
             }
 
@@ -306,7 +338,12 @@ class CommandMilestoneRecorder:
     ) -> None:
         """Complete the pending milestone with bounded, sanitized output."""
         try:
-            tail, truncated = bounded_output_tail(sanitize_text(output, self.secrets))
+            filtered_output = "\n".join(
+                raw_line
+                for raw_line in str(output).splitlines()
+                if not is_utility_progress_marker_line(raw_line)
+            )
+            tail, truncated = bounded_output_tail(sanitize_text(filtered_output, self.secrets))
             result = {
                 "command": sanitize_command(command, self.secrets),
                 "log_prefix": str(log_prefix),

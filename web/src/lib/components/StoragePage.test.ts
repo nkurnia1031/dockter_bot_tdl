@@ -561,7 +561,7 @@ describe('Storage file manager', () => {
     await fireEvent.click(screen.getByRole('button',{name:'Toggle detail progress'}));
     await fireEvent.click(screen.getByRole('button',{name:'Buka Report Lengkap'}));
     expect(await screen.findByText('Detail storage sync')).toBeTruthy();
-    await fireEvent.click(screen.getByRole('button',{name:'Raw JSON'}));
+    await fireEvent.click(screen.getByText('Raw JSON (Debug)'));
     expect(await screen.findByText(/"recovered": 1/)).toBeTruthy();
   }, 15000);
 

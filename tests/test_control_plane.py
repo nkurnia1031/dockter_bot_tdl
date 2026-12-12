@@ -4517,8 +4517,8 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertEqual(updated.result["value"]["outcome"], "succeeded")
         self.assertEqual(updated.result["value"]["succeeded"], 1)
         self.assertEqual(updated.result["value"]["failed"], [])
-        self.assertEqual(updated.result["value"]["items"][0]["status"], "succeeded")
-        self.assertEqual(updated.result["value"]["items"][0]["cleanup_status"], "deleted")
+        self.assertNotIn("items", updated.result["value"])
+        self.assertEqual(updated.result["value"]["cleanup_deleted"], 1)
         self.assertEqual(
             reconciled_deletes,
             [("local", source.id, "/workspace/storage", "archive.bin")],
@@ -4658,6 +4658,44 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertEqual(self.jobs.get(worker_paused.id).status, JobStatus.CANCELLED)
         self.assertEqual(self.jobs.get(worker_paused.id).error["code"], "WORKER_JOB_NOT_ACTIVE")
         self.assertEqual(self.jobs.get(queued_paused.id).status, JobStatus.PAUSED)
+
+    def test_worker_outbox_replay_matches_after_terminal_compaction(self):
+        job = self.control.submit_job(
+            self.actor, "utility", {"utility": "extract", "folders": ["/workspace/a"]}
+        )
+        running = self.control.append_worker_event(
+            JobEvent(
+                job_id=job.id,
+                sequence=job.progress_sequence + 1,
+                status=JobStatus.RUNNING,
+                event_type="started",
+            )
+        )
+        raw_result = {
+            "value": {
+                "utility": "extract",
+                "outcome": "succeeded",
+                "succeeded": ["/workspace/a"],
+                "details": [{"folder": "/workspace/a", "archive_results": [{"name": "ok.7z", "status": "succeeded"}]}],
+                "summary": {"archives_succeeded": 1, "archives_failed": 0, "failed_archives": []},
+                "archive_results": [{"name": "ok.7z", "status": "succeeded"}],
+            }
+        }
+        terminal_seq = running.progress_sequence + 1
+        terminal_event = JobEvent(
+            job_id=job.id,
+            sequence=terminal_seq,
+            status=JobStatus.SUCCEEDED,
+            event_type="completed",
+            result=raw_result,
+        )
+        done, inserted = self.control.append_worker_event_result(terminal_event)
+        self.assertTrue(inserted)
+        self.assertNotIn("archive_results", done.result["value"])
+
+        replayed, replay_inserted = self.control.append_worker_event_result(terminal_event)
+        self.assertFalse(replay_inserted)
+        self.assertEqual(replayed.status, JobStatus.SUCCEEDED)
 
 
 if __name__ == "__main__":

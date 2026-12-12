@@ -15,12 +15,13 @@ from tme3bot.worker.executor import (
 from tme3bot.worker.job_lifecycle import WORKER_JOB_LIFECYCLE, lifecycle_policy
 from tme3bot.tdl import SubprocessRunner, preflight_command
 from tme3bot.worker.executor_support import (
+    JobLogSnapshot,
     JobOwnerCommandCallback,
     ScopedCommandMilestoneRecorder,
     WorkerEventPublisher,
 )
 from tme3bot.worker.command_store import WorkerCommandStore
-from tme3bot.utility import UtilityRunner
+from tme3bot.utility import UtilityResult, UtilityRunner
 from tme3bot.worker import executor_backup_verify
 
 
@@ -1153,6 +1154,277 @@ class WorkerJobLifecycleContractTests(unittest.TestCase):
         )
         self.assertNotIn("private-dispatch-token", str(event))
         self.assertEqual(marked, ["command-1"])
+
+
+class WorkerJobCompactionLoggingTests(unittest.TestCase):
+    def _minimal_executor(self):
+        emitted = []
+        executor = object.__new__(WorkerJobExecutor)
+        executor.config = SimpleNamespace(
+            backup_node_name="local",
+            rclone_config_path="/tmp/rclone.conf",
+            job_stall_timeout_seconds=600,
+        )
+        executor._lock = threading.RLock()
+        executor._process_control_lock = threading.RLock()
+        executor._quick_log_state_lock = threading.RLock()
+        executor._quick_log_paths = {}
+        executor._quick_log_locks = {}
+        executor._quick_log_named_progress = {}
+        executor._active = {}
+        executor._active_commands = {}
+        executor._pause_events = {}
+        executor._log_snapshots = {}
+        executor._known = set()
+        executor._utility_runners = {}
+        executor._rclone_runners = {}
+        executor._quick_thumbnail_builders = {}
+        executor._quick_export_clients = {}
+        executor._quick_download_clients = {}
+        executor._quick_active = set()
+        executor._quick_stage_jobs = {}
+        executor._cancel_requested = set()
+        executor._cancel_observed = set()
+        executor._cancel_confirmed = set()
+        executor._finalizing = set()
+        executor._paused_pending_ids = set()
+        executor._job_log = threading.local()
+        executor.command_store = SimpleNamespace(
+            mark_running=lambda _cid: None,
+            get=lambda _cid: None,
+            finish=lambda _cid, _status: None,
+        )
+        executor.publisher = SimpleNamespace(
+            emit=lambda *args, **kwargs: emitted.append((args, kwargs)),
+            forget=lambda _jid: None,
+            unregister_audit_callback=lambda _jid: None,
+        )
+        executor._before_job_command = lambda _jid: None
+        executor._quick_log_path = lambda _cmd: None
+        executor._append_job_log = lambda line: executor._job_log.snapshot.add(line)
+        executor._wait_if_paused = lambda _jid: None
+        executor._worker_heartbeat_loop = lambda *_args: None
+        executor._require_local_job_session = lambda _cmd: None
+        executor._cancellation_was_effective = (
+            lambda jid, cancelled_before_execute=False: jid in executor._cancel_requested
+        )
+        executor._quick_terminal_phase = lambda _cmd, fallback: fallback
+        executor._quick_staging_path = lambda _cmd: None
+        executor._cancel_error = lambda _cmd: "Job dibatalkan."
+        executor._failed = lambda cmd, exc, **_kwargs: emitted.append(
+            ((str(cmd["job_id"]), "failed", "failed"), {"error": {"message": str(exc)}})
+        )
+        return executor, emitted
+
+    def test_job_log_snapshot_strips_tme3_progress_and_tail_value_bounds_lines_and_bytes(self) -> None:
+        snapshot = JobLogSnapshot()
+        snapshot.add('TME3_PROGRESS {"phase":"extracting","percent":15}')
+        snapshot.add('   TME3_PROGRESS {"phase":"converting","percent":80}')
+        snapshot.add("TME3_PROGRESS")
+        for idx in range(350):
+            snapshot.add(f"line-{idx:03d}")
+
+        full = snapshot.value()
+        self.assertEqual(full["line_count"], 350)
+        self.assertFalse(any("TME3_PROGRESS" in line for line in full["lines"]))
+
+        tail = snapshot.tail_value(max_lines=300, max_characters=131_072)
+        self.assertEqual(tail["order"], "newest_first")
+        self.assertTrue(tail["truncated"])
+        self.assertEqual(tail["line_count"], 300)
+        self.assertEqual(len(tail["lines"]), 300)
+        self.assertEqual(tail["lines"][0], "line-349")
+        self.assertEqual(tail["lines"][-1], "line-050")
+        self.assertFalse(any("TME3_PROGRESS" in line for line in tail["lines"]))
+
+        byte_snapshot = JobLogSnapshot()
+        for idx in range(200):
+            byte_snapshot.add(f"{idx:03d}-" + ("x" * 996))
+        byte_tail = byte_snapshot.tail_value(max_lines=300, max_characters=131_072)
+        self.assertTrue(byte_tail["truncated"])
+        self.assertLessEqual(sum(len(line) + 1 for line in byte_tail["lines"]), 131_072)
+        self.assertEqual(byte_tail["line_count"], len(byte_tail["lines"]))
+        self.assertEqual(byte_tail["lines"][0][:3], "199")
+
+    def test_run_omits_log_snapshot_on_succeeded_and_emits_bounded_snapshot_on_failed_and_cancelled(self) -> None:
+        # 1) Succeeded job must NOT emit log.snapshot
+        executor_ok, emitted_ok = self._minimal_executor()
+
+        def ok_execute(_cmd):
+            for idx in range(320):
+                executor_ok._job_log.snapshot.add(f"ok-line-{idx}")
+            executor_ok._job_log.snapshot.add('TME3_PROGRESS {"phase":"done"}')
+            return {}
+
+        executor_ok._execute = ok_execute
+        executor_ok._run({"job_id": "job-ok", "profile": "default", "kind": "export", "payload": {}}, set())
+        self.assertFalse(any(call[0][2] == "log.snapshot" for call in emitted_ok))
+        self.assertEqual(emitted_ok[-1][0][1:], ("succeeded", "completed"))
+
+        # 2) Failed job via utility outcome AND via exception MUST emit bounded log.snapshot (300 lines, no TME3_PROGRESS)
+        for mode in ("utility_outcome", "storage_outcome", "exception"):
+            executor_err, emitted_err = self._minimal_executor()
+
+            def err_execute(_cmd, *, _mode=mode):
+                executor_err._job_log.snapshot.add('TME3_PROGRESS {"phase":"failing"}')
+                for idx in range(325):
+                    executor_err._job_log.snapshot.add(f"err-{_mode}-{idx:03d}")
+                if _mode == "utility_outcome":
+                    return {
+                        "utility": "extract",
+                        "outcome": "failed",
+                        "summary": {"archives_processed": 1, "archives_succeeded": 0, "archives_failed": 1},
+                    }
+                if _mode == "storage_outcome":
+                    return {"outcome": "partial_failure", "total": 2, "succeeded": 1}
+                raise RuntimeError("boom failure")
+
+            executor_err._execute = err_execute
+            kind = "utility" if mode == "utility_outcome" else "storage_upload" if mode == "storage_outcome" else "export"
+            payload = {"utility": "extract"} if mode == "utility_outcome" else {}
+            executor_err._run({"job_id": f"job-{mode}", "profile": "default", "kind": kind, "payload": payload}, set())
+            snapshots = [call for call in emitted_err if call[0][2] == "log.snapshot"]
+            self.assertEqual(len(snapshots), 1, f"expected one log.snapshot for {mode}")
+            log_payload = snapshots[0][1]["result"]["log"]
+            self.assertEqual(log_payload["line_count"], 300)
+            self.assertTrue(log_payload["truncated"])
+            self.assertEqual(log_payload["order"], "newest_first")
+            self.assertFalse(any("TME3_PROGRESS" in line for line in log_payload["lines"]))
+            snapshot_idx = emitted_err.index(snapshots[0])
+            terminal_idx = next(i for i, c in enumerate(emitted_err) if c[0][1] == "failed")
+            self.assertLess(snapshot_idx, terminal_idx)
+
+        # 3) Cancelled job MUST emit bounded log.snapshot
+        executor_cancel, emitted_cancel = self._minimal_executor()
+
+        def cancel_execute(_cmd):
+            for idx in range(310):
+                executor_cancel._job_log.snapshot.add(f"cancel-line-{idx}")
+            executor_cancel._cancel_requested.add("job-cancel")
+            return {}
+
+        executor_cancel._execute = cancel_execute
+        executor_cancel._run({"job_id": "job-cancel", "profile": "default", "kind": "export", "payload": {}}, set())
+        cancel_snapshots = [call for call in emitted_cancel if call[0][2] == "log.snapshot"]
+        self.assertEqual(len(cancel_snapshots), 1)
+        self.assertEqual(cancel_snapshots[0][1]["result"]["log"]["line_count"], 300)
+        cancel_idx = emitted_cancel.index(cancel_snapshots[0])
+        term_cancel_idx = next(i for i, c in enumerate(emitted_cancel) if c[0][1] == "cancelled")
+        self.assertLess(cancel_idx, term_cancel_idx)
+
+    def test_utility_executor_omits_archive_completed_and_item_completed_for_non_media_utility(self) -> None:
+        executor, emitted = self._minimal_executor()
+        executor._command_callback = lambda: None
+        with TemporaryDirectory(prefix="utility-milestones-", dir="/var/tmp") as root:
+            folder = Path(root) / "extract-dir"
+            folder.mkdir()
+            executor._workspace_path = lambda raw, require_absolute=True: Path(raw)
+
+            class FakeRunner:
+                def __init__(self, *_args, progress_callback=None, **_kwargs):
+                    self.progress_callback = progress_callback
+
+                def run(self, *_args, **_kwargs):
+                    assert self.progress_callback is not None
+                    self.progress_callback({"phase": "archive_completed", "name": "ok.7z", "index": 1, "total": 2})
+                    self.progress_callback({"phase": "item_completed", "name": "ok.bin", "index": 1, "total": 2})
+                    self.progress_callback({"phase": "item_skipped", "name": "skip.bin", "index": 1, "total": 2})
+                    self.progress_callback({"phase": "archive_failed", "name": "bad.7z", "error": "Wrong password", "index": 2, "total": 2})
+                    self.progress_callback({"phase": "item_failed", "name": "bad.bin", "error": "Corrupt", "index": 2, "total": 2})
+                    return UtilityResult(
+                        utility="extract",
+                        succeeded=[],
+                        failed={str(folder): "1 arsip gagal"},
+                        details=[],
+                        summary={"archives_processed": 2, "archives_succeeded": 1, "archives_partial": 0, "archives_failed": 1},
+                        outcome="partial_failure",
+                        archive_results=[],
+                    )
+
+            with patch("tme3bot.worker.executor_utility.UtilityRunner", FakeRunner):
+                executor._utility(
+                    {
+                        "job_id": "utility-extract-1",
+                        "profile": "default",
+                        "payload": {"utility": "extract", "folders": [str(folder)]},
+                    }
+                )
+
+        event_types = [call[0][2] for call in emitted]
+        self.assertNotIn("archive_completed", event_types)
+        self.assertNotIn("item_completed", event_types)
+        self.assertNotIn("item_skipped", event_types)
+        self.assertIn("archive_failed", event_types)
+        self.assertIn("item_failed", event_types)
+
+    def test_backup_verify_omits_backup_verify_report_milestone(self) -> None:
+        executor, emitted = self._minimal_executor()
+        with TemporaryDirectory(prefix="backup-verify-omit-", dir="/var/tmp") as root:
+            executor.config = SimpleNamespace(backup_node_name="local", temp_root=root)
+            executor.profile_manager = SimpleNamespace(
+                runtime=lambda _p: SimpleNamespace(
+                    export_operation_lock=threading.RLock(),
+                    download_operation_lock=threading.RLock(),
+                    export_tdl_client=SimpleNamespace(
+                        output_callback=None,
+                        command_callback=None,
+                        progress_callback=None,
+                    ),
+                )
+            )
+            executor.diagnose_profile_tdl = lambda _p: {"ready": True}
+            executor._profile_sessions = SimpleNamespace(test_backup_session=lambda *_args: True)
+
+            command = {
+                "job_id": "backup-verify-no-milestone",
+                "profile": "default",
+                "payload": {
+                    "run_id": "run-1",
+                    "node_name": "local",
+                    "parts": [],
+                    "run_record": {},
+                    "password": "temporary",
+                    "channel_ref": "-1001",
+                },
+            }
+            with (
+                patch.object(executor_backup_verify, "download_backup_parts", lambda *a, **k: None),
+                patch.object(
+                    executor_backup_verify,
+                    "verify_profile_backup",
+                    return_value={"status": "verified", "part_count": 0},
+                ),
+            ):
+                result = executor._backup_verify(command)
+
+        self.assertEqual(result["report"]["status"], "verified")
+        self.assertNotIn("backup.verify.report", [call[0][2] for call in emitted])
+
+    def test_command_completed_and_quick_log_strip_tme3_progress(self) -> None:
+        from tme3bot.worker.executor_support import CommandMilestoneRecorder
+
+        emitted = []
+        publisher = SimpleNamespace(emit=lambda *args, **kwargs: emitted.append((args, kwargs)))
+        recorder = CommandMilestoneRecorder(publisher, "cmd-progress-1", [])
+        recorder.command_completed(
+            ["ffmpeg", "-i", "in.mkv"],
+            1,
+            'before\nTME3_PROGRESS {"phase":"converting","percent":10}\n  TME3_PROGRESS {"x":1}\nTME3_PROGRESS\nafter',
+            1.2,
+            "utility-video",
+        )
+        self.assertEqual(len(emitted), 1)
+        output_tail = emitted[0][1]["result"]["output_tail"]
+        self.assertEqual(output_tail, ["before", "after"])
+
+        executor, _ = self._minimal_executor()
+        with TemporaryDirectory(prefix="quick-log-strip-", dir="/var/tmp") as root:
+            log_path = Path(root) / "quick.log"
+            executor._write_quick_log_line("q-1", 'TME3_PROGRESS {"phase":"exporting"}', fallback_path=log_path)
+            executor._write_quick_log_line("q-1", "real quick line", fallback_path=log_path)
+            contents = log_path.read_text(encoding="utf-8")
+        self.assertNotIn("TME3_PROGRESS", contents)
+        self.assertIn("real quick line", contents)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,18 @@ _Avoid_: riwayat pasif.
 Kemajuan file yang sedang ditransfer, termasuk jumlah byte, kecepatan, dan estimasi waktu, bersama hitungan file selesai dari seluruh batch. Progres byte batch ditampilkan bila ukuran semua file diketahui.
 _Avoid_: hanya status selesai per file, output mentah rclone.
 
+**Detail kegagalan job**:
+Ringkasan terstruktur pada tampilan detail job yang menyorot pesan error, daftar item atau file yang gagal atau bermasalah, serta cuplikan log error; daftar item yang sukses atau dilewati rutin tidak ditampilkan per item.
+_Avoid_: dump Raw JSON di Ringkasan, daftar seluruh file sukses.
+
+**Kompaksi hasil job**:
+Penyusutan otomatis data hasil, event, dan log setelah job berakhir: job yang sukses hanya menyimpan ringkasan hitungan dan keluaran fungsional wajib tanpa log, sedangkan job yang gagal atau dibatalkan tetap menyimpan detail item bermasalah serta ekor log terbatas untuk debugging.
+_Avoid_: penghapusan riwayat job sukses, penyimpanan log penuh pada job sukses.
+
+**Retensi riwayat job terpisah**:
+Kebijakan penyimpanan riwayat terminal yang memisahkan kuota job sukses (20 terbaru) dari job gagal atau dibatalkan (30 terbaru) agar rentetan job sukses tidak menggusur bukti debug job error, sambil tetap melindungi job yang menunggu rekonsiliasi atau pengiriman TTS.
+_Avoid_: satu kuota gabungan semua status terminal.
+
 ## Profil
 
 **Profil lokal**:

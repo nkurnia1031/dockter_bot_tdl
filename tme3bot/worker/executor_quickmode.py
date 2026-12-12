@@ -32,6 +32,7 @@ from tme3bot.service import (
     ExportJobResult,
 )
 from tme3bot.tdl import tdl_session_denial_code, tdl_write_denial_code
+from tme3bot.tdl_output import is_utility_progress_marker_line
 from tme3bot.utility import (
     DEFAULT_UTILITY_SETTINGS,
     UtilityRunner,
@@ -158,7 +159,7 @@ class QuickModeExecutorMixin:
         if file_path is None or lock is None:
             return
         safe_line = sanitize_text(str(line), secrets or "").rstrip()
-        if not safe_line:
+        if not safe_line or is_utility_progress_marker_line(safe_line):
             return
         progress_key = progress_line_key(safe_line)
         with self._quick_log_state_lock:

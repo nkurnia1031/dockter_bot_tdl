@@ -36,17 +36,7 @@ class UtilityExecutorMixin:
         utility_name = str(payload["utility"])
         media_mode = utility_name in MEDIA_UTILITIES
         is_media_utility = media_mode
-        milestone_phases = (
-            {"item_failed", "archive_failed"}
-            if is_media_utility
-            else {
-                "item_completed",
-                "item_failed",
-                "item_skipped",
-                "archive_completed",
-                "archive_failed",
-            }
-        )
+        milestone_phases = {"item_failed", "archive_failed"}
         force_phases = {
             "item_completed",
             "item_failed",

@@ -274,7 +274,7 @@ class ChatSendExecutorMixin:
                     "percent": 100,
                 },
                 indeterminate=False,
-                force=True,
+                force=False,
             )
             results.append(result)
 
@@ -326,7 +326,7 @@ class ChatSendExecutorMixin:
                         "percent": 100,
                     },
                     indeterminate=False,
-                    force=True,
+                    force=False,
                 )
 
         outcome = "succeeded"

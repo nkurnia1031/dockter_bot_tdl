@@ -249,7 +249,6 @@ class BackupVerificationExecutorMixin:
             indeterminate=False,
             force=True,
         )
-        reporter.milestone("backup.verify.report", result={"report": report})
         return {"report": report}
 
     @staticmethod

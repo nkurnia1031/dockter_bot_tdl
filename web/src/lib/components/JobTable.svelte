@@ -6,9 +6,18 @@
   import { api, post } from '$lib/api';
   import { gatewayMode } from '$lib/gateway-mode.svelte';
   import { computePollDelayMs, jobMonitor } from '$lib/job-monitor.svelte';
-  import { formatBytes, formatDate, jobMessage, resultEntries, textValue } from '$lib/presentation';
+  import { formatBytes, formatDate, jobMessage, textValue } from '$lib/presentation';
   import { formatDuration, isMediaUtilityJob, normalizeJobProgress, phaseLabel, utilityCpuMode, utilityCpuModeBadgeClass, utilityCpuModeLabel } from '$lib/job-progress';
   import { operatorTdlLogText } from '$lib/tdl-lanes';
+  import {
+    cleanWorkerLogLines,
+    extractErrorLogExcerpt,
+    extractFailedItems,
+    extractJobSummaryFacts,
+    extractPublicLinks,
+    storageStatusLabel,
+    type ErrorLogExcerpt
+  } from '$lib/job-detail';
   import JobProgressCard from './JobProgressCard.svelte';
   import MediaProgressSummary from './MediaProgressSummary.svelte';
 
@@ -25,7 +34,7 @@
   let logOpen = $state(false);
   let confirmOpen = $state(false);
   let confirmTarget = $state<'one'|'all'>('one');
-  let detailTab = $state<'summary'|'milestones'|'raw'>('summary');
+  let detailTab = $state<'summary'|'milestones'>('summary');
   let loadingEvents = $state(false);
   let liveLog = $state<Record<string, any> | null>(null);
   let toastOpen = $state(false);
@@ -76,7 +85,7 @@
       ? { ...event.result }
       : event.result;
     if (Array.isArray(result?.command)) result.command = result.command.map(operatorTdlLogText);
-    if (Array.isArray(result?.output_tail)) result.output_tail = result.output_tail.map(operatorTdlLogText);
+    if (Array.isArray(result?.output_tail)) result.output_tail = cleanWorkerLogLines(result.output_tail);
     return {
       ...event,
       result,
@@ -98,6 +107,24 @@
       : [...rawLogLines].reverse()
   );
   const selectedProgress = $derived(selected ? normalizeJobProgress(selected) : null);
+  const selectedSummaryFacts = $derived(extractJobSummaryFacts(selected, { isLite }));
+  const selectedFailedItems = $derived(extractFailedItems(selected));
+  const selectedPublicLinks = $derived(extractPublicLinks(selected));
+  const selectedFailedWithoutPublic = $derived(
+    selectedFailedItems.filter((item) => !selectedPublicLinks.some((pub) => pub.raw === item.raw))
+  );
+  const selectedErrorLog = $derived<ErrorLogExcerpt>(
+    isLite
+      ? { source: 'none', title: '', lines: [], truncated: false }
+      : extractErrorLogExcerpt(selected, events, liveLogLines, {
+          logOrder: (liveLog?.log?.order || latestSnapshot?.result?.log?.order) === 'oldest_first' ? 'oldest_first' : 'newest_first'
+        })
+  );
+  const selectedSafelinkUrl = $derived(
+    selected?.kind === 'safelink_resolve'
+      ? String(selected.result?.value?.destination_url || selected.result?.destination_url || '').trim()
+      : ''
+  );
 
   function formatClock(d: Date | null): string {
     if (!d) return '-';
@@ -182,20 +209,6 @@
     return ({ busy: 'sibuk', stale: 'heartbeat terlambat', unresponsive: 'tidak merespons', paused: 'dijeda', queued: 'antre', idle: 'idle', disabled: 'nonaktif' } as Record<string, string>)[status] || status;
   }
 
-  function storageStatusLabel(status: string): string {
-    return ({
-      succeeded: 'Berhasil', failed: 'Gagal', pending: 'Menunggu', sending: 'Mengirim',
-      retrying: 'Retry berjalan',
-      skipped: 'Dilewati · target sudah ada', retained_existing_target: 'Sumber disimpan · target sudah ada',
-      partial: 'Selesai sebagian', cancelled: 'Dibatalkan', deleted: 'Dihapus',
-      needs_reconciliation: 'Perlu verifikasi',
-      retained_conflict: 'Disimpan · target bentrok', retained_ambiguous: 'Disimpan · hasil belum pasti',
-      retained_upload_failed: 'Disimpan · upload gagal', retained_unverified: 'Disimpan · belum terverifikasi',
-      skipped_source_changed: 'Dilewati · sumber berubah', cleanup_failed: 'Gagal menghapus',
-      retained_unsafe_path: 'Disimpan · path tidak aman'
-    } as Record<string, string>)[status] || status;
-  }
-
   function storageItemConfirmedMissing(item: Job): boolean {
     return item?.reconciliation?.status === 'failed'
       && Number(item.reconciliation.match_count) === 0;
@@ -205,18 +218,6 @@
     const result = job.result?.value || job.result;
     return Array.isArray(result?.items)
       && result.items.some((item: Job) => item?.status === 'retrying');
-  }
-
-  function reportResultEntries(job: Job): Array<[string, string]> {
-    const result = job.result?.value || job.result;
-    if (job.kind !== 'storage_download' || !result || typeof result !== 'object' || Array.isArray(result)) {
-      const entries = resultEntries(result);
-      return isLite ? entries.filter(([key]) => !/(log|output|command|progress|stdout|stderr)/i.test(key)) : entries;
-    }
-    const summary = { ...(result as Record<string, unknown>) };
-    delete summary.items;
-    const entries = resultEntries(summary);
-    return isLite ? entries.filter(([key]) => !/(log|output|command|progress|stdout|stderr)/i.test(key)) : entries;
   }
 
   function liteJobMessage(job: Job): string {
@@ -398,10 +399,13 @@
         liveLog = null;
         return;
       }
+      const skipSnapshot = selected?.status === 'succeeded';
       const [job, eventResponse, snapshot] = await Promise.all([
         api<Job>(`/jobs/${jobId}`),
         api<{items:JobEvent[]}>(`/jobs/${jobId}/events?after_sequence=0`),
-        api<Record<string, any>>(`/jobs/${jobId}/log-snapshot`).catch(() => null)
+        skipSnapshot
+          ? Promise.resolve(null)
+          : api<Record<string, any>>(`/jobs/${jobId}/log-snapshot`).catch(() => null)
       ]);
       if (selected?.id !== jobId) return;
       selected = job;
@@ -584,10 +588,11 @@
     || event.event_type === 'artifact.missing'
     || (!logLines.length && !['log.snapshot', 'progress.snapshot'].includes(event.event_type))
   )).map(eventLine));
+  const cleanedLogLines = $derived(cleanWorkerLogLines(logLines));
   const displayLogLines = $derived([
     ...informativeEvents,
-    ...(informativeEvents.length && logLines.length ? ['──────── raw worker output ────────'] : []),
-    ...logLines.map(operatorTdlLogText)
+    ...(informativeEvents.length && cleanedLogLines.length ? ['──────── raw worker output ────────'] : []),
+    ...cleanedLogLines
   ]);
   onMount(() => {
     mounted = true;
@@ -759,7 +764,7 @@
             <a href={`/pikpak/?worker=${encodeURIComponent(String(job.worker))}&batch=${encodeURIComponent(String(job.progress?.pikpak?.batch_id || job.payload?.batch_id))}`} class="button secondary">Detail di PikPak</a>
           {/if}
           <button class="button secondary" onclick={() => openReport(job)}><FileText size={15}/>Report</button>
-          {#if !isLite}<button class="button secondary" onclick={() => openLog(job)}><SquareTerminal size={15}/>Log</button>{/if}
+          {#if !isLite && job.status !== 'succeeded'}<button class="button secondary" onclick={() => openLog(job)}><SquareTerminal size={15}/>Log</button>{/if}
           {#if job.kind === 'storage_upload' && ['failed','cancelled'].includes(job.status) && hasAmbiguousStorageFiles(job)}
             {@const activeReconcile = activeStorageReconciliation(job)}
             <button class="button secondary" onclick={() => reconcile(job)} disabled={reconciling[job.id] || Boolean(activeReconcile)}><RefreshCw size={15} class={reconciling[job.id] || activeReconcile ? 'animate-spin' : ''}/>{activeReconcile ? 'Verifikasi berjalan' : 'Rekonsiliasi'}</button>
@@ -787,10 +792,18 @@
       {#if !isLite}<div class="mb-4 flex gap-1 overflow-x-auto rounded-xl bg-[var(--brand-soft)] p-1">
         <button class={`rounded-lg px-3 py-2 text-sm font-bold ${detailTab === 'summary' ? 'bg-[var(--panel-strong)] shadow-sm' : 'muted'}`} onclick={() => detailTab = 'summary'}>Ringkasan</button>
         <button class={`rounded-lg px-3 py-2 text-sm font-bold ${detailTab === 'milestones' ? 'bg-[var(--panel-strong)] shadow-sm' : 'muted'}`} onclick={() => detailTab = 'milestones'}>Milestone</button>
-        <button class={`rounded-lg px-3 py-2 text-sm font-bold ${detailTab === 'raw' ? 'bg-[var(--panel-strong)] shadow-sm' : 'muted'}`} onclick={() => detailTab = 'raw'}>Raw JSON</button>
       </div>{/if}
       {#if isLite || detailTab === 'summary'}
         {@const utilityResult = selected.result?.value || selected.result || {}}
+        {#if selected.status === 'failed' || selected.status === 'cancelled' || selected.error}
+          <section class="record-card mb-4 border-rose-200 bg-rose-50 dark:border-rose-900 dark:bg-rose-950" aria-label="Ringkasan error">
+            <div class="flex flex-wrap items-center gap-2">
+              <b class="text-rose-700 dark:text-rose-200">{selected.status === 'cancelled' ? 'Job dibatalkan' : 'Error'}</b>
+              {#if selected.error?.code}<span class="rounded bg-rose-100 px-2 py-0.5 font-mono text-xs font-semibold text-rose-800 dark:bg-rose-900 dark:text-rose-100">{selected.error.code}</span>{/if}
+            </div>
+            <p class="mt-1 break-words text-sm">{textValue(selected.error?.message || selected.error || (selected.status === 'cancelled' ? 'Operasi dibatalkan sebelum selesai.' : jobMessage(selected)))}</p>
+          </section>
+        {/if}
         {#if selected.kind === 'utility'}
           {@const folders = utilityFolders(selected)}
           {@const selectedCpuMode = utilityCpuMode(selected)}
@@ -810,23 +823,34 @@
             {/if}
           </section>
         {/if}
-        {#if selected.kind === 'utility' && selected.payload?.utility === 'extract' && Array.isArray(utilityResult.archive_results)}
-          <section class="record-card mb-4">
-            <h3 class="font-bold">Hasil Extract per arsip</h3>
-            <p class="muted mt-1 text-sm">{utilityResult.summary?.archives_succeeded || 0} berhasil · {utilityResult.summary?.archives_failed || 0} gagal</p>
-            <div class="mt-2 space-y-2">
-              {#each utilityResult.archive_results as item, index (`${item.folder || ''}:${item.path || item.name || index}`)}
-                <article class="rounded-lg border border-[var(--line)] p-3">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <b class="break-all text-sm">{item.name || `Arsip ${index + 1}`}</b>
-                    <span class={`badge ${item.status === 'succeeded' ? 'succeeded' : 'failed'}`}>{item.status === 'succeeded' ? 'Berhasil' : 'Gagal'}</span>
-                    <span class="muted text-xs">{item.pass === 'retry' ? 'Retry pool' : 'Password awal'} · {item.attempt_count || 0} percobaan</span>
-                    {#if item.cleanup_status === 'failed'}<span class="text-xs font-semibold text-amber-700">Hasil diekstrak, arsip sumber belum terhapus</span>{/if}
-                  </div>
-                  {#if item.error}<p class="mt-1 break-words text-sm text-rose-700">{item.error}</p>{/if}
-                </article>
-              {/each}
+        {#if !isLite && active(selected) && selectedProgress}
+          <div class="mb-4 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3.5 sm:p-4">
+            <div class="mb-2 flex justify-between gap-2 text-xs">
+              <b>Progress ({phaseLabel(selectedProgress.phase)})</b>
+              <span class="font-mono">{selectedProgress.overall.current ?? 0}{selectedProgress.overall.total ? ` / ${selectedProgress.overall.total}` : ''} ({selectedProgress.overall.percent !== undefined ? `${selectedProgress.overall.percent.toFixed(1)}%` : selectedProgress.item.percent !== undefined ? `${selectedProgress.item.percent.toFixed(1)}%` : '...'})</span>
             </div>
+            <div class={`progress-track !h-2.5 ${selectedProgress.indeterminate ? 'indeterminate' : ''}`}>
+              <div class="progress-fill" style={`width:${selectedProgress.overall.percent ?? selectedProgress.item.percent ?? 0}%`}></div>
+            </div>
+          </div>
+        {/if}
+        <div class="mb-4 grid gap-3 sm:grid-cols-2">
+          <div class="record-card sm:col-span-2"><p class="muted text-xs font-bold uppercase">Pesan akhir</p><p class="mt-1 font-semibold">{isLite ? liteJobMessage(selected) : jobMessage(selected)}</p></div>
+          <div class="record-card"><p class="muted text-xs font-bold uppercase">Mulai</p><p class="mt-1 break-words text-sm font-semibold">{formatDate(selected.started_at || selected.created_at)}</p></div>
+          <div class="record-card"><p class="muted text-xs font-bold uppercase">Selesai</p><p class="mt-1 break-words text-sm font-semibold">{selected.finished_at ? formatDate(selected.finished_at) : 'Masih berjalan'}</p></div>
+          {#if selected.export_start_id || selected.export_end_id}<div class="record-card"><p class="muted text-xs font-bold uppercase">Rentang message ID</p><p class="mt-1 break-words text-sm font-semibold">{selected.export_start_id || '?'} – {selected.export_end_id || '?'}</p></div>{/if}
+          {#if !isLite && selected.progress?.staging_path && !selected.progress?.staging_cleaned}<div class="record-card border-amber-200 bg-amber-50 sm:col-span-2 dark:border-amber-900 dark:bg-amber-950"><p class="muted text-xs font-bold uppercase">Staging untuk diagnosis/retry</p><p class="mt-1 break-all font-mono text-xs font-semibold">{selected.progress.staging_path}</p></div>{/if}
+          {#each selectedSummaryFacts as fact (`${fact.label}:${fact.value}`)}
+            <div class="record-card"><p class="muted text-xs font-bold uppercase">{fact.label}</p><p class={`mt-1 break-words text-sm font-semibold ${fact.mono ? 'font-mono text-xs' : ''}`}>{fact.value}</p></div>
+          {/each}
+        </div>
+        {#if selectedSafelinkUrl}
+          <section class="record-card mb-4" aria-label="Hasil Safelink">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3 class="font-bold">URL tujuan teratasi</h3>
+              <button class="button secondary" onclick={() => copy(selectedSafelinkUrl)}><Copy size={14}/>Salin</button>
+            </div>
+            <a class="mt-2 block break-all text-sm font-semibold text-violet-700 underline dark:text-violet-300" href={selectedSafelinkUrl} target="_blank" rel="noopener noreferrer">{selectedSafelinkUrl}</a>
           </section>
         {/if}
         {#if selected.kind === 'utility' && selected.payload?.utility === 'flatten' && selected.payload?.flatten_action === 'preview' && Array.isArray(utilityResult.details)}
@@ -848,55 +872,67 @@
             {/each}
           </section>
         {/if}
-        {#if selected.kind === 'utility' && ['video_convert', 'image_compress', 'media_pipeline'].includes(String(selected.payload?.utility || '')) && Array.isArray(utilityResult.details)}
-          <section class="record-card mb-4" aria-label="Hasil konversi media per file">
-            <h3 class="font-bold">Hasil konversi media per file</h3>
-            <p class="muted mt-1 text-sm">{utilityResult.summary?.files_succeeded || 0} berhasil · {utilityResult.summary?.files_failed || 0} gagal · {utilityResult.summary?.files_skipped || 0} dilewati</p>
+        {#if selected.kind === 'storage_reconcile' && Array.isArray(selected.result?.value?.items || selected.result?.items)}
+          {@const reconciliationItems = selected.result?.value?.items || selected.result?.items || []}
+          <section class="record-card mb-4">
+            <h3 class="font-bold">Hasil verifikasi tujuan</h3>
+            <p class="muted mt-1 text-sm">Job sumber: #{String(selected.payload?.source_job_id || '').slice(0, 8)} · tidak menampilkan caption atau path lokal.</p>
             <div class="mt-2 space-y-2">
-              {#each utilityResult.details as item, index (`${item.file || 'file'}:${index}`)}
+              {#each reconciliationItems as item, index (item.index ?? index)}
                 <article class="rounded-lg border border-[var(--line)] p-3">
                   <div class="flex flex-wrap items-center gap-2">
-                    <b class="break-all text-sm">{String(item.file || `File ${index + 1}`).split('/').pop()}</b>
-                    <span class={`badge ${item.status === 'succeeded' ? 'succeeded' : item.status === 'skipped' ? 'skipped' : 'failed'}`}>{item.status === 'succeeded' ? 'Berhasil' : item.status === 'skipped' ? 'Dilewati' : 'Gagal'}</span>
-                    {#if typeof item.estimated_savings_percent === 'number'}<span class="muted text-xs">Perkiraan hemat {item.estimated_savings_percent.toFixed(1)}% · ambang {item.minimum_estimated_savings_percent ?? 40}%</span>{/if}
+                    <b class="break-all text-sm">{item.name || `File ${index + 1}`}</b>
+                    <span class={`badge ${item.status === 'succeeded' ? 'succeeded' : item.status === 'needs_reconciliation' ? 'failed' : 'queued'}`}>{item.status || 'unknown'}</span>
+                    {#if item.profile}<span class="muted text-xs">Upload {item.profile}</span>{/if}
+                    <span class="muted text-xs">{(selected.payload?.provider || selected.result?.value?.provider) === 'rclone' ? 'Path dan ukuran cocok' : 'Caption cocok'}: {item.match_count || 0}</span>
+                    {#if item.retryable}<span class="text-xs font-semibold text-amber-700">Aman untuk Retry</span>{/if}
                   </div>
-                  {#if item.reason}<p class="muted mt-1 break-words text-sm">{item.reason}</p>{/if}
                   {#if item.error}<p class="mt-1 break-words text-sm text-rose-700">{item.error}</p>{/if}
                 </article>
               {/each}
             </div>
           </section>
         {/if}
-        {#if selected.kind === 'chat_send' && Array.isArray(utilityResult.items)}
-          <section class="record-card mb-4" aria-label="Hasil kirim ke chat per file">
-            <h3 class="font-bold">Hasil Kirim ke Chat per file</h3>
-            <p class="muted mt-1 text-sm">{utilityResult.succeeded || 0} terkirim · {utilityResult.failed || 0} gagal · {utilityResult.ambiguous || 0} belum terkonfirmasi</p>
+        {#if selected.kind === 'storage_download' && (selectedPublicLinks.length || selectedFailedWithoutPublic.length)}
+          {@const downloadResult = selected.result?.value || selected.result || {}}
+          <section class="record-card mb-4" aria-label="Hasil download per file">
+            <h3 class="font-bold">Hasil download per file</h3>
+            <p class="muted mt-1 text-sm">{downloadResult.succeeded || 0} berhasil · {downloadResult.failed || 0} gagal · {downloadResult.cancelled_items || 0} dibatalkan · {downloadResult.public_links_failed || 0} link gagal</p>
             <div class="mt-2 space-y-2">
-              {#each utilityResult.items as item, index (`${item.path || item.name || 'file'}:${index}`)}
+              {#each selectedPublicLinks as pub, index (`pub:${pub.relativePath || pub.name}:${index}`)}
                 <article class="rounded-lg border border-[var(--line)] p-3">
                   <div class="flex flex-wrap items-center gap-2">
-                    <b class="break-all text-sm">{item.name || item.path || `File ${index + 1}`}</b>
-                    <span class="badge {item.status === 'succeeded' ? 'succeeded' : item.status === 'failed' ? 'failed' : 'queued'}">{item.status === 'succeeded' ? 'Terkirim' : item.status === 'ambiguous' ? 'Belum pasti' : item.status === 'cancelled' ? 'Dibatalkan' : 'Gagal'}</span>
-                    {#if item.profile}<span class="muted text-xs">Profil {item.profile}</span>{/if}
-                    {#if item.retryable}<span class="text-xs font-semibold text-amber-700">Aman untuk Retry</span>{/if}
-                    {#if item.cleanup_status}<span class={`text-xs font-semibold ${item.cleanup_status === 'deleted' ? 'text-emerald-700' : 'text-amber-700'}`}>Sumber: {item.cleanup_status}</span>{/if}
+                    <b class="break-all text-sm">{pub.name}</b>
+                    <span class={`badge ${pub.downloadStatus === 'succeeded' ? 'succeeded' : pub.downloadStatus === 'cancelled' ? 'queued' : 'failed'}`}>{pub.downloadStatus === 'succeeded' ? 'Download berhasil' : pub.downloadStatus === 'cancelled' ? 'Dibatalkan' : 'Download gagal'}</span>
+                    {#if pub.linkStatus === 'succeeded'}<span class="text-xs font-semibold text-emerald-700">Link siap</span>
+                    {:else if pub.linkStatus === 'failed'}<span class="text-xs font-semibold text-rose-700">Link gagal dibuat</span>{/if}
                   </div>
-                  <small class="muted mt-1 block break-all">{item.path}</small>
-                  {#if item.error_code}<small class="mt-1 block text-rose-700 dark:text-rose-300">{item.error_code}</small>{/if}
-                  {#if item.attempts?.length > 1}
-                    <details class="mt-2"><summary class="muted cursor-pointer text-xs">Percobaan profil ({item.attempts.length})</summary><ul class="mt-1 space-y-1 text-xs">{#each item.attempts as attempt}<li>{attempt.profile} · {attempt.status}{#if attempt.error_code} · {attempt.error_code}{/if}</li>{/each}</ul></details>
-                  {/if}
+                  {#if pub.relativePath && pub.relativePath !== pub.name}<p class="muted mt-1 break-all text-xs">{pub.relativePath}</p>{/if}
+                  <a class="mt-1 block break-all text-sm text-violet-700 underline dark:text-violet-300" href={pub.publicUrl} target="_blank" rel="noopener noreferrer">{pub.publicUrl}</a>
+                  {#if pub.error}<p class="mt-1 break-words text-sm text-rose-700">{pub.error}</p>{/if}
+                </article>
+              {/each}
+              {#each selectedFailedWithoutPublic as item, index (`fail:${item.path || item.name}:${index}`)}
+                <article class="rounded-lg border border-[var(--line)] p-3">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <b class="break-all text-sm">{item.name}</b>
+                    <span class={`badge ${item.status === 'cancelled' ? 'queued' : 'failed'}`}>{item.statusLabel}</span>
+                    {#each item.meta as chip}<span class="muted text-xs">{chip}</span>{/each}
+                  </div>
+                  {#if item.path && item.path !== item.name}<p class="muted mt-1 break-all text-xs">{item.path}</p>{/if}
+                  {#if item.error}<p class="mt-1 break-words text-sm text-rose-700">{item.error}</p>{/if}
                 </article>
               {/each}
             </div>
           </section>
         {/if}
-        {#if selected.kind === 'storage_upload' && Array.isArray(selected.result?.value?.items || selected.result?.items)}
-          {@const storageItems = selected.result?.value?.items || selected.result?.items || []}
+        {#if selected.kind === 'storage_upload' && selectedFailedItems.length}
           <section class="record-card mb-4">
             <h3 class="font-bold">Hasil per file</h3>
             <div class="mt-2 space-y-2">
-              {#each storageItems as item, index (item.path || index)}
+              {#each selectedFailedItems as entry (entry.path || entry.originalIndex || entry.name)}
+                {@const index = entry.originalIndex ?? 0}
+                {@const item = entry.raw}
                 {@const itemKey = `${selected.id}:${index}`}
                 {@const activeReconcile = activeStorageReconciliation(selected)}
                 {@const itemReconcile = storageItemReconciliation(selected, index)}
@@ -947,90 +983,61 @@
             </div>
           </section>
         {/if}
-        {#if selected.kind === 'storage_download' && Array.isArray(selected.result?.value?.items || selected.result?.items)}
-          {@const downloadResult = selected.result?.value || selected.result || {}}
-          {@const downloadItems = downloadResult.items || []}
-          <section class="record-card mb-4" aria-label="Hasil download per file">
-            <h3 class="font-bold">Hasil download per file</h3>
-            <p class="muted mt-1 text-sm">{downloadResult.succeeded || 0} berhasil · {downloadResult.failed || 0} gagal · {downloadResult.cancelled_items || 0} dibatalkan · {downloadResult.public_links_failed || 0} link gagal</p>
+        {#if !['storage_upload', 'storage_download', 'storage_reconcile'].includes(selected.kind) && selectedFailedItems.length}
+          <section class="record-card mb-4" aria-label="Item gagal atau bermasalah">
+            <h3 class="font-bold">File / item bermasalah ({selectedFailedItems.length})</h3>
             <div class="mt-2 space-y-2">
-              {#each downloadItems as item, index (`${item.relative_path || item.name || 'file'}:${index}`)}
+              {#each selectedFailedItems as entry, index (`${entry.folder || ''}:${entry.path || entry.name}:${index}`)}
                 <article class="rounded-lg border border-[var(--line)] p-3">
                   <div class="flex flex-wrap items-center gap-2">
-                    <b class="break-all text-sm">{item.name || `File ${index + 1}`}</b>
-                    <span class={`badge ${item.download_status === 'succeeded' ? 'succeeded' : item.download_status === 'cancelled' ? 'queued' : 'failed'}`}>{item.download_status === 'succeeded' ? 'Download berhasil' : item.download_status === 'cancelled' ? 'Dibatalkan' : 'Download gagal'}</span>
-                    {#if item.link_status === 'succeeded'}<span class="text-xs font-semibold text-emerald-700">Link siap</span>
-                    {:else if item.link_status === 'failed'}<span class="text-xs font-semibold text-rose-700">Link gagal dibuat</span>
-                    {:else if item.link_status === 'not_created'}<span class="muted text-xs">Link tidak dibuat</span>
-                    {:else if item.link_status === 'not_requested'}<span class="muted text-xs">Tanpa link publik</span>{/if}
+                    <b class="break-all text-sm">{entry.name}</b>
+                    <span class={`badge ${entry.status === 'cancelled' ? 'queued' : 'failed'}`}>{entry.statusLabel}</span>
+                    {#each entry.meta as chip}<span class="muted text-xs">{chip}</span>{/each}
                   </div>
-                  {#if item.relative_path && item.relative_path !== item.name}<p class="muted mt-1 break-all text-xs">{item.relative_path}</p>{/if}
-                  {#if item.public_url}<a class="mt-1 block break-all text-sm text-violet-700 underline dark:text-violet-300" href={item.public_url} target="_blank" rel="noopener noreferrer">{item.public_url}</a>{/if}
-                  {#if item.error}<p class="mt-1 break-words text-sm text-rose-700">{item.error}</p>{/if}
+                  {#if entry.path && entry.path !== entry.name}<p class="muted mt-1 break-all font-mono text-xs">{entry.path}</p>
+                  {:else if entry.folder && entry.folder !== entry.name}<p class="muted mt-1 break-all font-mono text-xs">{entry.folder}</p>{/if}
+                  {#if entry.errorCode}<p class="mt-1 text-xs font-semibold text-rose-700 dark:text-rose-300">{entry.errorCode}</p>{/if}
+                  {#if entry.error}<p class="mt-1 break-words text-sm text-rose-700">{entry.error}</p>
+                  {:else if entry.reason}<p class="muted mt-1 break-words text-sm">{entry.reason}</p>{/if}
+                  {#if entry.raw?.attempts?.length > 1}
+                    <details class="mt-2"><summary class="muted cursor-pointer text-xs">Percobaan ({entry.raw.attempts.length})</summary><ul class="mt-1 space-y-1 text-xs">{#each entry.raw.attempts as attempt}<li>{attempt.profile || attempt.attempt} · {attempt.status}{#if attempt.error_code} · {attempt.error_code}{/if}</li>{/each}</ul></details>
+                  {/if}
                 </article>
               {/each}
             </div>
           </section>
         {/if}
-        {#if selected.kind === 'storage_rclone_manage' && Array.isArray(selected.result?.value?.items || selected.result?.items)}
-          {@const manageResult = selected.result?.value || selected.result || {}}
-          {@const manageItems = manageResult.items || []}
-          <section class="record-card mb-4" aria-label="Hasil operasi rclone">
-            <h3 class="font-bold">Hasil {selected.payload?.action || 'operasi'} rclone</h3>
-            <p class="muted mt-1 text-sm">{manageResult.succeeded || 0} berhasil · {manageResult.failed || 0} gagal · {manageResult.skipped || 0} dilewati</p>
-            <div class="mt-2 space-y-2">
-              {#each manageItems as item, index (`${item.path || 'item'}:${index}`)}
-                <article class="rounded-lg border border-[var(--line)] p-3">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <b class="break-all text-sm">{item.path || `Item ${index + 1}`}</b>
-                    <span class={`badge ${item.status === 'succeeded' ? 'succeeded' : item.status === 'cancelled' ? 'queued' : 'failed'}`}>{storageStatusLabel(item.status || 'unknown')}</span>
-                    {#if item.target_path}<span class="muted break-all text-xs">Tujuan: {item.target_path}</span>{/if}
-                    {#if item.cleanup_status && item.cleanup_status!=='not_requested'}<span class={`text-xs font-semibold ${item.cleanup_status==='deleted'?'text-emerald-700':'text-amber-700'}`}>Sumber: {storageStatusLabel(item.cleanup_status)}</span>{/if}
-                  </div>
-                  {#if item.error}<p class="mt-1 break-words text-sm text-rose-700">{item.error}</p>{/if}
-                  {#if item.error_code}<p class="muted mt-1 text-xs">{item.error_code}</p>{/if}
-                </article>
-              {/each}
+        {#if !isLite && (['failed', 'cancelled'].includes(selected.status) || Boolean(selected.error)) && selectedErrorLog.lines.length && (!loadingEvents || selectedErrorLog.source !== 'event')}
+          <section class="record-card mb-4" aria-label="Cuplikan Log Error">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="font-bold">{selectedErrorLog.title || 'Cuplikan Log Error'}</h3>
+                {#if selectedErrorLog.command || (selectedErrorLog.returncode !== undefined && selectedErrorLog.returncode !== null)}
+                  <p class="muted mt-0.5 break-all font-mono text-xs">
+                    {#if selectedErrorLog.command}$ {selectedErrorLog.command}{/if}
+                    {#if selectedErrorLog.returncode !== undefined && selectedErrorLog.returncode !== null} · exit {selectedErrorLog.returncode}{/if}
+                  </p>
+                {/if}
+              </div>
+              <div class="flex flex-wrap gap-2">
+                <button class="button secondary" onclick={() => copy(selectedErrorLog.lines.join('\n'))}><Copy size={14}/>Salin</button>
+                <button class="button secondary" onclick={() => { reportOpen = false; logOpen = true; }}><SquareTerminal size={14}/>Buka Log Lengkap</button>
+              </div>
             </div>
+            <pre class="terminal mt-3 max-h-60 overflow-auto whitespace-pre-wrap break-words p-3 text-xs">{selectedErrorLog.lines.join('\n')}</pre>
           </section>
         {/if}
-        {#if selected.kind === 'storage_reconcile' && Array.isArray(selected.result?.value?.items || selected.result?.items)}
-          {@const reconciliationItems = selected.result?.value?.items || selected.result?.items || []}
-          <section class="record-card mb-4">
-            <h3 class="font-bold">Hasil verifikasi tujuan</h3>
-            <p class="muted mt-1 text-sm">Job sumber: #{String(selected.payload?.source_job_id || '').slice(0, 8)} · tidak menampilkan caption atau path lokal.</p>
-            <div class="mt-2 space-y-2">
-              {#each reconciliationItems as item, index (item.index ?? index)}
-                <article class="rounded-lg border border-[var(--line)] p-3">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <b class="break-all text-sm">{item.name || `File ${index + 1}`}</b>
-                    <span class={`badge ${item.status === 'succeeded' ? 'succeeded' : item.status === 'needs_reconciliation' ? 'failed' : 'queued'}`}>{item.status || 'unknown'}</span>
-                    {#if item.profile}<span class="muted text-xs">Upload {item.profile}</span>{/if}
-                    <span class="muted text-xs">{(selected.payload?.provider || selected.result?.value?.provider) === 'rclone' ? 'Path dan ukuran cocok' : 'Caption cocok'}: {item.match_count || 0}</span>
-                    {#if item.retryable}<span class="text-xs font-semibold text-amber-700">Aman untuk Retry</span>{/if}
-                  </div>
-                  {#if item.error}<p class="mt-1 break-words text-sm text-rose-700">{item.error}</p>{/if}
-                </article>
-              {/each}
+        {#if !isLite}
+          <details class="mt-4 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3">
+            <summary class="muted cursor-pointer text-xs font-bold">Raw JSON (Debug)</summary>
+            <div class="mt-3">
+              <div class="mb-2 flex justify-end"><button class="button secondary" onclick={() => copy(JSON.stringify({job:selected,events}, null, 2))}><Copy size={14}/>Salin</button></div>
+              <pre class="terminal max-h-[48dvh] overflow-auto p-4 text-xs">{JSON.stringify({job:selected,events}, null, 2)}</pre>
             </div>
-          </section>
+          </details>
         {/if}
-        {#if !isLite && active(selected) && selectedProgress}
-          <div class="mb-4 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3.5 sm:p-4">
-            <div class="mb-2 flex justify-between gap-2 text-xs">
-              <b>Progress ({phaseLabel(selectedProgress.phase)})</b>
-              <span class="font-mono">{selectedProgress.overall.current ?? 0}{selectedProgress.overall.total ? ` / ${selectedProgress.overall.total}` : ''} ({selectedProgress.overall.percent !== undefined ? `${selectedProgress.overall.percent.toFixed(1)}%` : selectedProgress.item.percent !== undefined ? `${selectedProgress.item.percent.toFixed(1)}%` : '...'})</span>
-            </div>
-            <div class={`progress-track !h-2.5 ${selectedProgress.indeterminate ? 'indeterminate' : ''}`}>
-              <div class="progress-fill" style={`width:${selectedProgress.overall.percent ?? selectedProgress.item.percent ?? 0}%`}></div>
-            </div>
-          </div>
-        {/if}
-        <div class="grid gap-3 sm:grid-cols-2"><div class="record-card sm:col-span-2"><p class="muted text-xs font-bold uppercase">Pesan akhir</p><p class="mt-1 font-semibold">{isLite ? liteJobMessage(selected) : jobMessage(selected)}</p></div><div class="record-card"><p class="muted text-xs font-bold uppercase">Mulai</p><p class="mt-1 break-words text-sm font-semibold">{formatDate(selected.started_at || selected.created_at)}</p></div><div class="record-card"><p class="muted text-xs font-bold uppercase">Selesai</p><p class="mt-1 break-words text-sm font-semibold">{selected.finished_at ? formatDate(selected.finished_at) : 'Masih berjalan'}</p></div>{#if selected.export_start_id || selected.export_end_id}<div class="record-card"><p class="muted text-xs font-bold uppercase">Rentang message ID</p><p class="mt-1 break-words text-sm font-semibold">{selected.export_start_id || '?'} – {selected.export_end_id || '?'}</p></div>{/if}{#if !isLite && selected.progress?.staging_path && !selected.progress?.staging_cleaned}<div class="record-card border-amber-200 bg-amber-50 sm:col-span-2 dark:border-amber-900 dark:bg-amber-950"><p class="muted text-xs font-bold uppercase">Staging untuk diagnosis/retry</p><p class="mt-1 break-all font-mono text-xs font-semibold">{selected.progress.staging_path}</p></div>{/if}{#each reportResultEntries(selected) as [key,value]}<div class="record-card"><p class="muted text-xs font-bold uppercase">{key.replaceAll('_',' ')}</p><p class="mt-1 break-words text-sm font-semibold">{value}</p></div>{/each}{#if selected.error}<div class="record-card border-rose-200 bg-rose-50 sm:col-span-2 dark:border-rose-900 dark:bg-rose-950"><b class="text-rose-600">Error</b><p class="mt-1 break-words text-sm">{textValue(selected.error?.message || selected.error)}</p></div>{/if}</div>
       {:else if !isLite && detailTab === 'milestones'}
         <div class="space-y-2">{#each milestones as event}<article class="record-card"><div class="flex flex-wrap justify-between gap-2"><div><span class={`badge ${event.status}`}>{event.status}</span><b class="ml-2 text-sm">{event.event_type.replaceAll('_',' ')}</b></div><small class="muted">#{event.sequence} · {formatDate(event.created_at)}</small></div>{#if event.event_type === 'command.started' || event.event_type === 'command.completed'}<p class="mt-2 break-all font-mono text-xs">$ {(event.result?.command || []).join(' ')}</p>{#if event.event_type === 'command.started'}<p class="muted mt-2 text-sm">Command dikirim, menunggu hasil...</p>{:else}{#if event.result?.output_tail?.length}<pre class="terminal mt-2 max-h-48 overflow-auto whitespace-pre-wrap p-3 text-xs">{event.result.output_tail.join('\n')}</pre>{/if}<p class="muted mt-2 text-xs">exit {event.result?.returncode ?? '?'} · {event.result?.duration_seconds ?? 0}s{event.result?.output_truncated ? ' · output lama dipangkas' : ''}</p>{/if}{:else}<p class="muted mt-2 text-sm">{event.progress?.message || event.error?.message || event.result?.status || 'Milestone tercatat.'}</p>{/if}</article>{:else}<p class="muted py-8 text-center">Belum ada milestone.</p>{/each}</div>
-      {:else}
-        <div class="mb-2 flex justify-end"><button class="button secondary" onclick={() => copy(JSON.stringify({job:selected,events}, null, 2))}><Copy size={14}/>Salin</button></div><pre class="terminal max-h-[48dvh] overflow-auto p-4 text-xs">{JSON.stringify({job:selected,events}, null, 2)}</pre>
       {/if}
     </div>
     {#if active(selected)}<div class="shrink-0 border-t border-[var(--line)] p-3 text-right"><button class="button danger" onclick={() => requestTerminate('one', selected!)}><XCircle size={15}/>Terminate job</button></div>{/if}
