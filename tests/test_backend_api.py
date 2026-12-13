@@ -193,6 +193,17 @@ class FakeDispatcher:
         self.public_download_link_calls = []
         self.public_download_links_result = {"items": []}
         self.public_download_link_revocations = []
+        self.download_archive_link_status_calls = []
+        self.download_archive_link_create_calls = []
+        self.download_archive_link_revocations = []
+        self.download_archive_link_status_result = {
+            "available": True,
+            "file_count": 1,
+            "folder_name": "folder-a",
+            "link": None,
+        }
+        self.download_archive_link_create_result = None
+        self.download_archive_link_error = None
         self.profile_tdl_diagnostic_calls = []
         self.profile_readiness_canary_calls = []
         self.profile_readiness_canary_scopes = []
@@ -280,6 +291,42 @@ class FakeDispatcher:
 
     def revoke_public_download_link(self, worker, link_id):
         self.public_download_link_revocations.append((worker, link_id))
+        return {"revoked": True, "cleanup_status": "deleted"}
+
+    def download_archive_link_status(self, worker, job_id, artifact_key, *, profile=""):
+        self.download_archive_link_status_calls.append((worker, job_id, artifact_key, profile))
+        if self.download_archive_link_error is not None:
+            raise self.download_archive_link_error
+        return dict(self.download_archive_link_status_result)
+
+    def create_download_archive_link(
+        self, worker, job_id, artifact_key, public_base_url="", *, profile=""
+    ):
+        self.download_archive_link_create_calls.append(
+            (worker, job_id, artifact_key, public_base_url, profile)
+        )
+        if self.download_archive_link_error is not None:
+            raise self.download_archive_link_error
+        if self.download_archive_link_create_result is not None:
+            return dict(self.download_archive_link_create_result)
+        base = (public_base_url or "https://worker.example.test").rstrip("/")
+        return {
+            "available": True,
+            "file_count": 2,
+            "folder_name": "folder-a",
+            "link": {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "file_name": "folder-a_deadbeef.zip",
+                "url": f"{base}/public/download/{'b' * 43}",
+                "created_at": "2026-12-13T00:00:00Z",
+                "expires_at": "2026-12-13T01:00:00Z",
+            },
+        }
+
+    def revoke_download_archive_link(self, worker, job_id, link_id):
+        self.download_archive_link_revocations.append((worker, job_id, link_id))
+        if self.download_archive_link_error is not None:
+            raise self.download_archive_link_error
         return {"revoked": True, "cleanup_status": "deleted"}
 
     def dispatch_command(self, worker, envelope):
@@ -8791,6 +8838,139 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual([e["event_type"] for e in events], ["started", "completed"])
         snap = self.client.get(f"/api/v1/jobs/{job.id}/log-snapshot", headers=headers).json()
         self.assertEqual(snap["log"]["lines"], [])
+
+    def test_job_download_archive_link_authz_validation_and_error_mapping(self):
+        from tme3bot.infrastructure.http_client import JsonHttpError
+
+        job_ok = Job(
+            id="dl-archive-ok",
+            kind="download",
+            profile="default",
+            actor_user_id=42,
+            worker="local",
+            status=JobStatus.SUCCEEDED,
+            payload={"artifact_keys": ["My Album_3552.json"]},
+        )
+        job_running = Job(
+            id="dl-archive-running",
+            kind="download",
+            profile="default",
+            actor_user_id=42,
+            worker="local",
+            status=JobStatus.RUNNING,
+            payload={"artifact_keys": ["My Album_3552.json"]},
+        )
+        job_batch = Job(
+            id="dl-archive-batch",
+            kind="download",
+            profile="default",
+            actor_user_id=42,
+            worker="local",
+            status=JobStatus.SUCCEEDED,
+            payload={"artifact_keys": ["a.json", "b.json"]},
+        )
+        job_unknown_profile = Job(
+            id="dl-archive-other-profile",
+            kind="download",
+            profile="ghost-profile",
+            actor_user_id=999,
+            worker="local",
+            status=JobStatus.SUCCEEDED,
+            payload={"artifact_keys": ["x.json"]},
+        )
+        for j in (job_ok, job_running, job_batch, job_unknown_profile):
+            self.jobs.create(j)
+
+        # Unauthenticated requests rejected
+        self.assertEqual(self.client.get("/api/v1/jobs/dl-archive-ok/download-link").status_code, 401)
+        self.assertEqual(self.client.post("/api/v1/jobs/dl-archive-ok/download-link").status_code, 401)
+
+        headers = self.login(42)
+
+        # Profile access enforcement via _owned_job (no AttributeError: get_job)
+        forbidden_profile = self.client.get(
+            "/api/v1/jobs/dl-archive-other-profile/download-link", headers=headers
+        )
+        self.assertEqual(forbidden_profile.status_code, 404)
+
+        # Non-succeeded & batch jobs rejected
+        not_done = self.client.post("/api/v1/jobs/dl-archive-running/download-link", headers=headers)
+        self.assertEqual(not_done.status_code, 409)
+        self.assertEqual(not_done.json()["error"]["code"], "JOB_NOT_SUCCEEDED")
+
+        batch_err = self.client.post("/api/v1/jobs/dl-archive-batch/download-link", headers=headers)
+        self.assertEqual(batch_err.status_code, 400)
+        self.assertEqual(batch_err.json()["error"]["code"], "JOB_IS_BATCH")
+
+        # Worker with HTTP internal URL and missing public_url fails closed with 409
+        self.workers.values["local"]["url"] = "http://worker-local:8080"
+        self.workers.values["local"]["public_url"] = ""
+        no_origin = self.client.post("/api/v1/jobs/dl-archive-ok/download-link", headers=headers)
+        self.assertEqual(no_origin.status_code, 409)
+        self.assertEqual(no_origin.json()["error"]["code"], "PUBLIC_DOWNLOAD_ORIGIN_UNAVAILABLE")
+
+        # Configure HTTPS public_url on worker -> happy path GET/POST/DELETE
+        self.workers.values["local"]["public_url"] = "https://files.worker.test/"
+        status_resp = self.client.get("/api/v1/jobs/dl-archive-ok/download-link", headers=headers)
+        self.assertEqual(status_resp.status_code, 200, status_resp.text)
+        self.assertEqual(
+            self.dispatcher.download_archive_link_status_calls[-1],
+            ("local", "dl-archive-ok", "My Album_3552.json", "default"),
+        )
+
+        created = self.client.post("/api/v1/jobs/dl-archive-ok/download-link", headers=headers)
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(
+            self.dispatcher.download_archive_link_create_calls[-1],
+            ("local", "dl-archive-ok", "My Album_3552.json", "https://files.worker.test", "default"),
+        )
+        self.assertEqual(
+            created.json()["data"]["link"]["url"],
+            "https://files.worker.test/public/download/" + "b" * 43,
+        )
+
+        link_id = created.json()["data"]["link"]["id"]
+        # Invalid UUID rejected cleanly before hitting dispatcher
+        self.assertEqual(
+            self.client.delete(
+                "/api/v1/jobs/dl-archive-ok/download-link/not-a-uuid", headers=headers
+            ).status_code,
+            404,
+        )
+        deleted = self.client.delete(
+            f"/api/v1/jobs/dl-archive-ok/download-link/{link_id}", headers=headers
+        )
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(
+            self.dispatcher.download_archive_link_revocations,
+            [("local", "dl-archive-ok", link_id)],
+        )
+        self.assertEqual(self.dispatcher.public_download_link_revocations, [])
+
+        # Structured 404 error mapping (without relying on substring)
+        self.dispatcher.download_archive_link_error = JsonHttpError(
+            404,
+            "Artifact directory gone",
+            {"error": {"code": "DOWNLOAD_ARCHIVE_UNAVAILABLE", "message": "Artifact directory gone"}},
+        )
+        missing = self.client.post("/api/v1/jobs/dl-archive-ok/download-link", headers=headers)
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(missing.json()["error"]["code"], "DOWNLOAD_ARCHIVE_UNAVAILABLE")
+
+        # Cookie session requires CSRF on POST and DELETE
+        self.dispatcher.download_archive_link_error = None
+        csrf_headers = self.browser_login(42)
+        csrf_denied = self.client.post(
+            "/api/v1/jobs/dl-archive-ok/download-link",
+            headers={"Origin": csrf_headers["Origin"]},
+        )
+        self.assertEqual(csrf_denied.status_code, 403)
+        csrf_del_denied = self.client.delete(
+            f"/api/v1/jobs/dl-archive-ok/download-link/{link_id}",
+            headers={"Origin": csrf_headers["Origin"]},
+        )
+        self.assertEqual(csrf_del_denied.status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

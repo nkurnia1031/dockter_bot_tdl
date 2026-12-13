@@ -1426,4 +1426,160 @@ describe('JobTable', () => {
       expect(screen.queryByRole('region', { name: 'Cuplikan Log Error' })).toBeNull();
     });
   });
+
+  it('creates, copies, and deletes 1-hour ZIP archive link on single-JSON download jobs without double /api/v1 prefix', async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const singleJob = {
+      id: 'dl-single-1',
+      kind: 'download',
+      status: 'succeeded',
+      profile: 'default',
+      worker: 'worker-1',
+      payload: { artifact_keys: ['My Album_3552.json'] },
+      created_at: '2026-12-13T00:00:00Z',
+      updated_at: '2026-12-13T00:01:00Z',
+    };
+    const batchJob = {
+      id: 'dl-batch-1',
+      kind: 'download',
+      status: 'succeeded',
+      profile: 'default',
+      worker: 'worker-1',
+      payload: { artifact_keys: ['a.json', 'b.json'] },
+      created_at: '2026-12-13T00:00:00Z',
+      updated_at: '2026-12-13T00:01:00Z',
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      calls.push({ url, method });
+      if (url.includes('/jobs/metrics?')) return new Response(JSON.stringify({ active_jobs: 0, queued_jobs: 0, workers: [] }), { status: 200 });
+      if (url.includes('/jobs?')) return new Response(JSON.stringify({ items: [singleJob, batchJob] }), { status: 200 });
+      if (url === '/api/v1/jobs/dl-single-1/download-link' && method === 'POST') {
+        return new Response(JSON.stringify({
+          ok: true,
+          data: {
+            available: true,
+            file_count: 3,
+            link: {
+              id: '11111111-1111-1111-1111-111111111111',
+              file_name: 'my-album_3552_abc.zip',
+              url: 'https://worker.example.test/public/download/' + 'b'.repeat(43),
+              expires_at: '2026-12-13T01:00:00Z',
+            },
+          },
+        }), { status: 200 });
+      }
+      if (url === '/api/v1/jobs/dl-single-1/download-link/11111111-1111-1111-1111-111111111111' && method === 'DELETE') {
+        return new Response(JSON.stringify({ ok: true, data: { revoked: true, cleanup_status: 'deleted' } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }));
+
+    jobMonitor.invalidate();
+    render(JobTable, { kind: 'download', scope: 'global' });
+
+    const createBtn = await screen.findByRole('button', { name: 'Buat Link Download' });
+    expect(screen.getAllByRole('button', { name: 'Buat Link Download' })).toHaveLength(1);
+
+    await fireEvent.click(createBtn);
+
+    const downloadAnchor = await screen.findByRole('link', { name: 'Unduh ZIP' });
+    expect(downloadAnchor.getAttribute('href')).toBe('https://worker.example.test/public/download/' + 'b'.repeat(43));
+    expect(calls.some((c) => c.url.includes('/api/v1/api/v1'))).toBe(false);
+    expect(calls).toContainEqual({ url: '/api/v1/jobs/dl-single-1/download-link', method: 'POST' });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Salin' }));
+    expect(writeText).toHaveBeenCalledWith('https://worker.example.test/public/download/' + 'b'.repeat(43));
+    expect(await screen.findByText('Disalin ke clipboard.')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Hapus Link' }));
+    await screen.findByRole('button', { name: 'Buat Link Download' });
+    expect(calls).toContainEqual({
+      url: '/api/v1/jobs/dl-single-1/download-link/11111111-1111-1111-1111-111111111111',
+      method: 'DELETE',
+    });
+  });
+
+  it('marks 404 DOWNLOAD_ARCHIVE_UNAVAILABLE as File tidak tersedia and restores active ZIP link via GET when opening Report', async () => {
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.setAttribute('open', ''); },
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, 'close', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.removeAttribute('open'); },
+    });
+    const missingJob = {
+      id: 'dl-missing-1',
+      kind: 'download',
+      status: 'succeeded',
+      profile: 'default',
+      worker: 'worker-1',
+      payload: { artifact_keys: ['gone.json'] },
+      created_at: '2026-12-13T00:00:00Z',
+      updated_at: '2026-12-13T00:01:00Z',
+    };
+    const restoreJob = {
+      id: 'dl-restore-1',
+      kind: 'download',
+      status: 'succeeded',
+      profile: 'default',
+      worker: 'worker-1',
+      payload: { artifact_keys: ['kept.json'] },
+      created_at: '2026-12-13T00:00:00Z',
+      updated_at: '2026-12-13T00:02:00Z',
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.includes('/jobs/metrics?')) return new Response(JSON.stringify({ active_jobs: 0, queued_jobs: 0, workers: [] }), { status: 200 });
+      if (url.includes('/jobs?')) return new Response(JSON.stringify({ items: [missingJob, restoreJob] }), { status: 200 });
+      if (url === '/api/v1/jobs/dl-missing-1/download-link' && method === 'POST') {
+        return new Response(JSON.stringify({ error: { code: 'DOWNLOAD_ARCHIVE_UNAVAILABLE', message: 'Artifact folder missing' } }), { status: 404 });
+      }
+      if (url === '/api/v1/jobs/dl-restore-1' && method === 'GET') return new Response(JSON.stringify(restoreJob), { status: 200 });
+      if (url.endsWith('/events?after_sequence=0')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      if (url.endsWith('/log-snapshot')) return new Response(JSON.stringify({ log: { order: 'newest_first', lines: [] } }), { status: 200 });
+      if (url === '/api/v1/jobs/dl-restore-1/download-link' && method === 'GET') {
+        return new Response(JSON.stringify({
+          ok: true,
+          data: {
+            available: true,
+            file_count: 1,
+            link: {
+              id: '22222222-2222-2222-2222-222222222222',
+              file_name: 'kept_1234.zip',
+              url: 'https://worker.example.test/public/download/' + 'c'.repeat(43),
+              expires_at: '2026-12-13T01:00:00Z',
+            },
+          },
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }));
+
+    jobMonitor.invalidate();
+    render(JobTable, { kind: 'download', scope: 'global' });
+
+    const createButtons = await screen.findAllByRole('button', { name: 'Buat Link Download' });
+    await fireEvent.click(createButtons[0]);
+
+    const unavailableBtn = await screen.findByRole('button', { name: 'File tidak tersedia' }) as HTMLButtonElement;
+    expect(unavailableBtn.disabled).toBe(true);
+
+    const reportButtons = screen.getAllByRole('button', { name: 'Report' });
+    await fireEvent.click(reportButtons[1]);
+
+    const restoredAnchor = await screen.findByRole('link', { name: 'Unduh ZIP' });
+    expect(restoredAnchor.getAttribute('href')).toBe('https://worker.example.test/public/download/' + 'c'.repeat(43));
+  });
 });

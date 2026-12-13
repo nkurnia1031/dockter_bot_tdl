@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import base64
 import binascii
+import inspect
 import json
 import re
 import uuid
@@ -524,29 +525,62 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
         return {"items": listing()}
 
     @app.get("/internal/v1/downloads/archive-link", dependencies=[Depends(authorize)])
-    def get_download_archive_link_status(job_id: str, artifact_key: str):
+    def get_download_archive_link_status(job_id: str, artifact_key: str, profile: str = ""):
         checker = getattr(context.executor, "download_archive_link_status", None)
         if not callable(checker):
             raise DomainError("WORKER_UPDATE_REQUIRED", "Worker belum mendukung link arsip download.", status_code=409)
+        params = inspect.signature(checker).parameters
+        if "profile" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return checker(job_id, artifact_key, profile=profile or None)
         return checker(job_id, artifact_key)
 
     @app.post("/internal/v1/downloads/archive-link", dependencies=[Depends(authorize)])
     def create_download_archive_link(body: dict[str, Any]):
-        allowed = {"job_id", "artifact_key", "public_base_url"}
-        if set(body) != allowed or any(not isinstance(body.get(k), str) for k in allowed):
+        required = {"job_id", "artifact_key", "public_base_url"}
+        optional = {"profile"}
+        keys = set(body)
+        if not required.issubset(keys) or (keys - required - optional):
+            raise DomainError("DOWNLOAD_ARCHIVE_REQUEST_INVALID", "Permintaan link arsip tidak valid.", status_code=422)
+        if any(not isinstance(body.get(k), str) for k in keys):
             raise DomainError("DOWNLOAD_ARCHIVE_REQUEST_INVALID", "Permintaan link arsip tidak valid.", status_code=422)
         creator = getattr(context.executor, "create_download_archive_link", None)
         if not callable(creator):
             raise DomainError("WORKER_UPDATE_REQUIRED", "Worker belum mendukung link arsip download.", status_code=409)
+        profile = str(body.get("profile") or "").strip() or None
+        params = inspect.signature(creator).parameters
+        kwargs: dict[str, Any] = {
+            "public_base_url": body["public_base_url"],
+            "ttl_seconds": 3600,
+        }
+        if profile is not None and (
+            "profile" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        ):
+            kwargs["profile"] = profile
         try:
             return creator(
                 body["job_id"],
                 body["artifact_key"],
-                public_base_url=body["public_base_url"],
-                ttl_seconds=3600,
+                **kwargs,
             )
-        except ValueError as exc:
+        except FileNotFoundError as exc:
             raise DomainError("DOWNLOAD_ARCHIVE_UNAVAILABLE", str(exc), status_code=404) from exc
+        except ValueError as exc:
+            raise DomainError("DOWNLOAD_ARCHIVE_REQUEST_INVALID", str(exc), status_code=422) from exc
+
+    @app.delete("/internal/v1/downloads/archive-link/{link_id}", dependencies=[Depends(authorize)])
+    def revoke_download_archive_link(
+        link_id: str,
+        job_id: str = Query(..., min_length=1, max_length=200),
+    ):
+        if not re.fullmatch(r"[0-9a-f-]{36}", link_id):
+            raise DomainError("PUBLIC_DOWNLOAD_NOT_FOUND", "Link unduhan tidak ditemukan.", status_code=404)
+        revoke = getattr(context.executor, "revoke_download_archive_link", None)
+        if not callable(revoke):
+            raise DomainError("WORKER_UPDATE_REQUIRED", "Worker belum mendukung pencabutan link arsip download.", status_code=409)
+        result = revoke(job_id, link_id)
+        if result.get("cleanup_status") == "not_found":
+            raise DomainError("PUBLIC_DOWNLOAD_NOT_FOUND", "Link unduhan tidak ditemukan.", status_code=404)
+        return result
 
     @app.delete("/internal/v1/storage/download-links/{link_id}", dependencies=[Depends(authorize)])
     def revoke_storage_download_link(link_id: str):

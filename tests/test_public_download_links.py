@@ -164,6 +164,289 @@ class PublicDownloadLinksTests(unittest.TestCase):
                     404,
                 )
 
+    def test_active_links_filters_providers_and_scoped_revoke_protects_other_links(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            storage_file = workspace / "storage.mkv"
+            storage_file.write_bytes(b"storage")
+            zip_file = workspace / ".tmp-download-zips" / "archive.zip"
+            zip_file.parent.mkdir(parents=True)
+            zip_file.write_bytes(b"zipbytes")
+            links = PublicDownloadLinks(root / "links.db", workspace)
+
+            storage_link = links.create(
+                storage_file,
+                public_base_url="https://worker.example.test",
+                job_id="storage-job-1",
+                provider="telegram",
+            )
+            zip_link = links.create(
+                zip_file,
+                public_base_url="https://worker.example.test",
+                job_id="download-job-1",
+                provider="download_zip",
+                ttl_seconds=3600,
+            )
+
+            permanent = links.active_links(exclude_providers={"download_zip"})
+            self.assertEqual([item["id"] for item in permanent], [storage_link["id"]])
+
+            zips = links.active_links(providers={"download_zip"})
+            self.assertEqual([item["id"] for item in zips], [zip_link["id"]])
+
+            # Reject cross-job / cross-provider revocation
+            denied_storage = links.revoke(
+                storage_link["id"],
+                expected_job_id="download-job-1",
+                expected_provider="download_zip",
+            )
+            self.assertEqual(denied_storage, {"revoked": False, "cleanup_status": "not_found"})
+            self.assertTrue(storage_file.exists())
+
+            denied_wrong_job = links.revoke(
+                zip_link["id"],
+                expected_job_id="other-job",
+                expected_provider="download_zip",
+            )
+            self.assertEqual(denied_wrong_job, {"revoked": False, "cleanup_status": "not_found"})
+            self.assertTrue(zip_file.exists())
+
+            allowed = links.revoke(
+                zip_link["id"],
+                expected_job_id="download-job-1",
+                expected_provider="download_zip",
+            )
+            self.assertEqual(allowed, {"revoked": True, "cleanup_status": "deleted"})
+            self.assertFalse(zip_file.exists())
+            self.assertTrue(storage_file.exists())
+
+    def test_startup_purges_expired_ttl_links_and_rearms_remaining_timers(self):
+        import sqlite3
+        from datetime import datetime, timedelta, timezone
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            db_path = root / "links.db"
+            expired_zip = workspace / ".tmp-download-zips" / "expired.zip"
+            expired_zip.parent.mkdir(parents=True)
+            expired_zip.write_bytes(b"old")
+            fresh_zip = workspace / ".tmp-download-zips" / "fresh.zip"
+            fresh_zip.write_bytes(b"fresh")
+
+            links = PublicDownloadLinks(db_path, workspace)
+            expired_link = links.create(
+                expired_zip,
+                public_base_url="https://worker.example.test",
+                job_id="job-expired",
+                provider="download_zip",
+                ttl_seconds=3600,
+            )
+            fresh_link = links.create(
+                fresh_zip,
+                public_base_url="https://worker.example.test",
+                job_id="job-fresh",
+                provider="download_zip",
+                ttl_seconds=3600,
+            )
+            past_iso = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "UPDATE public_download_links SET expires_at=? WHERE id=?",
+                    (past_iso, expired_link["id"]),
+                )
+
+            # Simulate worker restart by instantiating a fresh PublicDownloadLinks
+            restarted = PublicDownloadLinks(db_path, workspace)
+            try:
+                self.assertFalse(expired_zip.exists())
+                self.assertTrue(fresh_zip.exists())
+                self.assertIsNone(restarted.public_file(expired_link["token"]))
+                self.assertIsNotNone(restarted.public_file(fresh_link["token"]))
+                remaining = restarted.active_links(providers={"download_zip"})
+                self.assertEqual([item["id"] for item in remaining], [fresh_link["id"]])
+            finally:
+                if getattr(links, "_expiry_timer", None) is not None:
+                    links._expiry_timer.cancel()
+                if getattr(restarted, "_expiry_timer", None) is not None:
+                    restarted._expiry_timer.cancel()
+
+    def test_worker_executor_archive_link_lifecycle_safety_and_routes(self):
+        import io
+        import json
+        import threading
+        import zipfile
+        from types import SimpleNamespace
+        from tme3bot.worker.executor import WorkerJobExecutor
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            workspace = (root / "workspace").resolve()
+            workspace.mkdir()
+            outside = root / "outside-secret.txt"
+            outside.write_text("TOP_SECRET", encoding="utf-8")
+
+            done_dir = workspace / "_done"
+            done_dir.mkdir()
+            (done_dir / "My Album_3552.json").write_text(
+                json.dumps({"tme3bot": {"label": "My Album"}}),
+                encoding="utf-8",
+            )
+            # BatchDownloadService stores folders under slugify_label(stem)
+            labeled_dir = workspace / "berlabel" / "my-album_3552"
+            labeled_dir.mkdir(parents=True)
+            (labeled_dir / "clip.mp4").write_bytes(b"video-bytes")
+            (labeled_dir / "sub").mkdir()
+            (labeled_dir / "sub" / "pic.jpg").write_bytes(b"pic-bytes")
+            # Symlink inside labeled_dir pointing outside workspace must be skipped
+            (labeled_dir / "leak.txt").symlink_to(outside)
+
+            plain_dir = workspace / "biasa" / "tanpa_label-1"
+            plain_dir.mkdir(parents=True)
+            (plain_dir / "a.txt").write_bytes(b"plain")
+
+            # Storage permanent link in same DB must never be leaked or deleted
+            registry = PublicDownloadLinks((root / "links.db").resolve(), workspace)
+            storage_file = workspace / "storage-keep.bin"
+            storage_file.write_bytes(b"keep-me")
+            storage_link = registry.create(
+                storage_file,
+                public_base_url="https://worker.example.test",
+                job_id="storage-job-99",
+                provider="telegram",
+            )
+
+            executor = object.__new__(WorkerJobExecutor)
+            executor.config = SimpleNamespace(
+                download_root=workspace,
+                utility_workspace_root=workspace,
+                export_done_dir=done_dir,
+            )
+            executor.profile_manager = None
+            executor.public_download_links = registry
+            executor._archive_link_lock = threading.RLock()
+            executor.runtime_settings = SimpleNamespace(
+                worker_token_matches=lambda tok: tok == "worker-secret"
+            )
+
+            app = create_worker_app(
+                WorkerContext(
+                    type("Config", (), {"worker_api_token": "worker-secret"})(),
+                    executor,
+                )
+            )
+            headers = {"Authorization": "Bearer worker-secret"}
+            try:
+                with TestClient(app) as client:
+                    # Storage links listing must exclude download_zip links later too
+                    created_resp = client.post(
+                        "/internal/v1/downloads/archive-link",
+                        headers=headers,
+                        json={
+                            "job_id": "dl-job-12345",
+                            "artifact_key": "My Album_3552.json",
+                            "public_base_url": "https://worker.example.test",
+                        },
+                    )
+                    self.assertEqual(created_resp.status_code, 200, created_resp.text)
+                    data = created_resp.json()
+                    self.assertTrue(data["available"])
+                    self.assertEqual(data["file_count"], 2)
+                    self.assertEqual(data["folder_name"], "my-album_3552")
+                    link = data["link"]
+                    self.assertTrue(
+                        link["url"].startswith("https://worker.example.test/public/download/"),
+                        link["url"],
+                    )
+                    token = link["url"].split("/public/download/")[-1]
+
+                    # Verify ZIP is downloadable via public /public/download/{token} without symlink leak
+                    zip_resp = client.get(f"/public/download/{token}")
+                    self.assertEqual(zip_resp.status_code, 200)
+                    with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+                        names = sorted(zf.namelist())
+                        self.assertEqual(names, ["clip.mp4", "sub/pic.jpg"])
+                        self.assertEqual(zf.read("clip.mp4"), b"video-bytes")
+
+                    # Check plain folder resolves via slugify_label
+                    plain_status = client.get(
+                        "/internal/v1/downloads/archive-link",
+                        headers=headers,
+                        params={"job_id": "dl-plain-1", "artifact_key": "Tanpa Label_1.json"},
+                    )
+                    self.assertEqual(plain_status.status_code, 200)
+                    self.assertFalse(plain_status.json()["available"])
+
+                    plain_status2 = client.get(
+                        "/internal/v1/downloads/archive-link",
+                        headers=headers,
+                        params={"job_id": "dl-plain-2", "artifact_key": "Tanpa_Label-1.json"},
+                    )
+                    self.assertEqual(plain_status2.status_code, 200)
+                    self.assertTrue(plain_status2.json()["available"])
+
+                    # Storage download-links listing must exclude download_zip
+                    storage_list = client.get("/internal/v1/storage/download-links", headers=headers)
+                    self.assertEqual(storage_list.status_code, 200)
+                    self.assertEqual([item["id"] for item in storage_list.json()["items"]], [storage_link["id"]])
+
+                    # DELETE archive-link cannot revoke storage_link or wrong job_id
+                    denied_storage = client.delete(
+                        f"/internal/v1/downloads/archive-link/{storage_link['id']}",
+                        headers=headers,
+                        params={"job_id": "dl-job-12345"},
+                    )
+                    self.assertEqual(denied_storage.status_code, 404)
+                    self.assertTrue(storage_file.exists())
+
+                    denied_job = client.delete(
+                        f"/internal/v1/downloads/archive-link/{link['id']}",
+                        headers=headers,
+                        params={"job_id": "wrong-job"},
+                    )
+                    self.assertEqual(denied_job.status_code, 404)
+
+                    # Legitimate DELETE revokes ZIP and removes temp file
+                    deleted = client.delete(
+                        f"/internal/v1/downloads/archive-link/{link['id']}",
+                        headers=headers,
+                        params={"job_id": "dl-job-12345"},
+                    )
+                    self.assertEqual(deleted.status_code, 200, deleted.text)
+                    self.assertTrue(deleted.json()["revoked"])
+                    self.assertEqual(client.get(f"/public/download/{token}").status_code, 404)
+                    self.assertTrue(storage_file.exists())
+
+                    # Missing artifact folder -> 404 DOWNLOAD_ARCHIVE_UNAVAILABLE; non-HTTPS -> 422
+                    missing_resp = client.post(
+                        "/internal/v1/downloads/archive-link",
+                        headers=headers,
+                        json={
+                            "job_id": "dl-missing",
+                            "artifact_key": "missing.json",
+                            "public_base_url": "https://worker.example.test",
+                        },
+                    )
+                    self.assertEqual(missing_resp.status_code, 404)
+                    self.assertEqual(missing_resp.json()["error"]["code"], "DOWNLOAD_ARCHIVE_UNAVAILABLE")
+
+                    bad_origin_resp = client.post(
+                        "/internal/v1/downloads/archive-link",
+                        headers=headers,
+                        json={
+                            "job_id": "dl-bad-url",
+                            "artifact_key": "My Album_3552.json",
+                            "public_base_url": "http://worker.example.test",
+                        },
+                    )
+                    self.assertEqual(bad_origin_resp.status_code, 422)
+            finally:
+                if getattr(registry, "_expiry_timer", None) is not None:
+                    registry._expiry_timer.cancel()
+
 
 if __name__ == "__main__":
     unittest.main()

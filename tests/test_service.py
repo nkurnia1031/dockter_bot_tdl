@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from tme3bot.config import AppConfig
@@ -636,6 +637,236 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(saved["messages"][1]["size"], 185_000)
             stats = inspect_export_json(result.export_path)
             self.assertEqual(stats["expected_media_bytes"], 7_272_007 + 185_000)
+
+    def test_download_discussion_chat_id_invalid_warms_up_parent_and_discussion_in_download_lane(self) -> None:
+        from tme3bot.tdl import TDLCommandError
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = self.make_config(root)
+            store = StateStore(config.state_file, config.legacy_max_json)
+            config.export_pending_dir.mkdir(parents=True, exist_ok=True)
+            export_json = config.export_pending_dir / "Disc_3552.json"
+            export_json.write_text(
+                '{"id": 3251564415, "messages":[{"id":5001,"type":"document","file":"clip.mp4"}],'
+                '"discussion_source":{"chat_ref":"3286739983","post_id":3552}}',
+                encoding="utf-8",
+            )
+
+            class DiscussionWarmupDownloadClient:
+                def __init__(self) -> None:
+                    self.calls: list[tuple[str, Any]] = []
+                    self.download_fail_once = True
+                    self.reply_fail_once = True
+
+                def download(self, export_path: Path, download_dir: Path) -> None:
+                    self.calls.append(("download", export_path.name))
+                    if self.download_fail_once:
+                        self.download_fail_once = False
+                        raise TDLCommandError(["tdl", "dl"], 1, "", "CHAT_ID_INVALID")
+
+                def export_reply_messages(self, chat_ref: str, post_id: int, path: Path) -> None:
+                    self.calls.append(("export_reply", (chat_ref, post_id)))
+                    if self.reply_fail_once:
+                        self.reply_fail_once = False
+                        raise TDLCommandError(["tdl", "chat", "export"], 1, "", "CHAT_ID_INVALID")
+
+                def download_url(self, url: str, download_dir: Path) -> None:
+                    self.calls.append(("download_url", url))
+                    download_dir.mkdir(parents=True, exist_ok=True)
+
+            client = DiscussionWarmupDownloadClient()
+            export_client = FakeDownloadTDLClient()
+            result = BatchDownloadService(
+                config, store, client, export_tdl_client=export_client
+            ).download_pending_exports()
+
+            self.assertEqual(result.success_count, 1)
+            self.assertEqual(result.failed_count, 0)
+            self.assertEqual(
+                client.calls,
+                [
+                    ("download", "Disc_3552.json"),
+                    ("export_reply", ("3286739983", 3552)),
+                    ("download_url", "https://t.me/c/3286739983/3552"),
+                    ("export_reply", ("3286739983", 3552)),
+                    ("download", "Disc_3552.json"),
+                ],
+            )
+            self.assertEqual(export_client.download_calls, [])
+            self.assertEqual(list(config.download_root.glob("**/__warmup")), [])
+
+    def test_download_discussion_persistent_chat_id_invalid_uses_export_client_under_lock(self) -> None:
+        import subprocess
+        import threading
+        from tme3bot.tdl import TDLClient, TDLCommandError
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = self.make_config(root)
+            store = StateStore(config.state_file, config.legacy_max_json)
+            config.export_pending_dir.mkdir(parents=True, exist_ok=True)
+            export_json = config.export_pending_dir / "Disc_3552.json"
+            export_json.write_text(
+                '{"id": 3251564415, "messages":[{"id":5001,"type":"document","file":"clip.mp4"}],'
+                '"discussion_source":{"chat_ref":"3286739983","post_id":3552}}',
+                encoding="utf-8",
+            )
+
+            export_lock = threading.RLock()
+            lock_events: list[str] = []
+
+            class Runner:
+                def __init__(self) -> None:
+                    self.commands: list[tuple[list[str], Path | None, bool]] = []
+
+                def run(self, command, *, env=None, **kwargs):
+                    held = bool(export_lock._is_owned()) if hasattr(export_lock, "_is_owned") else False
+                    self.commands.append((list(command), Path(env["HOME"]) if env and "HOME" in env else None, held))
+                    if "--storage" in command:
+                        s_idx = command.index("--storage")
+                        storage_path = command[s_idx + 1]
+                    else:
+                        storage_path = ""
+                    if ("download" in command or "dl" in command) and "-u" not in command:
+                        lock_events.append(f"{storage_path}:lock={held}")
+                        if str(config.tdl_download_storage / "data") in storage_path:
+                            raise TDLCommandError(command, 1, "", "CHAT_ID_INVALID")
+                    if "export" in command:
+                        raise TDLCommandError(command, 1, "", "CHAT_ID_INVALID")
+                    return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            dl_runner = Runner()
+            exp_runner = Runner()
+            download_client = TDLClient(
+                storage_root=config.tdl_download_storage,
+                namespace="dl-ns",
+                runner=dl_runner,
+                home=config.tdl_download_home,
+                log_prefix="dl",
+                stall_timeout_seconds=120,
+            )
+            export_client = TDLClient(
+                storage_root=config.tdl_export_storage,
+                namespace="exp-ns",
+                runner=exp_runner,
+                home=config.tdl_export_home,
+                log_prefix="exp",
+                stall_timeout_seconds=300,
+            )
+
+            service = BatchDownloadService(
+                config,
+                store,
+                download_client,
+                cooldown_sleep=lambda _: None,
+                export_tdl_client=export_client,
+                export_operation_lock=export_lock,
+            )
+            result = service.download_pending_exports()
+
+            self.assertEqual(result.success_count, 1)
+            self.assertEqual(result.failed_count, 0)
+            # Export fallback client MUST use export namespace, home, and storage_root while holding export_lock
+            self.assertEqual(len(exp_runner.commands), 1)
+            cmd, cmd_home, held_during_cmd = exp_runner.commands[0]
+            self.assertTrue(held_during_cmd)
+            self.assertEqual(cmd_home, config.tdl_export_home)
+            self.assertEqual(cmd[cmd.index("-n") + 1], "exp-ns")
+            self.assertEqual(
+                cmd[cmd.index("--storage") + 1],
+                f"type=bolt,path={config.tdl_export_storage / 'data'}",
+            )
+            self.assertIn(
+                f"type=bolt,path={config.tdl_export_storage / 'data'}:lock=True",
+                lock_events,
+            )
+            # Lock must be released cleanly afterward
+            self.assertFalse(export_lock._is_owned())
+
+            # When export_operation_lock is already held by another thread, fail cleanly without deadlocking
+            export_json2 = config.export_pending_dir / "Disc_3553.json"
+            export_json2.write_text(
+                '{"id": 3251564415, "messages":[{"id":5002,"type":"document","file":"clip2.mp4"}],'
+                '"discussion_source":{"chat_ref":"3286739983","post_id":3553}}',
+                encoding="utf-8",
+            )
+            exp_runner.commands.clear()
+            entered = threading.Event()
+            release_holder = threading.Event()
+
+            def hold_lock() -> None:
+                with export_lock:
+                    entered.set()
+                    release_holder.wait(timeout=5)
+
+            holder = threading.Thread(target=hold_lock, daemon=True)
+            holder.start()
+            self.assertTrue(entered.wait(timeout=2))
+            try:
+                blocked_result = service.download_pending_exports()
+            finally:
+                release_holder.set()
+                holder.join(timeout=2)
+
+            self.assertEqual(blocked_result.success_count, 0)
+            self.assertEqual(blocked_result.failed_count, 1)
+            self.assertEqual(exp_runner.commands, [])
+
+    def test_download_non_discussion_chat_id_invalid_never_uses_export_client(self) -> None:
+        from tme3bot.tdl import TDLClient, TDLCommandError
+        import subprocess
+        import threading
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = self.make_config(root)
+            store = StateStore(config.state_file, config.legacy_max_json)
+            config.export_pending_dir.mkdir(parents=True, exist_ok=True)
+            export_json = config.export_pending_dir / "Regular.json"
+            export_json.write_text(
+                '{"messages":[{"id":9,"type":"document","file":"x"}],'
+                '"tme3bot":{"chat_ref":"7256426551","label":"1langs"}}',
+                encoding="utf-8",
+            )
+
+            class AlwaysInvalidRunner:
+                def __init__(self) -> None:
+                    self.calls: list[list[str]] = []
+
+                def run(self, command, **kwargs):
+                    self.calls.append(list(command))
+                    if "-u" not in command:
+                        raise TDLCommandError(command, 1, "", "CHAT_ID_INVALID")
+                    return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            dl_runner = AlwaysInvalidRunner()
+            exp_runner = AlwaysInvalidRunner()
+            download_client = TDLClient(
+                storage_root=config.tdl_download_storage,
+                namespace="dl-ns",
+                runner=dl_runner,
+                home=config.tdl_download_home,
+            )
+            export_client = TDLClient(
+                storage_root=config.tdl_export_storage,
+                namespace="exp-ns",
+                runner=exp_runner,
+                home=config.tdl_export_home,
+            )
+
+            result = BatchDownloadService(
+                config,
+                store,
+                download_client,
+                cooldown_sleep=lambda _: None,
+                export_tdl_client=export_client,
+                export_operation_lock=threading.RLock(),
+            ).download_pending_exports()
+
+            self.assertEqual(result.success_count, 0)
+            self.assertEqual(result.failed_count, 1)
+            self.assertEqual(exp_runner.calls, [])
 
 
 if __name__ == "__main__":

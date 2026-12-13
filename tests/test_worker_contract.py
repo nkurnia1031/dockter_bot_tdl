@@ -292,6 +292,64 @@ class WorkerContractTests(unittest.TestCase):
             ),
         ])
 
+    @patch("tme3bot.infrastructure.http_client.request_json")
+    def test_download_archive_link_dispatch_uses_public_url_and_scoped_delete(self, request):
+        from tme3bot.domain.models import DomainError
+
+        class RegistryWithPublicUrl(ContractWorkerRegistry):
+            def get(self, name):
+                if name == "http-only":
+                    return {"name": "http-only", "url": "http://worker-local:8080", "token": "worker-token", "public_url": ""}
+                return {
+                    "name": "remote",
+                    "url": "http://worker-local:8080",
+                    "public_url": "https://files.worker.test/",
+                    "token": "worker-token",
+                }
+
+        request.return_value = {"available": True, "file_count": 1, "link": None}
+        dispatcher = WorkerHttpDispatcher(RegistryWithPublicUrl())
+
+        with self.assertRaises(DomainError) as exc_ctx:
+            dispatcher.create_download_archive_link("http-only", "job-1", "a.json", profile="default")
+        self.assertEqual(exc_ctx.exception.status_code, 409)
+        self.assertEqual(exc_ctx.exception.code, "PUBLIC_DOWNLOAD_ORIGIN_UNAVAILABLE")
+        request.assert_not_called()
+
+        dispatcher.download_archive_link_status("remote", "job-1", "a b.json", profile="archive")
+        dispatcher.create_download_archive_link("remote", "job-1", "a b.json", profile="archive")
+        dispatcher.revoke_download_archive_link("remote", "job-1", "11111111-1111-1111-1111-111111111111")
+
+        self.assertEqual(request.call_args_list, [
+            call(
+                "http://worker-local:8080",
+                "worker-token",
+                "GET",
+                "/internal/v1/downloads/archive-link?job_id=job-1&artifact_key=a%20b.json&profile=archive",
+                timeout=30,
+            ),
+            call(
+                "http://worker-local:8080",
+                "worker-token",
+                "POST",
+                "/internal/v1/downloads/archive-link",
+                {
+                    "job_id": "job-1",
+                    "artifact_key": "a b.json",
+                    "public_base_url": "https://files.worker.test",
+                    "profile": "archive",
+                },
+                timeout=300,
+            ),
+            call(
+                "http://worker-local:8080",
+                "worker-token",
+                "DELETE",
+                "/internal/v1/downloads/archive-link/11111111-1111-1111-1111-111111111111?job_id=job-1",
+                timeout=30,
+            ),
+        ])
+
     def test_local_profile_inventory_dispatch_classifies_timeout_network_and_worker_error(self):
         dispatcher = WorkerHttpDispatcher(ContractWorkerRegistry())
         with patch(

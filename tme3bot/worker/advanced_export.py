@@ -139,9 +139,19 @@ def extract_exact_media_message(msg: dict[str, Any]) -> dict[str, Any]:
         exact = _extract_raw_media_size(raw_obj)
         if exact is not None:
             cleaned["size"] = exact
-    if not isinstance(cleaned.get("date"), (int, float)) and isinstance(raw_obj, dict):
+    existing_date = cleaned.get("date")
+    has_valid_date = (
+        isinstance(existing_date, (int, float))
+        and not isinstance(existing_date, bool)
+        and existing_date > 0
+    )
+    if not has_valid_date and isinstance(raw_obj, dict):
         raw_date = raw_obj.get("Date")
-        if isinstance(raw_date, (int, float)) and raw_date > 0:
+        if (
+            isinstance(raw_date, (int, float))
+            and not isinstance(raw_date, bool)
+            and raw_date > 0
+        ):
             cleaned["date"] = int(raw_date)
     return cleaned
 
@@ -168,7 +178,12 @@ def split_messages_by_date(
         if not is_media_message(cleaned):
             continue
         ts = cleaned.get("date")
-        if not isinstance(ts, (int, float)) or ts < start_ts or ts > end_ts:
+        if (
+            not isinstance(ts, (int, float))
+            or isinstance(ts, bool)
+            or ts < start_ts
+            or ts > end_ts
+        ):
             continue
         date_str = datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
         grouped.setdefault(date_str, []).append(cleaned)

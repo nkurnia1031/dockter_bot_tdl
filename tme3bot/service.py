@@ -6,6 +6,7 @@ import logging
 import re
 import shutil
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -317,12 +318,16 @@ class BatchDownloadService:
         progress_tracker: DownloadProgressTracker | None = None,
         *,
         cooldown_sleep: Callable[[float], None] | None = None,
+        export_tdl_client: TDLClient | None = None,
+        export_operation_lock: threading.RLock | None = None,
     ) -> None:
         self.config = config
         self.state_store = state_store
         self.tdl_client = tdl_client
         self.progress_tracker = progress_tracker or DownloadProgressTracker()
         self._cooldown_sleep = cooldown_sleep or time.sleep
+        self._export_tdl_client = export_tdl_client
+        self._export_operation_lock = export_operation_lock
 
     def download_pending_exports(self) -> BatchDownloadResult:
         pending_files = sorted(self.config.export_pending_dir.glob("*.json"))
@@ -560,6 +565,8 @@ class BatchDownloadService:
         blind_retried = False
         warmup_retried = False
         export_storage_fallback_used = False
+        export_lock_held = False
+        discussion_source = self._read_discussion_source(export_json)
         temp_filtered_path: Path | None = None
         active_json = export_json
         active_client = client
@@ -679,31 +686,29 @@ class BatchDownloadService:
                     if not warmup_retried:
                         warmup_retried = True
                         self.progress_tracker.set_phase("warmup")
-                        disc_src = None
-                        try:
-                            meta = json.loads(export_json.read_text(encoding="utf-8"))
-                            if isinstance(meta, dict) and isinstance(meta.get("discussion_source"), dict):
-                                disc_src = meta["discussion_source"]
-                        except Exception:
-                            disc_src = None
-                        if disc_src and disc_src.get("chat_ref") and disc_src.get("post_id"):
+                        if discussion_source is not None:
+                            chat_ref, post_id = discussion_source
                             LOGGER.warning(
                                 "CHAT_ID_INVALID pada %s; menjalankan warm-up peer discussion (chat=%s, post=%s)",
                                 export_json.name,
-                                disc_src["chat_ref"],
-                                disc_src["post_id"],
+                                chat_ref,
+                                post_id,
                             )
                             try:
-                                with tempfile.TemporaryDirectory(prefix="tme3bot-warmup-") as wdir:
-                                    active_client.export_reply_messages(
-                                        str(disc_src["chat_ref"]),
-                                        int(disc_src["post_id"]),
-                                        Path(wdir) / "warmup.json",
-                                    )
-                                self.progress_tracker.set_phase("downloading")
-                                continue
-                            except Exception as warm_exc:
-                                LOGGER.warning("Warm-up discussion gagal untuk %s: %s", export_json.name, warm_exc)
+                                if self._warmup_discussion_peer(
+                                    active_client, chat_ref, post_id, download_dir, export_json.name
+                                ):
+                                    self.progress_tracker.set_phase("downloading")
+                                    continue
+                            except TDLCommandError as warm_exc:
+                                if not self._is_chat_id_invalid(warm_exc):
+                                    self.progress_tracker.set_phase("downloading")
+                                    raise
+                                LOGGER.warning(
+                                    "Warm-up discussion gagal (CHAT_ID_INVALID) untuk %s: %s",
+                                    export_json.name,
+                                    warm_exc,
+                                )
                         else:
                             try:
                                 self._force_warmup(export_json, download_dir, exc, client=client)
@@ -711,38 +716,35 @@ class BatchDownloadService:
                                 continue
                             except TDLCommandError as warm_exc:
                                 if not self._is_chat_id_invalid(warm_exc):
+                                    self.progress_tracker.set_phase("downloading")
                                     raise
                         self.progress_tracker.set_phase("downloading")
-                    if not export_storage_fallback_used:
+                    if (
+                        discussion_source is not None
+                        and not export_storage_fallback_used
+                        and self._export_tdl_client is not None
+                    ):
                         export_storage_fallback_used = True
-                        parts = list(getattr(client, "storage_root", Path()).parts)
-                        if "download" in parts:
-                            idx_dl = len(parts) - 1 - parts[::-1].index("download")
-                            parts[idx_dl] = "export"
-                            export_root = Path(*parts)
-                            if export_root.exists():
-                                LOGGER.warning(
-                                    "CHAT_ID_INVALID persisten pada %s; fallback download memakai storage export (%s)",
-                                    export_json.name,
-                                    export_root,
-                                )
-                                active_client = TDLClient(
-                                    storage_root=export_root,
-                                    namespace=client.namespace,
-                                    runner=client.runner,
-                                    debug=client.debug,
-                                    home=client.home,
-                                    log_prefix=f"{client.log_prefix}:export-fallback",
-                                    stall_timeout_seconds=client.stall_timeout_seconds,
-                                    upload_progress_stall_timeout_seconds=client.upload_progress_stall_timeout_seconds,
-                                    progress_callback=client.progress_callback,
-                                    output_callback=client.output_callback,
-                                    raw_output_callback=client.raw_output_callback,
-                                    command_callback=client.command_callback,
-                                )
-                                continue
+                        if self._acquire_export_lock_nonblocking():
+                            export_lock_held = self._export_operation_lock is not None
+                            LOGGER.warning(
+                                "CHAT_ID_INVALID persisten pada %s; fallback download memakai sesi export ber-lock (%s)",
+                                export_json.name,
+                                getattr(self._export_tdl_client, "storage_root", ""),
+                            )
+                            active_client = self._build_export_fallback_client(client)
+                            continue
+                        LOGGER.warning(
+                            "CHAT_ID_INVALID persisten pada %s; export_operation_lock sedang sibuk, melewati fallback",
+                            export_json.name,
+                        )
                     raise
         finally:
+            if export_lock_held and self._export_operation_lock is not None:
+                try:
+                    self._export_operation_lock.release()
+                except RuntimeError:
+                    LOGGER.warning("export_operation_lock sudah dilepas sebelumnya untuk %s", export_json.name)
             if temp_filtered_path is not None:
                 try:
                     temp_filtered_path.unlink(missing_ok=True)
@@ -751,6 +753,93 @@ class BatchDownloadService:
                         "Failed to remove temporary filtered export %s",
                         temp_filtered_path,
                     )
+
+    def _warmup_discussion_peer(
+        self,
+        client: TDLClient,
+        chat_ref: str,
+        post_id: int,
+        download_dir: Path,
+        export_name: str,
+    ) -> bool:
+        warmup_url = build_telegram_message_url(chat_ref, post_id)
+        warmup_dir = download_dir / "__warmup"
+        with tempfile.TemporaryDirectory(prefix="tme3bot-warmup-") as wdir:
+            warmup_json = Path(wdir) / "warmup.json"
+            try:
+                client.export_reply_messages(chat_ref, post_id, warmup_json)
+                return True
+            except TDLCommandError as reply_exc:
+                if not self._is_chat_id_invalid(reply_exc):
+                    raise
+                LOGGER.warning(
+                    "Warm-up reply %s gagal (CHAT_ID_INVALID); resolve parent channel dulu (%s)",
+                    export_name,
+                    warmup_url,
+                )
+            try:
+                client.download_url(warmup_url, warmup_dir)
+            finally:
+                shutil.rmtree(warmup_dir, ignore_errors=True)
+            client.export_reply_messages(chat_ref, post_id, warmup_json)
+            return True
+
+    def _acquire_export_lock_nonblocking(self) -> bool:
+        lock = self._export_operation_lock
+        if lock is None:
+            return True
+        for attempt in range(3):
+            if lock.acquire(blocking=False):
+                return True
+            if attempt < 2:
+                self._cooldown_sleep(0.2)
+        return False
+
+    def _build_export_fallback_client(self, download_client: TDLClient) -> TDLClient:
+        export_client = self._export_tdl_client
+        if not isinstance(export_client, TDLClient):
+            return export_client  # type: ignore[return-value]
+        return TDLClient(
+            storage_root=export_client.storage_root,
+            namespace=export_client.namespace,
+            runner=export_client.runner,
+            debug=export_client.debug,
+            home=export_client.home,
+            log_prefix=f"{export_client.log_prefix}:download-fallback",
+            stall_timeout_seconds=download_client.stall_timeout_seconds,
+            upload_progress_stall_timeout_seconds=download_client.upload_progress_stall_timeout_seconds,
+            progress_callback=download_client.progress_callback,
+            output_callback=download_client.output_callback,
+            raw_output_callback=download_client.raw_output_callback,
+            command_callback=download_client.command_callback,
+        )
+
+    @staticmethod
+    def _read_discussion_source(export_json: Path) -> tuple[str, int] | None:
+        try:
+            meta = json.loads(export_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(meta, dict):
+            return None
+        disc_src = meta.get("discussion_source")
+        if not isinstance(disc_src, dict):
+            return None
+        chat_ref = str(disc_src.get("chat_ref") or "").strip()
+        raw_post_id = disc_src.get("post_id")
+        if (
+            not chat_ref
+            or isinstance(raw_post_id, bool)
+            or not isinstance(raw_post_id, (int, str))
+        ):
+            return None
+        try:
+            post_id = int(raw_post_id)
+        except (TypeError, ValueError):
+            return None
+        if post_id < 1:
+            return None
+        return chat_ref, post_id
 
     def _download_dir_for_export(self, export_json: Path) -> Path:
         metadata = self._read_export_metadata(export_json)

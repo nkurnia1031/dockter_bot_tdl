@@ -47,7 +47,9 @@ class PublicDownloadLinks:
             cols = {row[1] for row in db.execute("PRAGMA table_info(public_download_links)").fetchall()}
             if "expires_at" not in cols:
                 db.execute("ALTER TABLE public_download_links ADD COLUMN expires_at TEXT")
+        self._expiry_timer: threading.Timer | None = None
         self._restrict_database_permissions()
+        self.rearm_expiry_timers()
 
     def _restrict_database_permissions(self) -> None:
         for path in (
@@ -76,6 +78,19 @@ class PublicDownloadLinks:
             db.close()
 
     @staticmethod
+    def _parse_iso_utc(value: str | None) -> datetime | None:
+        raw = str(value or "").strip()
+        if not raw:
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    @staticmethod
     def normalize_public_base_url(value: str) -> str:
         raw = str(value or "").strip().rstrip("/")
         try:
@@ -97,19 +112,52 @@ class PublicDownloadLinks:
             raise ValueError("Public worker URL harus berupa origin HTTPS.")
         return f"https://{parsed.netloc}"
 
+    def _schedule_next_expiry(self) -> None:
+        with self._lock:
+            if self._expiry_timer is not None:
+                self._expiry_timer.cancel()
+                self._expiry_timer = None
+            with self._db() as db:
+                rows = db.execute(
+                    """SELECT expires_at FROM public_download_links
+                       WHERE revoked_at IS NULL AND expires_at IS NOT NULL"""
+                ).fetchall()
+            earliest_dt: datetime | None = None
+            for row in rows:
+                exp_dt = self._parse_iso_utc(row["expires_at"])
+                if exp_dt is None:
+                    continue
+                if earliest_dt is None or exp_dt < earliest_dt:
+                    earliest_dt = exp_dt
+            if earliest_dt is None:
+                return
+            remaining = (earliest_dt - datetime.now(timezone.utc)).total_seconds()
+            timer = threading.Timer(max(1.0, remaining) + 0.5, self.purge_expired)
+            timer.daemon = True
+            self._expiry_timer = timer
+            timer.start()
+
+    def rearm_expiry_timers(self) -> int:
+        return self.purge_expired()
+
     def purge_expired(self) -> int:
-        now = datetime.now(timezone.utc).isoformat()
+        now_dt = datetime.now(timezone.utc)
+        expired_ids: list[str] = []
         with self._lock, self._db() as db:
             rows = db.execute(
-                """SELECT id FROM public_download_links
-                   WHERE revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?""",
-                (now,),
+                """SELECT id, expires_at FROM public_download_links
+                   WHERE revoked_at IS NULL AND expires_at IS NOT NULL"""
             ).fetchall()
+            for row in rows:
+                exp_dt = self._parse_iso_utc(row["expires_at"])
+                if exp_dt is not None and exp_dt <= now_dt:
+                    expired_ids.append(str(row["id"]))
         count = 0
-        for row in rows:
-            res = self.revoke(str(row["id"]))
+        for row_id in expired_ids:
+            res = self.revoke(row_id)
             if res.get("revoked"):
                 count += 1
+        self._schedule_next_expiry()
         return count
 
     def create(
@@ -141,6 +189,7 @@ class PublicDownloadLinks:
         if normalized_provider not in {"telegram", "rclone", "download_zip"}:
             raise ValueError("Sumber unduhan tidak valid untuk link publik.")
         self.purge_expired()
+        expires_at: str | None = None
         with self._lock, self._db() as db:
             existing = db.execute(
                 """SELECT id,token,file_name,public_base_url,created_at,expires_at
@@ -183,10 +232,8 @@ class PublicDownloadLinks:
                     expires_at,
                 ),
             )
-        if ttl_seconds and int(ttl_seconds) > 0:
-            timer = threading.Timer(int(ttl_seconds) + 1, self.purge_expired)
-            timer.daemon = True
-            timer.start()
+        if expires_at is not None:
+            self._schedule_next_expiry()
         result = {
             "id": link_id,
             "token": token,
@@ -198,7 +245,12 @@ class PublicDownloadLinks:
             result["expires_at"] = expires_at
         return result
 
-    def active_links(self) -> list[dict[str, str]]:
+    def active_links(
+        self,
+        *,
+        providers: set[str] | tuple[str, ...] | None = None,
+        exclude_providers: set[str] | tuple[str, ...] | None = None,
+    ) -> list[dict[str, str]]:
         self.purge_expired()
         with self._lock, self._db() as db:
             rows = db.execute(
@@ -206,7 +258,18 @@ class PublicDownloadLinks:
                    FROM public_download_links WHERE revoked_at IS NULL
                    ORDER BY created_at DESC,id DESC"""
             ).fetchall()
-        return [dict(row) for row in rows]
+        include_set = {str(item).strip().lower() for item in providers} if providers is not None else None
+        exclude_set = {str(item).strip().lower() for item in exclude_providers} if exclude_providers is not None else set()
+        items: list[dict[str, str]] = []
+        for row in rows:
+            item = dict(row)
+            prov = str(item.get("provider") or "").strip().lower()
+            if include_set is not None and prov not in include_set:
+                continue
+            if prov in exclude_set:
+                continue
+            items.append(item)
+        return items
 
     def public_file(self, token: str) -> dict[str, str] | None:
         if not token or len(token) > 100:
@@ -232,14 +295,27 @@ class PublicDownloadLinks:
             return None
         return {"path": str(resolved), "file_name": str(row["file_name"])}
 
-    def revoke(self, link_id: str) -> dict[str, str | bool]:
+    def revoke(
+        self,
+        link_id: str,
+        *,
+        expected_job_id: str | None = None,
+        expected_provider: str | None = None,
+    ) -> dict[str, str | bool]:
         with self._lock:
             with self._db() as db:
                 row = db.execute(
-                    "SELECT file_path,revoked_at,cleanup_status FROM public_download_links WHERE id=?",
+                    "SELECT file_path,revoked_at,cleanup_status,job_id,provider FROM public_download_links WHERE id=?",
                     (str(link_id),),
                 ).fetchone()
                 if row is None:
+                    return {"revoked": False, "cleanup_status": "not_found"}
+                if expected_job_id is not None and str(row["job_id"]) != str(expected_job_id):
+                    return {"revoked": False, "cleanup_status": "not_found"}
+                if (
+                    expected_provider is not None
+                    and str(row["provider"]).strip().lower() != str(expected_provider).strip().lower()
+                ):
                     return {"revoked": False, "cleanup_status": "not_found"}
                 relative_path = str(row["file_path"])
                 if row["revoked_at"] is None:
@@ -277,6 +353,7 @@ class PublicDownloadLinks:
                     "UPDATE public_download_links SET cleanup_status=? WHERE file_path=?",
                     (status, relative_path),
                 )
+            self._schedule_next_expiry()
             return {"revoked": True, "cleanup_status": status}
 
     def _has_symlink_ancestor(self, path: Path) -> bool:

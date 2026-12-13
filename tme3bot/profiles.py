@@ -698,13 +698,18 @@ def build_profile_runtime(
             config, "tdl_upload_progress_stall_timeout_seconds", 60
         ),
     )
-    export_service = ExportService(config, state_store, export_tdl_client)
-    download_service = BatchDownloadService(
-        config, state_store, download_tdl_client, progress_tracker=download_progress
-    )
-    leave_service = LeaveService(config)
     locks = operation_locks or (threading.RLock(), threading.RLock())
     upload_lock = upload_operation_lock or threading.RLock()
+    export_service = ExportService(config, state_store, export_tdl_client)
+    download_service = BatchDownloadService(
+        config,
+        state_store,
+        download_tdl_client,
+        progress_tracker=download_progress,
+        export_tdl_client=export_tdl_client,
+        export_operation_lock=locks[0],
+    )
+    leave_service = LeaveService(config)
     return ProfileRuntime(
         name=profile_name,
         config=config,

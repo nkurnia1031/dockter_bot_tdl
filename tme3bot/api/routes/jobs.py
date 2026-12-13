@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import inspect
+import re
 import time
 from typing import Any
 
@@ -10,7 +12,8 @@ from tme3bot.api.activity import track_activity_jobs
 from tme3bot.api.schemas import JobEventListResponse, JobListResponse, JobResponse, ObjectResponse, WorkerEventRequest
 from tme3bot.chat_refs import normalize_tdl_chat_ref
 from tme3bot.domain.models import DomainError, JobEvent, JobStatus, utc_now
-from tme3bot.worker_registry import worker_names_for_config
+from tme3bot.infrastructure.http_client import JsonHttpError
+from tme3bot.worker_registry import WorkerRegistry, worker_names_for_config
 
 
 def _worker_names_for_context(context, selected=None):
@@ -907,12 +910,18 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
         return {"ok": True, "accepted": bool(accepted), "job": job_dict(job)}
 
 
-    def _resolve_single_json_download_job(job_id: str) -> tuple[str, str]:
-        job = context.control_plane.get_job(job_id)
-        if job is None:
-            raise DomainError("JOB_NOT_FOUND", "Job tidak ditemukan.", status_code=404)
+    def _resolve_single_json_download_job(
+        actor, job_id: str, *, require_succeeded: bool = False
+    ) -> tuple[Any, str, str]:
+        job = _owned_job(context, actor, job_id)
         if job.kind != "download":
             raise DomainError("JOB_NOT_DOWNLOAD", "Fitur link arsip hanya untuk job download.", status_code=400)
+        if require_succeeded and job.status != JobStatus.SUCCEEDED:
+            raise DomainError(
+                "JOB_NOT_SUCCEEDED",
+                "Link arsip hanya dapat dibuat setelah download selesai berhasil.",
+                status_code=409,
+            )
         payload = job.payload if isinstance(job.payload, dict) else {}
         keys = payload.get("artifact_keys") if isinstance(payload.get("artifact_keys"), list) else []
         if len(keys) != 1 or not str(keys[0] or "").strip():
@@ -920,42 +929,94 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
         worker_name = str(job.worker or "").strip()
         if not worker_name:
             raise DomainError("WORKER_NOT_SET", "Worker job tidak diketahui.", status_code=400)
-        return worker_name, str(keys[0]).strip()
+        return job, worker_name, str(keys[0]).strip()
+
+    def _resolve_worker_public_base_url(worker_name: str) -> str:
+        registry = context.worker_registry
+        record = registry.get(worker_name) if registry is not None else None
+        if not isinstance(record, dict):
+            raise DomainError(
+                "PUBLIC_DOWNLOAD_ORIGIN_UNAVAILABLE",
+                "Worker tujuan tidak ditemukan.",
+                status_code=409,
+            )
+        normalize = getattr(registry, "_normalize_public_url", None)
+        if not callable(normalize):
+            normalize = WorkerRegistry._normalize_public_url
+        for candidate in (record.get("public_url"), record.get("url")):
+            raw = str(candidate or "").strip()
+            if not raw:
+                continue
+            try:
+                normalized = normalize(raw)
+            except ValueError:
+                continue
+            if normalized:
+                return normalized
+        raise DomainError(
+            "PUBLIC_DOWNLOAD_ORIGIN_UNAVAILABLE",
+            "Domain HTTPS publik belum diatur untuk worker yang dipilih.",
+            status_code=409,
+        )
+
+    def _reraise_archive_link_error(exc: Exception, *, default_code: str) -> None:
+        if isinstance(exc, DomainError):
+            raise exc
+        if isinstance(exc, JsonHttpError):
+            payload = exc.payload if isinstance(exc.payload, dict) else {}
+            err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+            raw_status = int(getattr(exc, "status", 502) or 502)
+            code = str(err.get("code") or default_code)
+            message = str(err.get("message") or exc)
+            status_code = raw_status if raw_status in {404, 409, 422, 503, 504} else 502
+            raise DomainError(code, message, status_code=status_code) from exc
+        raise DomainError(default_code, str(exc), status_code=502) from exc
 
     @app.get("/api/v1/jobs/{job_id}/download-link", response_model=ObjectResponse)
-    def get_job_download_archive_link(job_id: str, _actor=Depends(current_actor)):
-        worker_name, artifact_key = _resolve_single_json_download_job(job_id)
+    def get_job_download_archive_link(job_id: str, actor=Depends(current_actor)):
+        job, worker_name, artifact_key = _resolve_single_json_download_job(actor, job_id)
         fn = getattr(context.worker_dispatcher, "download_archive_link_status", None)
         if not callable(fn):
             raise DomainError("WORKER_UPDATE_REQUIRED", "Gateway belum mendukung cek link arsip.", status_code=409)
+        params = inspect.signature(fn).parameters
         try:
-            data = fn(worker_name, job_id, artifact_key)
+            if "profile" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                data = fn(worker_name, job_id, artifact_key, profile=job.profile)
+            else:
+                data = fn(worker_name, job_id, artifact_key)
         except Exception as exc:
-            raise DomainError("DOWNLOAD_ARCHIVE_STATUS_FAILED", str(exc), status_code=502) from exc
+            _reraise_archive_link_error(exc, default_code="DOWNLOAD_ARCHIVE_STATUS_FAILED")
         return {"ok": True, "data": data}
 
     @app.post("/api/v1/jobs/{job_id}/download-link", response_model=ObjectResponse)
-    def create_job_download_archive_link(job_id: str, _actor=Depends(current_actor)):
-        worker_name, artifact_key = _resolve_single_json_download_job(job_id)
+    def create_job_download_archive_link(job_id: str, actor=Depends(current_actor)):
+        job, worker_name, artifact_key = _resolve_single_json_download_job(
+            actor, job_id, require_succeeded=True
+        )
         fn = getattr(context.worker_dispatcher, "create_download_archive_link", None)
         if not callable(fn):
             raise DomainError("WORKER_UPDATE_REQUIRED", "Gateway belum mendukung pembuatan link arsip.", status_code=409)
+        public_base_url = _resolve_worker_public_base_url(worker_name)
+        params = inspect.signature(fn).parameters
         try:
-            data = fn(worker_name, job_id, artifact_key)
+            if "profile" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                data = fn(worker_name, job_id, artifact_key, public_base_url, profile=job.profile)
+            else:
+                data = fn(worker_name, job_id, artifact_key, public_base_url)
         except Exception as exc:
-            msg = str(exc)
-            code = 404 if "tidak lagi tersedia" in msg.lower() else 502
-            raise DomainError("DOWNLOAD_ARCHIVE_CREATE_FAILED", msg, status_code=code) from exc
+            _reraise_archive_link_error(exc, default_code="DOWNLOAD_ARCHIVE_CREATE_FAILED")
         return {"ok": True, "data": data}
 
     @app.delete("/api/v1/jobs/{job_id}/download-link/{link_id}", response_model=ObjectResponse)
-    def delete_job_download_archive_link(job_id: str, link_id: str, _actor=Depends(current_actor)):
-        worker_name, _ = _resolve_single_json_download_job(job_id)
-        fn = getattr(context.worker_dispatcher, "revoke_public_download_link", None)
+    def delete_job_download_archive_link(job_id: str, link_id: str, actor=Depends(current_actor)):
+        if not re.fullmatch(r"[0-9a-f-]{36}", link_id):
+            raise DomainError("PUBLIC_DOWNLOAD_NOT_FOUND", "Link unduhan tidak ditemukan.", status_code=404)
+        _, worker_name, _ = _resolve_single_json_download_job(actor, job_id)
+        fn = getattr(context.worker_dispatcher, "revoke_download_archive_link", None)
         if not callable(fn):
             raise DomainError("WORKER_UPDATE_REQUIRED", "Gateway belum mendukung penghapusan link arsip.", status_code=409)
         try:
-            data = fn(worker_name, link_id)
+            data = fn(worker_name, job_id, link_id)
         except Exception as exc:
-            raise DomainError("DOWNLOAD_ARCHIVE_DELETE_FAILED", str(exc), status_code=502) from exc
+            _reraise_archive_link_error(exc, default_code="DOWNLOAD_ARCHIVE_DELETE_FAILED")
         return {"ok": True, "data": data}

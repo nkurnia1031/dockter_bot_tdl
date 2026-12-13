@@ -3,7 +3,7 @@
   import { Modal, Toast } from 'flowbite-svelte';
   import { modalMotion } from '$lib/motion';
   import { AlertTriangle, ClipboardList, Copy, Download, FileText, RefreshCw, SquareTerminal, XCircle } from '@lucide/svelte';
-  import { api, post } from '$lib/api';
+  import { api, post, type ApiError } from '$lib/api';
   import { gatewayMode } from '$lib/gateway-mode.svelte';
   import { computePollDelayMs, jobMonitor } from '$lib/job-monitor.svelte';
   import { formatBytes, formatDate, jobMessage, textValue } from '$lib/presentation';
@@ -58,63 +58,79 @@
     return Array.isArray(keys) && keys.length === 1 && Boolean(String(keys[0] || '').trim());
   }
 
-  async function createDownloadArchiveLink(job: Job) {
-    const prev = archiveLinks[job.id];
+  function setArchiveLink(jobId: string, patch: Partial<ArchiveLinkState>) {
+    const prev = archiveLinks[jobId];
     archiveLinks = {
       ...archiveLinks,
-      [job.id]: { available: prev?.available ?? true, file_count: prev?.file_count ?? 0, link: prev?.link ?? null, loading: true, checked: prev?.checked },
+      [jobId]: {
+        available: prev?.available ?? true,
+        file_count: prev?.file_count ?? 0,
+        link: prev?.link ?? null,
+        loading: prev?.loading ?? false,
+        checked: prev?.checked ?? false,
+        ...patch,
+      },
     };
+  }
+
+  async function checkDownloadArchiveLink(job: Job) {
+    if (!isSingleJsonDownloadJob(job)) return;
     try {
       const res = await api<{ ok: boolean; data: { available: boolean; file_count: number; link: ArchiveLinkState['link'] } }>(
-        `/api/v1/jobs/${encodeURIComponent(job.id)}/download-link`,
+        `/jobs/${encodeURIComponent(job.id)}/download-link`,
+        { quiet: true },
+      );
+      setArchiveLink(job.id, {
+        available: Boolean(res.data?.available),
+        file_count: Number(res.data?.file_count || 0),
+        link: res.data?.link ?? null,
+        loading: false,
+        checked: true,
+        error: undefined,
+      });
+    } catch {
+      // Passive status check should never interrupt opening the job report.
+    }
+  }
+
+  async function createDownloadArchiveLink(job: Job) {
+    setArchiveLink(job.id, { loading: true, error: undefined });
+    try {
+      const res = await api<{ ok: boolean; data: { available: boolean; file_count: number; link: ArchiveLinkState['link'] } }>(
+        `/jobs/${encodeURIComponent(job.id)}/download-link`,
         { method: 'POST' },
       );
-      archiveLinks = {
-        ...archiveLinks,
-        [job.id]: {
-          available: Boolean(res.data?.available),
-          file_count: Number(res.data?.file_count || 0),
-          link: res.data?.link ?? null,
-          loading: false,
-          checked: true,
-        },
-      };
+      setArchiveLink(job.id, {
+        available: Boolean(res.data?.available),
+        file_count: Number(res.data?.file_count || 0),
+        link: res.data?.link ?? null,
+        loading: false,
+        checked: true,
+      });
     } catch (cause) {
+      const apiErr = cause as ApiError;
       const msg = cause instanceof Error ? cause.message : 'Gagal membuat link download.';
-      const unavailable = msg.toLowerCase().includes('tidak lagi tersedia') || msg.toLowerCase().includes('not found');
-      archiveLinks = {
-        ...archiveLinks,
-        [job.id]: {
-          available: unavailable ? false : (prev?.available ?? true),
-          file_count: 0,
-          link: null,
-          loading: false,
-          checked: true,
-          error: msg,
-        },
-      };
+      const unavailable = apiErr?.status === 404 || apiErr?.code === 'DOWNLOAD_ARCHIVE_UNAVAILABLE';
+      setArchiveLink(job.id, {
+        available: unavailable ? false : archiveLinks[job.id]?.available ?? true,
+        file_count: unavailable ? 0 : archiveLinks[job.id]?.file_count ?? 0,
+        link: unavailable ? null : archiveLinks[job.id]?.link ?? null,
+        loading: false,
+        checked: unavailable ? true : archiveLinks[job.id]?.checked ?? false,
+        error: msg,
+      });
       if (!unavailable) error = msg;
     }
   }
 
   async function deleteDownloadArchiveLink(job: Job, linkId: string) {
-    const prev = archiveLinks[job.id];
-    archiveLinks = {
-      ...archiveLinks,
-      [job.id]: { available: prev?.available ?? true, file_count: prev?.file_count ?? 0, link: prev?.link ?? null, loading: true, checked: true },
-    };
+    setArchiveLink(job.id, { loading: true, checked: true, error: undefined });
     try {
-      await api(`/api/v1/jobs/${encodeURIComponent(job.id)}/download-link/${encodeURIComponent(linkId)}`, { method: 'DELETE' });
-      archiveLinks = {
-        ...archiveLinks,
-        [job.id]: { available: prev?.available ?? true, file_count: prev?.file_count ?? 0, link: null, loading: false, checked: true },
-      };
+      await api(`/jobs/${encodeURIComponent(job.id)}/download-link/${encodeURIComponent(linkId)}`, { method: 'DELETE' });
+      setArchiveLink(job.id, { link: null, loading: false, checked: true });
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Gagal menghapus link download.';
-      archiveLinks = {
-        ...archiveLinks,
-        [job.id]: { available: prev?.available ?? true, file_count: prev?.file_count ?? 0, link: prev?.link ?? null, loading: false, checked: true },
-      };
+      setArchiveLink(job.id, { loading: false, checked: true });
     }
   }
   let reconcilingStorageItems = $state<Record<string, boolean>>({});
@@ -496,6 +512,9 @@
     liveLog = null;
     detailTab = 'summary';
     reportOpen = true;
+    if (isSingleJsonDownloadJob(job) && !archiveLinks[job.id]?.checked) {
+      void checkDownloadArchiveLink(job);
+    }
     await loadEvents();
     schedulePolling();
   }
@@ -843,7 +862,7 @@
             {@const arc = archiveLinks[job.id]}
             {#if arc?.link}
               <a href={arc.link.url} target="_blank" rel="noopener" class="button secondary" title="Berlaku 1 jam (otomatis terhapus)"><Download size={15}/>Unduh ZIP</a>
-              <button class="button secondary" onclick={() => navigator.clipboard?.writeText(arc.link!.url)} title="Salin link download"><Copy size={15}/>Salin</button>
+              <button class="button secondary" onclick={() => void copy(arc.link!.url)} title="Salin link download"><Copy size={15}/>Salin</button>
               <button class="button secondary" onclick={() => deleteDownloadArchiveLink(job, arc.link!.id)} disabled={Boolean(arc.loading)} title="Hapus file ZIP sementara"><XCircle size={15}/>Hapus Link</button>
             {:else}
               <button class="button secondary" onclick={() => createDownloadArchiveLink(job)} disabled={Boolean(arc?.loading) || Boolean(arc?.checked && !arc?.available)} title={arc?.checked && !arc?.available ? 'Folder/file hasil download tidak lagi tersedia di worker' : 'Buat arsip ZIP sementara (otomatis terhapus dalam 1 jam)'}>

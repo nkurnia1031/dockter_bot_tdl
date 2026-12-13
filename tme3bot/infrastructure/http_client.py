@@ -31,7 +31,9 @@ from tme3bot.domain.worker_contract import (
     WORKER_JOB_CAPABILITIES,
     require_worker_contract,
 )
+from tme3bot.domain.models import DomainError
 from tme3bot.profile_provisioning import profile_transfer_is_secure
+from tme3bot.worker_registry import WorkerRegistry
 
 
 # Cloudflare rejects urllib's generic Python-urllib value on worker hostnames.
@@ -976,11 +978,42 @@ class WorkerHttpDispatcher:
             timeout=30,
         )
 
-    def download_archive_link_status(self, worker: str, job_id: str, artifact_key: str) -> dict[str, Any]:
+    def _resolve_worker_public_base_url(
+        self, record: dict[str, Any], override: str = ""
+    ) -> str:
+        normalize = getattr(self.worker_registry, "_normalize_public_url", None)
+        if not callable(normalize):
+            normalize = WorkerRegistry._normalize_public_url
+        candidates: list[str] = []
+        if str(override or "").strip():
+            candidates.append(str(override).strip())
+        elif str(record.get("public_url") or "").strip():
+            candidates.append(str(record["public_url"]).strip())
+        elif str(record.get("url") or "").strip():
+            candidates.append(str(record["url"]).strip())
+        for raw in candidates:
+            try:
+                normalized = normalize(raw)
+            except ValueError:
+                continue
+            if normalized:
+                return normalized
+        raise DomainError(
+            "PUBLIC_DOWNLOAD_ORIGIN_UNAVAILABLE",
+            "Domain HTTPS publik belum diatur untuk worker yang dipilih.",
+            status_code=409,
+        )
+
+    def download_archive_link_status(
+        self, worker: str, job_id: str, artifact_key: str, *, profile: str = ""
+    ) -> dict[str, Any]:
         record = self.worker_registry.get(worker)
         if not record:
             raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
         qs = f"job_id={quote(str(job_id), safe='')}&artifact_key={quote(str(artifact_key), safe='')}"
+        clean_profile = str(profile or "").strip()
+        if clean_profile:
+            qs += f"&profile={quote(clean_profile, safe='')}"
         return request_json(
             str(record["url"]), str(record["token"]), "GET",
             f"/internal/v1/downloads/archive-link?{qs}",
@@ -988,17 +1021,43 @@ class WorkerHttpDispatcher:
         )
 
     def create_download_archive_link(
-        self, worker: str, job_id: str, artifact_key: str, public_base_url: str = ""
+        self,
+        worker: str,
+        job_id: str,
+        artifact_key: str,
+        public_base_url: str = "",
+        *,
+        profile: str = "",
     ) -> dict[str, Any]:
         record = self.worker_registry.get(worker)
         if not record:
             raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
-        base = str(public_base_url or record.get("url") or "").strip().rstrip("/")
+        base = self._resolve_worker_public_base_url(record, public_base_url)
+        payload: dict[str, Any] = {
+            "job_id": str(job_id),
+            "artifact_key": str(artifact_key),
+            "public_base_url": base,
+        }
+        clean_profile = str(profile or "").strip()
+        if clean_profile:
+            payload["profile"] = clean_profile
         return request_json(
             str(record["url"]), str(record["token"]), "POST",
             "/internal/v1/downloads/archive-link",
-            {"job_id": str(job_id), "artifact_key": str(artifact_key), "public_base_url": base},
+            payload,
             timeout=300,
+        )
+
+    def revoke_download_archive_link(
+        self, worker: str, job_id: str, link_id: str
+    ) -> dict[str, Any]:
+        record = self.worker_registry.get(worker)
+        if not record:
+            raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
+        return request_json(
+            str(record["url"]), str(record["token"]), "DELETE",
+            f"/internal/v1/downloads/archive-link/{quote(str(link_id), safe='')}?job_id={quote(str(job_id), safe='')}",
+            timeout=30,
         )
 
     def storage_move_cleanup(

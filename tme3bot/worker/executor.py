@@ -4,13 +4,14 @@ import hashlib
 import json
 import logging
 import mimetypes
+import os
 import re
 import shutil
 import tempfile
 import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from pathlib import Path
@@ -240,6 +241,7 @@ class WorkerJobExecutor(
         self._cancel_confirmed: set[str] = set()
         self._finalizing: set[str] = set()
         self._rclone_storage_lock = threading.RLock()
+        self._archive_link_lock = threading.RLock()
         # Pause/resume process callbacks must complete in the same order as
         # their state changes. Cancellation deliberately does not acquire this
         # lock, so a slow process callback cannot delay Stop.
@@ -464,7 +466,7 @@ class WorkerJobExecutor(
         return self.aria2_runtime.pikpak_batch_control(batch_id, action)
 
     def storage_download_links(self) -> list[dict[str, str]]:
-        return self.public_download_links.active_links()
+        return self.public_download_links.active_links(exclude_providers={"download_zip"})
 
     def storage_download_public_file(self, token: str) -> dict[str, str] | None:
         return self.public_download_links.public_file(token)
@@ -472,40 +474,156 @@ class WorkerJobExecutor(
     def revoke_storage_download_link(self, link_id: str) -> dict[str, str | bool]:
         return self.public_download_links.revoke(link_id)
 
-    def _resolve_download_artifact_dir(self, artifact_key: str) -> Path | None:
-        from tme3bot.names import extract_named_export_folder
-        raw_name = Path(str(artifact_key or "").strip()).name
-        if not raw_name or not raw_name.endswith(".json"):
-            return None
-        download_root = Path(self.config.download_root)
-        named_folder = extract_named_export_folder(raw_name)
-        if named_folder:
-            candidate = download_root / "berlabel" / named_folder
-        else:
-            candidate = download_root / "biasa" / Path(raw_name).stem
-        if not candidate.is_dir():
-            return None
-        return candidate
+    def revoke_download_archive_link(self, job_id: str, link_id: str) -> dict[str, str | bool]:
+        return self.public_download_links.revoke(
+            link_id,
+            expected_job_id=str(job_id),
+            expected_provider="download_zip",
+        )
 
-    def download_archive_link_status(self, job_id: str, artifact_key: str) -> dict[str, Any]:
-        target_dir = self._resolve_download_artifact_dir(artifact_key)
-        files = [f for f in target_dir.rglob("*") if f.is_file()] if target_dir is not None else []
+    @staticmethod
+    def _format_public_download_link(item: dict[str, str]) -> dict[str, Any]:
+        base = str(item["public_base_url"]).rstrip("/")
+        return {
+            "id": item["id"],
+            "file_name": item["file_name"],
+            "url": f"{base}/public/download/{item['token']}",
+            "created_at": item["created_at"],
+            "expires_at": item.get("expires_at"),
+        }
+
+    def _workspace_root_resolved(self) -> Path:
+        return Path(getattr(self.config, "utility_workspace_root", "/workspace")).resolve()
+
+    @staticmethod
+    def _safe_workspace_dir(path: Path, workspace_root: Path) -> Path | None:
+        if path.is_symlink():
+            return None
+        abs_path = Path(os.path.abspath(path))
+        try:
+            relative = abs_path.relative_to(workspace_root)
+        except ValueError:
+            return None
+        if any(part in {"", ".", ".."} for part in relative.parts):
+            return None
+        current = workspace_root
+        if current.is_symlink():
+            return None
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                return None
+        try:
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(workspace_root)
+        except (OSError, ValueError):
+            return None
+        if not resolved.is_dir():
+            return None
+        return resolved
+
+    @staticmethod
+    def _collect_safe_archive_files(target_dir: Path, workspace_root: Path) -> list[Path]:
+        files: list[Path] = []
+        for item in sorted(target_dir.rglob("*")):
+            if item.is_symlink():
+                continue
+            try:
+                rel = item.relative_to(target_dir)
+            except ValueError:
+                continue
+            if any(part in {"", ".", ".."} for part in rel.parts):
+                continue
+            cur = target_dir
+            has_symlink_parent = False
+            for part in rel.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    has_symlink_parent = True
+                    break
+            if has_symlink_parent:
+                continue
+            try:
+                resolved = item.resolve(strict=True)
+                resolved.relative_to(target_dir)
+                resolved.relative_to(workspace_root)
+            except (OSError, ValueError):
+                continue
+            if resolved.is_file():
+                files.append(resolved)
+        return files
+
+    def _profile_session_config(self, profile: str | None) -> Any:
+        profile_name = str(profile or "").strip().lower()
+        profile_manager = getattr(self, "profile_manager", None)
+        if profile_name and profile_manager is not None:
+            try:
+                return profile_manager.session_config(profile_name)
+            except Exception:
+                return self.config
+        return self.config
+
+    def _resolve_download_artifact_dir(
+        self, artifact_key: str, *, profile: str | None = None
+    ) -> Path | None:
+        from tme3bot.url_parser import slugify_label
+
+        raw_name = str(artifact_key or "").strip()
+        if (
+            not raw_name
+            or "/" in raw_name
+            or "\\" in raw_name
+            or Path(raw_name).name != raw_name
+            or not raw_name.lower().endswith(".json")
+        ):
+            return None
+        profile_config = self._profile_session_config(profile)
+        download_root = Path(profile_config.download_root)
+        workspace_root = self._workspace_root_resolved()
+        folder_slug = slugify_label(Path(raw_name).stem) or "tanpa-label"
+
+        has_label = False
+        done_dir_raw = getattr(profile_config, "export_done_dir", None)
+        if done_dir_raw is not None:
+            try:
+                done_dir = Path(done_dir_raw).resolve(strict=False)
+                done_json = Path(done_dir_raw) / raw_name
+                if not done_json.is_symlink() and done_json.is_file():
+                    resolved_json = done_json.resolve(strict=True)
+                    resolved_json.relative_to(done_dir)
+                    payload = json.loads(resolved_json.read_text(encoding="utf-8"))
+                    if isinstance(payload, dict) and isinstance(payload.get("tme3bot"), dict):
+                        has_label = bool(payload["tme3bot"].get("label"))
+            except (OSError, ValueError):
+                has_label = False
+
+        order = ("berlabel", "biasa") if has_label else ("biasa", "berlabel")
+        for bucket in order:
+            candidate = download_root / bucket / folder_slug
+            safe = self._safe_workspace_dir(candidate, workspace_root)
+            if safe is not None:
+                return safe
+        return None
+
+    def download_archive_link_status(
+        self, job_id: str, artifact_key: str, *, profile: str | None = None
+    ) -> dict[str, Any]:
+        workspace_root = self._workspace_root_resolved()
+        target_dir = self._resolve_download_artifact_dir(artifact_key, profile=profile)
+        files = (
+            self._collect_safe_archive_files(target_dir, workspace_root)
+            if target_dir is not None
+            else []
+        )
         active = next(
             (
-                item for item in self.public_download_links.active_links()
-                if item.get("job_id") == str(job_id) and item.get("provider") == "download_zip"
+                item
+                for item in self.public_download_links.active_links(providers={"download_zip"})
+                if item.get("job_id") == str(job_id)
             ),
             None,
         )
-        link_payload = None
-        if active is not None:
-            link_payload = {
-                "id": active["id"],
-                "file_name": active["file_name"],
-                "url": f"{active['public_base_url']}/public/downloads/{active['token']}",
-                "created_at": active["created_at"],
-                "expires_at": active.get("expires_at"),
-            }
+        link_payload = self._format_public_download_link(active) if active is not None else None
         return {
             "available": bool(target_dir is not None and len(files) > 0),
             "file_count": len(files),
@@ -520,43 +638,67 @@ class WorkerJobExecutor(
         *,
         public_base_url: str,
         ttl_seconds: int = 3600,
+        profile: str | None = None,
     ) -> dict[str, Any]:
         import zipfile
-        status = self.download_archive_link_status(job_id, artifact_key)
-        if status.get("link") is not None:
-            return status
-        target_dir = self._resolve_download_artifact_dir(artifact_key)
-        if target_dir is None:
-            raise ValueError("Folder hasil download tidak lagi tersedia di worker.")
-        files = [f for f in sorted(target_dir.rglob("*")) if f.is_file()]
-        if not files:
-            raise ValueError("File hasil download tidak lagi tersedia di worker.")
-        tmp_dir = Path(self.config.download_root) / ".tmp-download-zips"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", target_dir.name).strip("._-") or "download"
-        zip_path = tmp_dir / f"{safe_stem}_{str(job_id)[:8]}.zip"
-        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
-            for item in files:
-                zf.write(item, arcname=item.relative_to(target_dir).as_posix())
-        created = self.public_download_links.create(
-            zip_path,
-            public_base_url=public_base_url,
-            job_id=job_id,
-            provider="download_zip",
-            ttl_seconds=ttl_seconds,
-        )
-        return {
-            "available": True,
-            "file_count": len(files),
-            "folder_name": target_dir.name,
-            "link": {
-                "id": created["id"],
-                "file_name": created["file_name"],
-                "url": f"{created['public_base_url']}/public/downloads/{created['token']}",
-                "created_at": created["created_at"],
-                "expires_at": created.get("expires_at"),
-            },
-        }
+
+        normalized_base_url = PublicDownloadLinks.normalize_public_base_url(public_base_url)
+        lock = getattr(self, "_archive_link_lock", None) or nullcontext()
+        with lock:
+            status = self.download_archive_link_status(job_id, artifact_key, profile=profile)
+            if status.get("link") is not None:
+                return status
+            workspace_root = self._workspace_root_resolved()
+            target_dir = self._resolve_download_artifact_dir(artifact_key, profile=profile)
+            if target_dir is None:
+                raise FileNotFoundError("Folder hasil download tidak lagi tersedia di worker.")
+            files = self._collect_safe_archive_files(target_dir, workspace_root)
+            if not files:
+                raise FileNotFoundError("File hasil download tidak lagi tersedia di worker.")
+
+            tmp_dir = workspace_root / ".tmp-download-zips"
+            if tmp_dir.is_symlink():
+                raise ValueError("Direktori sementara ZIP tidak aman.")
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            safe_tmp_dir = self._safe_workspace_dir(tmp_dir, workspace_root)
+            if safe_tmp_dir is None:
+                raise ValueError("Direktori sementara ZIP berada di luar Workspace.")
+
+            safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", target_dir.name).strip("._-") or "download"
+            job_digest = hashlib.sha256(str(job_id).encode("utf-8")).hexdigest()[:8]
+            zip_path = safe_tmp_dir / f"{safe_stem}_{job_digest}.zip"
+            if zip_path.is_symlink():
+                raise ValueError("Target arsip ZIP tidak valid.")
+
+            fd, raw_tmp = tempfile.mkstemp(prefix=".zip-", suffix=".tmp", dir=str(safe_tmp_dir))
+            tmp_zip = Path(raw_tmp)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    with zipfile.ZipFile(handle, "w", compression=zipfile.ZIP_STORED) as zf:
+                        for item in files:
+                            zf.write(item, arcname=item.relative_to(target_dir).as_posix())
+                os.replace(tmp_zip, zip_path)
+            except Exception:
+                tmp_zip.unlink(missing_ok=True)
+                raise
+
+            try:
+                created = self.public_download_links.create(
+                    zip_path,
+                    public_base_url=normalized_base_url,
+                    job_id=job_id,
+                    provider="download_zip",
+                    ttl_seconds=ttl_seconds,
+                )
+            except Exception:
+                zip_path.unlink(missing_ok=True)
+                raise
+            return {
+                "available": True,
+                "file_count": len(files),
+                "folder_name": target_dir.name,
+                "link": self._format_public_download_link(created),
+            }
 
     def start(self) -> None:
         # Vault bundles are distributed only by an explicit operator action.
@@ -3853,7 +3995,7 @@ class WorkerJobExecutor(
 
         chat_ref = str(payload.get("chat_ref") or "").strip()
         if not chat_ref and payload.get("url"):
-            from tme3bot.names import normalize_tdl_chat_ref
+            from tme3bot.chat_refs import normalize_tdl_chat_ref
             chat_ref = normalize_tdl_chat_ref(str(payload["url"]))
         if not chat_ref:
             raise ValueError("Target chat_ref wajib diisi untuk Export Lanjutan.")
@@ -3875,6 +4017,14 @@ class WorkerJobExecutor(
 
         created_artifacts: list[dict[str, Any]] = []
         total_media = 0
+
+        def _exported_chat_id(payload_obj: dict[str, Any], result_obj: Any) -> int:
+            return int(
+                payload_obj.get("id")
+                or (getattr(result_obj, "peer_id", None) if result_obj is not None else None)
+                or (getattr(result_obj, "chat_id", None) if result_obj is not None else None)
+                or 0
+            )
 
         def register_json(
             out_path: Path,
@@ -3913,153 +4063,165 @@ class WorkerJobExecutor(
                 result={"artifact": artifact},
             )
 
+        export_lock = getattr(runtime, "export_operation_lock", None)
         with tempfile.TemporaryDirectory(prefix="tme3bot-adv-export-") as tmp_dir:
             tmp_root = Path(tmp_dir)
-            with self._capture_tdl_output(
-                export_client,
-                command_callback=self._command_callback(profile=execution_profile, runtime="export"),
-            ):
-                if export_mode == "by_date":
-                    raw_path = tmp_root / "range.json"
-                    exported = export_client.export_messages_by_time_raw(
-                        chat_ref,
-                        start_ts,
-                        end_ts,
-                        raw_path,
-                        include_all=False,
-                        with_content=False,
-                    )
-                    source_data = json.loads(raw_path.read_text(encoding="utf-8")) if raw_path.is_file() else {}
-                    source_chat_id = int(source_data.get("id") or exported.chat_id or 0)
-                    grouped = split_messages_by_date(
-                        source_data.get("messages") or [],
-                        date_from=date_from,
-                        date_to=date_to,
-                    )
-                    total_days = len(grouped)
-                    for idx, (day, day_msgs) in enumerate(grouped.items(), start=1):
-                        if job_id in getattr(self, "_cancel_requested", set()):
-                            raise RuntimeError("Export Lanjutan dibatalkan.")
-                        filename = build_date_artifact_filename(label, day)
-                        register_json(pending_dir / filename, source_chat_id, day_msgs)
-                        reporter.report(
-                            phase="exporting",
-                            message=f"Memecah per tanggal: {day} ({idx}/{total_days})",
-                            overall={"current": idx, "total": total_days, "percent": round(idx * 100 / max(1, total_days)), "unit": "tanggal"},
-                            item={"name": filename},
-                        )
-                else:
-                    # channel_discussion mode: export single post_id when given, or list channel posts in date range
-                    posts_path = tmp_root / "channel_posts.json"
-                    if target_post_id is not None:
-                        exported_posts = None
-                        try:
-                            exported_posts = export_client.export_messages(
-                                chat_ref,
-                                target_post_id,
-                                posts_path,
-                                end_id=target_post_id,
-                                with_content=True,
-                                raw=True,
-                                all_messages=True,
-                            )
-                        except (TDLCommandError, RuntimeError):
-                            exported_posts = None
-                        posts_data = json.loads(posts_path.read_text(encoding="utf-8")) if posts_path.is_file() else {}
-                        channel_chat_id = int(
-                            posts_data.get("id")
-                            or (exported_posts.chat_id if exported_posts is not None else 0)
-                            or 0
-                        )
-                        raw_posts = [
-                            m for m in (posts_data.get("messages") or [])
-                            if isinstance(m, dict) and int(m.get("id") or 0) == target_post_id
-                        ]
-                        if not raw_posts:
-                            raw_posts = [{"id": target_post_id, "text": ""}]
-                    else:
-                        exported_posts = export_client.export_messages_by_time_raw(
+            with (export_lock if export_lock is not None else nullcontext()):
+                with self._capture_tdl_output(
+                    export_client,
+                    command_callback=self._command_callback(profile=execution_profile, runtime="export"),
+                ):
+                    if export_mode == "by_date":
+                        raw_path = tmp_root / "range.json"
+                        exported = export_client.export_messages_by_time_raw(
                             chat_ref,
                             start_ts,
                             end_ts,
-                            posts_path,
-                            include_all=True,
-                            with_content=True,
+                            raw_path,
+                            include_all=False,
+                            with_content=False,
                         )
-                        posts_data = json.loads(posts_path.read_text(encoding="utf-8")) if posts_path.is_file() else {}
-                        channel_chat_id = int(posts_data.get("id") or exported_posts.chat_id or 0)
-                        raw_posts = [
-                            m for m in (posts_data.get("messages") or [])
-                            if isinstance(m, dict) and isinstance(m.get("id"), int) and m["id"] > 0
-                        ]
-                        raw_posts.sort(key=lambda m: int(m["id"]))
-                    total_posts = len(raw_posts)
-                    reporter.report(
-                        phase="exporting",
-                        message=(
-                            f"Mengambil post #{target_post_id} dan media discussion..."
-                            if target_post_id is not None
-                            else f"Ditemukan {total_posts} post channel dalam rentang tanggal; mengambil media discussion..."
-                        ),
-                        overall={"current": 0, "total": total_posts, "percent": 0, "unit": "post"},
-                        item={"name": f"Post #{target_post_id}" if target_post_id is not None else chat_ref},
-                        force=True,
-                    )
-                    for idx, post in enumerate(raw_posts, start=1):
-                        if job_id in getattr(self, "_cancel_requested", set()):
-                            raise RuntimeError("Export Lanjutan dibatalkan.")
-                        post_id = int(post["id"])
-                        caption = str(post.get("text") or "")
-                        reply_path = tmp_root / f"reply_{post_id}.json"
-                        try:
-                            reply_res = export_client.export_reply_messages(
-                                chat_ref, post_id, reply_path
+                        source_data = json.loads(raw_path.read_text(encoding="utf-8")) if raw_path.is_file() else {}
+                        source_chat_id = _exported_chat_id(source_data, exported)
+                        grouped = split_messages_by_date(
+                            source_data.get("messages") or [],
+                            date_from=date_from,
+                            date_to=date_to,
+                        )
+                        total_days = len(grouped)
+                        for idx, (day, day_msgs) in enumerate(grouped.items(), start=1):
+                            if self._job_cancelled(job_id):
+                                raise RuntimeError("Export Lanjutan dibatalkan.")
+                            filename = build_date_artifact_filename(label, day)
+                            register_json(pending_dir / filename, source_chat_id, day_msgs)
+                            reporter.report(
+                                phase="exporting",
+                                message=f"Memecah per tanggal: {day} ({idx}/{total_days})",
+                                overall={"current": idx, "total": total_days, "percent": round(idx * 100 / max(1, total_days)), "unit": "tanggal"},
+                                item={"name": filename},
                             )
-                        except (TDLCommandError, RuntimeError):
-                            reply_res = None
-                        if reply_res is not None and reply_path.is_file():
+                    else:
+                        # channel_discussion mode: export single post_id when given, or list channel posts in date range
+                        posts_path = tmp_root / "channel_posts.json"
+                        post_fetch_error: Exception | None = None
+                        if target_post_id is not None:
+                            exported_posts = None
                             try:
-                                reply_data = json.loads(reply_path.read_text(encoding="utf-8"))
-                            except (OSError, ValueError):
-                                reply_data = {}
-                            disc_chat_id = int(reply_data.get("id") or reply_res.chat_id or 0)
-                            disc_msgs = [
-                                extract_exact_media_message(m)
-                                for m in (reply_data.get("messages") or [])
-                                if isinstance(m, dict)
+                                exported_posts = export_client.export_messages(
+                                    chat_ref,
+                                    target_post_id,
+                                    posts_path,
+                                    end_id=target_post_id,
+                                    with_content=True,
+                                    raw=True,
+                                    all_messages=True,
+                                )
+                            except (TDLCommandError, RuntimeError) as exc:
+                                post_fetch_error = exc
+                                exported_posts = None
+                                LOGGER.warning(
+                                    "Gagal mengambil post #%s di %s: %s",
+                                    target_post_id,
+                                    chat_ref,
+                                    exc,
+                                )
+                            posts_data = json.loads(posts_path.read_text(encoding="utf-8")) if posts_path.is_file() else {}
+                            channel_chat_id = _exported_chat_id(posts_data, exported_posts)
+                            raw_posts = [
+                                m for m in (posts_data.get("messages") or [])
+                                if isinstance(m, dict) and int(m.get("id") or 0) == target_post_id
                             ]
-                            disc_msgs = [m for m in disc_msgs if is_media_message(m)]
-                            disc_msgs.sort(key=lambda m: int(m.get("id") or 0))
-                            if disc_msgs and disc_chat_id:
-                                filename = build_post_artifact_filename(
-                                    explicit_label,
-                                    post_id,
-                                    caption,
-                                    fallback_label=fallback_label,
-                                )
-                                register_json(
-                                    pending_dir / filename,
-                                    disc_chat_id,
-                                    disc_msgs,
-                                    extra={"discussion_source": {"chat_ref": chat_ref, "post_id": post_id}},
-                                )
-                        if include_channel_media:
-                            cleaned_post = extract_exact_media_message(post)
-                            if is_media_message(cleaned_post) and channel_chat_id:
-                                post_filename = build_post_artifact_filename(
-                                    explicit_label,
-                                    post_id,
-                                    caption,
-                                    suffix="_post",
-                                    fallback_label=fallback_label,
-                                )
-                                register_json(pending_dir / post_filename, channel_chat_id, [cleaned_post])
+                            if not raw_posts:
+                                raw_posts = [{"id": target_post_id, "text": ""}]
+                        else:
+                            exported_posts = export_client.export_messages_by_time_raw(
+                                chat_ref,
+                                start_ts,
+                                end_ts,
+                                posts_path,
+                                include_all=True,
+                                with_content=True,
+                            )
+                            posts_data = json.loads(posts_path.read_text(encoding="utf-8")) if posts_path.is_file() else {}
+                            channel_chat_id = _exported_chat_id(posts_data, exported_posts)
+                            raw_posts = [
+                                m for m in (posts_data.get("messages") or [])
+                                if isinstance(m, dict) and isinstance(m.get("id"), int) and m["id"] > 0
+                            ]
+                            raw_posts.sort(key=lambda m: int(m["id"]))
+                        total_posts = len(raw_posts)
                         reporter.report(
                             phase="exporting",
-                            message=f"Memproses post #{post_id} ({idx}/{total_posts}) · {len(created_artifacts)} JSON dibuat",
-                            overall={"current": idx, "total": total_posts, "percent": round(idx * 100 / max(1, total_posts)), "unit": "post"},
-                            item={"name": f"Post #{post_id}"},
+                            message=(
+                                f"Mengambil post #{target_post_id} dan media discussion..."
+                                if target_post_id is not None
+                                else f"Ditemukan {total_posts} post channel dalam rentang tanggal; mengambil media discussion..."
+                            ),
+                            overall={"current": 0, "total": total_posts, "percent": 0, "unit": "post"},
+                            item={"name": f"Post #{target_post_id}" if target_post_id is not None else chat_ref},
+                            force=True,
                         )
+                        for idx, post in enumerate(raw_posts, start=1):
+                            if self._job_cancelled(job_id):
+                                raise RuntimeError("Export Lanjutan dibatalkan.")
+                            post_id = int(post["id"])
+                            caption = str(post.get("text") or "")
+                            reply_path = tmp_root / f"reply_{post_id}.json"
+                            try:
+                                reply_res = export_client.export_reply_messages(
+                                    chat_ref, post_id, reply_path
+                                )
+                            except (TDLCommandError, RuntimeError):
+                                reply_res = None
+                            if reply_res is not None and reply_path.is_file():
+                                try:
+                                    reply_data = json.loads(reply_path.read_text(encoding="utf-8"))
+                                except (OSError, ValueError):
+                                    reply_data = {}
+                                disc_chat_id = _exported_chat_id(reply_data, reply_res)
+                                disc_msgs = [
+                                    extract_exact_media_message(m)
+                                    for m in (reply_data.get("messages") or [])
+                                    if isinstance(m, dict)
+                                ]
+                                disc_msgs = [m for m in disc_msgs if is_media_message(m)]
+                                disc_msgs.sort(key=lambda m: int(m.get("id") or 0))
+                                if disc_msgs and disc_chat_id:
+                                    filename = build_post_artifact_filename(
+                                        explicit_label,
+                                        post_id,
+                                        caption,
+                                        fallback_label=fallback_label,
+                                    )
+                                    register_json(
+                                        pending_dir / filename,
+                                        disc_chat_id,
+                                        disc_msgs,
+                                        extra={"discussion_source": {"chat_ref": chat_ref, "post_id": post_id}},
+                                    )
+                            if include_channel_media:
+                                cleaned_post = extract_exact_media_message(post)
+                                if is_media_message(cleaned_post) and channel_chat_id:
+                                    post_filename = build_post_artifact_filename(
+                                        explicit_label,
+                                        post_id,
+                                        caption,
+                                        suffix="_post",
+                                        fallback_label=fallback_label,
+                                    )
+                                    register_json(pending_dir / post_filename, channel_chat_id, [cleaned_post])
+                            reporter.report(
+                                phase="exporting",
+                                message=f"Memproses post #{post_id} ({idx}/{total_posts}) · {len(created_artifacts)} JSON dibuat",
+                                overall={"current": idx, "total": total_posts, "percent": round(idx * 100 / max(1, total_posts)), "unit": "post"},
+                                item={"name": f"Post #{post_id}"},
+                            )
+                        if (
+                            target_post_id is not None
+                            and post_fetch_error is not None
+                            and not created_artifacts
+                        ):
+                            raise post_fetch_error
 
         reporter.report(
             phase="completed",
