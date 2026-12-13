@@ -923,7 +923,7 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
         return worker_name, str(keys[0]).strip()
 
     @app.get("/api/v1/jobs/{job_id}/download-link", response_model=ObjectResponse)
-    def get_job_download_archive_link(job_id: str, _actor=Depends(require_actor)):
+    def get_job_download_archive_link(job_id: str, _actor=Depends(current_actor)):
         worker_name, artifact_key = _resolve_single_json_download_job(job_id)
         fn = getattr(context.worker_dispatcher, "download_archive_link_status", None)
         if not callable(fn):
@@ -935,7 +935,7 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
         return {"ok": True, "data": data}
 
     @app.post("/api/v1/jobs/{job_id}/download-link", response_model=ObjectResponse)
-    def create_job_download_archive_link(job_id: str, _actor=Depends(require_actor)):
+    def create_job_download_archive_link(job_id: str, _actor=Depends(current_actor)):
         worker_name, artifact_key = _resolve_single_json_download_job(job_id)
         fn = getattr(context.worker_dispatcher, "create_download_archive_link", None)
         if not callable(fn):
@@ -949,7 +949,7 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
         return {"ok": True, "data": data}
 
     @app.delete("/api/v1/jobs/{job_id}/download-link/{link_id}", response_model=ObjectResponse)
-    def delete_job_download_archive_link(job_id: str, link_id: str, _actor=Depends(require_actor)):
+    def delete_job_download_archive_link(job_id: str, link_id: str, _actor=Depends(current_actor)):
         worker_name, _ = _resolve_single_json_download_job(job_id)
         fn = getattr(context.worker_dispatcher, "revoke_public_download_link", None)
         if not callable(fn):
