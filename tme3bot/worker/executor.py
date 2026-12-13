@@ -3846,7 +3846,7 @@ class WorkerJobExecutor(
                     )
                     total_days = len(grouped)
                     for idx, (day, day_msgs) in enumerate(grouped.items(), start=1):
-                        if self._is_cancelled(job_id):
+                        if job_id in getattr(self, "_cancel_requested", set()):
                             raise RuntimeError("Export Lanjutan dibatalkan.")
                         filename = build_date_artifact_filename(label, day)
                         register_json(pending_dir / filename, source_chat_id, day_msgs)
@@ -3914,7 +3914,7 @@ class WorkerJobExecutor(
                         force=True,
                     )
                     for idx, post in enumerate(raw_posts, start=1):
-                        if self._is_cancelled(job_id):
+                        if job_id in getattr(self, "_cancel_requested", set()):
                             raise RuntimeError("Export Lanjutan dibatalkan.")
                         post_id = int(post["id"])
                         caption = str(post.get("text") or "")

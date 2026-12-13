@@ -132,12 +132,17 @@ def _extract_raw_media_size(raw_obj: Any) -> int | None:
 
 
 def extract_exact_media_message(msg: dict[str, Any]) -> dict[str, Any]:
-    """Preserve exact media size from raw MTProto payload and strip 'raw'."""
+    """Preserve exact media size and timestamp from raw MTProto payload and strip 'raw'."""
+    raw_obj = msg.get("raw")
     cleaned = {k: v for k, v in msg.items() if k != "raw"}
     if not cleaned.get("size"):
-        exact = _extract_raw_media_size(msg.get("raw"))
+        exact = _extract_raw_media_size(raw_obj)
         if exact is not None:
             cleaned["size"] = exact
+    if not isinstance(cleaned.get("date"), (int, float)) and isinstance(raw_obj, dict):
+        raw_date = raw_obj.get("Date")
+        if isinstance(raw_date, (int, float)) and raw_date > 0:
+            cleaned["date"] = int(raw_date)
     return cleaned
 
 

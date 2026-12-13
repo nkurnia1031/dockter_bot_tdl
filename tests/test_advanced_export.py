@@ -233,3 +233,21 @@ class AdvancedExportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_split_messages_by_date_reads_raw_date_when_top_level_missing():
+    from tme3bot.worker.advanced_export import split_messages_by_date
+    # tdl chat export --raw (without --with-content) puts timestamp in raw.Date only
+    msgs = [
+        {
+            "id": 10114,
+            "type": "message",
+            "file": "video.mp4",
+            "raw": {"Date": 1796618545, "Media": {"Document": {"Size": 7272007}}},
+        }
+    ]
+    grouped = split_messages_by_date(msgs, date_from="2026-12-07", date_to="2026-12-07")
+    assert list(grouped.keys()) == ["2026-12-07"]
+    assert len(grouped["2026-12-07"]) == 1
+    assert grouped["2026-12-07"][0]["size"] == 7272007
+    assert grouped["2026-12-07"][0]["date"] == 1796618545
