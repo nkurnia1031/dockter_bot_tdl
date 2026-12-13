@@ -839,7 +839,7 @@
             <a href={`/pikpak/?worker=${encodeURIComponent(String(job.worker))}&batch=${encodeURIComponent(String(job.progress?.pikpak?.batch_id || job.payload?.batch_id))}`} class="button secondary">Detail di PikPak</a>
           {/if}
           <button class="button secondary" onclick={() => openReport(job)}><FileText size={15}/>Report</button>
-          {#if view === 'history' && isSingleJsonDownloadJob(job)}
+          {#if isSingleJsonDownloadJob(job)}
             {@const arc = archiveLinks[job.id]}
             {#if arc?.link}
               <a href={arc.link.url} target="_blank" rel="noopener" class="button secondary" title="Berlaku 1 jam (otomatis terhapus)"><Download size={15}/>Unduh ZIP</a>
