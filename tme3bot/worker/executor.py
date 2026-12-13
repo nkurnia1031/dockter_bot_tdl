@@ -6,6 +6,7 @@ import logging
 import mimetypes
 import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -3755,6 +3756,12 @@ class WorkerJobExecutor(
         export_mode = str(payload.get("export_mode") or "by_date").strip().lower()
         date_from = payload.get("date_from")
         date_to = payload.get("date_to")
+        raw_post_id = payload.get("post_id")
+        target_post_id: int | None = None
+        if raw_post_id is not None and str(raw_post_id).strip() != "":
+            target_post_id = int(raw_post_id)
+            if target_post_id < 1:
+                raise ValueError("ID post channel harus bilangan positif.")
         include_channel_media = bool(payload.get("include_channel_media", False))
         start_ts, end_ts = parse_date_range_to_unix(date_from, date_to)
 
@@ -3765,7 +3772,9 @@ class WorkerJobExecutor(
         if not chat_ref:
             raise ValueError("Target chat_ref wajib diisi untuk Export Lanjutan.")
 
-        label = str(payload.get("label") or "").strip() or sanitize_label_prefix(chat_ref, fallback="Export")
+        explicit_label = str(payload.get("label") or "").strip()
+        fallback_label = sanitize_label_prefix(chat_ref, fallback="Export")
+        label = explicit_label or fallback_label
         pending_dir = Path(runtime.config.export_pending_dir)
         pending_dir.mkdir(parents=True, exist_ok=True)
         export_client = runtime.export_service.tdl_client
@@ -3848,29 +3857,60 @@ class WorkerJobExecutor(
                             item={"name": filename},
                         )
                 else:
-                    # channel_discussion mode: list channel posts in date range, then export --reply per post
+                    # channel_discussion mode: export single post_id when given, or list channel posts in date range
                     posts_path = tmp_root / "channel_posts.json"
-                    exported_posts = export_client.export_messages_by_time_raw(
-                        chat_ref,
-                        start_ts,
-                        end_ts,
-                        posts_path,
-                        include_all=True,
-                        with_content=True,
-                    )
-                    posts_data = json.loads(posts_path.read_text(encoding="utf-8")) if posts_path.is_file() else {}
-                    channel_chat_id = int(posts_data.get("id") or exported_posts.chat_id or 0)
-                    raw_posts = [
-                        m for m in (posts_data.get("messages") or [])
-                        if isinstance(m, dict) and isinstance(m.get("id"), int) and m["id"] > 0
-                    ]
-                    raw_posts.sort(key=lambda m: int(m["id"]))
+                    if target_post_id is not None:
+                        exported_posts = None
+                        try:
+                            exported_posts = export_client.export_messages(
+                                chat_ref,
+                                target_post_id,
+                                posts_path,
+                                end_id=target_post_id,
+                                with_content=True,
+                                raw=True,
+                                all_messages=True,
+                            )
+                        except (TDLCommandError, RuntimeError):
+                            exported_posts = None
+                        posts_data = json.loads(posts_path.read_text(encoding="utf-8")) if posts_path.is_file() else {}
+                        channel_chat_id = int(
+                            posts_data.get("id")
+                            or (exported_posts.chat_id if exported_posts is not None else 0)
+                            or 0
+                        )
+                        raw_posts = [
+                            m for m in (posts_data.get("messages") or [])
+                            if isinstance(m, dict) and int(m.get("id") or 0) == target_post_id
+                        ]
+                        if not raw_posts:
+                            raw_posts = [{"id": target_post_id, "text": ""}]
+                    else:
+                        exported_posts = export_client.export_messages_by_time_raw(
+                            chat_ref,
+                            start_ts,
+                            end_ts,
+                            posts_path,
+                            include_all=True,
+                            with_content=True,
+                        )
+                        posts_data = json.loads(posts_path.read_text(encoding="utf-8")) if posts_path.is_file() else {}
+                        channel_chat_id = int(posts_data.get("id") or exported_posts.chat_id or 0)
+                        raw_posts = [
+                            m for m in (posts_data.get("messages") or [])
+                            if isinstance(m, dict) and isinstance(m.get("id"), int) and m["id"] > 0
+                        ]
+                        raw_posts.sort(key=lambda m: int(m["id"]))
                     total_posts = len(raw_posts)
                     reporter.report(
                         phase="exporting",
-                        message=f"Ditemukan {total_posts} post channel dalam rentang tanggal; mengambil media discussion...",
+                        message=(
+                            f"Mengambil post #{target_post_id} dan media discussion..."
+                            if target_post_id is not None
+                            else f"Ditemukan {total_posts} post channel dalam rentang tanggal; mengambil media discussion..."
+                        ),
                         overall={"current": 0, "total": total_posts, "percent": 0, "unit": "post"},
-                        item={"name": chat_ref},
+                        item={"name": f"Post #{target_post_id}" if target_post_id is not None else chat_ref},
                         force=True,
                     )
                     for idx, post in enumerate(raw_posts, start=1):
@@ -3899,13 +3939,22 @@ class WorkerJobExecutor(
                             disc_msgs = [m for m in disc_msgs if is_media_message(m)]
                             disc_msgs.sort(key=lambda m: int(m.get("id") or 0))
                             if disc_msgs and disc_chat_id:
-                                filename = build_post_artifact_filename(label, post_id, caption)
+                                filename = build_post_artifact_filename(
+                                    explicit_label,
+                                    post_id,
+                                    caption,
+                                    fallback_label=fallback_label,
+                                )
                                 register_json(pending_dir / filename, disc_chat_id, disc_msgs)
                         if include_channel_media:
                             cleaned_post = extract_exact_media_message(post)
                             if is_media_message(cleaned_post) and channel_chat_id:
                                 post_filename = build_post_artifact_filename(
-                                    label, post_id, caption, suffix="_post"
+                                    explicit_label,
+                                    post_id,
+                                    caption,
+                                    suffix="_post",
+                                    fallback_label=fallback_label,
                                 )
                                 register_json(pending_dir / post_filename, channel_chat_id, [cleaned_post])
                         reporter.report(

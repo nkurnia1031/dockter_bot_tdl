@@ -339,6 +339,7 @@ class ExportRequest(BaseModel):
     export_mode: Literal["standard", "by_date", "channel_discussion"] = "standard"
     date_from: str | None = None
     date_to: str | None = None
+    post_id: int | None = Field(default=None, ge=1)
     include_channel_media: bool = False
 
 

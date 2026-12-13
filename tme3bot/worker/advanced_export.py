@@ -79,13 +79,19 @@ def build_post_artifact_filename(
     caption: str,
     *,
     suffix: str = "",
+    fallback_label: str = "Channel",
 ) -> str:
-    prefix = sanitize_label_prefix(label, fallback="Channel")
+    explicit_prefix = sanitize_label_prefix(label, fallback="")
     slug = sanitize_caption_slug(caption)
     clean_suffix = re.sub(r"[^A-Za-z0-9_-]+", "", str(suffix or ""))
-    parts = [prefix, str(int(post_id))]
-    if slug:
-        parts.append(slug)
+    if explicit_prefix:
+        parts = [explicit_prefix, str(int(post_id))]
+        if slug:
+            parts.append(slug)
+    elif slug:
+        parts = [slug, str(int(post_id))]
+    else:
+        parts = [sanitize_label_prefix(fallback_label, fallback="Channel"), str(int(post_id))]
     stem = "_".join(parts) + clean_suffix
     return f"{stem}.json"
 

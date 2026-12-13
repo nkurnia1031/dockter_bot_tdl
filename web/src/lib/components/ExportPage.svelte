@@ -14,6 +14,7 @@
   let advLabel = $state('');
   let advDateFrom = $state('');
   let advDateTo = $state('');
+  let advPostId = $state('');
   let advIncludeChannelMedia = $state(false);
   let advMessage = $state('');
   let advSubmitting = $state(false);
@@ -149,7 +150,17 @@
         advMessage = 'Masukkan ID channel/chat atau @username untuk Export Lanjutan.';
         return;
       }
-      if (advDateFrom && advDateTo && advDateFrom > advDateTo) {
+      const rawPostId = String(advPostId ?? '').trim();
+      let parsedPostId: number | undefined;
+      if (advancedMode === 'channel_discussion' && rawPostId) {
+        const numericPostId = Number(rawPostId);
+        if (!Number.isInteger(numericPostId) || numericPostId < 1) {
+          advMessage = 'ID post channel harus berupa angka minimal 1.';
+          return;
+        }
+        parsedPostId = numericPostId;
+      }
+      if (!parsedPostId && advDateFrom && advDateTo && advDateFrom > advDateTo) {
         advMessage = 'Tanggal mulai tidak boleh lebih besar dari tanggal akhir.';
         return;
       }
@@ -159,8 +170,9 @@
         profile: targetProfile,
         worker: targetWorker,
         export_mode: advancedMode,
-        date_from: advDateFrom || undefined,
-        date_to: advDateTo || undefined,
+        date_from: parsedPostId ? undefined : advDateFrom || undefined,
+        date_to: parsedPostId ? undefined : advDateTo || undefined,
+        post_id: parsedPostId,
         include_channel_media: advancedMode === 'channel_discussion' ? advIncludeChannelMedia : false,
       };
       advSubmitting = true;
@@ -179,6 +191,7 @@
     advLabel = '';
     advDateFrom = '';
     advDateTo = '';
+    advPostId = '';
     advIncludeChannelMedia = false;
     advMessage = '';
   }
@@ -259,14 +272,19 @@
     <label class="block text-sm font-bold">Referensi channel / chat
       <input class="field mt-2" bind:value={advChatRef} placeholder="3286739983 · @channel · https://t.me/c/3286739983/3552" />
     </label>
-    <label class="block text-sm font-bold">Label prefix file JSON
-      <input class="field mt-2" list="labels" bind:value={advLabel} placeholder={advancedMode === 'channel_discussion' ? 'Premium' : 'Media_mantan'} />
+    <label class="block text-sm font-bold">Label prefix file JSON (opsional)
+      <input class="field mt-2" list="labels" bind:value={advLabel} placeholder={advancedMode === 'channel_discussion' ? 'Kosong = ambil dari caption post' : 'Media_mantan'} />
     </label>
+    {#if advancedMode === 'channel_discussion'}
+      <label class="block text-sm font-bold sm:col-span-2">ID post channel (opsional)
+        <input class="field mt-2" type="number" min="1" bind:value={advPostId} placeholder="Contoh: 3552 — kosongkan untuk semua post dalam rentang tanggal" />
+      </label>
+    {/if}
     <label class="block text-sm font-bold">Dari tanggal (opsional)
-      <input class="field mt-2" type="date" bind:value={advDateFrom} />
+      <input class="field mt-2 disabled:cursor-not-allowed disabled:opacity-60" type="date" bind:value={advDateFrom} disabled={advancedMode === 'channel_discussion' && Boolean(String(advPostId ?? '').trim())} />
     </label>
     <label class="block text-sm font-bold">Sampai tanggal (opsional)
-      <input class="field mt-2" type="date" bind:value={advDateTo} />
+      <input class="field mt-2 disabled:cursor-not-allowed disabled:opacity-60" type="date" bind:value={advDateTo} disabled={advancedMode === 'channel_discussion' && Boolean(String(advPostId ?? '').trim())} />
     </label>
   </div>
 
@@ -284,7 +302,11 @@
     Contoh nama file JSON di halaman Downloads:
     <b class="text-[var(--ink)]">
       {#if advancedMode === 'channel_discussion'}
-        {(advLabel.trim() || 'Premium')}_3552_Judul_Caption.json
+        {#if advLabel.trim()}
+          {advLabel.trim()}_{String(advPostId ?? '').trim() || '3552'}_Judul_Caption.json
+        {:else}
+          Judul_Caption_{String(advPostId ?? '').trim() || '3552'}.json
+        {/if}
       {:else}
         {(advLabel.trim() || 'Media_mantan')}_{advDateFrom || '2026-12-08'}.json
       {/if}

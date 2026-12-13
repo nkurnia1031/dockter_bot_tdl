@@ -2037,7 +2037,7 @@ class ControlPlane:
             "export": {
                 "url", "chat_ref", "start_id", "label", "use_url_message_id",
                 "save_source", "quick_mode", "export_mode", "date_from",
-                "date_to", "include_channel_media",
+                "date_to", "post_id", "include_channel_media",
             },
             "leave": {"chat_refs"},
             "download": {"artifact_ids", "priority"},
@@ -2081,6 +2081,12 @@ class ControlPlane:
             values["export_mode"] = export_mode
             if export_mode != "standard" and bool(values.get("quick_mode")):
                 raise DomainError("EXPORT_MODE_CONFLICT", "Export Lanjutan tidak dapat digabungkan dengan Quick Mode.", status_code=422)
+            post_id = values.get("post_id")
+            if post_id is not None:
+                if type(post_id) is not int or post_id < 1:
+                    raise DomainError("JOB_PAYLOAD_INVALID", "ID post channel harus bilangan positif.", status_code=422)
+                if export_mode != "channel_discussion":
+                    raise DomainError("EXPORT_MODE_CONFLICT", "ID post channel hanya berlaku untuk mode Per Post Channel (Discussion).", status_code=422)
             if values.get("date_from") or values.get("date_to"):
                 from tme3bot.worker.advanced_export import parse_date_range_to_unix
 

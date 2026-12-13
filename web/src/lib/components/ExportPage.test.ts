@@ -289,7 +289,7 @@ describe('ExportPage labels', () => {
     expect(screen.getByText(/Per Post Channel \(Discussion\)/)).toBeTruthy();
 
     await fireEvent.input(screen.getByLabelText('Referensi channel / chat'), { target: { value: '3286739983' } });
-    await fireEvent.input(screen.getByLabelText('Label prefix file JSON'), { target: { value: 'Premium' } });
+    await fireEvent.input(screen.getByLabelText('Label prefix file JSON (opsional)'), { target: { value: 'Premium' } });
     await fireEvent.input(screen.getByLabelText('Dari tanggal (opsional)'), { target: { value: '2026-12-01' } });
     await fireEvent.input(screen.getByLabelText('Sampai tanggal (opsional)'), { target: { value: '2026-12-08' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Mulai Export Lanjutan' }));
@@ -303,5 +303,20 @@ describe('ExportPage labels', () => {
       date_to: '2026-12-08',
       include_channel_media: false,
     });
+
+    await fireEvent.input(screen.getByLabelText('Label prefix file JSON (opsional)'), { target: { value: '' } });
+    await fireEvent.input(screen.getByLabelText('ID post channel (opsional)'), { target: { value: '3552' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Mulai Export Lanjutan' }));
+
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1]).toMatchObject({
+      chat_ref: '3286739983',
+      export_mode: 'channel_discussion',
+      post_id: 3552,
+      include_channel_media: false,
+    });
+    expect(requests[1].label).toBeUndefined();
+    expect(requests[1].date_from).toBeUndefined();
+    expect(requests[1].date_to).toBeUndefined();
   });
 });

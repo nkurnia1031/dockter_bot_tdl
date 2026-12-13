@@ -80,6 +80,12 @@ def register_sources(app, context, *, _model_dict, current_actor, job_dict, veri
                 "Export Lanjutan tidak dapat digabungkan dengan Quick Mode.",
                 status_code=422,
             )
+        if values.get("post_id") is not None and export_mode != "channel_discussion":
+            raise DomainError(
+                "EXPORT_MODE_CONFLICT",
+                "ID post channel hanya berlaku untuk mode Per Post Channel (Discussion).",
+                status_code=422,
+            )
         if values.get("date_from") or values.get("date_to"):
             from tme3bot.worker.advanced_export import parse_date_range_to_unix
 
