@@ -179,15 +179,24 @@ def split_messages_by_date(
     }
 
 
-def write_tdl_export_json(path: Path, chat_id: int, messages: list[dict[str, Any]]) -> Path:
+def write_tdl_export_json(
+    path: Path,
+    chat_id: int,
+    messages: list[dict[str, Any]],
+    *,
+    extra: dict[str, Any] | None = None,
+) -> Path:
     """Atomically write a tdl-compatible export JSON file."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {"id": int(chat_id), "messages": messages}
+    if extra:
+        payload.update(extra)
     fd, tmp_name = tempfile.mkstemp(prefix=".adv-export.", dir=str(target.parent))
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"id": int(chat_id), "messages": messages}, handle, ensure_ascii=False)
+            json.dump(payload, handle, ensure_ascii=False)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, target)

@@ -3790,11 +3790,17 @@ class WorkerJobExecutor(
         created_artifacts: list[dict[str, Any]] = []
         total_media = 0
 
-        def register_json(out_path: Path, chat_id: int, msgs: list[dict[str, Any]]) -> None:
+        def register_json(
+            out_path: Path,
+            chat_id: int,
+            msgs: list[dict[str, Any]],
+            *,
+            extra: dict[str, Any] | None = None,
+        ) -> None:
             nonlocal total_media
             if not msgs:
                 return
-            write_tdl_export_json(out_path, chat_id, msgs)
+            write_tdl_export_json(out_path, chat_id, msgs, extra=extra)
             stats = inspect_export_json(out_path)
             if int(stats.get("media_count") or 0) <= 0:
                 out_path.unlink(missing_ok=True)
@@ -3945,7 +3951,12 @@ class WorkerJobExecutor(
                                     caption,
                                     fallback_label=fallback_label,
                                 )
-                                register_json(pending_dir / filename, disc_chat_id, disc_msgs)
+                                register_json(
+                                    pending_dir / filename,
+                                    disc_chat_id,
+                                    disc_msgs,
+                                    extra={"discussion_source": {"chat_ref": chat_ref, "post_id": post_id}},
+                                )
                         if include_channel_media:
                             cleaned_post = extract_exact_media_message(post)
                             if is_media_message(cleaned_post) and channel_chat_id:

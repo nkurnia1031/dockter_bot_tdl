@@ -559,14 +559,77 @@ class BatchDownloadService:
         cooldown_attempts = 0
         blind_retried = False
         warmup_retried = False
+        export_storage_fallback_used = False
         temp_filtered_path: Path | None = None
         active_json = export_json
+        active_client = client
 
         try:
             while True:
                 try:
-                    client.download(active_json, download_dir)
+                    active_client.download(active_json, download_dir)
                     return sorted(skipped_ids)
+                except TDLCommandError as exc:
+                    err_text = f"{exc} {getattr(exc, 'stdout', '')} {getattr(exc, 'stderr', '')}".upper()
+                    if "CHAT_ID_INVALID" not in err_text:
+                        raise
+                    # Opsi 1: warm-up peer cache discussion di storage download lewat channel utama
+                    if not warmup_retried:
+                        warmup_retried = True
+                        disc_src = None
+                        try:
+                            meta = json.loads(export_json.read_text(encoding="utf-8"))
+                            if isinstance(meta, dict) and isinstance(meta.get("discussion_source"), dict):
+                                disc_src = meta["discussion_source"]
+                        except Exception:
+                            disc_src = None
+                        if disc_src and disc_src.get("chat_ref") and disc_src.get("post_id"):
+                            LOGGER.warning(
+                                "CHAT_ID_INVALID pada %s; menjalankan warm-up peer discussion (chat=%s, post=%s)",
+                                export_json.name,
+                                disc_src["chat_ref"],
+                                disc_src["post_id"],
+                            )
+                            try:
+                                with tempfile.TemporaryDirectory(prefix="tme3bot-warmup-") as wdir:
+                                    active_client.export_reply_messages(
+                                        str(disc_src["chat_ref"]),
+                                        int(disc_src["post_id"]),
+                                        Path(wdir) / "warmup.json",
+                                    )
+                                continue
+                            except Exception as warm_exc:
+                                LOGGER.warning("Warm-up discussion gagal untuk %s: %s", export_json.name, warm_exc)
+                    # Opsi 2: fallback ke storage export jika Opsi 1 tidak tersedia atau tetap gagal
+                    if not export_storage_fallback_used:
+                        export_storage_fallback_used = True
+                        parts = list(getattr(client, "storage_root", Path()).parts)
+                        if "download" in parts:
+                            idx_dl = len(parts) - 1 - parts[::-1].index("download")
+                            parts[idx_dl] = "export"
+                            export_root = Path(*parts)
+                            if export_root.exists():
+                                LOGGER.warning(
+                                    "CHAT_ID_INVALID persisten pada %s; fallback download memakai storage export (%s)",
+                                    export_json.name,
+                                    export_root,
+                                )
+                                active_client = TDLClient(
+                                    storage_root=export_root,
+                                    namespace=client.namespace,
+                                    runner=client.runner,
+                                    debug=client.debug,
+                                    home=client.home,
+                                    log_prefix=f"{client.log_prefix}:export-fallback",
+                                    stall_timeout_seconds=client.stall_timeout_seconds,
+                                    upload_progress_stall_timeout_seconds=client.upload_progress_stall_timeout_seconds,
+                                    progress_callback=client.progress_callback,
+                                    output_callback=client.output_callback,
+                                    raw_output_callback=client.raw_output_callback,
+                                    command_callback=client.command_callback,
+                                )
+                                continue
+                    raise
                 except (TDLTransferStalledError, TDLStalledError) as exc:
                     stdout = getattr(exc, "stdout", "") or ""
                     stderr = getattr(exc, "stderr", "") or ""
