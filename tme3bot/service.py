@@ -674,18 +674,11 @@ class BatchDownloadService:
                         return sorted(skipped_ids)
                     active_json = temp_filtered_path
                 except TDLCommandError as exc:
-                    if warmup_retried or not self._is_chat_id_invalid(exc):
-                        raise
-                    warmup_retried = True
-                    self.progress_tracker.set_phase("warmup")
-                    self._force_warmup(export_json, download_dir, exc, client=client)
-                    self.progress_tracker.set_phase("downloading")
-                except TDLCommandError as exc:
-                    err_text = f"{exc} {getattr(exc, 'stdout', '')} {getattr(exc, 'stderr', '')}".upper()
-                    if "CHAT_ID_INVALID" not in err_text:
+                    if not self._is_chat_id_invalid(exc):
                         raise
                     if not warmup_retried:
                         warmup_retried = True
+                        self.progress_tracker.set_phase("warmup")
                         disc_src = None
                         try:
                             meta = json.loads(export_json.read_text(encoding="utf-8"))
@@ -707,9 +700,19 @@ class BatchDownloadService:
                                         int(disc_src["post_id"]),
                                         Path(wdir) / "warmup.json",
                                     )
+                                self.progress_tracker.set_phase("downloading")
                                 continue
                             except Exception as warm_exc:
                                 LOGGER.warning("Warm-up discussion gagal untuk %s: %s", export_json.name, warm_exc)
+                        else:
+                            try:
+                                self._force_warmup(export_json, download_dir, exc, client=client)
+                                self.progress_tracker.set_phase("downloading")
+                                continue
+                            except TDLCommandError as warm_exc:
+                                if not self._is_chat_id_invalid(warm_exc):
+                                    raise
+                        self.progress_tracker.set_phase("downloading")
                     if not export_storage_fallback_used:
                         export_storage_fallback_used = True
                         parts = list(getattr(client, "storage_root", Path()).parts)
