@@ -42,6 +42,81 @@
   let retrying = $state<Record<string, boolean>>({});
   let retryingStorageItems = $state<Record<string, boolean>>({});
   let reconciling = $state<Record<string, boolean>>({});
+  type ArchiveLinkState = {
+    available: boolean;
+    file_count: number;
+    link: { id: string; url: string; file_name: string; expires_at?: string | null } | null;
+    loading?: boolean;
+    checked?: boolean;
+    error?: string;
+  };
+  let archiveLinks = $state<Record<string, ArchiveLinkState>>({});
+
+  function isSingleJsonDownloadJob(job: Job): boolean {
+    if (job.kind !== 'download' || job.status !== 'succeeded') return false;
+    const keys = job.payload?.artifact_keys;
+    return Array.isArray(keys) && keys.length === 1 && Boolean(String(keys[0] || '').trim());
+  }
+
+  async function createDownloadArchiveLink(job: Job) {
+    const prev = archiveLinks[job.id];
+    archiveLinks = {
+      ...archiveLinks,
+      [job.id]: { available: prev?.available ?? true, file_count: prev?.file_count ?? 0, link: prev?.link ?? null, loading: true, checked: prev?.checked },
+    };
+    try {
+      const res = await api<{ ok: boolean; data: { available: boolean; file_count: number; link: ArchiveLinkState['link'] } }>(
+        `/api/v1/jobs/${encodeURIComponent(job.id)}/download-link`,
+        { method: 'POST' },
+      );
+      archiveLinks = {
+        ...archiveLinks,
+        [job.id]: {
+          available: Boolean(res.data?.available),
+          file_count: Number(res.data?.file_count || 0),
+          link: res.data?.link ?? null,
+          loading: false,
+          checked: true,
+        },
+      };
+    } catch (cause) {
+      const msg = cause instanceof Error ? cause.message : 'Gagal membuat link download.';
+      const unavailable = msg.toLowerCase().includes('tidak lagi tersedia') || msg.toLowerCase().includes('not found');
+      archiveLinks = {
+        ...archiveLinks,
+        [job.id]: {
+          available: unavailable ? false : (prev?.available ?? true),
+          file_count: 0,
+          link: null,
+          loading: false,
+          checked: true,
+          error: msg,
+        },
+      };
+      if (!unavailable) error = msg;
+    }
+  }
+
+  async function deleteDownloadArchiveLink(job: Job, linkId: string) {
+    const prev = archiveLinks[job.id];
+    archiveLinks = {
+      ...archiveLinks,
+      [job.id]: { available: prev?.available ?? true, file_count: prev?.file_count ?? 0, link: prev?.link ?? null, loading: true, checked: true },
+    };
+    try {
+      await api(`/api/v1/jobs/${encodeURIComponent(job.id)}/download-link/${encodeURIComponent(linkId)}`, { method: 'DELETE' });
+      archiveLinks = {
+        ...archiveLinks,
+        [job.id]: { available: prev?.available ?? true, file_count: prev?.file_count ?? 0, link: null, loading: false, checked: true },
+      };
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'Gagal menghapus link download.';
+      archiveLinks = {
+        ...archiveLinks,
+        [job.id]: { available: prev?.available ?? true, file_count: prev?.file_count ?? 0, link: prev?.link ?? null, loading: false, checked: true },
+      };
+    }
+  }
   let reconcilingStorageItems = $state<Record<string, boolean>>({});
   let jobActionPending = $state<Record<string, boolean>>({});
   let lastRefreshed = $state<Date | null>(null);
@@ -764,6 +839,18 @@
             <a href={`/pikpak/?worker=${encodeURIComponent(String(job.worker))}&batch=${encodeURIComponent(String(job.progress?.pikpak?.batch_id || job.payload?.batch_id))}`} class="button secondary">Detail di PikPak</a>
           {/if}
           <button class="button secondary" onclick={() => openReport(job)}><FileText size={15}/>Report</button>
+          {#if view === 'history' && isSingleJsonDownloadJob(job)}
+            {@const arc = archiveLinks[job.id]}
+            {#if arc?.link}
+              <a href={arc.link.url} target="_blank" rel="noopener" class="button secondary" title="Berlaku 1 jam (otomatis terhapus)"><Download size={15}/>Unduh ZIP</a>
+              <button class="button secondary" onclick={() => navigator.clipboard?.writeText(arc.link!.url)} title="Salin link download"><Copy size={15}/>Salin</button>
+              <button class="button secondary" onclick={() => deleteDownloadArchiveLink(job, arc.link!.id)} disabled={Boolean(arc.loading)} title="Hapus file ZIP sementara"><XCircle size={15}/>Hapus Link</button>
+            {:else}
+              <button class="button secondary" onclick={() => createDownloadArchiveLink(job)} disabled={Boolean(arc?.loading) || Boolean(arc?.checked && !arc?.available)} title={arc?.checked && !arc?.available ? 'Folder/file hasil download tidak lagi tersedia di worker' : 'Buat arsip ZIP sementara (otomatis terhapus dalam 1 jam)'}>
+                <Download size={15}/>{arc?.loading ? 'Membuat ZIP...' : arc?.checked && !arc?.available ? 'File tidak tersedia' : 'Buat Link Download'}
+              </button>
+            {/if}
+          {/if}
           {#if !isLite && job.status !== 'succeeded'}<button class="button secondary" onclick={() => openLog(job)}><SquareTerminal size={15}/>Log</button>{/if}
           {#if job.kind === 'storage_upload' && ['failed','cancelled'].includes(job.status) && hasAmbiguousStorageFiles(job)}
             {@const activeReconcile = activeStorageReconciliation(job)}

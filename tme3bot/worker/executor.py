@@ -472,6 +472,92 @@ class WorkerJobExecutor(
     def revoke_storage_download_link(self, link_id: str) -> dict[str, str | bool]:
         return self.public_download_links.revoke(link_id)
 
+    def _resolve_download_artifact_dir(self, artifact_key: str) -> Path | None:
+        from tme3bot.names import extract_named_export_folder
+        raw_name = Path(str(artifact_key or "").strip()).name
+        if not raw_name or not raw_name.endswith(".json"):
+            return None
+        download_root = Path(self.config.download_root)
+        named_folder = extract_named_export_folder(raw_name)
+        if named_folder:
+            candidate = download_root / "berlabel" / named_folder
+        else:
+            candidate = download_root / "biasa" / Path(raw_name).stem
+        if not candidate.is_dir():
+            return None
+        return candidate
+
+    def download_archive_link_status(self, job_id: str, artifact_key: str) -> dict[str, Any]:
+        target_dir = self._resolve_download_artifact_dir(artifact_key)
+        files = [f for f in target_dir.rglob("*") if f.is_file()] if target_dir is not None else []
+        active = next(
+            (
+                item for item in self.public_download_links.active_links()
+                if item.get("job_id") == str(job_id) and item.get("provider") == "download_zip"
+            ),
+            None,
+        )
+        link_payload = None
+        if active is not None:
+            link_payload = {
+                "id": active["id"],
+                "file_name": active["file_name"],
+                "url": f"{active['public_base_url']}/public/downloads/{active['token']}",
+                "created_at": active["created_at"],
+                "expires_at": active.get("expires_at"),
+            }
+        return {
+            "available": bool(target_dir is not None and len(files) > 0),
+            "file_count": len(files),
+            "folder_name": target_dir.name if target_dir is not None else "",
+            "link": link_payload,
+        }
+
+    def create_download_archive_link(
+        self,
+        job_id: str,
+        artifact_key: str,
+        *,
+        public_base_url: str,
+        ttl_seconds: int = 3600,
+    ) -> dict[str, Any]:
+        import zipfile
+        status = self.download_archive_link_status(job_id, artifact_key)
+        if status.get("link") is not None:
+            return status
+        target_dir = self._resolve_download_artifact_dir(artifact_key)
+        if target_dir is None:
+            raise ValueError("Folder hasil download tidak lagi tersedia di worker.")
+        files = [f for f in sorted(target_dir.rglob("*")) if f.is_file()]
+        if not files:
+            raise ValueError("File hasil download tidak lagi tersedia di worker.")
+        tmp_dir = Path(self.config.download_root) / ".tmp-download-zips"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", target_dir.name).strip("._-") or "download"
+        zip_path = tmp_dir / f"{safe_stem}_{str(job_id)[:8]}.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            for item in files:
+                zf.write(item, arcname=item.relative_to(target_dir).as_posix())
+        created = self.public_download_links.create(
+            zip_path,
+            public_base_url=public_base_url,
+            job_id=job_id,
+            provider="download_zip",
+            ttl_seconds=ttl_seconds,
+        )
+        return {
+            "available": True,
+            "file_count": len(files),
+            "folder_name": target_dir.name,
+            "link": {
+                "id": created["id"],
+                "file_name": created["file_name"],
+                "url": f"{created['public_base_url']}/public/downloads/{created['token']}",
+                "created_at": created["created_at"],
+                "expires_at": created.get("expires_at"),
+            },
+        }
+
     def start(self) -> None:
         # Vault bundles are distributed only by an explicit operator action.
         # Startup prepares the derived local Upload lane without replacing any

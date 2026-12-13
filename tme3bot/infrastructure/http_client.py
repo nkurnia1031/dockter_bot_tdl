@@ -976,6 +976,31 @@ class WorkerHttpDispatcher:
             timeout=30,
         )
 
+    def download_archive_link_status(self, worker: str, job_id: str, artifact_key: str) -> dict[str, Any]:
+        record = self.worker_registry.get(worker)
+        if not record:
+            raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
+        qs = f"job_id={quote(str(job_id), safe='')}&artifact_key={quote(str(artifact_key), safe='')}"
+        return request_json(
+            str(record["url"]), str(record["token"]), "GET",
+            f"/internal/v1/downloads/archive-link?{qs}",
+            timeout=30,
+        )
+
+    def create_download_archive_link(
+        self, worker: str, job_id: str, artifact_key: str, public_base_url: str = ""
+    ) -> dict[str, Any]:
+        record = self.worker_registry.get(worker)
+        if not record:
+            raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
+        base = str(public_base_url or record.get("url") or "").strip().rstrip("/")
+        return request_json(
+            str(record["url"]), str(record["token"]), "POST",
+            "/internal/v1/downloads/archive-link",
+            {"job_id": str(job_id), "artifact_key": str(artifact_key), "public_base_url": base},
+            timeout=300,
+        )
+
     def storage_move_cleanup(
         self, worker: str, source_job_id: str, folder_path: str, relative_path: str,
     ) -> dict[str, Any]:

@@ -6,7 +6,7 @@ import threading
 import uuid
 import os
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -36,12 +36,17 @@ class PublicDownloadLinks:
                     provider TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     revoked_at TEXT,
-                    cleanup_status TEXT NOT NULL DEFAULT ''
+                    cleanup_status TEXT NOT NULL DEFAULT '',
+                    expires_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_public_download_active
                     ON public_download_links(revoked_at, created_at);
                 """
             )
+        with self._db() as db:
+            cols = {row[1] for row in db.execute("PRAGMA table_info(public_download_links)").fetchall()}
+            if "expires_at" not in cols:
+                db.execute("ALTER TABLE public_download_links ADD COLUMN expires_at TEXT")
         self._restrict_database_permissions()
 
     def _restrict_database_permissions(self) -> None:
@@ -92,6 +97,21 @@ class PublicDownloadLinks:
             raise ValueError("Public worker URL harus berupa origin HTTPS.")
         return f"https://{parsed.netloc}"
 
+    def purge_expired(self) -> int:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._db() as db:
+            rows = db.execute(
+                """SELECT id FROM public_download_links
+                   WHERE revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?""",
+                (now,),
+            ).fetchall()
+        count = 0
+        for row in rows:
+            res = self.revoke(str(row["id"]))
+            if res.get("revoked"):
+                count += 1
+        return count
+
     def create(
         self,
         file_path: str | Path,
@@ -99,6 +119,7 @@ class PublicDownloadLinks:
         public_base_url: str,
         job_id: str,
         provider: str,
+        ttl_seconds: int | None = None,
     ) -> dict[str, str]:
         path = Path(file_path)
         if path.is_symlink() or not path.is_file():
@@ -117,11 +138,12 @@ class PublicDownloadLinks:
         normalized_provider = str(provider or "").strip().lower()
         if not normalized_job_id or len(normalized_job_id) > 200:
             raise ValueError("Job unduhan tidak valid untuk link publik.")
-        if normalized_provider not in {"telegram", "rclone"}:
+        if normalized_provider not in {"telegram", "rclone", "download_zip"}:
             raise ValueError("Sumber unduhan tidak valid untuk link publik.")
+        self.purge_expired()
         with self._lock, self._db() as db:
             existing = db.execute(
-                """SELECT id,token,file_name,public_base_url,created_at
+                """SELECT id,token,file_name,public_base_url,created_at,expires_at
                    FROM public_download_links
                    WHERE job_id=? AND provider=? AND file_path=? AND revoked_at IS NULL
                    ORDER BY created_at DESC LIMIT 1""",
@@ -134,14 +156,21 @@ class PublicDownloadLinks:
                     "file_name": str(existing["file_name"]),
                     "public_base_url": str(existing["public_base_url"]),
                     "created_at": str(existing["created_at"]),
+                    **({"expires_at": str(existing["expires_at"])} if existing["expires_at"] else {}),
                 }
             token = secrets.token_urlsafe(32)
             link_id = str(uuid.uuid4())
-            created_at = datetime.now(timezone.utc).isoformat()
+            now_dt = datetime.now(timezone.utc)
+            created_at = now_dt.isoformat()
+            expires_at = (
+                (now_dt + timedelta(seconds=int(ttl_seconds))).isoformat()
+                if ttl_seconds and int(ttl_seconds) > 0
+                else None
+            )
             db.execute(
                 """INSERT INTO public_download_links
-                   (id,token,file_path,file_name,public_base_url,job_id,provider,created_at)
-                   VALUES (?,?,?,?,?,?,?,?)""",
+                   (id,token,file_path,file_name,public_base_url,job_id,provider,created_at,expires_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
                 (
                     link_id,
                     token,
@@ -151,20 +180,29 @@ class PublicDownloadLinks:
                     normalized_job_id,
                     normalized_provider,
                     created_at,
+                    expires_at,
                 ),
             )
-        return {
+        if ttl_seconds and int(ttl_seconds) > 0:
+            timer = threading.Timer(int(ttl_seconds) + 1, self.purge_expired)
+            timer.daemon = True
+            timer.start()
+        result = {
             "id": link_id,
             "token": token,
             "file_name": path.name,
             "public_base_url": base_url,
             "created_at": created_at,
         }
+        if expires_at:
+            result["expires_at"] = expires_at
+        return result
 
     def active_links(self) -> list[dict[str, str]]:
+        self.purge_expired()
         with self._lock, self._db() as db:
             rows = db.execute(
-                """SELECT id,token,file_path AS relative_path,file_name,public_base_url,job_id,provider,created_at
+                """SELECT id,token,file_path AS relative_path,file_name,public_base_url,job_id,provider,created_at,expires_at
                    FROM public_download_links WHERE revoked_at IS NULL
                    ORDER BY created_at DESC,id DESC"""
             ).fetchall()
@@ -173,6 +211,7 @@ class PublicDownloadLinks:
     def public_file(self, token: str) -> dict[str, str] | None:
         if not token or len(token) > 100:
             return None
+        self.purge_expired()
         with self._lock, self._db() as db:
             row = db.execute(
                 """SELECT file_path,file_name FROM public_download_links

@@ -523,6 +523,31 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
             raise DomainError("WORKER_UPDATE_REQUIRED", "Worker belum mendukung link publik Storage.", status_code=409)
         return {"items": listing()}
 
+    @app.get("/internal/v1/downloads/archive-link", dependencies=[Depends(authorize)])
+    def get_download_archive_link_status(job_id: str, artifact_key: str):
+        checker = getattr(context.executor, "download_archive_link_status", None)
+        if not callable(checker):
+            raise DomainError("WORKER_UPDATE_REQUIRED", "Worker belum mendukung link arsip download.", status_code=409)
+        return checker(job_id, artifact_key)
+
+    @app.post("/internal/v1/downloads/archive-link", dependencies=[Depends(authorize)])
+    def create_download_archive_link(body: dict[str, Any]):
+        allowed = {"job_id", "artifact_key", "public_base_url"}
+        if set(body) != allowed or any(not isinstance(body.get(k), str) for k in allowed):
+            raise DomainError("DOWNLOAD_ARCHIVE_REQUEST_INVALID", "Permintaan link arsip tidak valid.", status_code=422)
+        creator = getattr(context.executor, "create_download_archive_link", None)
+        if not callable(creator):
+            raise DomainError("WORKER_UPDATE_REQUIRED", "Worker belum mendukung link arsip download.", status_code=409)
+        try:
+            return creator(
+                body["job_id"],
+                body["artifact_key"],
+                public_base_url=body["public_base_url"],
+                ttl_seconds=3600,
+            )
+        except ValueError as exc:
+            raise DomainError("DOWNLOAD_ARCHIVE_UNAVAILABLE", str(exc), status_code=404) from exc
+
     @app.delete("/internal/v1/storage/download-links/{link_id}", dependencies=[Depends(authorize)])
     def revoke_storage_download_link(link_id: str):
         if not re.fullmatch(r"[0-9a-f-]{36}", link_id):
