@@ -16,8 +16,13 @@ yang disetujui pengguna.
   pengguna (termasuk saat `/grilling`, klarifikasi desain, atau pengambilan
   keputusan), **selalu** tampilkan dalam mode pilihan interaktif (`ask_question`),
   bukan daftar pertanyaan teks biasa.
-- **Alur `/ask-matt` otomatis**: Setiap kali pengguna memanggil `/ask-matt`,
-  langsung jalankan skill berikutnya yang direkomendasikan oleh alur tersebut.
+- **Alur `/ask-matt` wajib di awal**: Sebelum bertindak pada permintaan apa pun
+  di repo ini, selalu jalankan `/ask-matt` terlebih dahulu (baca
+  `.agents/skills/ask-matt/SKILL.md`) dan langsung lanjutkan ke skill berikutnya
+  yang direkomendasikan oleh alur tersebut.
+- **Review wajib di akhir**: Setelah implementasi dan verifikasi selesai, selalu
+  lakukan tahap review akhir (periksa diff, edge case, kompatibilitas, test, dan
+  keamanan perubahan) sebelum menyatakan tugas selesai.
 
 ## Status handoff
 
@@ -586,6 +591,10 @@ Rules:
 ### Required first step
 
 Before acting on any actionable user request in this repository, run `/ask-matt` by reading `.agents/skills/ask-matt/SKILL.md` and routing the request to the appropriate skill or flow. Do this for every scope—including code, bugs, documentation, tests, GitHub, production, and deployment—even when the task looks small. Read the selected skill's `SKILL.md` before applying its workflow. Finish routing before inspecting or changing task files or making external requests, then carry out the authorized work without asking the user to repeat details already provided. Ask Matt selects a workflow; it does not authorize external side effects.
+
+### Required final step (Review)
+
+Before completing any code, configuration, or deployment task in this repository, always run a final review pass: inspect `git diff` and `git status`, verify edge cases, tests, security boundaries, and rollback safety, and report any remaining gaps or unverified areas clearly to the user.
 
 ### Issue tracker
 
