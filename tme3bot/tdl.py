@@ -812,7 +812,7 @@ class SubprocessRunner:
                         "%s %s skipped nonsemantic tdl line | %s",
                         log_prefix,
                         stream_name,
-                        clean_line,
+                        sanitize_text(clean_line),
                     )
                     continue
 
@@ -836,9 +836,9 @@ class SubprocessRunner:
                     pending_progress = progress
 
                 if stream_name == "stderr":
-                    LOGGER.warning("%s stderr | %s", log_prefix, clean_line)
+                    LOGGER.warning("%s stderr | %s", log_prefix, sanitize_text(clean_line))
                 elif is_terminal or not has_backlog:
-                    LOGGER.info("%s stdout | %s", log_prefix, clean_line)
+                    LOGGER.info("%s stdout | %s", log_prefix, sanitize_text(clean_line))
 
                 if (
                     max_duration_seconds is not None

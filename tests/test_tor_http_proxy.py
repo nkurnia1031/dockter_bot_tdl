@@ -8,6 +8,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tme3bot.worker.tor_http_proxy import TorHttpProxyServer
 
@@ -227,17 +228,21 @@ class TorHttpProxyTests(unittest.TestCase):
             self.assertIn(b"403 Forbidden", client.recv(1024))
         self.assertEqual(self.socks.destinations, [])
 
-    def test_relay_idle_timeout_default_and_connect_clears_client_timeout(self):
+    def test_relay_idle_timeout_default_and_connect_bounds_both_sockets(self):
+        import tme3bot.worker.tor_http_proxy as proxy_mod
+
         self.assertEqual(self.proxy.relay_idle_timeout, 180.0)
         observed_timeouts = []
-        original_relay = self.proxy._relay
+        real_select = proxy_mod.select.select
 
-        def capture_relay(client, upstream):
-            observed_timeouts.append((client.gettimeout(), upstream.gettimeout()))
-            return original_relay(client, upstream)
+        def spy_select(rlist, wlist, xlist, timeout=None):
+            if not observed_timeouts and len(rlist) == 2 and xlist:
+                observed_timeouts.append(
+                    (rlist[0].gettimeout(), rlist[1].gettimeout(), timeout)
+                )
+            return real_select(rlist, wlist, xlist, timeout)
 
-        self.proxy._relay = capture_relay
-        try:
+        with patch.object(proxy_mod.select, "select", side_effect=spy_select):
             with socket.create_connection(self.proxy.address, timeout=3) as client:
                 client.settimeout(3)
                 client.sendall(
@@ -249,10 +254,8 @@ class TorHttpProxyTests(unittest.TestCase):
                 self.assertIn(b"200 Connection Established", client.recv(1024))
                 client.sendall(b"ping")
                 self.assertEqual(client.recv(1024), b"echo:ping")
-        finally:
-            self.proxy._relay = original_relay
 
-        self.assertEqual(observed_timeouts, [(None, None)])
+        self.assertEqual(observed_timeouts, [(180.0, 180.0, 180.0)])
 
 
 if __name__ == "__main__":

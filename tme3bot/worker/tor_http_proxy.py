@@ -124,7 +124,6 @@ class TorHttpProxyServer:
                 upstream = owner._connect_via_tor(host, port)
                 self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 self.wfile.flush()
-                self.connection.settimeout(None)
                 owner._relay(self.connection, upstream)
 
             def _forward_http(
@@ -163,7 +162,6 @@ class TorHttpProxyServer:
                     output.append(f"Host: {host}\r\n")
                 output.append("Connection: close\r\n\r\n")
                 upstream.sendall("".join(output).encode("latin-1"))
-                self.connection.settimeout(None)
                 owner._relay(self.connection, upstream)
 
             def _respond(self, status: int, reason: str, *, authenticate: bool = False) -> None:
@@ -285,6 +283,8 @@ class TorHttpProxyServer:
         return bytes(chunks)
 
     def _relay(self, client: socket.socket, upstream: socket.socket) -> None:
+        client.settimeout(self.relay_idle_timeout)
+        upstream.settimeout(self.relay_idle_timeout)
         try:
             while True:
                 readable, _, exceptional = select.select(

@@ -53,6 +53,11 @@ class DatabasePaths:
 
         return self._safe_join("aria2")
 
+    def aria2_proxy_token(self) -> Path:
+        """Resolve the shared internal Tor HTTP proxy token path."""
+
+        return self._safe_join("aria2-proxy", "token")
+
     def worker_local_root(self) -> Path:
         return self._safe_join("worker-local")
 

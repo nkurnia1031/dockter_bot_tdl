@@ -2098,7 +2098,7 @@ class RcloneRunnerTests(unittest.TestCase):
                 def cancel_after_direct() -> bool:
                     nonlocal calls
                     calls += 1
-                    return calls >= 2
+                    return calls >= 1
 
                 with patch.dict("os.environ", {"ARIA2_TOR_PROXY_TOKEN_FILE": str(token_file)}, clear=False), patch(
                     "tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"
@@ -2107,8 +2107,52 @@ class RcloneRunnerTests(unittest.TestCase):
                         RcloneRunner(runner, cancel_check=cancel_after_direct).copy_files(
                             [archive], "drive:backup", config, workspace_root=root, config_root=root
                         )
-                    self.assertEqual(raised.exception.code, "RCLONE_RATE_LIMITED")
+                    self.assertIn("dibatalkan", str(raised.exception).lower())
+                    self.assertEqual(raised.exception.code, "")
                     probe.assert_not_called()
+
+            with self.subTest("cancelled_mid_tor_attempt"):
+                class CancelDuringTorRunner:
+                    def __init__(self):
+                        self.commands = []
+
+                    def run(self, command, **kwargs):
+                        self.commands.append((command, kwargs))
+                        return SimpleNamespace(returncode=1, stdout="", stderr=err_429)
+
+                runner = CancelDuringTorRunner()
+                cancelled = False
+
+                def cancel_after_tor_run() -> bool:
+                    return cancelled
+
+                orig_run = runner.run
+
+                def run_and_cancel(command, **kwargs):
+                    nonlocal cancelled
+                    res = orig_run(command, **kwargs)
+                    if len(runner.commands) >= 2:
+                        cancelled = True
+                    return res
+
+                runner.run = run_and_cancel
+                with patch.dict(
+                    "os.environ",
+                    {
+                        "ARIA2_TOR_PROXY_TOKEN_FILE": str(token_file),
+                        "RCLONE_DRIVE_TOR_FALLBACK_MAX_ATTEMPTS": "1",
+                    },
+                    clear=False,
+                ), patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"), patch.object(
+                    RcloneRunner, "_probe_tor_proxy_ready", return_value=True
+                ), patch.object(RcloneRunner, "_request_tor_newnym", return_value=True) as newnym:
+                    with self.assertRaises(RcloneError) as raised:
+                        RcloneRunner(runner, cancel_check=cancel_after_tor_run).copy_files(
+                            [archive], "drive:backup", config, workspace_root=root, config_root=root
+                        )
+                    self.assertIn("dibatalkan", str(raised.exception).lower())
+                    self.assertEqual(raised.exception.code, "")
+                    newnym.assert_not_called()
 
             with self.subTest("symlink_token_or_unready_hosts"):
                 for token_env, ready in ((str(symlink_token), True), (str(token_file), False)):
@@ -2163,16 +2207,49 @@ class RcloneRunnerTests(unittest.TestCase):
                 self.assertEqual(newnym.call_count, 2)
 
             with self.subTest("tor_auth_error_aborts_immediately"):
-                class TorAuthRunner:
+                for auth_msg in (
+                    "googleapi: 401 unauthorized invalid_grant",
+                    "googleapi: Error 401: Invalid Credentials, authError",
+                    "googleapi: Error 403: The user does not have sufficient permissions for this file., insufficientFilePermissions",
+                ):
+                    class TorAuthRunner:
+                        def __init__(self, msg):
+                            self.commands = []
+                            self.msg = msg
+
+                        def run(self, command, **kwargs):
+                            self.commands.append((command, kwargs))
+                            err = err_429 if len(self.commands) == 1 else self.msg
+                            return SimpleNamespace(returncode=1, stdout="", stderr=err)
+
+                    runner = TorAuthRunner(auth_msg)
+                    with patch.dict(
+                        "os.environ",
+                        {
+                            "ARIA2_TOR_PROXY_TOKEN_FILE": str(token_file),
+                            "TTS_TOR_CONTROL_HOSTS": "tts-1,tts-2,tts-3",
+                        },
+                        clear=False,
+                    ), patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"), patch.object(
+                        RcloneRunner, "_probe_tor_proxy_ready", return_value=True
+                    ), patch.object(RcloneRunner, "_request_tor_newnym", return_value=True) as newnym:
+                        with self.assertRaises(RcloneError) as raised:
+                            RcloneRunner(runner).copy_files([archive], "drive:backup", config, workspace_root=root, config_root=root)
+                    self.assertEqual(raised.exception.code, "RCLONE_ACCESS_FAILED")
+                    self.assertEqual(len(runner.commands), 2)
+                    newnym.assert_not_called()
+
+            with self.subTest("tor_non_retryable_error_aborts_without_newnym"):
+                class QuotaRunner:
                     def __init__(self):
                         self.commands = []
 
                     def run(self, command, **kwargs):
                         self.commands.append((command, kwargs))
-                        err = err_429 if len(self.commands) == 1 else "googleapi: 401 unauthorized invalid_grant"
+                        err = err_429 if len(self.commands) == 1 else "googleapi: Error 403: storageQuotaExceeded"
                         return SimpleNamespace(returncode=1, stdout="", stderr=err)
 
-                runner = TorAuthRunner()
+                runner = QuotaRunner()
                 with patch.dict(
                     "os.environ",
                     {
@@ -2185,9 +2262,103 @@ class RcloneRunnerTests(unittest.TestCase):
                 ), patch.object(RcloneRunner, "_request_tor_newnym", return_value=True) as newnym:
                     with self.assertRaises(RcloneError) as raised:
                         RcloneRunner(runner).copy_files([archive], "drive:backup", config, workspace_root=root, config_root=root)
-                self.assertEqual(raised.exception.code, "RCLONE_ACCESS_FAILED")
+                self.assertEqual(raised.exception.code, "")
                 self.assertEqual(len(runner.commands), 2)
                 newnym.assert_not_called()
+
+    def test_drive_tor_proxy_token_rejects_symlink_parents_and_uses_database_paths(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            db_root = root / "db"
+            proxy_dir = db_root / "aria2-proxy"
+            proxy_dir.mkdir(parents=True)
+            (proxy_dir / "token").write_text("db-proxy-token\n", encoding="utf-8")
+
+            with patch.dict(
+                "os.environ",
+                {
+                    "DATABASE_ROOT": str(db_root),
+                    "RCLONE_TOR_PROXY_TOKEN_FILE": "",
+                    "ARIA2_TOR_PROXY_TOKEN_FILE": "",
+                },
+                clear=False,
+            ):
+                self.assertEqual(RcloneRunner._drive_tor_proxy_token(), "db-proxy-token")
+
+            real_dir = root / "real"
+            real_dir.mkdir()
+            (real_dir / "token").write_text("sym-token\n", encoding="utf-8")
+            linked_dir = root / "linked"
+            linked_dir.symlink_to(real_dir)
+            with patch.dict(
+                "os.environ",
+                {"ARIA2_TOR_PROXY_TOKEN_FILE": str(linked_dir / "token")},
+                clear=False,
+            ):
+                self.assertEqual(RcloneRunner._drive_tor_proxy_token(), "")
+
+    def test_drive_upload_tor_fallback_single_host_waits_for_newnym_rebuild(self):
+        err_429 = "googleapi: got HTTP response code 429: automated queries"
+
+        class SingleHostRunner:
+            def __init__(self):
+                self.commands = []
+
+            def run(self, command, **kwargs):
+                self.commands.append((command, kwargs))
+                if len(self.commands) <= 2:
+                    return SimpleNamespace(returncode=1, stdout="", stderr=err_429)
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            archive = root / "part.7z.001"
+            archive.write_bytes(b"archive")
+            config = root / ".config" / "rclone.conf"
+            config.parent.mkdir()
+            config.write_text("[drive]\ntype = drive\n", encoding="utf-8")
+            token_file = root / "proxy.token"
+            token_file.write_text("secret\n", encoding="utf-8")
+
+            runner = SingleHostRunner()
+            with patch.dict(
+                "os.environ",
+                {
+                    "ARIA2_TOR_PROXY_TOKEN_FILE": str(token_file),
+                    "TTS_TOR_CONTROL_HOSTS": "tts-1",
+                    "RCLONE_DRIVE_TOR_FALLBACK_MAX_ATTEMPTS": "2",
+                },
+                clear=False,
+            ), patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"), patch.object(
+                RcloneRunner, "_probe_tor_proxy_ready", return_value=True
+            ), patch.object(
+                RcloneRunner, "_request_tor_newnym", return_value=True
+            ) as newnym, patch("tme3bot.rclone.time.sleep") as sleep_mock:
+                result = RcloneRunner(runner).copy_files(
+                    [archive], "drive:backup", config, workspace_root=root, config_root=root
+                )
+
+        self.assertEqual(result["succeeded"], 1)
+        newnym.assert_called_once_with("tts-1", 8090)
+        self.assertAlmostEqual(sum(call.args[0] for call in sleep_mock.call_args_list), 2.0)
+
+    def test_subprocess_runner_drain_output_redacts_live_logs(self):
+        import sys
+        from tme3bot.tdl import SubprocessRunner
+
+        script = (
+            "import sys; tok = 'secret' + '-tok'; "
+            "print(f'ERR http://aria2:{tok}@tts-1:8118 failed', file=sys.stderr)"
+        )
+        with self.assertLogs("tme3bot.tdl", level="INFO") as captured:
+            result = SubprocessRunner().run(
+                [sys.executable, "-c", script],
+                log_prefix="rclone-upload-tor",
+            )
+        self.assertEqual(result.returncode, 0)
+        joined = "\n".join(captured.output)
+        self.assertIn("http://aria2:[redacted]@tts-1:8118", joined)
+        self.assertNotIn("secret-tok", joined)
 
     def test_command_audit_sanitize_text_redacts_url_proxy_credentials(self):
         from tme3bot.command_audit import sanitize_text
