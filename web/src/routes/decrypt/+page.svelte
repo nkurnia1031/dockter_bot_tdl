@@ -2,7 +2,7 @@
   import CryptoJS from 'crypto-js';
   import { onMount } from 'svelte';
   import { Check, ChevronLeft, ChevronRight, Clipboard, KeyRound, RotateCcw, ShieldCheck, Trash2, Link, RefreshCw, XCircle } from '@lucide/svelte';
-  import { api } from '$lib/api';
+  import { api, csrf } from '$lib/api';
 
   const PASSPHRASE = 'root';
   const EXAMPLE = 'a77894319ebfd94509a5db3c280d9aee30d8f20e48773993e3a07eda5632fcf4050a8da670fb4831a28b1f68f6cef20af063b32024485302';
@@ -263,7 +263,8 @@
         credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'tme3bot-web'
+          'X-Requested-With': 'tme3bot-web',
+          'x-csrf-token': csrf()
         },
         body: JSON.stringify({ url: target }),
         signal: controller.signal

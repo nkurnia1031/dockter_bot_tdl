@@ -117,8 +117,9 @@ describe('DecryptPage', () => {
   });
 
   it('streams Getlink logs from Gateway proxy and exposes detected destination URL', async () => {
-    const requests: { url: string; method: string; body?: string }[] = [];
+    const requests: { url: string; method: string; body?: string; csrfToken?: string | null }[] = [];
     const writeText = vi.fn().mockResolvedValue(undefined);
+    document.cookie = 'tme3_csrf=test-csrf; Path=/';
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: { writeText },
@@ -131,6 +132,7 @@ describe('DecryptPage', () => {
         url,
         method,
         body: typeof init?.body === 'string' ? init.body : undefined,
+        csrfToken: new Headers(init?.headers).get('x-csrf-token'),
       });
       if (url.startsWith('/api/v1/decrypt/history?')) {
         return new Response(JSON.stringify({ items: [], total: 0, next_offset: null }), { status: 200 });
@@ -160,6 +162,7 @@ describe('DecryptPage', () => {
       url: '/api/v1/decrypt/getlink',
       method: 'POST',
       body: JSON.stringify({ url: 'https://pndk.to/example' }),
+      csrfToken: 'test-csrf',
     }));
     expect(await screen.findByText(/Resolving\.\.\./)).toBeTruthy();
     const link = await screen.findByRole('link', { name: 'https://cdn.example.com/file.mp4' });

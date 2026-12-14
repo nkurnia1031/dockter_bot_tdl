@@ -4,7 +4,7 @@ export type ConditionalApiResult<T> =
   | { notModified: true; etag: string | null }
   | { notModified: false; data: T; etag: string | null };
 
-const csrf = () => document.cookie.split('; ').find((part) => part.startsWith('tme3_csrf='))?.split('=').slice(1).join('') || '';
+export const csrf = () => document.cookie.split('; ').find((part) => part.startsWith('tme3_csrf='))?.split('=').slice(1).join('') || '';
 
 let pendingRequests = 0;
 let requestSequence = 0;
