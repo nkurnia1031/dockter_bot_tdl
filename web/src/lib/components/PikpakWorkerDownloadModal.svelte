@@ -38,6 +38,7 @@
   let selectedFolders = $state<string[]>([]);
   let browsedFolder = $state('/workspace');
   let initialFolder = $state('/workspace');
+  let explorerLoading = $state(false);
   let subfolder = $state('');
   let localError = $state('');
 
@@ -220,6 +221,7 @@
         <WorkspaceExplorer
           bind:selected={selectedFolders}
           bind:current={browsedFolder}
+          bind:loading={explorerLoading}
           initialPath={initialFolder}
           single
           worker={selectedWorker}
@@ -274,7 +276,7 @@
         <button
           type="submit"
           class="button primary text-xs"
-          disabled={submitting || !selectedWorkerEnabled || Boolean(resolvedTarget.error)}
+          disabled={submitting || explorerLoading || !selectedWorkerEnabled || Boolean(resolvedTarget.error)}
         >
           <Download size={14} />
           {submitting ? 'Memproses…' : confirmLabel}

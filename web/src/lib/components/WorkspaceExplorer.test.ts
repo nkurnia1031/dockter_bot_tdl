@@ -53,4 +53,51 @@ describe('WorkspaceExplorer', () => {
       expect(fetcher.mock.calls.some(([url]) => String(url).includes('path=%2Fworkspace&worker=w2'))).toBe(true);
     });
   });
+
+  it('uses explicit type=button on all buttons and clears stale single-mode selection on navigation', async () => {
+    const fetcher = vi.fn(async (input: string) => {
+      const path = new URL(input, 'https://ui.test').searchParams.get('path');
+      if (path === '/workspace/media') {
+        return new Response(JSON.stringify({ path: '/workspace/media', items: [] }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          path: '/workspace',
+          items: [{ name: 'media', path: '/workspace/media', kind: 'directory', files: 2, directories: 1 }],
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal('fetch', fetcher);
+
+    const form = document.createElement('form');
+    const onSubmit = vi.fn((event: SubmitEvent) => event.preventDefault());
+    form.addEventListener('submit', onSubmit);
+    document.body.appendChild(form);
+
+    render(WorkspaceExplorer, { target: form, props: { single: true } });
+    const mediaText = await screen.findByText('media');
+
+    const buttons = Array.from(form.querySelectorAll('button'));
+    expect(buttons.length).toBeGreaterThanOrEqual(5);
+    expect(buttons.every((btn) => btn.getAttribute('type') === 'button')).toBe(true);
+
+    // Select current /workspace via "Pilih", toggle off via "Batalkan", re-select, then navigate to /workspace/media
+    const selectCurrentBtn = screen.getByRole('button', { name: 'Pilih' });
+    await fireEvent.click(selectCurrentBtn);
+    expect(screen.getByRole('button', { name: 'Batalkan' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Batalkan' }));
+    expect(screen.getByRole('button', { name: 'Pilih' })).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Pilih' }));
+    expect(screen.getByRole('button', { name: '/workspace ×' })).toBeTruthy();
+
+    await fireEvent.click(mediaText.closest('button')!);
+    expect(await screen.findByText('/workspace/media')).toBeTruthy();
+    // Navigating into /workspace/media in single mode must clear the stale /workspace chip
+    expect(screen.queryByRole('button', { name: '/workspace ×' })).toBeNull();
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    form.remove();
+  });
 });

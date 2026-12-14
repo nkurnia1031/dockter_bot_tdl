@@ -260,4 +260,34 @@ describe('PikpakShareImportPanel split-screen UX', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Tutup dialog unduhan PikPak' }));
     expect(screen.queryByRole('dialog')).toBeNull();
   });
+
+  it('navigates into a clicked workspace folder without immediately submitting a download to /workspace', async () => {
+    await openSampleShare();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Import & Unduh Video 1.mp4' }));
+    const folderLabel = await screen.findByText('biasa');
+    const folderButton = folderLabel.closest('button');
+    expect(folderButton).toBeTruthy();
+
+    postMock.mockClear();
+    await fireEvent.click(folderButton!);
+
+    // Clicking the folder must only browse into /workspace/biasa, NOT trigger shares/import
+    await waitFor(() =>
+      expect(screen.getByTestId('pikpak-aria2-target-dir').textContent?.trim()).toBe('/workspace/biasa')
+    );
+    expect(postMock).not.toHaveBeenCalled();
+
+    // Only clicking the confirm button submits the import to /workspace/biasa
+    await fireEvent.click(screen.getByRole('button', { name: 'Import & Unduh ke Worker' }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith(
+        '/pikpak/accounts/pp-1/shares/import',
+        expect.objectContaining({
+          worker: 'bot.worker1.naufix.space',
+          directory: '/workspace/biasa',
+        })
+      )
+    );
+  });
 });
