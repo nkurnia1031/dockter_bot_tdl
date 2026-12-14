@@ -355,86 +355,64 @@ class RcloneRunnerTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "RCLONE_TARGET_EXISTS")
         self.assertEqual(len(fake.commands), 1)
 
-    def test_move_does_not_delete_a_source_that_changed_during_copy(self):
-        class ChangedSourceRunner(FakeSubprocessRunner):
-            target_listing_count = 0
-            source_listing_count = 0
-
+    def test_same_remote_move_uses_direct_moveto_without_copy_or_delete(self):
+        class DirectMoveRunner(FakeSubprocessRunner):
             def run(self, command, **kwargs):
                 self.commands.append((command, kwargs))
-                if command[1] == "lsjson" and command[2] == "remote:backup/archive":
-                    self.target_listing_count += 1
-                    entries = [] if self.target_listing_count == 1 else [
-                        {"Name":"report.zip","ID":"target-id","IsDir":False,"Size":42,"ModTime":"now"},
-                    ]
-                    return SimpleNamespace(returncode=0, stdout=json.dumps(entries), stderr="")
-                if command[1] == "lsjson" and command[2] == "remote:backup/docs":
-                    self.source_listing_count += 1
-                    modified = "before" if self.source_listing_count == 1 else "changed"
-                    return SimpleNamespace(returncode=0, stdout=json.dumps([
-                        {"Name":"report.zip","ID":"source-id","IsDir":False,"Size":42,"ModTime":modified},
-                    ]), stderr="")
+                if command[1] == "lsjson":
+                    return SimpleNamespace(returncode=0, stdout=json.dumps([]), stderr="")
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = root / "rclone.conf"
             config.write_text("[remote]\ntype = drive\n", encoding="utf-8")
-            fake = ChangedSourceRunner()
+            fake = DirectMoveRunner()
             with patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"):
-                result = RcloneRunner(fake).manage_storage_item(
+                file_result = RcloneRunner(fake).manage_storage_item(
                     "remote:backup", action="move", path="docs/report.zip", is_dir=False,
                     destination_path="archive", config_path=config, config_root=root,
                 )
+                dir_result = RcloneRunner(fake).manage_storage_item(
+                    "remote:backup", action="move", path="docs/album", is_dir=True,
+                    destination_path="archive", config_path=config, config_root=root,
+                )
 
-        self.assertEqual(result["status"], "partial")
-        self.assertEqual(result["cleanup_status"], "skipped_source_changed")
-        self.assertFalse(any(
-            command[1] == "deletefile" and command[2] == "remote:backup/docs/report.zip"
-            for command, _ in fake.commands
-        ))
+        self.assertEqual(file_result["status"], "succeeded")
+        self.assertEqual(file_result["target_path"], "archive/report.zip")
+        self.assertEqual(dir_result["status"], "succeeded")
+        self.assertEqual(dir_result["target_path"], "archive/album")
+        commands = [command for command, _ in fake.commands]
+        # Each move: 1 lsjson target check + 1 direct moveto (no copy, no stage, no deletefile/purge)
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(commands[1][1:4], ["moveto", "remote:backup/docs/report.zip", "remote:backup/archive/report.zip"])
+        self.assertIn("--ignore-existing", commands[1])
+        self.assertEqual(commands[3][1:4], ["moveto", "remote:backup/docs/album", "remote:backup/archive/album"])
+        self.assertIn("--ignore-existing", commands[3])
+        self.assertFalse(any(cmd[1] in {"copy", "copyto", "deletefile", "purge"} for cmd in commands))
 
-    def test_move_reports_partial_when_source_disappears_before_cleanup_check(self):
-        class DisappearingSourceRunner(FakeSubprocessRunner):
-            target_listing_count = 0
-            source_listing_count = 0
-
+    def test_same_remote_move_raises_operation_failed_on_nonzero_moveto(self):
+        class FailingMoveRunner(FakeSubprocessRunner):
             def run(self, command, **kwargs):
                 self.commands.append((command, kwargs))
-                if command[1] == "lsjson" and command[2] == "remote:backup/archive":
-                    self.target_listing_count += 1
-                    entries = [] if self.target_listing_count == 1 else [
-                        {"Name": "report.zip", "ID": "target-id", "IsDir": False, "Size": 42},
-                    ]
-                    return SimpleNamespace(returncode=0, stdout=json.dumps(entries), stderr="")
-                if command[1] == "lsjson" and command[2] == "remote:backup/docs":
-                    self.source_listing_count += 1
-                    entries = [{
-                        "Name": "report.zip", "ID": "source-id", "IsDir": False,
-                        "Size": 42, "ModTime": "before",
-                    }] if self.source_listing_count == 1 else []
-                    return SimpleNamespace(returncode=0, stdout=json.dumps(entries), stderr="")
-                return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if command[1] == "lsjson":
+                    return SimpleNamespace(returncode=0, stdout=json.dumps([]), stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr="backend move error")
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = root / "rclone.conf"
             config.write_text("[remote]\ntype = drive\n", encoding="utf-8")
-            fake = DisappearingSourceRunner()
+            fake = FailingMoveRunner()
             with patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"):
-                result = RcloneRunner(fake).manage_storage_item(
-                    "remote:backup", action="move", path="docs/report.zip", is_dir=False,
-                    destination_path="archive", config_path=config, config_root=root,
-                )
+                with self.assertRaises(RcloneError) as raised:
+                    RcloneRunner(fake).manage_storage_item(
+                        "remote:backup", action="move", path="docs/report.zip", is_dir=False,
+                        destination_path="archive", config_path=config, config_root=root,
+                    )
 
-        self.assertEqual(result["status"], "partial")
-        self.assertEqual(result["cleanup_status"], "skipped_source_changed")
-        self.assertEqual(result["target_path"], "archive/report.zip")
-        self.assertEqual(result["error_code"], "RCLONE_SOURCE_NOT_FOUND")
-        self.assertFalse(any(
-            command[1] == "deletefile" and command[2] == "remote:backup/docs/report.zip"
-            for command, _ in fake.commands
-        ))
+        self.assertEqual(raised.exception.code, "RCLONE_OPERATION_FAILED")
+        self.assertEqual(len(fake.commands), 2)
 
     def test_commit_race_keeps_existing_destination_and_cleans_only_unique_stage(self):
         class RacingTargetRunner(FakeSubprocessRunner):
@@ -469,7 +447,7 @@ class RcloneRunnerTests(unittest.TestCase):
             with patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"):
                 with self.assertRaises(RcloneError) as raised:
                     RcloneRunner(fake).manage_storage_item(
-                        "remote:backup", action="move", path="docs/report.zip", is_dir=False,
+                        "remote:backup", action="copy", path="docs/report.zip", is_dir=False,
                         destination_path="archive", config_path=config, config_root=root,
                     )
 

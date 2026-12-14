@@ -1518,7 +1518,9 @@ class RcloneRunner:
                 or target_relative.startswith(source_relative + "/")
             ):
                 raise RcloneError(
-                    "Folder tidak dapat disalin ke dalam dirinya sendiri.",
+                    "Folder tidak dapat dipindahkan ke dalam dirinya sendiri."
+                    if action == "move"
+                    else "Folder tidak dapat disalin ke dalam dirinya sendiri.",
                     code="RCLONE_TARGET_INVALID",
                 )
             parent_entries = self._list_storage_children(
@@ -1528,6 +1530,42 @@ class RcloneRunner:
                 raise RcloneError(
                     "Nama tujuan rclone sudah ada.", code="RCLONE_TARGET_EXISTS"
                 )
+
+            if action == "move":
+                move_command = [
+                    "rclone", "moveto", source_remote, target_remote,
+                    "--ignore-existing",
+                    "--config", str(config),
+                    "--log-level", "NOTICE",
+                    "--stats", "1s",
+                    "--stats-log-level", "NOTICE",
+                    "--use-json-log",
+                ]
+                move_output = self._transfer_log_callback(
+                    progress_callback,
+                    file_name=source_name,
+                    file_size=None,
+                    log_callback=self.log_callback,
+                )
+                move_result = self.runner.run(
+                    move_command,
+                    log_prefix="rclone-storage-manage-move",
+                    output_callback=move_output,
+                    output_filter=self._keep_non_stats_output_line,
+                    stall_timeout_seconds=self.stall_timeout_seconds,
+                    command_callback=self.command_callback,
+                )
+                if move_result.returncode != 0:
+                    raise RcloneError(
+                        "rclone gagal memindahkan item.", code="RCLONE_OPERATION_FAILED"
+                    )
+                return {
+                    "action": "move",
+                    "path": source_relative,
+                    "target_path": target_relative,
+                    "status": "succeeded",
+                    "cleanup_status": "deleted",
+                }
 
             before_entries = self._source_snapshot(
                 destination, source_relative, source_remote,
@@ -1607,44 +1645,13 @@ class RcloneRunner:
                     pass
                 raise
 
-            result: dict[str, object] = {
-                "action": action,
+            return {
+                "action": "copy",
                 "path": source_relative,
                 "target_path": target_relative,
                 "status": "succeeded",
-                "cleanup_status": "not_requested" if action == "copy" else "pending",
+                "cleanup_status": "not_requested",
             }
-            if action == "move":
-                try:
-                    after_entries = self._source_snapshot(
-                        destination, source_relative, source_remote,
-                        is_dir=is_dir, config=config,
-                    )
-                except RcloneError as exc:
-                    result.update(
-                        status="partial",
-                        cleanup_status="skipped_source_changed",
-                        error_code=exc.code or "RCLONE_SOURCE_CHANGED",
-                        error="Salinan selesai, tetapi sumber berubah atau tidak dapat diperiksa; sumber tidak dihapus.",
-                    )
-                    return result
-                before = sorted(self._entry_metadata(entry) for entry in before_entries)
-                after = sorted(self._entry_metadata(entry) for entry in after_entries)
-                if before != after:
-                    result.update(status="partial", cleanup_status="skipped_source_changed")
-                    return result
-                cleanup_command = ["rclone", "purge" if is_dir else "deletefile", source_remote]
-                cleanup_command.extend(["--config", str(config), "--log-level", "ERROR"])
-                try:
-                    self._run_storage_command(
-                        cleanup_command,
-                        log_prefix="rclone-storage-manage-move-cleanup",
-                        error_code="RCLONE_SOURCE_CLEANUP_FAILED",
-                    )
-                    result["cleanup_status"] = "deleted"
-                except RcloneError:
-                    result.update(status="partial", cleanup_status="failed")
-            return result
 
         if action in {"trash", "restore", "purge"}:
             trash_supported = self._remote_backend_type(destination, config) == "drive"
