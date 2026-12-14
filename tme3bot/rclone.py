@@ -9,9 +9,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Callable, Iterable
+from urllib.parse import quote, urlsplit
 
 from tme3bot.command_audit import bounded_output_tail, sanitize_text
 from tme3bot.tdl import CommandCallback, SubprocessRunner, TDLCommandError, TDLStalledError
@@ -863,6 +866,20 @@ class RcloneRunner:
             and (size_bytes & (size_bytes - 1)) == 0
         )
 
+    @staticmethod
+    def _valid_drive_upload_cutoff(raw: str) -> bool:
+        match = re.fullmatch(r"([1-9]\d{0,4})([KkMmGgTt])i?", raw)
+        if match is None:
+            return False
+        unit_scale = {
+            "k": 1024,
+            "m": 1024**2,
+            "g": 1024**3,
+            "t": 1024**4,
+        }[match.group(2).lower()]
+        size_bytes = int(match.group(1)) * unit_scale
+        return size_bytes >= 256 * 1024
+
     @classmethod
     def _drive_upload_flags(cls, destination: str, config: Path) -> list[str]:
         """Return conservative Google Drive upload flags; empty for non-Drive remotes."""
@@ -892,6 +909,7 @@ class RcloneRunner:
             "--transfers", env_value("RCLONE_DRIVE_TRANSFERS", "1", positive_int),
             "--checkers", env_value("RCLONE_DRIVE_CHECKERS", "2", positive_int),
             "--drive-chunk-size", env_value("RCLONE_DRIVE_CHUNK_SIZE", "64M", cls._valid_drive_chunk_size),
+            "--drive-upload-cutoff", env_value("RCLONE_DRIVE_UPLOAD_CUTOFF", "1000T", cls._valid_drive_upload_cutoff),
             "--tpslimit", env_value("RCLONE_DRIVE_TPSLIMIT", "2", valid_tpslimit),
             "--tpslimit-burst", env_value("RCLONE_DRIVE_TPSLIMIT_BURST", "2", positive_int),
             "--drive-pacer-min-sleep", env_value("RCLONE_DRIVE_PACER_MIN_SLEEP", "100ms", duration),
@@ -900,6 +918,296 @@ class RcloneRunner:
             "--retries-sleep", env_value("RCLONE_DRIVE_RETRIES_SLEEP", "30s", duration),
             "--low-level-retries", env_value("RCLONE_DRIVE_LOW_LEVEL_RETRIES", "5", positive_int),
         ]
+
+    @staticmethod
+    def _drive_tor_fallback_enabled() -> bool:
+        raw = str(os.getenv("RCLONE_DRIVE_TOR_FALLBACK") or "").strip().casefold()
+        return raw not in {"0", "false", "no", "off"}
+
+    @staticmethod
+    def _drive_tor_proxy_max_attempts() -> int:
+        raw = str(os.getenv("RCLONE_DRIVE_TOR_FALLBACK_MAX_ATTEMPTS") or "").strip()
+        if not raw:
+            return 3
+        try:
+            value = int(raw)
+        except ValueError:
+            return 3
+        return max(1, min(6, value))
+
+    @staticmethod
+    def _drive_tor_port(env_name: str, default: int) -> int:
+        raw = str(os.getenv(env_name) or "").strip()
+        if not raw:
+            return default
+        try:
+            value = int(raw)
+        except ValueError:
+            return default
+        return value if 1 <= value <= 65535 else default
+
+    @classmethod
+    def _drive_tor_proxy_port(cls) -> int:
+        return cls._drive_tor_port("RCLONE_DRIVE_TOR_PROXY_PORT", 8118)
+
+    @classmethod
+    def _drive_tor_readyz_port(cls) -> int:
+        return cls._drive_tor_port("RCLONE_DRIVE_TOR_READYZ_PORT", 8090)
+
+    @staticmethod
+    def _drive_tor_proxy_token() -> str:
+        token_path_str = (
+            str(os.getenv("RCLONE_TOR_PROXY_TOKEN_FILE") or "").strip()
+            or str(os.getenv("ARIA2_TOR_PROXY_TOKEN_FILE") or "").strip()
+            or "/database/aria2-proxy/token"
+        )
+        path = Path(token_path_str)
+        try:
+            if path.is_symlink() or not path.is_file():
+                return ""
+            return path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _drive_tor_proxy_hosts() -> list[str]:
+        host_re = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+        def clean_hosts(items: Iterable[str]) -> list[str]:
+            seen: list[str] = []
+            for raw in items:
+                candidate = str(raw or "").strip()
+                if candidate and host_re.fullmatch(candidate) and candidate not in seen:
+                    seen.append(candidate)
+            return seen
+
+        override = str(os.getenv("RCLONE_DRIVE_TOR_PROXY_HOSTS") or "").strip()
+        if override:
+            hosts = clean_hosts(override.split(","))
+            if hosts:
+                return hosts
+
+        control_hosts = str(os.getenv("TTS_TOR_CONTROL_HOSTS") or "").strip()
+        if control_hosts:
+            hosts = clean_hosts(control_hosts.split(","))
+            if hosts:
+                return hosts
+
+        helper_urls = str(os.getenv("TTS_HELPER_URLS") or "").strip()
+        if helper_urls:
+            parsed_hosts = [
+                (urlsplit(item.strip()).hostname or "").strip()
+                for item in helper_urls.split(",")
+                if item.strip()
+            ]
+            hosts = clean_hosts(parsed_hosts)
+            if hosts:
+                return hosts
+
+        return ["tts-1", "tts-2", "tts-3"]
+
+    @staticmethod
+    def _probe_tor_proxy_ready(host: str, readyz_port: int) -> bool:
+        url = f"http://{host}:{readyz_port}/aria2-proxy-readyz"
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(url, timeout=3) as response:
+                return int(getattr(response, "status", 0) or 0) == 200
+        except (OSError, urllib.error.URLError, ValueError):
+            return False
+
+    @staticmethod
+    def _request_tor_newnym(host: str, readyz_port: int) -> bool:
+        url = f"http://{host}:{readyz_port}/newnym"
+        request = urllib.request.Request(url, data=b"", method="POST")
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=2) as response:
+                return int(getattr(response, "status", 0) or 0) == 200
+        except (OSError, urllib.error.URLError, ValueError):
+            return False
+
+    @staticmethod
+    def _build_tor_proxy_env(
+        host: str,
+        proxy_port: int,
+        token: str,
+        all_hosts: list[str],
+    ) -> dict[str, str]:
+        proxy_url = f"http://aria2:{quote(token, safe='')}@{host}:{proxy_port}"
+        no_proxy_items: list[str] = []
+        for raw_list in (os.environ.get("NO_PROXY", ""), os.environ.get("no_proxy", "")):
+            for entry in raw_list.split(","):
+                cleaned = entry.strip()
+                if cleaned and cleaned not in no_proxy_items:
+                    no_proxy_items.append(cleaned)
+        for internal in ("127.0.0.1", "localhost", "backend", "aria2", *all_hosts):
+            cleaned = str(internal or "").strip()
+            if cleaned and cleaned not in no_proxy_items:
+                no_proxy_items.append(cleaned)
+        no_proxy = ",".join(no_proxy_items)
+        return {
+            **os.environ,
+            "HTTP_PROXY": proxy_url,
+            "HTTPS_PROXY": proxy_url,
+            "http_proxy": proxy_url,
+            "https_proxy": proxy_url,
+            "NO_PROXY": no_proxy,
+            "no_proxy": no_proxy,
+        }
+
+    @classmethod
+    def _ready_tor_proxy_targets(
+        cls,
+    ) -> tuple[list[tuple[str, int, int, str]], list[str]]:
+        if not cls._drive_tor_fallback_enabled():
+            return [], []
+        token = cls._drive_tor_proxy_token()
+        if not token:
+            return [], []
+        hosts = cls._drive_tor_proxy_hosts()
+        proxy_port = cls._drive_tor_proxy_port()
+        readyz_port = cls._drive_tor_readyz_port()
+        max_attempts = cls._drive_tor_proxy_max_attempts()
+        ready_hosts = [
+            host for host in hosts if cls._probe_tor_proxy_ready(host, readyz_port)
+        ]
+        if not ready_hosts:
+            return [], hosts
+        targets = [
+            (ready_hosts[idx % len(ready_hosts)], proxy_port, readyz_port, token)
+            for idx in range(max_attempts)
+        ]
+        return targets, hosts
+
+    def _emit_log(self, message: str) -> None:
+        if self.log_callback is not None:
+            self.log_callback(message)
+
+    def _redact_log_callback(
+        self, secrets: tuple[str, ...]
+    ) -> Callable[[str], None] | None:
+        if self.log_callback is None:
+            return None
+        callback = self.log_callback
+
+        def wrapped(line: str) -> None:
+            callback(sanitize_text(line, secrets))
+
+        return wrapped
+
+    def _run_upload_command_with_drive_tor_fallback(
+        self,
+        command: list[str],
+        *,
+        destination: str,
+        config: Path,
+        log_prefix: str,
+        make_output_callback: Callable[[Callable[[str], None] | None], Callable[[str], None]],
+        error_prefix: str,
+        default_error_code: str,
+    ) -> None:
+        direct_error: RcloneError | None = None
+        direct_cause: BaseException | None = None
+        try:
+            result = self.runner.run(
+                command,
+                log_prefix=log_prefix,
+                output_callback=make_output_callback(self.log_callback),
+                output_filter=self._keep_non_stats_output_line,
+                stall_timeout_seconds=self.stall_timeout_seconds,
+                command_callback=self.command_callback,
+            )
+            if result.returncode == 0:
+                return
+            code = self._upload_error_code(result, default=default_error_code)
+            direct_error = RcloneError(
+                f"{error_prefix} (exit code {result.returncode}).",
+                code=code,
+            )
+        except TDLStalledError:
+            raise
+        except TDLCommandError as exc:
+            direct_cause = exc
+            code = self._upload_error_code(exc, default=default_error_code)
+            direct_error = RcloneError(
+                f"{error_prefix} (exit code {exc.returncode}).",
+                code=code,
+            )
+        except OSError as exc:
+            raise RcloneError(
+                "Worker tidak dapat memulai proses rclone.",
+                code="RCLONE_RUNTIME_UNAVAILABLE",
+            ) from exc
+
+        if (
+            direct_error.code != RCLONE_RATE_LIMITED_CODE
+            or self._remote_backend_type(destination, config) != "drive"
+            or (self.cancel_check is not None and self.cancel_check())
+        ):
+            raise direct_error from direct_cause
+
+        targets, all_hosts = self._ready_tor_proxy_targets()
+        if not targets:
+            raise direct_error from direct_cause
+
+        last_returncode = 1
+        last_cause: BaseException | None = direct_cause
+        total_targets = len(targets)
+        for idx, (host, proxy_port, readyz_port, token) in enumerate(targets, start=1):
+            if self.cancel_check is not None and self.cancel_check():
+                raise RcloneError("Upload rclone dibatalkan oleh user.")
+            self._emit_log(
+                f"Google Drive dibatasi (HTTP 429); mencoba fallback via Tor TTS {host}:{proxy_port} (percobaan {idx}/{total_targets})."
+            )
+            proxy_env = self._build_tor_proxy_env(host, proxy_port, token, all_hosts)
+            scrubbed_log = self._redact_log_callback((token, quote(token, safe="")))
+            outcome: object
+            try:
+                result = self.runner.run(
+                    command,
+                    env=proxy_env,
+                    log_prefix=f"{log_prefix}-tor",
+                    output_callback=make_output_callback(scrubbed_log),
+                    output_filter=self._keep_non_stats_output_line,
+                    stall_timeout_seconds=self.stall_timeout_seconds,
+                    command_callback=self.command_callback,
+                )
+                if result.returncode == 0:
+                    self._emit_log(
+                        f"Fallback upload via Tor TTS {host}:{proxy_port} berhasil."
+                    )
+                    return
+                outcome = result
+                last_returncode = int(result.returncode)
+                last_cause = None
+            except TDLStalledError:
+                raise
+            except TDLCommandError as exc:
+                outcome = exc
+                last_returncode = int(exc.returncode)
+                last_cause = exc
+            except OSError as exc:
+                raise RcloneError(
+                    "Worker tidak dapat memulai proses rclone.",
+                    code="RCLONE_RUNTIME_UNAVAILABLE",
+                ) from exc
+
+            if self._is_drive_auth_error(outcome):
+                raise RcloneError(
+                    f"{error_prefix} (exit code {last_returncode}).",
+                    code="RCLONE_ACCESS_FAILED",
+                ) from last_cause
+
+            self._request_tor_newnym(host, readyz_port)
+            self._emit_log(
+                f"Fallback Tor TTS {host}:{proxy_port} gagal (HTTP 429/jaringan); meminta sirkuit baru (/newnym)."
+            )
+
+        raise RcloneError(
+            f"{error_prefix} (exit code {last_returncode}).",
+            code=RCLONE_RATE_LIMITED_CODE,
+        ) from last_cause
 
     def _list_recursive_entries(
         self,
@@ -1971,38 +2279,21 @@ class RcloneRunner:
             "--stats-log-level", "NOTICE", "--use-json-log",
             *self._drive_upload_flags(destination, config),
         ]
-        try:
-            result = self.runner.run(
-                command,
-                log_prefix="rclone-storage-upload",
-                output_callback=self._transfer_log_callback(
-                    self.transfer_callback,
-                    file_name="",
-                    file_size=None,
-                    log_callback=self.log_callback,
-                    object_callback=record_transfer,
-                ),
-                output_filter=self._keep_non_stats_output_line,
-                stall_timeout_seconds=self.stall_timeout_seconds,
-                command_callback=self.command_callback,
-            )
-        except TDLStalledError:
-            raise
-        except TDLCommandError as exc:
-            raise RcloneError(
-                f"rclone gagal mengirim folder (exit code {exc.returncode}).",
-                code=self._upload_error_code(exc, default="RCLONE_UPLOAD_FAILED"),
-            ) from exc
-        except OSError as exc:
-            raise RcloneError(
-                "Worker tidak dapat memulai proses rclone.",
-                code="RCLONE_RUNTIME_UNAVAILABLE",
-            ) from exc
-        if result.returncode != 0:
-            raise RcloneError(
-                f"rclone gagal mengirim folder (exit code {result.returncode}).",
-                code=self._upload_error_code(result, default="RCLONE_UPLOAD_FAILED"),
-            )
+        self._run_upload_command_with_drive_tor_fallback(
+            command,
+            destination=destination,
+            config=config,
+            log_prefix="rclone-storage-upload",
+            make_output_callback=lambda log_cb: self._transfer_log_callback(
+                self.transfer_callback,
+                file_name="",
+                file_size=None,
+                log_callback=log_cb,
+                object_callback=record_transfer,
+            ),
+            error_prefix="rclone gagal mengirim folder",
+            default_error_code="RCLONE_UPLOAD_FAILED",
+        )
         return transferred
 
     def verify_folder_files(
@@ -2202,6 +2493,29 @@ class RcloneRunner:
         return cls._access_error_code(outcome) or cls._rate_limit_error_code(outcome) or default
 
     @classmethod
+    def _is_drive_auth_error(cls, outcome: object) -> bool:
+        """Return True only for genuine remote auth/permission errors."""
+        text = cls._error_text(outcome)
+        auth_markers = (
+            "401 unauthorized",
+            "401: unauthorized",
+            "authentication failed",
+            "authorization failed",
+            "invalid_grant",
+            "token expired",
+            "failed to renew token",
+            "accessdenied",
+            "insufficient permission",
+            "insufficientpermissions",
+            "permission denied (publickey)",
+        )
+        if any(marker in text for marker in auth_markers):
+            return True
+        if cls._rate_limit_error_code(outcome):
+            return False
+        return "403 forbidden" in text or "403: forbidden" in text
+
+    @classmethod
     def _access_error_code(cls, outcome: object) -> str:
         """Classify only explicit remote authentication/connectivity failures."""
         text = cls._error_text(outcome)
@@ -2317,37 +2631,20 @@ class RcloneRunner:
             ]
             if ignore_existing:
                 command.extend(["--ignore-existing"])
-            try:
-                result = self.runner.run(
-                    command,
-                    log_prefix="rclone-upload",
-                    output_callback=self._transfer_log_callback(
-                        on_transfer,
-                        file_name=normalized_name,
-                        file_size=file_size,
-                        log_callback=self.log_callback,
-                    ),
-                    output_filter=self._keep_non_stats_output_line,
-                    stall_timeout_seconds=self.stall_timeout_seconds,
-                    command_callback=self.command_callback,
-                )
-            except TDLStalledError:
-                raise
-            except TDLCommandError as exc:
-                raise RcloneError(
-                    f"rclone gagal untuk {path.name} (exit code {exc.returncode}).",
-                    code=self._upload_error_code(exc),
-                ) from exc
-            except OSError as exc:
-                raise RcloneError(
-                    "Worker tidak dapat memulai proses rclone.",
-                    code="RCLONE_RUNTIME_UNAVAILABLE",
-                ) from exc
-            if result.returncode != 0:
-                raise RcloneError(
-                    f"rclone gagal untuk {path.name} (exit code {result.returncode}).",
-                    code=self._upload_error_code(result),
-                )
+            self._run_upload_command_with_drive_tor_fallback(
+                command,
+                destination=destination,
+                config=config,
+                log_prefix="rclone-upload",
+                make_output_callback=lambda log_cb: self._transfer_log_callback(
+                    on_transfer,
+                    file_name=normalized_name,
+                    file_size=file_size,
+                    log_callback=log_cb,
+                ),
+                error_prefix=f"rclone gagal untuk {path.name}",
+                default_error_code="",
+            )
             uploaded.append(normalized_name)
             if self.progress_callback is not None:
                 self.progress_callback(index, len(paths), "/".join(remote_parts))

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tme3bot.chat_refs import normalize_tdl_chat_ref
+from tme3bot.command_audit import sanitize_text
 from tme3bot.media import has_downloadable_media
 from tme3bot.tdl_output import (
     CommandProgress,
@@ -873,7 +874,7 @@ class SubprocessRunner:
                     log_prefix,
                     stream_name,
                     index,
-                    line,
+                    sanitize_text(line),
                 )
 
     def _is_stalled(self, stall_timeout_seconds: int) -> bool:

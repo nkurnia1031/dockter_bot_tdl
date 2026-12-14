@@ -12,6 +12,7 @@ _SENSITIVE_ASSIGNMENT = re.compile(
     r"(?i)(password|passphrase|token|secret|credential|api[_-]?key)"
     r"(\s*[:=]\s*)([^\s,;]+)"
 )
+_URL_CREDENTIALS = re.compile(r"(://)([^:\s/@]+):([^@\s/]+)(@)")
 
 
 def sanitize_text(value: object, secrets: Iterable[str] = ()) -> str:
@@ -21,6 +22,7 @@ def sanitize_text(value: object, secrets: Iterable[str] = ()) -> str:
         secret_value = str(secret)
         if secret_value:
             result = result.replace(secret_value, "[redacted]")
+    result = _URL_CREDENTIALS.sub(r"\1\2:[redacted]\4", result)
     return _SENSITIVE_ASSIGNMENT.sub(r"\1\2[redacted]", result)
 
 

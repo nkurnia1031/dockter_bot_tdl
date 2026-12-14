@@ -227,6 +227,33 @@ class TorHttpProxyTests(unittest.TestCase):
             self.assertIn(b"403 Forbidden", client.recv(1024))
         self.assertEqual(self.socks.destinations, [])
 
+    def test_relay_idle_timeout_default_and_connect_clears_client_timeout(self):
+        self.assertEqual(self.proxy.relay_idle_timeout, 180.0)
+        observed_timeouts = []
+        original_relay = self.proxy._relay
+
+        def capture_relay(client, upstream):
+            observed_timeouts.append((client.gettimeout(), upstream.gettimeout()))
+            return original_relay(client, upstream)
+
+        self.proxy._relay = capture_relay
+        try:
+            with socket.create_connection(self.proxy.address, timeout=3) as client:
+                client.settimeout(3)
+                client.sendall(
+                    b"CONNECT download.example:443 HTTP/1.1\r\n"
+                    b"Host: download.example:443\r\n"
+                    + self.proxy_authorization
+                    + b"\r\n"
+                )
+                self.assertIn(b"200 Connection Established", client.recv(1024))
+                client.sendall(b"ping")
+                self.assertEqual(client.recv(1024), b"echo:ping")
+        finally:
+            self.proxy._relay = original_relay
+
+        self.assertEqual(observed_timeouts, [(None, None)])
+
 
 if __name__ == "__main__":
     unittest.main()

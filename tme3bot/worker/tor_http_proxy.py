@@ -35,10 +35,12 @@ class TorHttpProxyServer:
         socks_port: int = 9050,
         host: str = "0.0.0.0",
         port: int = 8118,
+        relay_idle_timeout: float = 180.0,
     ) -> None:
         self.token_file = Path(token_file)
         self.socks_host = socks_host
         self.socks_port = int(socks_port)
+        self.relay_idle_timeout = max(1.0, float(relay_idle_timeout))
         self._server = _ThreadingProxyServer((host, int(port)), self._handler_type())
         self._server.proxy_owner = self
         self._thread: threading.Thread | None = None
@@ -122,6 +124,7 @@ class TorHttpProxyServer:
                 upstream = owner._connect_via_tor(host, port)
                 self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 self.wfile.flush()
+                self.connection.settimeout(None)
                 owner._relay(self.connection, upstream)
 
             def _forward_http(
@@ -160,6 +163,7 @@ class TorHttpProxyServer:
                     output.append(f"Host: {host}\r\n")
                 output.append("Connection: close\r\n\r\n")
                 upstream.sendall("".join(output).encode("latin-1"))
+                self.connection.settimeout(None)
                 owner._relay(self.connection, upstream)
 
             def _respond(self, status: int, reason: str, *, authenticate: bool = False) -> None:
@@ -280,11 +284,12 @@ class TorHttpProxyServer:
             chunks.extend(chunk)
         return bytes(chunks)
 
-    @staticmethod
-    def _relay(client: socket.socket, upstream: socket.socket) -> None:
+    def _relay(self, client: socket.socket, upstream: socket.socket) -> None:
         try:
             while True:
-                readable, _, exceptional = select.select([client, upstream], [], [client, upstream], 60)
+                readable, _, exceptional = select.select(
+                    [client, upstream], [], [client, upstream], self.relay_idle_timeout
+                )
                 if exceptional or not readable:
                     return
                 for source in readable:
