@@ -8971,6 +8971,64 @@ class BackendApiTests(unittest.TestCase):
         )
         self.assertEqual(csrf_del_denied.status_code, 403)
 
+    def test_decrypt_getlink_streams_sanitized_logs_and_validates_url(self):
+        from unittest.mock import patch
+
+        # Unauthenticated rejected
+        unauth = self.client.post("/api/v1/decrypt/getlink", json={"url": "https://example.com/a"})
+        self.assertEqual(unauth.status_code, 401)
+
+        headers = self.browser_login(42)
+
+        # Invalid URL rejected
+        invalid = self.client.post(
+            "/api/v1/decrypt/getlink",
+            headers=headers,
+            json={"url": "ftp://user:pass@example.com/file"},
+        )
+        self.assertEqual(invalid.status_code, 422)
+        self.assertEqual(invalid.json()["error"]["code"], "GETLINK_URL_INVALID")
+
+        class _FakeUpstreamResponse:
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = list(chunks)
+
+            def readline(self, _size: int = 4096) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def read(self, _size: int = 1024) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def close(self) -> None:
+                return None
+
+        captured_urls: list[str] = []
+
+        def fake_urlopen(req, timeout=120):
+            captured_urls.append(req.full_url)
+            return _FakeUpstreamResponse([
+                b"<p>Resolving...</p>\n",
+                b"<br>Final: <a href='https://cdn.example.com/out.mp4'>https://cdn.example.com/out.mp4</a>\n",
+            ])
+
+        with patch("tme3bot.api.routes.decrypt_history.urllib.request.urlopen", side_effect=fake_urlopen):
+            resp = self.client.post(
+                "/api/v1/decrypt/getlink",
+                headers=headers,
+                json={"url": "https://safelink.example/item?id=1"},
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.headers.get("x-accel-buffering"), "no")
+        self.assertEqual(resp.headers.get("cache-control"), "no-cache")
+        self.assertEqual(
+            captured_urls,
+            ["http://getlink.naufix.space/?url=https%3A%2F%2Fsafelink.example%2Fitem%3Fid%3D1"],
+        )
+        self.assertIn("Resolving...", resp.text)
+        self.assertIn("https://cdn.example.com/out.mp4", resp.text)
+        self.assertNotIn("<p>", resp.text)
+        self.assertNotIn("<a ", resp.text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,80 +71,57 @@ describe('Decrypt page shortlink resolver', () => {
     expect(screen.getByText('Hasil dekripsi dimuat dari riwayat.')).toBeTruthy();
   });
 
-  it('keeps resolver history visible while the feature is disabled', async () => {
-    const requests: string[] = [];
-    const destination = 'https://files.example.test/previous-resolver-result.zip';
-    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+  it('shows an error when Getlink proxy returns an error response', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
       const path = String(input);
-      requests.push(path);
-      if (path.includes('/safelink/status')) {
-        return new Response(JSON.stringify({ enabled: false }), { status: 200 });
-      }
-      if (path.includes('/jobs?kind=safelink_resolve')) {
-        return new Response(JSON.stringify({ items: [{
-          id: 'resolver-job-existing',
-          status: 'succeeded',
-          worker: 'remote-1',
-          result: { destination_url: destination }
-        }] }), { status: 200 });
-      }
+      const method = (init?.method || 'GET').toUpperCase();
       if (path.includes('/decrypt/history')) {
         return new Response(JSON.stringify({ items: [], total: 0, next_offset: null }), { status: 200 });
+      }
+      if (path === '/api/v1/decrypt/getlink' && method === 'POST') {
+        return new Response(JSON.stringify({
+          error: { code: 'GETLINK_URL_INVALID', message: 'URL harus berupa http:// atau https:// tanpa kredensial.' }
+        }), { status: 422 });
       }
       return new Response(JSON.stringify({ items: [] }), { status: 200 });
     }));
     render(DecryptPage);
 
-    expect(await screen.findByText('Resolver dinonaktifkan sementara. Job dan hasil sebelumnya tetap tersedia di bawah.')).toBeTruthy();
-    expect(await screen.findByText('#resolver')).toBeTruthy();
-    expect(await screen.findByText('remote-1')).toBeTruthy();
-    expect(screen.queryByLabelText('URL shortlink')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Resolve' })).toBeNull();
-    expect(requests.some((path) => path.includes('/safelink/workers'))).toBe(false);
-    expect(await screen.findByRole('link', { name: destination })).toBeTruthy();
+    await fireEvent.input(screen.getByLabelText('URL target'), { target: { value: 'ftp://bad.example/file' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Jalankan Getlink' }));
+
+    expect(await screen.findByText('URL harus berupa http:// atau https:// tanpa kredensial.')).toBeTruthy();
   });
 
-  it('submits a shortlink job, restores its result from job history, and does not open it', async () => {
+  it('streams Getlink log, displays destination URL without auto-opening it, and sends CSRF header', async () => {
     const shortlink = 'https://pndk.to/opaque-code';
     const destination = 'https://files.example.test/book.zip';
-    const requests: { path: string; method: string; body?: Record<string, unknown> }[] = [];
-    let historyLoads = 0;
+    const requests: { path: string; method: string; body?: Record<string, unknown>; headers?: HeadersInit }[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
       const path = String(input);
       const method = (init?.method || 'GET').toUpperCase();
       const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
-      requests.push({ path, method, body });
-      if (path.endsWith('/safelink/status')) {
-        return new Response(JSON.stringify({ enabled: true }), { status: 200 });
+      requests.push({ path, method, body, headers: init?.headers });
+      if (path.includes('/decrypt/history')) {
+        return new Response(JSON.stringify({ items: [], total: 0, next_offset: null }), { status: 200 });
       }
-      if (path.includes('/jobs?kind=safelink_resolve')) {
-        historyLoads += 1;
-        return new Response(JSON.stringify({ items: historyLoads === 1 ? [] : [{
-          id: 'resolver-job-1',
-          status: 'succeeded',
-          worker: 'resolver-1',
-          result: { destination_url: destination }
-        }] }), { status: 200 });
-      }
-      if (path.endsWith('/safelink/jobs') && method === 'POST') {
-        return new Response(JSON.stringify({ id: 'resolver-job-1', status: 'queued' }), { status: 202 });
+      if (path === '/api/v1/decrypt/getlink' && method === 'POST') {
+        return new Response(`Step 1: checking\nResult: ${destination}\n`, { status: 200 });
       }
       return new Response(JSON.stringify({}), { status: 200 });
     }));
     const open = vi.spyOn(window, 'open').mockImplementation(() => null);
 
     render(DecryptPage);
-    await fireEvent.input(await screen.findByLabelText('URL shortlink'), { target: { value: shortlink } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Resolve' }));
+    await fireEvent.input(screen.getByLabelText('URL target'), { target: { value: shortlink } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Jalankan Getlink' }));
 
     const outputLink = await screen.findByRole('link', { name: destination });
     expect(outputLink.getAttribute('href')).toBe(destination);
     expect(outputLink.getAttribute('target')).toBe('_blank');
-    expect(screen.queryByRole('textbox', { name: 'URL tujuan' })).toBeNull();
-    expect(requests.find((request) => request.path.endsWith('/safelink/jobs') && request.method === 'POST')?.body)
+    expect(requests.find((request) => request.path === '/api/v1/decrypt/getlink' && request.method === 'POST')?.body)
       .toEqual({ url: shortlink });
-    expect(await screen.findByText('Job resolver masuk antrean. Kamu dapat menutup halaman; hasilnya tersimpan di riwayat.')).toBeTruthy();
-    await waitFor(() => expect(historyLoads).toBe(2));
+    expect(await screen.findByText('Proses Getlink selesai.')).toBeTruthy();
     expect(open).not.toHaveBeenCalled();
   });
 });

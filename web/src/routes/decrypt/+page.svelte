@@ -42,32 +42,23 @@
   let error = $state('');
   let notice = $state('');
   let copied = $state(false);
-  let shortlink = $state('');
-  let resolverError = $state('');
-  let resolverNotice = $state('');
-  let resolverBusy = $state(false);
-  let resolverCopied = $state(false);
-  let resolverEnabled = $state(false);
-  let resolverStatusError = $state('');
-  let resolverJobs = $state<Record<string, any>[]>([]);
-  let resolverWorkers = $state<Record<string, any>[]>([]);
-  let selectedResolverWorker = $state('');
-  let resolverWorkerError = $state('');
-  let selectedResolverJobId = $state('');
-  let resolverTimer: number | undefined;
-  let resolverRequestActive = $state(false);
-  let resolverMounted = false;
-  const resolverActiveStatuses = new Set(['queued', 'dispatched', 'running', 'paused', 'cancelling']);
+  let getlinkUrl = $state('');
+  let getlinkLog = $state('');
+  let getlinkError = $state('');
+  let getlinkNotice = $state('');
+  let getlinkBusy = $state(false);
+  let getlinkCopied = $state(false);
+  let getlinkController: AbortController | null = null;
 
-  const selectedResolverJob = $derived(
-    resolverJobs.find((job) => String(job.id) === selectedResolverJobId) || resolverJobs[0] || null
-  );
-  const resolverResult = $derived.by(() => {
-    const result = selectedResolverJob?.result?.value ?? selectedResolverJob?.result;
-    return typeof result?.destination_url === 'string' ? result.destination_url : '';
+  const getlinkFinalUrl = $derived.by(() => {
+    const matches = getlinkLog.match(/https?:\/\/[^\s<>"'`)\]]+/gi) || [];
+    for (let i = matches.length - 1; i >= 0; i -= 1) {
+      const candidate = httpLink(matches[i].replace(/[.,;:!?]+$/, ''));
+      if (candidate) return candidate;
+    }
+    return '';
   });
   const plaintextLink = $derived(httpLink(plaintext));
-  const resolverLink = $derived(httpLink(resolverResult));
   const decryptHistoryPageCount = $derived(
     Math.max(1, Math.ceil(decryptHistoryTotal / DECRYPT_HISTORY_PAGE_SIZE))
   );
@@ -252,146 +243,92 @@
       : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   }
 
-  function scheduleResolverRefresh() {
-    if (!resolverMounted || resolverTimer) return;
-    if (!resolverJobs.some((job) => resolverActiveStatuses.has(String(job.status)))) return;
-    resolverTimer = window.setTimeout(() => {
-      resolverTimer = undefined;
-      void loadResolverJobs();
-    }, 2500);
-  }
-
-  async function loadResolverJobs() {
-    if (resolverRequestActive) return;
-    resolverRequestActive = true;
-    if (resolverTimer) {
-      clearTimeout(resolverTimer);
-      resolverTimer = undefined;
+  async function runGetlink() {
+    if (getlinkBusy) return;
+    getlinkError = '';
+    getlinkNotice = '';
+    getlinkCopied = false;
+    const target = getlinkUrl.trim();
+    if (!target) {
+      getlinkError = 'Tempel URL terlebih dahulu.';
+      return;
     }
+    getlinkLog = '';
+    getlinkBusy = true;
+    const controller = new AbortController();
+    getlinkController = controller;
     try {
-      const result = await api<{ items: Record<string, any>[] }>(
-        '/jobs?kind=safelink_resolve&scope=current&archived=false&limit=50'
-      );
-      resolverJobs = result.items || [];
-      if (!resolverJobs.some((job) => String(job.id) === selectedResolverJobId)) {
-        selectedResolverJobId = String(resolverJobs[0]?.id || '');
+      const response = await fetch('/api/v1/decrypt/getlink', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'tme3bot-web'
+        },
+        body: JSON.stringify({ url: target }),
+        signal: controller.signal
+      });
+      if (!response.ok) {
+        let message = `Permintaan Getlink gagal (${response.status}).`;
+        try {
+          const payload = await response.json();
+          if (payload?.error?.message) message = String(payload.error.message);
+        } catch {
+          // keep default status message
+        }
+        throw new Error(message);
       }
-      resolverError = '';
-    } catch (cause) {
-      resolverError = cause instanceof Error ? cause.message : 'Riwayat resolver tidak dapat dimuat.';
-    } finally {
-      resolverRequestActive = false;
-      scheduleResolverRefresh();
-    }
-  }
-
-  async function loadResolverWorkers() {
-    if (!resolverEnabled) return;
-    try {
-      const result = await api<{ items?: Record<string, any>[] }>('/safelink/workers');
-      resolverWorkers = Array.isArray(result.items) ? result.items : [];
-      resolverWorkerError = '';
-    } catch (cause) {
-      resolverWorkers = [];
-      resolverWorkerError = cause instanceof Error ? cause.message : 'Status worker Resolver tidak dapat dimuat.';
-    }
-  }
-
-  async function loadResolverStatus() {
-    try {
-      const status = await api<{ enabled?: boolean }>('/safelink/status');
-      resolverEnabled = status.enabled === true;
-      resolverStatusError = '';
-      if (resolverEnabled) {
-        void loadResolverWorkers();
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            getlinkLog += decoder.decode(value, { stream: true });
+          }
+        }
+        getlinkLog += decoder.decode();
       } else {
-        resolverWorkers = [];
-        resolverWorkerError = '';
+        getlinkLog = await response.text();
       }
-    } catch {
-      resolverEnabled = false;
-      resolverWorkers = [];
-      resolverWorkerError = '';
-      resolverStatusError = 'Status Resolver tidak dapat dimuat; pengiriman dinonaktifkan sementara.';
-    }
-  }
-
-  async function resolveShortlink() {
-    resolverError = '';
-    resolverNotice = '';
-    resolverCopied = false;
-    if (!resolverEnabled) {
-      resolverError = 'Resolver dinonaktifkan sementara.';
-      return;
-    }
-    if (!shortlink.trim()) {
-      resolverError = 'Tempel URL shortlink terlebih dahulu.';
-      return;
-    }
-    resolverBusy = true;
-    try {
-      const job = await api<Record<string, any>>('/safelink/jobs', {
-        method: 'POST',
-        headers: { 'Idempotency-Key': requestKey() },
-        body: JSON.stringify({
-          url: shortlink.trim(),
-          ...(selectedResolverWorker ? { worker: selectedResolverWorker } : {})
-        })
-      });
-      selectedResolverJobId = String(job.id || '');
-      resolverNotice = 'Job resolver masuk antrean. Kamu dapat menutup halaman; hasilnya tersimpan di riwayat.';
-      await loadResolverJobs();
-      await loadResolverWorkers();
-      selectedResolverJobId = String(job.id || '');
-      scheduleResolverRefresh();
+      getlinkNotice = 'Proses Getlink selesai.';
     } catch (cause) {
-      resolverError = cause instanceof Error ? cause.message : 'Job resolver gagal dikirim.';
+      if (cause instanceof Error && cause.name === 'AbortError') {
+        getlinkNotice = 'Proses Getlink dibatalkan.';
+      } else {
+        getlinkError = cause instanceof Error ? cause.message : 'Gagal menjalankan Getlink.';
+      }
     } finally {
-      resolverBusy = false;
+      if (getlinkController === controller) {
+        getlinkController = null;
+      }
+      getlinkBusy = false;
     }
   }
 
-  async function resolverAction(job: Record<string, any>, action: 'cancel' | 'retry') {
-    resolverError = '';
-    if (action === 'retry' && !resolverEnabled) {
-      resolverError = 'Resolver dinonaktifkan sementara.';
-      return;
-    }
-    try {
-      await api(`/safelink/jobs/${encodeURIComponent(String(job.id))}/${action}`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': requestKey() }
-      });
-      resolverNotice = action === 'cancel' ? 'Permintaan pembatalan dikirim.' : 'Job masuk antrean ulang.';
-      await loadResolverJobs();
-      selectedResolverJobId = String(job.id);
-    } catch (cause) {
-      resolverError = cause instanceof Error ? cause.message : 'Aksi job gagal.';
-    }
+  function cancelGetlink() {
+    getlinkController?.abort();
   }
 
-  async function copyResolverOutput() {
-    if (!resolverResult) return;
+  async function copyGetlinkOutput() {
+    if (!getlinkFinalUrl) return;
     try {
-      await navigator.clipboard.writeText(resolverResult);
-      resolverCopied = true;
-      resolverNotice = 'URL tujuan disalin ke clipboard.';
-      window.setTimeout(() => resolverCopied = false, 1800);
+      await navigator.clipboard.writeText(getlinkFinalUrl);
+      getlinkCopied = true;
+      getlinkNotice = 'URL tujuan disalin ke clipboard.';
+      window.setTimeout(() => getlinkCopied = false, 1800);
     } catch {
-      resolverError = 'Clipboard tidak dapat diakses. Pilih dan salin hasil secara manual.';
+      getlinkError = 'Clipboard tidak dapat diakses. Pilih dan salin hasil secara manual.';
     }
   }
 
   onMount(() => {
-    resolverMounted = true;
-    const refresh = () => { void loadResolverJobs(); void loadResolverStatus(); void loadDecryptHistory(); };
+    const refresh = () => { void loadDecryptHistory(); };
     window.addEventListener('tme3:data-mutated', refresh);
-    void loadResolverJobs();
-    void loadResolverStatus();
     void loadDecryptHistory();
     return () => {
-      resolverMounted = false;
-      if (resolverTimer) clearTimeout(resolverTimer);
+      getlinkController?.abort();
       window.removeEventListener('tme3:data-mutated', refresh);
     };
   });
@@ -407,8 +344,8 @@
 </script>
 
 <svelte:head>
-  <title>Dekripsi teks dan resolver shortlink · tme3</title>
-  <meta name="description" content="Dekripsi parameter Safelink di browser dan resolve shortlink melalui job worker." />
+  <title>Dekripsi teks dan Getlink · tme3</title>
+  <meta name="description" content="Dekripsi parameter Safelink di browser dan jalankan Getlink melalui proxy Gateway." />
 </svelte:head>
 
 <header class="flex flex-wrap items-end justify-between gap-4">
@@ -536,93 +473,65 @@
 
 <p class="muted mt-4 flex items-start gap-2 text-xs leading-5"><ShieldCheck size={15} class="mt-0.5 shrink-0"/>Dekripsi dilakukan di browser. Saat berhasil, hasil teks dikirim melalui sesi login dan disimpan terenkripsi di database agar tersedia di riwayat; input terenkripsi tidak dikirim. Kunci mengikuti script contoh.</p>
 
-<section class="card mt-7 p-4 sm:p-6" aria-labelledby="resolver-title">
+<section class="card mt-7 p-4 sm:p-6" aria-labelledby="getlink-title">
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div>
-      <p class="eyebrow">JOB WORKER</p>
-      <h2 id="resolver-title" class="mt-1 font-extrabold">Resolver shortlink</h2>
-      <p class="muted mt-1 max-w-2xl text-sm">{resolverEnabled ? 'Ikuti langkah shortlink pndk.to atau go.fakta.id di browser worker. Fitur ini hanya mencari URL tujuan dan tidak mengunduh file.' : 'Lihat job Resolver yang sudah ada; hasil dan riwayatnya tetap tersimpan.'}</p>
+      <p class="eyebrow">GETLINK</p>
+      <h2 id="getlink-title" class="mt-1 font-extrabold">Getlink</h2>
+      <p class="muted mt-1 max-w-2xl text-sm">Teruskan URL ke layanan Getlink melalui Gateway dan tampilkan log prosesnya secara langsung.</p>
     </div>
-    <button class="button secondary" type="button" onclick={() => { void loadResolverJobs(); void loadResolverStatus(); }} disabled={resolverRequestActive}><RefreshCw size={15} class={resolverRequestActive ? 'animate-spin' : ''}/>Refresh job</button>
   </div>
 
-  {#if resolverEnabled}
-    <label class="mt-4 block text-sm font-bold" for="shortlink-input">URL shortlink</label>
-    <textarea
-      id="shortlink-input"
-      class="field mt-2 min-h-24 resize-y font-mono text-sm leading-6"
-      bind:value={shortlink}
-      maxlength="2048"
-      placeholder="https://pndk.to/... atau https://go.fakta.id/..."
-      spellcheck="false"
-      autocomplete="off"
-      autocapitalize="off"
-    ></textarea>
-    <label class="mt-4 block text-sm font-bold" for="resolver-worker">Worker</label>
-    <select id="resolver-worker" class="field mt-2" bind:value={selectedResolverWorker}>
-      <option value="">Auto · antrean terpendek</option>
-      {#each resolverWorkers as worker (worker.name)}
-        {@const statusLabel = worker.status === 'ready' ? 'siap' : worker.status === 'offline' ? 'offline' : worker.status === 'disabled' ? 'nonaktif' : worker.status === 'not_ready' ? 'tidak siap' : 'belum dipindai'}
-        <option value={worker.name}>{worker.name} · {statusLabel} · antrean {worker.queued_jobs ?? 0}</option>
-      {/each}
-    </select>
-    {#if resolverWorkerError}<p class="muted mt-2 text-xs" role="status">{resolverWorkerError}</p>{/if}
-    <div class="mt-3 flex flex-wrap items-center gap-2">
-      <button class="button" type="button" onclick={resolveShortlink} disabled={resolverBusy}><Link size={16} class={resolverBusy ? 'animate-pulse' : ''}/>{resolverBusy ? 'Mengirim…' : 'Resolve'}</button>
-      <span class="muted text-xs">Input dibatasi ke domain yang didukung; URL tidak ditampilkan di log job.</span>
-    </div>
-  {:else}
-    <p class="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-100" role="status">
-      {resolverStatusError || 'Resolver dinonaktifkan sementara. Job dan hasil sebelumnya tetap tersedia di bawah.'}
-    </p>
-  {/if}
+  <label class="mt-4 block text-sm font-bold" for="getlink-input">URL target</label>
+  <textarea
+    id="getlink-input"
+    class="field mt-2 min-h-24 resize-y font-mono text-sm leading-6"
+    bind:value={getlinkUrl}
+    maxlength="4096"
+    placeholder="https://..."
+    spellcheck="false"
+    autocomplete="off"
+    autocapitalize="off"
+  ></textarea>
 
-  {#if resolverError}<p class="mt-4 rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-200" role="alert">{resolverError}</p>{/if}
-  {#if resolverNotice}<p class="mt-4 flex items-center gap-2 text-sm text-emerald-700 dark:text-emerald-300" role="status"><Check size={16}/>{resolverNotice}</p>{/if}
+  <div class="mt-3 flex flex-wrap items-center gap-2">
+    <button class="button" type="button" onclick={runGetlink} disabled={getlinkBusy}>
+      <Link size={16} class={getlinkBusy ? 'animate-pulse' : ''}/>{getlinkBusy ? 'Memproses…' : 'Jalankan Getlink'}
+    </button>
+    {#if getlinkBusy}
+      <button class="button danger" type="button" onclick={cancelGetlink}><XCircle size={15}/>Batalkan</button>
+    {/if}
+    {#if plaintextLink}
+      <button class="button secondary" type="button" onclick={() => { getlinkUrl = plaintextLink; }}>Pakai hasil dekripsi</button>
+    {/if}
+  </div>
+
+  {#if getlinkError}<p class="mt-4 rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-200" role="alert">{getlinkError}</p>{/if}
+  {#if getlinkNotice}<p class="mt-4 flex items-center gap-2 text-sm text-emerald-700 dark:text-emerald-300" role="status"><Check size={16}/>{getlinkNotice}</p>{/if}
 
   <div class="mt-6 border-t border-[var(--line)] pt-5">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div><h3 class="font-extrabold">Hasil URL tujuan</h3><p class="muted mt-1 text-xs">Klik tautan untuk membukanya di tab baru.</p></div>
-      <button class="button secondary" type="button" onclick={copyResolverOutput} disabled={!resolverResult}><Clipboard size={15}/>{resolverCopied ? 'Tersalin' : 'Salin URL'}</button>
+      <div><h3 class="font-extrabold">Hasil URL tujuan</h3><p class="muted mt-1 text-xs">Tautan terakhir yang terdeteksi dari log Getlink.</p></div>
+      <button class="button secondary" type="button" onclick={copyGetlinkOutput} disabled={!getlinkFinalUrl}><Clipboard size={15}/>{getlinkCopied ? 'Tersalin' : 'Salin URL'}</button>
     </div>
-    {#if resolverLink}
+    {#if getlinkFinalUrl}
       <a
         class="mt-3 block break-all rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-4 font-mono text-sm leading-6 text-sky-700 underline decoration-sky-500/50 underline-offset-4 hover:text-sky-900 dark:text-sky-300 dark:hover:text-sky-100"
-        href={resolverLink}
+        href={getlinkFinalUrl}
         target="_blank"
         rel="noopener noreferrer"
-      >{resolverResult}</a>
-    {:else if resolverResult}
-      <p class="muted mt-3 break-all rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-4 font-mono text-sm leading-6">{resolverResult}</p>
+      >{getlinkFinalUrl}</a>
     {:else}
-      <p class="muted mt-3 rounded-xl border border-dashed border-[var(--line)] p-4 text-sm">URL tujuan muncul setelah job selesai.</p>
+      <p class="muted mt-3 rounded-xl border border-dashed border-[var(--line)] p-4 text-sm">URL tujuan muncul jika terdeteksi di log Getlink.</p>
     {/if}
   </div>
 
   <div class="mt-6 border-t border-[var(--line)] pt-5">
-    <div class="mb-3 flex items-center justify-between gap-3"><h3 class="font-extrabold">Job resolver</h3><span class="muted text-xs">{resolverJobs.length} job tersimpan</span></div>
-    {#if resolverJobs.length}
-      <div class="space-y-2">
-        {#each resolverJobs as job (job.id)}
-          {@const active = resolverActiveStatuses.has(String(job.status))}
-          {@const output = typeof (job.result?.value?.destination_url || job.result?.destination_url) === 'string' ? (job.result?.value?.destination_url || job.result?.destination_url) : ''}
-          <article class={`rounded-xl border p-3 ${selectedResolverJobId === String(job.id) ? 'border-violet-400 bg-[var(--brand-soft)]/30' : 'border-[var(--line)] bg-[var(--surface-soft)]'}`}>
-            <button class="w-full text-left" type="button" onclick={() => selectedResolverJobId = String(job.id)}>
-              <span class="flex flex-wrap items-center gap-2"><span class="font-mono text-xs text-slate-500">#{String(job.id).slice(0, 8)}</span><span class={`badge ${job.status}`}>{job.status}</span><span class="muted text-xs">{job.worker}</span></span>
-              <span class="mt-2 block text-sm font-semibold">{job.progress?.message || job.error?.message || (output ? 'URL tujuan berhasil ditemukan.' : job.status === 'queued' ? 'Menunggu worker resolver.' : 'Resolver shortlink')}</span>
-              {#if active}<span class="muted mt-1 block text-xs">{job.progress?.phase || 'queued'}{job.progress?.updated_at ? ` · ${job.progress.updated_at}` : ''}</span>{/if}
-              {#if output}<span class="mt-2 block truncate font-mono text-xs text-emerald-700 dark:text-emerald-300">{output}</span>{/if}
-            </button>
-            {#if job.error?.message}<p class="mt-2 text-sm text-rose-700 dark:text-rose-300">{job.error.message}</p>{/if}
-            <div class="mt-3 flex flex-wrap gap-2">
-              {#if active}<button class="button danger" type="button" onclick={() => resolverAction(job, 'cancel')}><XCircle size={14}/>Batalkan</button>{/if}
-              {#if resolverEnabled && ['failed','cancelled'].includes(String(job.status))}<button class="button secondary" type="button" onclick={() => resolverAction(job, 'retry')}><RefreshCw size={14}/>Coba lagi</button>{/if}
-            </div>
-          </article>
-        {/each}
-      </div>
+    <h3 class="font-extrabold">Log Getlink</h3>
+    {#if getlinkLog}
+      <pre class="mt-3 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-4 font-mono text-xs leading-6">{getlinkLog}</pre>
     {:else}
-      <p class="muted rounded-xl border border-dashed border-[var(--line)] p-5 text-center text-sm">Belum ada job resolver. Setelah dikirim, status dan hasil tersimpan di sini.</p>
+      <p class="muted mt-3 rounded-xl border border-dashed border-[var(--line)] p-4 text-sm">Log proses Getlink akan tampil di sini secara langsung.</p>
     {/if}
   </div>
 </section>
