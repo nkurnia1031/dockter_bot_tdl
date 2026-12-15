@@ -25,6 +25,8 @@ from tme3bot.infrastructure.decrypt_history_store import SqliteDecryptHistorySto
 from tme3bot.infrastructure.getlink_job_store import SqliteGetlinkJobStore
 from tme3bot.infrastructure.pikpak_store import SqlitePikpakAccountStore
 from tme3bot.pikpak import PIKPAK_DRIVE_BASE_URL, PikpakAccountService, PikpakClient
+from tme3bot.infrastructure.terabox_store import SqliteTeraBoxSessionStore
+from tme3bot.terabox import TeraBoxClient, TeraBoxShareService
 from tme3bot.infrastructure.device_auth import DeviceAuthService
 from tme3bot.infrastructure.http_client import WorkerHttpDispatcher
 from tme3bot.infrastructure.job_store import SqliteJobRepository
@@ -107,6 +109,13 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
             config.state_file.parent / "pikpak" / "pikpak.key",
         ),
         PikpakClient(os.environ.get("PIKPAK_DRIVE_BASE_URL") or PIKPAK_DRIVE_BASE_URL),
+    )
+    terabox_share_service = TeraBoxShareService(
+        SqliteTeraBoxSessionStore(
+            config.storage_db_file,
+            config.state_file.parent / "terabox" / "terabox.key",
+        ),
+        TeraBoxClient(),
     )
     runtime_settings_store.seed_once(
         "backend-runtime-json-env-v1",
@@ -415,6 +424,7 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         getlink_job_store=getlink_job_store,
         getlink_runner=getlink_runner,
         pikpak_service=pikpak_service,
+        terabox_share_service=terabox_share_service,
     )
     return context, scheduler
 

@@ -18,7 +18,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from pathlib import PurePosixPath
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from tme3bot.database_paths import ensure_private_directory
@@ -88,6 +88,7 @@ class Aria2Runtime:
         rpc_url: str = DEFAULT_RPC_URL,
         cookie_relay_url: str | None = None,
         pikpak_link_provider: Any = None,
+        terabox_link_provider: Any = None,
         pikpak_trash_provider: Any = None,
     ) -> None:
         self.state_root = Path(state_root)
@@ -124,6 +125,8 @@ class Aria2Runtime:
             state_root=self.state_root,
             rpc=self._managed_rpc,
             link_provider=pikpak_link_provider,
+            terabox_link_provider=terabox_link_provider,
+            terabox_cookie_add=self._terabox_cookie_add,
             trash_provider=pikpak_trash_provider,
         )
         self._settings_lock = threading.Lock()
@@ -590,6 +593,40 @@ class Aria2Runtime:
     def pikpak_downloads_enqueue(self, payload: object) -> dict[str, Any]:
         return self.pikpak_downloads.enqueue(payload)
 
+    def _terabox_cookie_add(self, url: str, options: dict[str, Any], cookie: str) -> str:
+        """Add a TeraBox transfer through the existing private task cookie relay."""
+        try:
+            parsed = urlsplit(str(url or ""))
+            host = (parsed.hostname or "").lower()
+            if (
+                parsed.scheme != "https" or not host or parsed.username or parsed.password
+                or parsed.port is not None or any(char in cookie for char in "\r\n\t; ")
+                or not re.fullmatch(r"[A-Za-z0-9._~%-]{8,8192}", cookie)
+            ):
+                raise ValueError
+            cookie_file = (
+                "# Netscape HTTP Cookie File\n"
+                f"{host}\tFALSE\t/\tTRUE\t0\tndus\t{cookie}\n"
+            ).encode("utf-8")
+            response = self.rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "terabox",
+                    "method": "aria2.addUri",
+                    "params": [[str(url)], dict(options)],
+                },
+                requested_directory=str(options.get("dir") or ""),
+                cookie_file=cookie_file,
+            )
+        except Exception:
+            raise RuntimeError("TERABOX_COOKIE_RELAY_UNAVAILABLE") from None
+        if not isinstance(response, dict) or "error" in response:
+            raise RuntimeError("TERABOX_COOKIE_RELAY_UNAVAILABLE")
+        gid = str(response.get("result") or "")
+        if not re.fullmatch(r"[0-9a-fA-F]{16}", gid):
+            raise RuntimeError("TERABOX_COOKIE_RELAY_UNAVAILABLE")
+        return gid
+
     def pikpak_downloads_batches(self) -> dict[str, Any]:
         return self.pikpak_downloads.batches()
 
@@ -665,15 +702,28 @@ class Aria2Runtime:
         *,
         requested_directory: str = "",
         create: bool,
-    ) -> tuple[dict[str, str] | None, str]:
+    ) -> tuple[dict[str, Any] | None, str]:
         if not isinstance(raw_options, dict):
             return None, "Download options must be an object."
         if any(str(key) in BLOCKED_OPTIONS for key in raw_options):
             return None, "Managed aria2 options cannot be changed."
-        options = {
-            str(key): ("true" if value is True else "false" if value is False else str(value))
-            for key, value in raw_options.items() if value is not None
-        }
+        options: dict[str, Any] = {}
+        for raw_key, value in raw_options.items():
+            if value is None:
+                continue
+            key = str(raw_key)
+            if key == "header" and isinstance(value, list):
+                if len(value) > 50 or any(
+                    not isinstance(item, str)
+                    or not item.strip()
+                    or "\r" in item
+                    or "\n" in item
+                    for item in value
+                ):
+                    return None, "Download headers are invalid."
+                options[key] = [item.strip() for item in value]
+            else:
+                options[key] = "true" if value is True else "false" if value is False else str(value)
         directory_value = requested_directory or options.get("dir")
         if create and not directory_value:
             directory_value = str(self.download_root)

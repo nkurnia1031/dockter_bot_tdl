@@ -11,6 +11,7 @@
   } from '@lucide/svelte';
   import { api, post } from '$lib/api';
   import PikpakWorkerDownloadModal from '$lib/components/PikpakWorkerDownloadModal.svelte';
+  import TeraBoxSessionManager from '$lib/components/TeraBoxSessionManager.svelte';
   import {
     applyPikpakRangeSelection,
     canPikpakManage,
@@ -47,6 +48,7 @@
   };
 
   type ShareInspectResponse = {
+    provider?: 'pikpak' | 'terabox';
     share_id: string;
     url: string;
     title: string;
@@ -73,6 +75,7 @@
   } = $props();
 
   let shareUrlInput = $state('');
+  let shareProvider = $state<'pikpak' | 'terabox'>('pikpak');
   let passCodeInput = $state('');
   let showUrlForm = $state(true);
   let loadingShare = $state(false);
@@ -91,7 +94,8 @@
   let breadcrumbs = $state<Crumb[]>([{ id: '', name: 'Root Share' }]);
   let entries = $state<DriveEntry[]>([]);
   let importedFileIds = $state<string[]>([]);
-  let folderChildrenById = $state<Record<string, string[]>>({});
+  let importedNames = $state<string[]>([]);
+  let folderChildrenById = $state<Record<string, { id: string; name: string }[]>>({});
   let selectedIds = $state<string[]>([]);
   let lastAnchorId = $state<string | null>(null);
   let filterText = $state('');
@@ -117,7 +121,9 @@
   let hasManageAccess = $derived(
     Boolean(activeAccount && activeAccount.status === 'valid' && canPikpakManage(activeAccount.scope))
   );
+  let canImportSelection = $derived(shareProvider === 'terabox' || hasManageAccess);
   let importDisabledReason = $derived.by(() => {
+    if (shareProvider === 'terabox') return '';
     if (!activeAccount) return 'Pilih akun PikPak aktif terlebih dahulu untuk mengimpor & mengunduh.';
     if (activeAccount.status !== 'valid') return 'Akun PikPak aktif memerlukan token baru.';
     if (!canPikpakManage(activeAccount.scope)) {
@@ -140,13 +146,14 @@
   let selectedEntries = $derived(entries.filter((item) => selectedIdSet.has(item.id)));
   let selectedSizeLabel = $derived(formatPikpakSelectionSize(selectedEntries));
   let importSubtitle = $derived.by(() => {
-    if (!activeAccount || !importTargets.length) return '';
+    if (!importTargets.length) return '';
     const prefix =
       importTargets.length === 1
         ? `Item: ${importTargets[0].name}`
         : `${importTargets.length} item dipilih`;
     const sizeLabel = formatPikpakSelectionSize(importTargets);
-    return `${prefix}${sizeLabel ? ` (${sizeLabel})` : ''} · akun ${activeAccount.label}`;
+    const suffix = shareProvider === 'terabox' ? ' · TeraBox' : ` · akun ${activeAccount?.label || ''}`;
+    return `${prefix}${sizeLabel ? ` (${sizeLabel})` : ''}${suffix}`;
   });
   let allPageSelected = $derived(
     pageEntries.length > 0 && pageEntries.every((item) => selectedIdSet.has(item.id))
@@ -255,6 +262,18 @@
     selectedIds = [...new Set([...selectedIds, ...visibleEntryIds])];
   }
 
+  function normalizeStringList(values: unknown): string[] {
+    return Array.isArray(values)
+      ? values.map((item: unknown) => String(item || '').trim()).filter(Boolean)
+      : [];
+  }
+
+  function resetShareBadgeState() {
+    folderChildrenById = {};
+    importedFileIds = [];
+    importedNames = [];
+  }
+
   async function fetchShareFolder(
     url: string,
     parentId: string,
@@ -268,6 +287,9 @@
     selectedIds = [];
     lastAnchorId = null;
     resetPage();
+    if (options?.resetBreadcrumbs) {
+      resetShareBadgeState();
+    }
     try {
       const res = await post<ShareInspectResponse>('/pikpak/shares/inspect', {
         url: cleanUrl,
@@ -277,6 +299,7 @@
       });
       if (seq !== reqSeq) return;
       loadedUrl = res.url || cleanUrl;
+      shareProvider = res.provider || 'pikpak';
       shareId = res.share_id;
       if (!parentId) {
         shareTitle = res.title || res.share_id;
@@ -305,13 +328,23 @@
       const currentParentKey = parentId || '__root__';
       folderChildrenById = {
         ...folderChildrenById,
-        [currentParentKey]: entries.map((item) => item.id).filter(Boolean)
+        [currentParentKey]: entries
+          .filter((item) => Boolean(item.id))
+          .map((item) => ({ id: item.id, name: String(item.name || '').trim() }))
       };
-      if (res.share_id) {
-        await refreshImportStatus(res.share_id);
+      if (res.share_id && shareProvider === 'pikpak') {
+        await refreshImportStatus(res.share_id, seq);
       }
     } catch (cause) {
       if (seq !== reqSeq) return;
+      if (
+        cause &&
+        typeof cause === 'object' &&
+        'code' in cause &&
+        cause.code === 'TERABOX_SESSION_INVALID'
+      ) {
+        window.dispatchEvent(new Event('tme3:terabox-session-invalid'));
+      }
       shareError =
         cause instanceof Error ? cause.message : 'Isi link share PikPak tidak dapat dimuat.';
       if (options?.resetBreadcrumbs) {
@@ -322,16 +355,20 @@
     }
   }
 
-  async function refreshImportStatus(targetShareId: string) {
+  async function refreshImportStatus(targetShareId: string, expectedSeq: number) {
     const cleanId = targetShareId.trim();
     if (!cleanId) return;
     try {
-      const res = await api<{ share_id?: string; imported_file_ids?: string[] }>(
+      const res = await api<{
+        share_id?: string;
+        imported_file_ids?: string[];
+        imported_names?: string[];
+      }>(
         `/pikpak/shares/${encodeURIComponent(cleanId)}/import-status`
       );
-      importedFileIds = Array.isArray(res.imported_file_ids)
-        ? res.imported_file_ids.map((id: unknown) => String(id || '').trim()).filter(Boolean)
-        : [];
+      if (expectedSeq !== reqSeq) return;
+      importedFileIds = normalizeStringList(res.imported_file_ids);
+      importedNames = normalizeStringList(res.imported_names);
     } catch {
       // Ignore status fetch failures so share browsing remains usable
     }
@@ -339,18 +376,32 @@
 
   let importBadgeById = $derived.by(() => {
     const map: Record<string, 'imported' | 'partial'> = {};
+    const isImported = (id: string, name: string) =>
+      importedFileIds.includes(id) || (Boolean(name) && importedNames.includes(name));
+    const singleRootWrapperFolder =
+      breadcrumbs.length === 1 &&
+      entries.length === 1 &&
+      entries[0].kind === 'drive#folder';
+    const hasNonRootImports =
+      (importedFileIds.length > 0 || importedNames.length > 0) &&
+      (importedFileIds.some((id) => !entries.some((item) => item.id === id)) ||
+        importedNames.some((name) => !entries.some((item) => String(item.name || '').trim() === name)));
+
     for (const entry of entries) {
-      if (importedFileIds.includes(entry.id)) {
+      const entryName = String(entry.name || '').trim();
+      if (isImported(entry.id, entryName)) {
         map[entry.id] = 'imported';
       } else if (entry.kind === 'drive#folder') {
-        const childIds = folderChildrenById[entry.id];
-        if (childIds && childIds.length > 0) {
-          const importedCount = childIds.filter((id) => importedFileIds.includes(id)).length;
-          if (importedCount === childIds.length) {
+        const children = folderChildrenById[entry.id];
+        if (children && children.length > 0) {
+          const importedCount = children.filter((child) => isImported(child.id, child.name)).length;
+          if (importedCount === children.length) {
             map[entry.id] = 'imported';
           } else if (importedCount > 0) {
             map[entry.id] = 'partial';
           }
+        } else if (children === undefined && singleRootWrapperFolder && hasNonRootImports) {
+          map[entry.id] = 'partial';
         }
       }
     }
@@ -363,6 +414,14 @@
     sizeFilter = 'all';
     resetPage();
     passCodeToken = '';
+    if (!passCodeInput.trim()) {
+      try {
+        const parsed = new URL(shareUrlInput.trim());
+        passCodeInput = parsed.searchParams.get('pwd') || parsed.searchParams.get('pass_code') || '';
+      } catch {
+        // The Gateway returns the provider-specific invalid-link message.
+      }
+    }
     await fetchShareFolder(shareUrlInput, '', {
       resetBreadcrumbs: true,
       passCode: passCodeInput.trim(),
@@ -372,10 +431,11 @@
 
   async function openShareFolder(folder: DriveEntry) {
     if (!loadedUrl) return;
-    breadcrumbs = [...breadcrumbs, { id: folder.id, name: folder.name }];
+    const parentId = shareProvider === 'terabox' ? folder.path || folder.id : folder.id;
+    breadcrumbs = [...breadcrumbs, { id: parentId, name: folder.name }];
     filterText = '';
     resetPage();
-    await fetchShareFolder(loadedUrl, folder.id);
+    await fetchShareFolder(loadedUrl, parentId);
   }
 
   async function jumpBreadcrumb(index: number) {
@@ -407,7 +467,7 @@
   }
 
   function openImportDialog(items: DriveEntry[]) {
-    if (!items.length || !hasManageAccess) return;
+    if (!items.length || !canImportSelection) return;
     importTargets = items;
     importError = '';
     importDialogOpen = true;
@@ -421,23 +481,37 @@
   }
 
   async function confirmImport(target: { worker: string; directory: string }) {
-    if (!activeAccount || !shareId || !importTargets.length || importSubmitting) return;
+    if ((shareProvider === 'pikpak' && !activeAccount) || !shareId || !importTargets.length || importSubmitting) return;
     importSubmitting = true;
     importError = '';
     shareError = '';
     lastQueuedImport = null;
     try {
-      const res = await post<QueuedShareImport>(
-        `/pikpak/accounts/${encodeURIComponent(activeAccount.id)}/shares/import`,
-        {
-          share_id: shareId,
-          pass_code_token: passCodeToken,
-          file_ids: importTargets.map((item) => item.id),
-          selected_names: importTargets.map((item) => item.name),
-          worker: target.worker,
-          directory: target.directory,
-        }
-      );
+      const res = shareProvider === 'terabox'
+        ? await post<QueuedShareImport>('/pikpak/shares/terabox/downloads', {
+            share_id: shareId,
+            pass_code: passCodeInput.trim(),
+            selections: importTargets.map((item) => ({
+              id: item.id,
+              kind: item.kind,
+              name: item.name,
+              size: item.size || 0,
+              path: item.path || '',
+            })),
+            worker: target.worker,
+            directory: target.directory,
+          })
+        : await post<QueuedShareImport>(
+            `/pikpak/accounts/${encodeURIComponent(activeAccount!.id)}/shares/import`,
+            {
+              share_id: shareId,
+              pass_code_token: passCodeToken,
+              file_ids: importTargets.map((item) => item.id),
+              selected_names: importTargets.map((item) => item.name),
+              worker: target.worker,
+              directory: target.directory,
+            }
+          );
       const queuedInfo: QueuedShareImport = {
         job_id: res.job_id,
         batch_id: res.batch_id,
@@ -452,7 +526,7 @@
       onqueued?.(queuedInfo);
     } catch (cause) {
       importError =
-        cause instanceof Error ? cause.message : 'Gagal mengimpor item dari link share PikPak.';
+        cause instanceof Error ? cause.message : 'Gagal mengunduh item dari link share.';
     } finally {
       importSubmitting = false;
     }
@@ -464,6 +538,8 @@
 <section
   class="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-3.5 sm:p-4"
 >
+  <TeraBoxSessionManager />
+
   {#if isShareOpen}
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="min-w-0 flex-1">
@@ -496,11 +572,10 @@
     </div>
   {:else}
     <div>
-      <h2 class="text-lg font-extrabold">Import dari Link Share PikPak</h2>
+      <h2 class="text-lg font-extrabold">Import dari Link Share</h2>
       <p class="muted mt-1 text-xs">
-        Tempel tautan berbagi PikPak (<code>https://mypikpak.com/s/...</code>) untuk menjelajahi
-        isi folder, memilih item, lalu langsung mengimpor melalui folder staging sementara dan
-        mengunduh ke Worker (sumber di PikPak otomatis masuk ke Trash).
+        Tempel tautan berbagi PikPak atau TeraBox untuk menjelajahi isi folder dan memilih item.
+        Tautan TeraBox memerlukan sesi TeraBox yang tersimpan di atas.
       </p>
     </div>
   {/if}
@@ -514,12 +589,12 @@
       }}
     >
       <div class="min-w-0">
-        <label class="block text-xs font-bold" for="pikpak-share-url">Link Share PikPak</label>
+        <label class="block text-xs font-bold" for="pikpak-share-url">Link Share PikPak atau TeraBox</label>
         <input
           id="pikpak-share-url"
           class="field mt-1 text-sm"
           type="url"
-          placeholder="https://mypikpak.com/s/..."
+          placeholder="https://mypikpak.com/s/... atau https://terabox.com/s/..."
           bind:value={shareUrlInput}
           disabled={loadingShare}
           required
@@ -552,7 +627,7 @@
     </form>
   {/if}
 
-  {#if importDisabledReason}
+  {#if importDisabledReason && shareProvider === 'pikpak'}
     <p class="rounded-xl bg-amber-50 p-2.5 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
       {importDisabledReason} Anda tetap dapat menelusuri isi link share, namun tombol Import &amp;
       Unduh dinonaktifkan hingga akun memiliki izin <code>files:manage</code>.
@@ -645,7 +720,7 @@
         </button>
       </div>
 
-      <nav aria-label="Breadcrumb Link Share PikPak" class="flex flex-wrap items-center gap-1 text-xs">
+      <nav aria-label="Breadcrumb Link Share" class="flex flex-wrap items-center gap-1 text-xs">
         {#each breadcrumbs as crumb, index (crumb.id || 'share-root')}
           {#if index > 0}<span class="muted">/</span>{/if}
           <button
@@ -802,12 +877,12 @@
               <button
                 type="button"
                 class="button shrink-0 px-2.5 py-1 text-xs"
-                aria-label="Import & Unduh {entry.name}"
-                disabled={!hasManageAccess}
-                title={importDisabledReason || `Import & Unduh ${entry.name} ke Worker`}
+                aria-label={shareProvider === 'terabox' ? `Unduh ${entry.name} dari TeraBox` : `Import & Unduh ${entry.name}`}
+                disabled={!canImportSelection}
+                title={importDisabledReason || `Unduh ${entry.name} ke Worker`}
                 onclick={() => openImportDialog([entry])}
               >
-                <Import size={13} /> Import &amp; Unduh
+                <Import size={13} /> {shareProvider === 'terabox' ? 'Unduh' : 'Import & Unduh'}
               </button>
             </li>
           {/each}
@@ -828,11 +903,11 @@
             <button
               type="button"
               class="button primary px-2.5 py-1 text-xs"
-              disabled={!hasManageAccess}
-              title={importDisabledReason || 'Import & Unduh item terpilih ke Worker'}
+              disabled={!canImportSelection}
+              title={importDisabledReason || 'Unduh item terpilih ke Worker'}
               onclick={() => openImportDialog(selectedEntries)}
             >
-              <Import size={13} /> Import &amp; Unduh terpilih ({selectedEntries.length})
+              <Import size={13} /> {shareProvider === 'terabox' ? 'Unduh' : 'Import & Unduh'} terpilih ({selectedEntries.length})
             </button>
             <button
               type="button"
@@ -848,12 +923,13 @@
   {/if}
 </section>
 
-{#if activeAccount}
+{#if (activeAccount && shareProvider === 'pikpak') || shareProvider === 'terabox'}
   <PikpakWorkerDownloadModal
     open={importDialogOpen}
     title="Import & Unduh ke Worker"
     confirmLabel="Import & Unduh ke Worker"
     summaryText={importSubtitle}
+    provider={shareProvider}
     {workers}
     submitting={importSubmitting}
     error={importError}

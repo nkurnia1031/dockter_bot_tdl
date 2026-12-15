@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from tme3bot.api.backend import BackendContext, create_backend_app, job_dict
+from tme3bot.api.routes.pikpak import _dispatch_worker_pikpak
 from tme3bot.api.worker import WorkerContext, create_worker_app
 from tme3bot.backend_runtime_settings import BackendRuntimeSettings
 from tme3bot.application.control_plane import ControlPlane
@@ -34,11 +35,14 @@ from tme3bot.infrastructure.activity_journal import ActivityJournalStore
 from tme3bot.infrastructure.database_compaction import DatabaseCompactionService
 from tme3bot.infrastructure.decrypt_history_store import SqliteDecryptHistoryStore
 from tme3bot.infrastructure.pikpak_store import SqlitePikpakAccountStore
+from tme3bot.infrastructure.terabox_store import SqliteTeraBoxSessionStore
 from tme3bot.pikpak import PikpakAccountService, PikpakClient
+from tme3bot.terabox import TeraBoxShareService, TeraBoxUpstreamError
+from tests.test_terabox_share import FakeTeraBoxApi
 from tests.pikpak_fake import FakePikpakServer, make_jwt
 from tme3bot.infrastructure.device_auth import DeviceAuthService, challenge_payload
 from tme3bot.infrastructure.job_store import SqliteJobRepository
-from tme3bot.infrastructure.http_client import WorkerHttpDispatcher
+from tme3bot.infrastructure.http_client import JsonHttpError, WorkerHttpDispatcher
 from tme3bot.infrastructure.local_profile_catalog import LocalProfileCatalog
 from tme3bot.infrastructure.profile_scan_store import ProfileScanOperationStore
 from tme3bot.infrastructure.operation_store import SqliteOperationStore
@@ -841,6 +845,200 @@ class BackendApiTests(unittest.TestCase):
         self.context = context
         self.app = create_backend_app(context)
         self.client = TestClient(self.app)
+
+    def test_terabox_session_and_share_inspect_api_redact_cookie(self):
+        root = Path(self.temp.name)
+        fake_api = FakeTeraBoxApi()
+        service = TeraBoxShareService(
+            SqliteTeraBoxSessionStore(
+                root / "app.db", root / "terabox" / "terabox.key"
+            ),
+            fake_api,
+        )
+        self.context.terabox_share_service = service
+        auth = self.login(42)
+        cookie = "ndus=private-session-value-123456789"
+
+        saved = self.client.put(
+            "/api/v1/pikpak/terabox/session",
+            headers=auth,
+            json={"cookie": cookie},
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json(), {"configured": True, "needs_replacement": False})
+        self.assertNotIn(cookie, saved.text)
+
+        unsupported = self.client.post(
+            "/api/v1/pikpak/shares/inspect",
+            headers=auth,
+            json={"url": "https://terabox.com.evil.example/s/1ShareKey"},
+        )
+        self.assertEqual(unsupported.status_code, 422)
+        self.assertEqual(fake_api.calls, [])
+
+        inspected = self.client.post(
+            "/api/v1/pikpak/shares/inspect",
+            headers=auth,
+            json={
+                "url": "https://www.terabox.com/s/1ShareKey?pwd=abcd",
+                "parent_id": "/Folder",
+            },
+        )
+        self.assertEqual(inspected.status_code, 200, inspected.text)
+        self.assertEqual(inspected.json()["provider"], "terabox")
+        self.assertEqual(inspected.json()["items"][0]["id"], "fs-root")
+        self.assertNotIn(cookie, inspected.text)
+        self.assertEqual(fake_api.calls[0]["cookie"], "private-session-value-123456789")
+
+        fake_api.error = TeraBoxUpstreamError("session_invalid")
+        expired = self.client.post(
+            "/api/v1/pikpak/shares/inspect",
+            headers=auth,
+            json={"url": "https://www.terabox.com/s/1ShareKey"},
+        )
+        self.assertEqual(expired.status_code, 409)
+        self.assertNotIn(cookie, expired.text)
+        self.assertTrue(
+            self.client.get(
+                "/api/v1/pikpak/terabox/session", headers=auth
+            ).json()["needs_replacement"]
+        )
+
+    def test_terabox_download_api_keeps_passcode_out_of_job_and_worker_manifest(self):
+        root = Path(self.temp.name)
+        fake_api = FakeTeraBoxApi()
+        fake_api.response = {
+            "title": "Share",
+            "file_count": 1,
+            "items": [{
+                "id": "file-1", "kind": "drive#file", "name": "clip.bin",
+                "size": 64, "path": "/clip.bin",
+            }],
+        }
+        service = TeraBoxShareService(
+            SqliteTeraBoxSessionStore(root / "app.db", root / "terabox" / "terabox.key"),
+            fake_api,
+        )
+        service.save_session("ndus=private-session-value-123456789")
+        self.context.terabox_share_service = service
+        auth = self.login(42)
+        response = self.client.post(
+            "/api/v1/pikpak/shares/terabox/downloads",
+            headers=auth,
+            json={
+                "share_id": "1ShareKey",
+                "pass_code": "private-passcode-123",
+                "selections": [{
+                    "id": "file-1", "kind": "drive#file", "name": "clip.bin",
+                    "size": 64, "path": "/clip.bin",
+                }],
+                "worker": "local",
+                "directory": "/workspace/downloads",
+            },
+        )
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertNotIn("private-passcode-123", response.text)
+        self.assertNotIn("private-session-value-123456789", response.text)
+        batch_id = response.json()["batch_id"]
+        deadline = time.time() + 3
+        worker_payload = None
+        while time.time() < deadline:
+            calls = [call for call in self.dispatcher.aria2_links_calls if call[0] == "pikpak_enqueue"]
+            if calls:
+                worker_payload = calls[-1][2]
+                break
+            time.sleep(0.01)
+        self.assertIsNotNone(worker_payload)
+        self.assertEqual(worker_payload["provider"], "terabox")
+        self.assertEqual(worker_payload["items"][0]["file_id"], "file-1")
+        self.assertNotIn("private-passcode-123", repr(worker_payload))
+        self.assertNotIn("private-session-value-123456789", repr(worker_payload))
+        deadline = time.time() + 3
+        job = self.jobs.get(response.json()["job_id"])
+        while time.time() < deadline and (job.progress.get("pikpak") or {}).get("preparing"):
+            time.sleep(0.01)
+            job = self.jobs.get(response.json()["job_id"])
+        self.assertEqual(job.payload["provider"], "terabox")
+        self.assertNotIn("pass_code", job.payload)
+        self.assertNotIn("share_url", job.payload)
+        self.assertEqual(service.store.get_download_context(batch_id)["pass_code"], "private-passcode-123")
+
+        unauthorized = self.client.post(
+            f"/internal/v1/pikpak/terabox/batches/{batch_id}/files/file-1/link"
+        )
+        self.assertEqual(unauthorized.status_code, 401)
+        internal = self.client.post(
+            f"/internal/v1/pikpak/terabox/batches/{batch_id}/files/file-1/link",
+            headers={"Authorization": "Bearer internal"},
+        )
+        self.assertEqual(internal.status_code, 200, internal.text)
+        self.assertEqual(internal.json()["cookie"], "private-session-value-123456789")
+        self.assertEqual(internal.json()["url"], fake_api.resolve_result)
+
+    def test_terabox_download_rejection_cleans_private_context(self):
+        root = Path(self.temp.name)
+        fake_api = FakeTeraBoxApi()
+        fake_api.response = {
+            "title": "Share",
+            "file_count": 1,
+            "items": [{
+                "id": "file-1", "kind": "drive#file", "name": "clip.bin",
+                "size": 64, "path": "/clip.bin",
+            }],
+        }
+        service = TeraBoxShareService(
+            SqliteTeraBoxSessionStore(root / "app.db", root / "terabox" / "terabox.key"),
+            fake_api,
+        )
+        service.save_session("ndus=private-session-value-123456789")
+        self.context.terabox_share_service = service
+
+        auth = self.login(42)
+
+        def reject_with_rate_limit(worker, payload):
+            del worker, payload
+            raise JsonHttpError(429, "Worker rejected the batch")
+
+        self.dispatcher.aria2_pikpak_enqueue = reject_with_rate_limit
+        with self.assertRaises(DomainError) as raised:
+            _dispatch_worker_pikpak(
+                self.context, "local", "aria2_pikpak_enqueue", {}
+            )
+        self.assertTrue(raised.exception.dispatch_rejected)
+        self.assertEqual(raised.exception.details, {})
+
+        for status in (409, 403, 429):
+            def reject_enqueue(worker, payload, *, response_status=status):
+                del worker, payload
+                raise JsonHttpError(response_status, "Worker rejected the batch")
+
+            self.dispatcher.aria2_pikpak_enqueue = reject_enqueue
+            response = self.client.post(
+                "/api/v1/pikpak/shares/terabox/downloads",
+                headers=auth,
+                json={
+                    "share_id": "1ShareKey",
+                    "pass_code": "private-passcode-123",
+                    "selections": [{
+                        "id": "file-1", "kind": "drive#file", "name": "clip.bin",
+                        "size": 64, "path": "/clip.bin",
+                    }],
+                    "worker": "local",
+                    "directory": "/workspace/downloads",
+                },
+            )
+            self.assertEqual(response.status_code, 202, response.text)
+            batch_id = response.json()["batch_id"]
+            job_id = response.json()["job_id"]
+
+            deadline = time.time() + 3
+            job = self.jobs.get(job_id)
+            while time.time() < deadline and job.status != JobStatus.FAILED:
+                time.sleep(0.01)
+                job = self.jobs.get(job_id)
+
+            self.assertEqual(job.status, JobStatus.FAILED)
+            self.assertIsNone(service.store.get_download_context(batch_id))
 
     def test_management_gateway_origin_update_requires_management_auth_and_records_ack(self):
         self.workers.values["remote-1"] = {
@@ -4150,6 +4348,59 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(payload["cleanup_mode"], "staging_folder")
         self.assertEqual(payload["cleanup_folder_ids"], ["dir-imp-stage-1"])
         self.assertEqual([item["file_id"] for item in payload["items"]], ["sf-staged-1"])
+
+        stored_job = self.context.control_plane.jobs.get(imp_body["job_id"])
+        self.assertIsNotNone(stored_job)
+        self.assertEqual(stored_job.payload["file_ids"], ["sf-1"])
+        self.assertEqual(stored_job.payload["selected_names"], ["Video.mp4"])
+
+        # Mark succeeded and add a legacy share_import job (without file_ids) past page-1 limit (>200)
+        self.context.control_plane.jobs.append_event(
+            JobEvent(
+                job_id=imp_body["job_id"],
+                sequence=int(stored_job.progress_sequence) + 1,
+                event_type="job.succeeded",
+                status=JobStatus.SUCCEEDED,
+            )
+        )
+        legacy_job = Job(
+            id="legacy-share-imp-1",
+            kind="pikpak_download",
+            profile="default",
+            actor_user_id=1,
+            worker="local",
+            status=JobStatus.SUCCEEDED,
+            payload={
+                "source": "share_import",
+                "share_id": "SH1",
+                "selected_names": ["Folder Lama"],
+            },
+        )
+        self.context.control_plane.jobs.create(legacy_job)
+        for idx in range(205):
+            self.context.control_plane.jobs.create(
+                Job(
+                    id=f"pad-share-imp-{idx}",
+                    kind="pikpak_download",
+                    profile="default",
+                    actor_user_id=1,
+                    worker="local",
+                    status=JobStatus.SUCCEEDED,
+                    payload={
+                        "source": "share_import",
+                        "share_id": "OTHER",
+                        "file_ids": [f"other-{idx}"],
+                    },
+                )
+            )
+
+        import_status = client.get("/api/v1/pikpak/shares/SH1/import-status", headers=auth)
+        self.assertEqual(import_status.status_code, 200, import_status.text)
+        status_json = import_status.json()
+        self.assertEqual(status_json["share_id"], "SH1")
+        self.assertEqual(status_json["imported_file_ids"], ["sf-1"])
+        # Jobs that already carry file_ids (e.g. Video.mp4) must not populate imported_names
+        self.assertEqual(status_json["imported_names"], ["Folder Lama"])
 
 
     def test_decrypt_history_rejects_oversized_result_without_echoing_it(self):

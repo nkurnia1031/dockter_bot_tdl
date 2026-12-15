@@ -128,6 +128,7 @@ class BackendContext:
     getlink_job_store: Any = None
     getlink_runner: Any = None
     pikpak_service: Any = None
+    terabox_share_service: Any = None
 
 
 def _model_dict(model) -> dict[str, Any]:

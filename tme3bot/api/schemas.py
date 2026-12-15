@@ -712,8 +712,14 @@ class InternalPikpakTrashRequest(BaseModel):
 class PikpakShareInspectRequest(BaseModel):
     url: str
     pass_code: str = Field(default="", max_length=128)
-    parent_id: str = Field(default="", max_length=256)
+    parent_id: str = Field(default="", max_length=4096)
     pass_code_token: str = Field(default="", max_length=8192)
+
+
+class TeraBoxSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Kept unconstrained here so validation errors can never echo the secret.
+    cookie: Any
 
 
 class PikpakShareImportRequest(BaseModel):
@@ -723,6 +729,23 @@ class PikpakShareImportRequest(BaseModel):
     worker: str = Field(min_length=1, max_length=120)
     directory: str = Field(min_length=1, max_length=500)
     selected_names: list[str] = Field(default_factory=list, max_length=500)
+
+
+class TeraBoxShareSelectionRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=256)
+    kind: Literal["drive#file", "drive#folder"]
+    name: str = Field(min_length=1, max_length=300)
+    size: int = Field(default=0, ge=0)
+    path: str = Field(min_length=1, max_length=4096)
+
+
+class TeraBoxShareDownloadRequest(BaseModel):
+    share_id: str = Field(min_length=1, max_length=256)
+    # Validate in the domain layer so a validation response never echoes the passcode.
+    pass_code: str = ""
+    worker: str = Field(min_length=1, max_length=120)
+    directory: str = Field(min_length=1, max_length=500)
+    selections: list[TeraBoxShareSelectionRequest] = Field(min_length=1, max_length=500)
 
 
 class WorkerEventRequest(BaseModel):

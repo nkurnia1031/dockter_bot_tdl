@@ -120,6 +120,9 @@ class BackupServiceTests(unittest.TestCase):
             pikpak_key = root / "pikpak" / "pikpak.key"
             pikpak_key.parent.mkdir(parents=True)
             pikpak_key.write_bytes(b"pikpak-test-key-0123456789abcdef!")
+            terabox_key = root / "terabox" / "terabox.key"
+            terabox_key.parent.mkdir(parents=True)
+            terabox_key.write_bytes(b"terabox-test-key-0123456789abcdef")
             (root / "utility_settings.json").write_text(json.dumps({"compress_password": "secret"}), encoding="utf-8")
             catalog = StorageCatalog(config.storage_db_file)
             source_repository = SqliteSourceRepository(config.storage_db_file)
@@ -151,6 +154,10 @@ class BackupServiceTests(unittest.TestCase):
             self.assertEqual(
                 (staging / "data/pikpak/pikpak.key").read_bytes(),
                 b"pikpak-test-key-0123456789abcdef!",
+            )
+            self.assertEqual(
+                (staging / "data/terabox/terabox.key").read_bytes(),
+                b"terabox-test-key-0123456789abcdef",
             )
             self.assertTrue((staging / "data/exports/pending/one.json").exists())
             self.assertFalse((staging / "data/download/large.bin").exists())

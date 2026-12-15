@@ -139,6 +139,83 @@ class Aria2PikpakSingleFileTests(unittest.TestCase):
         self.assertEqual(task["download_speed"], 512)
         self.assertNotIn("secret-sig", repr(listed))
 
+    def test_terabox_enqueue_uses_task_cookie_callback_without_exposing_secret_or_signed_url(self):
+        calls: list[tuple[str, dict, str]] = []
+
+        def add_with_cookie(url: str, options: dict, cookie: str):
+            calls.append((url, dict(options), cookie))
+            return self.rpc("addUri", [url], options)
+
+        manager = Aria2PikpakDownloads(
+            workspace_root=self.workspace,
+            state_root=self.state_root,
+            rpc=self.rpc,
+            terabox_link_provider=lambda _batch, file_id: {
+                "url": f"https://d.terabox.com/file?sign=signed-{file_id}",
+                "cookie": "private-terabox-cookie-value",
+            },
+            terabox_cookie_add=add_with_cookie,
+        )
+        batch_id = "b" * 32
+        result = manager.enqueue({
+            "provider": "terabox",
+            "batch_id": batch_id,
+            "directory": str(self.target),
+            "items": [{"file_id": "tb-file", "file_name": "Video.mkv", "size": 1024, "relative_dir": "Folder"}],
+        })
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][2], "private-terabox-cookie-value")
+        self.assertEqual(calls[0][1]["continue"], "true")
+        self.assertEqual(calls[0][1]["dir"], str((self.target / "Folder").resolve()))
+        self.assertNotIn("private-terabox-cookie-value", repr(result))
+        self.assertNotIn("signed-tb-file", repr(result))
+        task = manager.store.get(result["items"][0]["task_key"])
+        self.assertEqual(task["provider"], "terabox")
+        self.assertEqual(task["cleanup_status"], "")
+
+    def test_terabox_expired_link_resolves_again_and_keeps_partial_file(self):
+        links: list[tuple[str, str]] = []
+        cookie_calls: list[str] = []
+
+        def link_provider(batch_id: str, file_id: str):
+            links.append((batch_id, file_id))
+            seq = len(links)
+            return {
+                "url": f"https://d.terabox.com/file?sign=private-{seq}",
+                "cookie": f"private-cookie-value-{seq}",
+            }
+
+        def cookie_add(url: str, options: dict, cookie: str):
+            cookie_calls.append(cookie)
+            return self.rpc("addUri", [url], options)
+
+        manager = Aria2PikpakDownloads(
+            workspace_root=self.workspace,
+            state_root=self.state_root,
+            rpc=self.rpc,
+            terabox_link_provider=link_provider,
+            terabox_cookie_add=cookie_add,
+        )
+        batch_id = "c" * 32
+        created = manager.enqueue({
+            "provider": "terabox",
+            "batch_id": batch_id,
+            "directory": str(self.target),
+            "items": [{"file_id": "tb-expire", "file_name": "Partial.bin", "size": 1000}],
+        })["items"][0]
+        partial = Path(created["destination"])
+        partial.write_bytes(b"keep-partial-data")
+        old_gid = created["gid"]
+        self.rpc.status[old_gid].update(status="error", errorCode="24", errorMessage="403 Forbidden")
+        manager.tick()
+        refreshed = manager.store.get(created["task_key"])
+        self.assertEqual(len(links), 2)
+        self.assertEqual(links, [(batch_id, "tb-expire"), (batch_id, "tb-expire")])
+        self.assertNotEqual(refreshed["gid"], old_gid)
+        self.assertEqual(partial.read_bytes(), b"keep-partial-data")
+        self.assertEqual(cookie_calls, ["private-cookie-value-1", "private-cookie-value-2"])
+        self.assertNotIn("private-cookie-value", repr(manager.tasks()))
+
     def test_task_list_keeps_running_tasks_behind_large_pending_backlog(self):
         store = self.manager.store
         running = store.insert(

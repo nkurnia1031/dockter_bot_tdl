@@ -16,16 +16,21 @@ from tme3bot.api.schemas import (
     PikpakFolderCreateRequest,
     PikpakShareImportRequest,
     PikpakShareInspectRequest,
+    TeraBoxSessionRequest,
+    TeraBoxShareDownloadRequest,
 )
 from tme3bot.application.pikpak_jobs import (
     control_pikpak_job,
+    share_import_status,
     submit_pikpak_download_job,
     submit_pikpak_share_import_download_job,
+    submit_terabox_share_download_job,
     sync_pikpak_worker_batches,
 )
 from tme3bot.domain.models import DomainError
 from tme3bot.infrastructure.http_client import JsonHttpError
 from tme3bot.pikpak import PIKPAK_TASK_ACTIONS
+from tme3bot.terabox import detect_share_provider
 
 
 def _service(context):
@@ -34,6 +39,17 @@ def _service(context):
         raise DomainError(
             "PIKPAK_UNAVAILABLE",
             "Layanan akun PikPak belum tersedia.",
+            status_code=503,
+        )
+    return service
+
+
+def _terabox_service(context):
+    service = getattr(context, "terabox_share_service", None)
+    if service is None:
+        raise DomainError(
+            "TERABOX_UNAVAILABLE",
+            "Layanan TeraBox belum tersedia.",
             status_code=503,
         )
     return service
@@ -73,11 +89,15 @@ def _dispatch_worker_pikpak(context, worker: str, method_name: str, *args, requi
                 str(message or "Worker menolak permintaan Unduhan PikPak.")[:240],
                 status_code=exc.status,
             ) from None
-        raise DomainError(
+        error = DomainError(
             "ARIA2_WORKER_UNAVAILABLE",
             "Worker Unduhan PikPak tidak dapat dihubungi.",
             status_code=503,
-        ) from None
+        )
+        # Keep this cleanup hint on the exception object; `details` is part
+        # of the public API error response.
+        error.dispatch_rejected = 400 <= exc.status < 500
+        raise error from None
     except Exception:
         raise DomainError(
             "ARIA2_WORKER_UNAVAILABLE",
@@ -94,6 +114,24 @@ def _dispatch_worker_pikpak(context, worker: str, method_name: str, *args, requi
 
 
 def register_pikpak(app, context, *, current_actor, require_internal=None) -> None:
+    @app.get("/api/v1/pikpak/terabox/session")
+    def get_terabox_session(actor=Depends(current_actor)):
+        del actor
+        return _terabox_service(context).session_status()
+
+    @app.put("/api/v1/pikpak/terabox/session")
+    def save_terabox_session(
+        body: TeraBoxSessionRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        return _terabox_service(context).save_session(body.cookie)
+
+    @app.delete("/api/v1/pikpak/terabox/session")
+    def delete_terabox_session(actor=Depends(current_actor)):
+        del actor
+        return _terabox_service(context).remove_session()
+
     @app.get("/api/v1/pikpak/accounts")
     def list_pikpak_accounts(actor=Depends(current_actor)):
         del actor
@@ -195,12 +233,20 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         actor=Depends(current_actor),
     ):
         del actor
-        return _service(context).inspect_share(
+        provider = detect_share_provider(body.url)
+        if provider == "terabox":
+            return _terabox_service(context).inspect_share(
+                body.url,
+                pass_code=body.pass_code,
+                parent_id=body.parent_id,
+            )
+        result = _service(context).inspect_share(
             body.url,
             pass_code=body.pass_code,
             parent_id=body.parent_id,
             pass_code_token=body.pass_code_token,
         )
+        return {**result, "provider": "pikpak"}
 
     @app.post("/api/v1/pikpak/accounts/{account_id}/shares/import", status_code=202)
     def import_pikpak_share(
@@ -224,33 +270,32 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
             service=_service(context),
         )
 
+    @app.post("/api/v1/pikpak/shares/terabox/downloads", status_code=202)
+    def start_terabox_share_download(
+        body: TeraBoxShareDownloadRequest,
+        actor=Depends(current_actor),
+    ):
+        worker_name = str(body.worker).strip()
+        _require_worker(context, worker_name, require_enabled=True)
+        return submit_terabox_share_download_job(
+            context,
+            actor=actor,
+            share_id=body.share_id,
+            pass_code=body.pass_code,
+            selections=[item.model_dump() for item in body.selections],
+            worker_name=worker_name,
+            directory=str(body.directory).strip(),
+            dispatch_fn=_dispatch_worker_pikpak,
+            service=_terabox_service(context),
+        )
+
     @app.get("/api/v1/pikpak/shares/{share_id}/import-status")
     def get_pikpak_share_import_status(
         share_id: str,
         actor=Depends(current_actor),
     ):
         del actor
-        clean_share_id = str(share_id or "").strip()
-        store = getattr(context, "job_store", None)
-        if not clean_share_id or store is None:
-            return {"share_id": clean_share_id, "imported_file_ids": []}
-        jobs = store.list_jobs(kind="pikpak_download", status="succeeded", limit=1000)
-        seen: set[str] = set()
-        imported_ids: list[str] = []
-        for job in jobs:
-            payload = getattr(job, "payload", None) or {}
-            if not isinstance(payload, dict):
-                continue
-            if payload.get("source") != "share_import":
-                continue
-            if str(payload.get("share_id") or "").strip() != clean_share_id:
-                continue
-            for raw_fid in payload.get("file_ids") or []:
-                fid = str(raw_fid or "").strip()
-                if fid and fid not in seen:
-                    seen.add(fid)
-                    imported_ids.append(fid)
-        return {"share_id": clean_share_id, "imported_file_ids": imported_ids}
+        return share_import_status(context, share_id)
 
     @app.post("/api/v1/pikpak/accounts/{account_id}/downloads", status_code=202)
     def start_pikpak_downloads(
@@ -378,6 +423,14 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         )
 
     if require_internal is not None:
+        @app.post(
+            "/internal/v1/pikpak/terabox/batches/{batch_id}/files/{file_id}/link",
+            include_in_schema=False,
+            dependencies=[Depends(require_internal)],
+        )
+        def internal_mint_terabox_download_link(batch_id: str, file_id: str):
+            return _terabox_service(context).resolve_download_link(batch_id, file_id)
+
         @app.post(
             "/internal/v1/pikpak/accounts/{account_id}/files/{file_id}/link",
             include_in_schema=False,

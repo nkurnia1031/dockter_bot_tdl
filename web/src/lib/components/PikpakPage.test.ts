@@ -1191,7 +1191,7 @@ describe('PikpakPage', () => {
     await openTab(/Import Share/);
 
     // Open locked share -> shows passcode alert
-    await fireEvent.input(screen.getByLabelText('Link Share PikPak'), {
+    await fireEvent.input(screen.getByLabelText('Link Share PikPak atau TeraBox'), {
       target: { value: 'https://mypikpak.com/s/SH_LOCKED' },
     });
     await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/ }));
@@ -1233,9 +1233,10 @@ describe('PikpakPage', () => {
         directory: '/workspace/biasa',
       })
     );
-    const statusBanner = await screen.findByRole('status');
-    expect(statusBanner.textContent).toContain('/workspace/biasa');
-    expect(statusBanner.textContent).toContain('bot.worker1.naufix.space');
+    const statusText = await screen.findByText(/Antrean impor & unduhan/);
+    const statusBanner = statusText.closest('[role="status"]');
+    expect(statusBanner?.textContent).toContain('/workspace/biasa');
+    expect(statusBanner?.textContent).toContain('bot.worker1.naufix.space');
 
     // Quick button switches to Unduhan Worker tab filtered to that worker
     await fireEvent.click(screen.getByRole('button', { name: /Lihat Unduhan Worker/i }));
