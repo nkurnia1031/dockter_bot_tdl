@@ -23,9 +23,9 @@ FROM ubuntu:22.04 AS base
 ARG DEBIAN_FRONTEND=noninteractive
 ARG TARGETARCH
 ARG TDL_FALLBACK_VERSION=0.20.3
-ARG RCLONE_VERSION=1.76.0
-ARG RCLONE_SHA256_AMD64=9db7ee9b725bce7cdd195b9183449a4c6fb93cad3e6578e70b87c0bc7f6062e9
-ARG RCLONE_SHA256_ARM64=c486d404ecbc4bb3d54052a0efaf9e652cf0d2c645e4523f7a2aefa112fe029c
+ARG RCLONE_VERSION=1.76.2
+ARG RCLONE_SHA256_AMD64=3fdec1092bb18b6768f0a4e4b6f66c9e8a25f14e363684838fe523ddd30ae26a
+ARG RCLONE_SHA256_ARM64=fb31106c1c27b6a81fa2618195dedefe70d529b5f526377c1ce437abb518f660
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -49,8 +49,8 @@ RUN set -eu; \
         arm64) rclone_arch=arm64; expected="${RCLONE_SHA256_ARM64}" ;; \
         *) echo "Unsupported target architecture for rclone: ${TARGETARCH}"; exit 1 ;; \
     esac; \
-    deb_name="rclone-v${RCLONE_VERSION}-linux-${rclone_arch}.deb"; \
-    curl -fsSL "https://downloads.rclone.org/v${RCLONE_VERSION}/${deb_name}" -o /tmp/rclone.deb; \
+    deb_name="bclone-v${RCLONE_VERSION}-linux-${rclone_arch}.deb"; \
+    curl -fsSL "https://github.com/BenjiThatFoxGuy/bclone/releases/download/v${RCLONE_VERSION}/${deb_name}" -o /tmp/rclone.deb; \
     test -n "${expected}"; \
     printf '%s  %s\n' "${expected}" /tmp/rclone.deb | sha256sum -c -; \
     dpkg -i /tmp/rclone.deb; \

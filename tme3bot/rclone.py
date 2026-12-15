@@ -34,6 +34,7 @@ _PERMANENT_DELETE_FLAGS = {
     "pikpak": "--pikpak-use-trash=false",
     "quatrix": "--quatrix-hard-delete",
     "sugarsync": "--sugarsync-hard-delete",
+    "terabox": "--terabox-delete-permanently",
     "yandex": "--yandex-hard-delete",
 }
 _PERMANENT_DELETE_DEFAULT_BACKENDS = frozenset({"ftp", "local", "sftp", "webdav"})
@@ -55,6 +56,15 @@ _DRIVE_AUTH_ERROR_MARKERS = (
     "insufficientpermissions",
     "insufficientfilepermissions",
     "permission denied (publickey)",
+    "invalid cookie",
+    "failed to login",
+    "verify your identity",
+    "user name or password verification failed",
+    "need verify",
+    "please enter the verification code",
+    "illegal user id",
+    "unable to access or being banned",
+    "terabox is not yet available in vm area",
 )
 _CONNECTIVITY_ERROR_MARKERS = (
     "connection refused",
@@ -510,6 +520,7 @@ class RcloneRunner:
         backend_type = self._remote_backend_type(destination, config)
         return {"path": normalized, "breadcrumbs": normalized.split("/") if normalized else [],
                 "items": entries[offset:offset + limit], "total": len(entries),
+                "backend_type": backend_type,
                 "trash_supported": backend_type == "drive",
                 "permanent_delete_supported": self._permanent_delete_flags(backend_type) is not None,
                 "limit": limit, "offset": offset}
@@ -790,7 +801,12 @@ class RcloneRunner:
                 stall_timeout_seconds=self.stall_timeout_seconds,
                 command_callback=self.command_callback,
             )
-        except (TDLStalledError, TDLCommandError, OSError) as exc:
+        except TDLCommandError as exc:
+            raise RcloneError(
+                "Worker tidak dapat menjalankan operasi rclone.",
+                code=self._upload_error_code(exc, default=error_code),
+            ) from exc
+        except (TDLStalledError, OSError) as exc:
             raise RcloneError(
                 "Worker tidak dapat menjalankan operasi rclone.",
                 code=error_code,
@@ -798,7 +814,7 @@ class RcloneRunner:
         if result.returncode != 0:
             raise RcloneError(
                 "Worker tidak dapat menjalankan operasi rclone.",
-                code=error_code,
+                code=self._upload_error_code(result, default=error_code),
             )
         return result
 
@@ -970,6 +986,40 @@ class RcloneRunner:
             "--retries-sleep", env_value("RCLONE_DRIVE_RETRIES_SLEEP", "30s", duration),
             "--low-level-retries", env_value("RCLONE_DRIVE_LOW_LEVEL_RETRIES", "5", positive_int),
         ]
+
+    @classmethod
+    def _terabox_upload_flags(cls, destination: str, config: Path) -> list[str]:
+        """Return conservative TeraBox upload flags suitable for 1 GB RAM workers."""
+        if cls._remote_backend_type(destination, config) != "terabox":
+            return []
+
+        def env_value(name: str, default: str, pattern: str) -> str:
+            raw = str(os.getenv(name) or "").strip()
+            return raw if raw and re.fullmatch(pattern, raw) else default
+
+        positive_int = r"[1-9]\d{0,3}"
+        duration = (
+            r"(?:[1-9]\d{0,4}(?:\.\d{1,3})?(?:ms|s|m)|"
+            r"0\.(?:[1-9]\d{0,2}|0[1-9]\d?|00[1-9])(?:s|m))"
+            r"(?:\d{1,4}(?:ms|s|m))*"
+        )
+        return [
+            "--transfers", env_value("RCLONE_TERABOX_TRANSFERS", "1", positive_int),
+            "--multi-thread-streams", env_value("RCLONE_TERABOX_MULTI_THREAD_STREAMS", "1", positive_int),
+            "--checkers", env_value("RCLONE_TERABOX_CHECKERS", "2", positive_int),
+            "--retries", env_value("RCLONE_TERABOX_RETRIES", "2", positive_int),
+            "--retries-sleep", env_value("RCLONE_TERABOX_RETRIES_SLEEP", "15s", duration),
+            "--low-level-retries", env_value("RCLONE_TERABOX_LOW_LEVEL_RETRIES", "3", positive_int),
+        ]
+
+    @classmethod
+    def _backend_upload_flags(cls, destination: str, config: Path) -> list[str]:
+        backend = cls._remote_backend_type(destination, config)
+        if backend == "drive":
+            return cls._drive_upload_flags(destination, config)
+        if backend == "terabox":
+            return cls._terabox_upload_flags(destination, config)
+        return []
 
     @staticmethod
     def _drive_tor_fallback_enabled() -> bool:
@@ -1216,7 +1266,7 @@ class RcloneRunner:
         outcome, direct_rc, direct_cause = self._execute_upload_once(
             command,
             log_prefix=log_prefix,
-            output_callback=make_output_callback(self.log_callback),
+            output_callback=make_output_callback(self._redact_log_callback(())),
         )
         if outcome is None:
             return
@@ -1490,10 +1540,18 @@ class RcloneRunner:
                 stall_timeout_seconds=self.stall_timeout_seconds,
                 command_callback=self.command_callback,
             )
-        except (TDLStalledError, TDLCommandError, OSError) as exc:
+        except TDLCommandError as exc:
+            raise RcloneError(
+                failure_message,
+                code=self._upload_error_code(exc, default="RCLONE_OPERATION_FAILED"),
+            ) from exc
+        except (TDLStalledError, OSError) as exc:
             raise RcloneError(failure_message, code="RCLONE_OPERATION_FAILED") from exc
         if result.returncode != 0:
-            raise RcloneError(failure_message, code="RCLONE_OPERATION_FAILED")
+            raise RcloneError(
+                failure_message,
+                code=self._upload_error_code(result, default="RCLONE_OPERATION_FAILED"),
+            )
 
     def manage_storage_item(
         self,
@@ -1610,6 +1668,8 @@ class RcloneRunner:
             ]
             if is_dir:
                 transfer_command.append("--create-empty-src-dirs")
+                if self._remote_backend_type(destination, config) == "terabox":
+                    transfer_command.extend(["--transfers", "1", "--checkers", "1"])
             try:
                 self._run_storage_transfer_command(
                     transfer_command,
@@ -2380,13 +2440,26 @@ class RcloneRunner:
             if isinstance(object_path, str) and object_path in expected:
                 transferred.add(object_path)
 
+        if self._remote_backend_type(destination, config) == "terabox":
+            for rel in sorted(expected):
+                candidate = (source_path / rel).resolve()
+                try:
+                    candidate.relative_to(source_path)
+                except ValueError as exc:
+                    raise RcloneError("Daftar file rclone berisi path yang tidak aman.", code="RCLONE_SOURCE_INVALID") from exc
+                if candidate.is_file() and candidate.stat().st_size == 0:
+                    raise RcloneError(
+                        f"TeraBox (bclone) tidak mendukung upload file kosong (0 byte): {rel}",
+                        code="RCLONE_EMPTY_FILE_UNSUPPORTED",
+                    )
+
         command = [
             "rclone", "copy", str(source_path), destination,
             "-P", "--ignore-existing", "--fast-list",
             "--files-from0", str(file_list), "--config", str(config),
             "--log-level", "INFO", "--stats", "1s",
             "--stats-log-level", "NOTICE", "--use-json-log",
-            *self._drive_upload_flags(destination, config),
+            *self._backend_upload_flags(destination, config),
         ]
         self._run_upload_command_with_drive_tor_fallback(
             command,
@@ -2594,6 +2667,10 @@ class RcloneRunner:
             "userratelimitexceeded",
             "rate limit exceeded",
             "automated queries",
+            "the frequency of operation is too soon",
+            "the frequency of complaint is too fast",
+            "the frequency of exchanging the code",
+            "network busy",
         )
         return RCLONE_RATE_LIMITED_CODE if any(marker in text for marker in markers) else ""
 
@@ -2680,8 +2757,16 @@ class RcloneRunner:
             if not path.is_file():
                 raise RcloneError(f"File rclone tidak ditemukan: {path.name}")
 
+        if self._remote_backend_type(destination, config) == "terabox":
+            for path in paths:
+                if path.stat().st_size == 0:
+                    raise RcloneError(
+                        f"TeraBox (bclone) tidak mendukung upload file kosong (0 byte): {path.name}",
+                        code="RCLONE_EMPTY_FILE_UNSUPPORTED",
+                    )
+
         uploaded: list[str] = []
-        drive_flags = self._drive_upload_flags(destination, config)
+        upload_flags = self._backend_upload_flags(destination, config)
         for index, (path, remote_name) in enumerate(zip(paths, names), start=1):
             if self.cancel_check is not None and self.cancel_check():
                 raise RcloneError("Upload rclone dibatalkan oleh user.")
@@ -2712,7 +2797,7 @@ class RcloneRunner:
                 "--stats-log-level",
                 "NOTICE",
                 "--use-json-log",
-                *drive_flags,
+                *upload_flags,
             ]
             if ignore_existing:
                 command.extend(["--ignore-existing"])

@@ -9,8 +9,8 @@ import re
 COMMAND_OUTPUT_LINES = 40
 COMMAND_OUTPUT_BYTES = 8 * 1024
 _SENSITIVE_ASSIGNMENT = re.compile(
-    r"(?i)(password|passphrase|token|secret|credential|api[_-]?key)"
-    r"(\s*[:=]\s*)([^\s,;]+)"
+    r"(?i)([\"']?)(password|passphrase|token|secret|credential|api[_-]?key|cookie|ndus)\1"
+    r"(\s*[:=]\s*)([\"']?)([^\s,;\"']+)\4"
 )
 _URL_CREDENTIALS = re.compile(r"(://)([^:\s/@]+):([^@\s/]+)(@)")
 
@@ -23,7 +23,7 @@ def sanitize_text(value: object, secrets: Iterable[str] = ()) -> str:
         if secret_value:
             result = result.replace(secret_value, "[redacted]")
     result = _URL_CREDENTIALS.sub(r"\1\2:[redacted]\4", result)
-    return _SENSITIVE_ASSIGNMENT.sub(r"\1\2[redacted]", result)
+    return _SENSITIVE_ASSIGNMENT.sub(r"\1\2\1\3\4[redacted]\4", result)
 
 
 def bounded_output_tail(output: str, *, max_lines: int = COMMAND_OUTPUT_LINES, max_bytes: int = COMMAND_OUTPUT_BYTES) -> tuple[list[str], bool]:

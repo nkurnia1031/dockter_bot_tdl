@@ -2411,6 +2411,110 @@ class RcloneRunnerTests(unittest.TestCase):
             sanitize_text("proxy http://aria2:secret-token@tts-1:8118/path"),
             "proxy http://aria2:[redacted]@tts-1:8118/path",
         )
+        self.assertEqual(
+            sanitize_text("header Cookie: ndus=abcSecretValue123 failed"),
+            "header Cookie: [redacted] failed",
+        )
+        self.assertEqual(
+            sanitize_text("ndus=abcSecretValue123 failed"),
+            "ndus=[redacted] failed",
+        )
+
+    def test_terabox_browser_reports_backend_type_and_permanent_delete_support(self):
+        class EmptyListingRunner(FakeSubprocessRunner):
+            def run(self, command, **kwargs):
+                self.commands.append((command, kwargs))
+                return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = root / "rclone.conf"
+            config.write_text("[terabox]\ntype = terabox\ncookie = dummy\n", encoding="utf-8")
+            with patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"):
+                response = RcloneRunner(EmptyListingRunner()).list_directory(
+                    "terabox:", "", config, config_root=root,
+                )
+
+        self.assertEqual(response["backend_type"], "terabox")
+        self.assertFalse(response["trash_supported"])
+        self.assertTrue(response["permanent_delete_supported"])
+
+    def test_terabox_upload_uses_conservative_flags_and_rejects_zero_byte_files(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = root / "rclone.conf"
+            config.write_text("[terabox]\ntype = terabox\ncookie = dummy\n", encoding="utf-8")
+            valid_file = root / "video.mp4"
+            valid_file.write_bytes(b"video-bytes")
+            empty_file = root / "empty.txt"
+            empty_file.write_bytes(b"")
+
+            fake = FakeSubprocessRunner()
+            runner = RcloneRunner(fake)
+            with patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"):
+                result = runner.copy_files(
+                    [valid_file], "terabox:uploads", config, workspace_root=root, config_root=root
+                )
+                with self.assertRaises(RcloneError) as ctx:
+                    runner.copy_files(
+                        [empty_file], "terabox:uploads", config, workspace_root=root, config_root=root
+                    )
+
+        self.assertEqual(result["succeeded"], 1)
+        cmd = fake.commands[0][0]
+        self.assertIn("--transfers", cmd)
+        self.assertEqual(cmd[cmd.index("--transfers") + 1], "1")
+        self.assertEqual(cmd[cmd.index("--multi-thread-streams") + 1], "1")
+        self.assertEqual(cmd[cmd.index("--checkers") + 1], "2")
+        self.assertEqual(ctx.exception.code, "RCLONE_EMPTY_FILE_UNSUPPORTED")
+        self.assertEqual(len(fake.commands), 1)
+
+    def test_terabox_permanent_delete_passes_delete_permanently_flag_and_classifies_cookie_errors(self):
+        class PurgingRunner(FakeSubprocessRunner):
+            def run(self, command, **kwargs):
+                self.commands.append((command, kwargs))
+                if command[1] == "lsjson":
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps([{"Name": "clip.mp4", "IsDir": False}]),
+                        stderr="",
+                    )
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = root / "rclone.conf"
+            config.write_text("[terabox]\ntype = terabox\ncookie = dummy\n", encoding="utf-8")
+            fake = PurgingRunner()
+            with patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"):
+                result = RcloneRunner(fake).manage_storage_item(
+                    "terabox:",
+                    action="purge",
+                    path="clip.mp4",
+                    is_dir=False,
+                    config_path=config,
+                    config_root=root,
+                )
+
+        self.assertEqual(result["status"], "succeeded")
+        delete_cmd = fake.commands[-1][0]
+        self.assertEqual(delete_cmd[1], "deletefile")
+        self.assertIn("--terabox-delete-permanently", delete_cmd)
+
+        self.assertEqual(
+            RcloneRunner._access_error_code(SimpleNamespace(stderr="Invalid cookie (errno 104)")),
+            "RCLONE_ACCESS_FAILED",
+        )
+        self.assertEqual(
+            RcloneRunner._access_error_code(SimpleNamespace(stderr="need verify (jsToken expired)")),
+            "RCLONE_ACCESS_FAILED",
+        )
+        self.assertEqual(
+            RcloneRunner._rate_limit_error_code(
+                SimpleNamespace(stderr="The frequency of operation is too soon, please try again later")
+            ),
+            "RCLONE_RATE_LIMITED",
+        )
 
 
 if __name__ == "__main__":

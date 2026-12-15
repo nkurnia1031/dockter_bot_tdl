@@ -129,6 +129,7 @@ class BackendContext:
     getlink_runner: Any = None
     pikpak_service: Any = None
     terabox_share_service: Any = None
+    rclone_config_manager: Any = None
 
 
 def _model_dict(model) -> dict[str, Any]:

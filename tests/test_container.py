@@ -45,16 +45,19 @@ class ContainerBuildTests(unittest.TestCase):
             self.assertNotIn("TDL_DOWNLOAD_USER", env_example)
         self.assertIn("ARG TARGETARCH", basefile)
         self.assertIn("ARG BUILDPLATFORM=linux/amd64", basefile)
-        self.assertIn("ARG RCLONE_VERSION=1.76.0", basefile)
+        self.assertIn("ARG RCLONE_VERSION=1.76.2", basefile)
         self.assertIn(
-            "ARG RCLONE_SHA256_AMD64=9db7ee9b725bce7cdd195b9183449a4c6fb93cad3e6578e70b87c0bc7f6062e9",
+            "ARG RCLONE_SHA256_AMD64=3fdec1092bb18b6768f0a4e4b6f66c9e8a25f14e363684838fe523ddd30ae26a",
             basefile,
         )
         self.assertIn(
-            "ARG RCLONE_SHA256_ARM64=c486d404ecbc4bb3d54052a0efaf9e652cf0d2c645e4523f7a2aefa112fe029c",
+            "ARG RCLONE_SHA256_ARM64=fb31106c1c27b6a81fa2618195dedefe70d529b5f526377c1ce437abb518f660",
             basefile,
         )
-        self.assertIn("downloads.rclone.org/v${RCLONE_VERSION}/${deb_name}", basefile)
+        self.assertIn(
+            "github.com/BenjiThatFoxGuy/bclone/releases/download/v${RCLONE_VERSION}/${deb_name}",
+            basefile,
+        )
         self.assertIn("sha256sum -c -", basefile)
         self.assertIn("env -u RCLONE_VERSION rclone version", basefile)
         self.assertNotIn("        rclone \\\n", basefile)

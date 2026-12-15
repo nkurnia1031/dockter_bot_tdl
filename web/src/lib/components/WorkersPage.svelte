@@ -435,6 +435,9 @@
       </p>
     </div>
     <div class="flex flex-wrap gap-2">
+      <a class="button secondary !px-3 !py-1.5 text-xs sm:text-sm" href="/storage/?tab=rclone-config">
+        Konfigurasi Rclone
+      </a>
       <button class="button secondary !px-3 !py-1.5 text-xs sm:text-sm" disabled={fleetLoading} onclick={loadFleetStatus}>
         <RefreshCw size={14} class={fleetLoading ? 'animate-spin' : ''}/>Periksa drift
       </button>

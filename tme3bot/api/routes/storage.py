@@ -1,16 +1,60 @@
 from __future__ import annotations
 
+from pathlib import Path
 import re
 from dataclasses import asdict
 from fastapi import Depends, Query, Request
 from tme3bot.api.activity import track_activity_jobs
-from tme3bot.api.schemas import ItemListResponse, JobResponse, ObjectResponse, RcloneStorageActionRequest, RcloneStorageManageRequest, StorageBulkActionRequest, StorageDeliveryRequest, StorageDownloadRequest, StorageFolderRequest, StorageFolderUpdateRequest, StorageItemListResponse, StorageItemResponse, StoragePublicLinkRevokeRequest, StorageSettingsResponse, StorageSyncRequest, StorageUpdateRequest, StorageUploadRequest, TelegramStorageDeliveryRequest
+from tme3bot.api.schemas import ItemListResponse, JobResponse, ObjectResponse, RcloneIniSaveRequest, RcloneProbeRequest, RcloneRemoteUpsertRequest, RcloneStorageActionRequest, RcloneStorageManageRequest, StorageBulkActionRequest, StorageDeliveryRequest, StorageDownloadRequest, StorageFolderRequest, StorageFolderUpdateRequest, StorageItemListResponse, StorageItemResponse, StoragePublicLinkRevokeRequest, StorageSettingsResponse, StorageSyncRequest, StorageUpdateRequest, StorageUploadRequest, TelegramStorageDeliveryRequest
 from tme3bot.domain.models import DomainError
+from tme3bot.rclone_config_manager import RcloneConfigManager
 from tme3bot.storage_catalog import build_storage_caption, storage_item_dict
 from tme3bot.storage_links import sign_storage_item, verify_storage_item
 import uuid
 
 def register_storage(app, context, *, _active_storage_item, _deliver_storage_telegram, _model_dict, _require_storage_folders_idle, _storage_item, current_actor, job_dict, require_service):
+
+    def _rclone_config_manager() -> RcloneConfigManager:
+        existing = getattr(context, "rclone_config_manager", None)
+        if existing is not None:
+            return existing
+        manager = RcloneConfigManager(
+            Path(getattr(context.config, "rclone_config_path", "/data/.config/rclone.conf"))
+        )
+        try:
+            context.rclone_config_manager = manager
+        except Exception:
+            pass
+        return manager
+
+    def _sync_rclone_fleet() -> dict[str, object]:
+        from tme3bot.rclone_config_manager import sync_rclone_fleet
+
+        return sync_rclone_fleet(context, secrets=_rclone_config_manager().secret_values())
+
+    def _terabox_session_info() -> dict[str, bool]:
+        service = getattr(context, "terabox_share_service", None)
+        if service is None:
+            return {"configured": False, "needs_replacement": False}
+        try:
+            return dict(service.session_status())
+        except Exception:
+            return {"configured": False, "needs_replacement": False}
+
+    def _ensure_managed_terabox_backfill(manager: RcloneConfigManager) -> dict[str, object]:
+        session = _terabox_session_info()
+
+        def _load_cookie() -> str | None:
+            if not session.get("configured"):
+                return None
+            service = getattr(context, "terabox_share_service", None)
+            store = getattr(service, "store", None) if service is not None else None
+            if store is not None and callable(getattr(store, "get_cookie", None)):
+                return store.get_cookie()
+            return None
+
+        state = manager.backfill_managed_terabox_locked(_load_cookie)
+        return {**state, "terabox_session": session}
 
     def _rclone_relative_path(path: str) -> str:
         normalized = str(path or "").strip("/")
@@ -56,6 +100,123 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
             return f"{clean_remote}:"
         settings = context.utility_settings.get()
         return str(settings.get("rclone_destination") or "googledrive:backup").strip()
+
+    @app.get("/api/v1/storage/rclone/config", response_model=ObjectResponse)
+    def get_rclone_config(actor=Depends(current_actor)):
+        del actor
+        manager = _rclone_config_manager()
+        return _ensure_managed_terabox_backfill(manager)
+
+    @app.put("/api/v1/storage/rclone/config/remotes/{remote_name}", response_model=ObjectResponse)
+    def upsert_rclone_config_remote(
+        remote_name: str,
+        body: RcloneRemoteUpsertRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        manager = _rclone_config_manager()
+        config_state = manager.upsert_remote(
+            remote_name,
+            backend_type=body.type,
+            options=body.options,
+        )
+        sync_result = _sync_rclone_fleet()
+        return {
+            "config": {**config_state, "terabox_session": _terabox_session_info()},
+            "sync": sync_result,
+        }
+
+    @app.delete("/api/v1/storage/rclone/config/remotes/{remote_name}", response_model=ObjectResponse)
+    def delete_rclone_config_remote(
+        remote_name: str,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        manager = _rclone_config_manager()
+        config_state = manager.delete_remote(remote_name)
+        sync_result = _sync_rclone_fleet()
+        return {
+            "config": {**config_state, "terabox_session": _terabox_session_info()},
+            "sync": sync_result,
+        }
+
+    @app.put("/api/v1/storage/rclone/config/ini", response_model=ObjectResponse)
+    def save_rclone_config_ini(
+        body: RcloneIniSaveRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        manager = _rclone_config_manager()
+        config_state = manager.save_ini(body.ini)
+        sync_result = _sync_rclone_fleet()
+        return {
+            "config": {**config_state, "terabox_session": _terabox_session_info()},
+            "sync": sync_result,
+        }
+
+    @app.post("/api/v1/storage/rclone/config/import", response_model=ObjectResponse)
+    def import_rclone_config_ini(
+        body: RcloneIniSaveRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        manager = _rclone_config_manager()
+        config_state = manager.import_ini(body.ini)
+        sync_result = _sync_rclone_fleet()
+        return {
+            "config": {**config_state, "terabox_session": _terabox_session_info()},
+            "sync": sync_result,
+        }
+
+    @app.post("/api/v1/storage/rclone/config/sync", response_model=ObjectResponse)
+    def sync_rclone_config_fleet(actor=Depends(current_actor)):
+        del actor
+        manager = _rclone_config_manager()
+        config_state = _ensure_managed_terabox_backfill(manager)
+        sync_result = _sync_rclone_fleet()
+        return {"config": config_state, "sync": sync_result}
+
+    @app.post("/api/v1/storage/rclone/config/probe", response_model=ObjectResponse)
+    def probe_rclone_config_remote(
+        body: RcloneProbeRequest,
+        actor=Depends(current_actor),
+    ):
+        from tme3bot.command_audit import sanitize_text
+
+        destination = _rclone_destination_for_remote(body.remote)
+        _, selected_worker = context.control_plane.resolve_target(
+            actor, worker=body.worker
+        )
+        browser = getattr(context.worker_dispatcher, "rclone_storage_browse", None)
+        if not callable(browser):
+            raise DomainError(
+                "WORKER_UPDATE_REQUIRED",
+                "Worker belum mendukung probe remote rclone.",
+                status_code=503,
+            )
+        try:
+            result = browser(selected_worker, destination, path="", limit=1, offset=0)
+            return {
+                "ok": True,
+                "worker": selected_worker,
+                "remote": body.remote.strip(),
+                "backend_type": str(result.get("backend_type") or "") if isinstance(result, dict) else "",
+                "items_count": int(result.get("total") or 0) if isinstance(result, dict) else 0,
+            }
+        except Exception as exc:
+            code = str(getattr(exc, "code", "") or "RCLONE_ACCESS_FAILED")
+            raw_message = str(getattr(exc, "message", "") or exc or "Koneksi remote rclone gagal.")
+            safe_message = sanitize_text(
+                raw_message,
+                secrets=_rclone_config_manager().secret_values(),
+            )
+            return {
+                "ok": False,
+                "worker": selected_worker,
+                "remote": body.remote.strip(),
+                "error_code": code,
+                "message": safe_message[:220],
+            }
 
     @app.get("/api/v1/storage/rclone/remotes", response_model=ObjectResponse)
     def rclone_storage_remotes(

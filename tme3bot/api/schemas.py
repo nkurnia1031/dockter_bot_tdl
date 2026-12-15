@@ -759,3 +759,17 @@ class WorkerEventRequest(BaseModel):
     progress: dict[str, Any] = Field(default_factory=dict)
     result: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
+
+
+class RcloneRemoteUpsertRequest(BaseModel):
+    type: str = Field(min_length=1, max_length=64)
+    options: dict[str, str] = Field(default_factory=dict)
+
+
+class RcloneIniSaveRequest(BaseModel):
+    ini: str = Field(max_length=262144)
+
+
+class RcloneProbeRequest(BaseModel):
+    remote: str = Field(min_length=1, max_length=128)
+    worker: str = Field(min_length=1, max_length=120)

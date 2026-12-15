@@ -756,4 +756,70 @@ describe('Storage file manager', () => {
       worker: 'local',
     });
   }, 15000);
+
+  it('shows Konfigurasi Rclone tab, direct Hapus permanen on active items, and TeraBox Recycle Bin warning on purge', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = new URL(String(input), 'https://ui.test');
+      if (url.pathname.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true, profiles: ['default'], actor: { telegram_user_id: 1, profile: 'default', worker_route: 'local' },
+      }), { status: 200 });
+      if (url.pathname.endsWith('/workers')) return new Response(JSON.stringify({ items: [{ name: 'local', url: 'http://worker', enabled: true }] }), { status: 200 });
+      if (url.pathname.endsWith('/profiles/local')) return new Response(JSON.stringify({
+        profiles: [{ name: 'default', workers: ['local'] }],
+        runtime_readiness: {
+          checked_at: '2026-11-01T00:00:00Z',
+          workers: [{ name: 'local', status: 'success', checked_at: 'now', reason_code: '' }],
+          cells: [{ worker: 'local', profile: null, runtime: 'rclone_storage', status: 'ready', checked_at: 'now', reason_code: '' }],
+        },
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/browser')) return new Response(JSON.stringify({ current_folder: null, breadcrumbs: [], folders: [], items: [], total_folders: 0, total_items: 0 }), { status: 200 });
+      if (url.pathname.endsWith('/storage/folders/tree')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      if (url.pathname.endsWith('/storage/rclone/remotes')) return new Response(JSON.stringify({
+        worker: 'local',
+        default_remote: 'terabox',
+        items: [{ name: 'terabox', type: 'terabox' }],
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/rclone/browser')) return new Response(JSON.stringify({
+        path: '',
+        breadcrumbs: [],
+        backend_type: 'terabox',
+        trash_supported: false,
+        permanent_delete_supported: true,
+        items: [{ name: 'video.mp4', path: 'video.mp4', is_dir: false, size: 1234, updated_at: 'now' }],
+        total: 1,
+        limit: 100,
+        offset: 0,
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/rclone/folder-summaries')) return new Response(JSON.stringify({ path: '', summaries: [] }), { status: 200 });
+      if (url.pathname.endsWith('/storage/rclone/config')) return new Response(JSON.stringify({
+        remotes: [{ name: 'terabox', type: 'terabox', options: { cookie: '***TERSUSUN***' }, secret_keys: ['cookie'], managed: true }],
+        masked_ini: '[terabox]\ntype = terabox\ncookie = ***TERSUSUN***\n',
+        sha256: 'abc',
+        managed_terabox_remote: 'terabox',
+        secret_sentinel: '***TERSUSUN***',
+        terabox_session: { configured: true, needs_replacement: false },
+      }), { status: 200 });
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    enableDialogMethods();
+    await restoreFullSession();
+    render(StoragePage);
+
+    expect(await screen.findByRole('tab', { name: 'Konfigurasi Rclone' })).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Rclone' }));
+    expect(await screen.findByText('video.mp4')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih file video.mp4' }));
+    const purgeBtn = await screen.findByRole('button', { name: 'Hapus permanen' });
+    await fireEvent.click(purgeBtn);
+
+    expect(await screen.findByText(/PERINGATAN TERABOX/i)).toBeTruthy();
+    expect(screen.getByText(/SELURUH Recycle Bin/i)).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Batal' }));
+    await fireEvent.click(screen.getByRole('tab', { name: 'Konfigurasi Rclone' }));
+    expect(await screen.findByText('Manajer Konfigurasi Rclone')).toBeTruthy();
+  }, 15000);
 });

@@ -2033,6 +2033,30 @@ class StorageExecutorMixin:
                             failures.append(record["item"])
                             completed_count += 1
 
+                    if runner._remote_backend_type(destination, config_path) == "terabox":
+                        empty_records = [
+                            record for record in transfer_candidates
+                            if record.get("size") is not None and int(record["size"]) == 0
+                        ]
+                        for record in empty_records:
+                            transfer_candidates.remove(record)
+                            if record in verification_candidates:
+                                verification_candidates.remove(record)
+                            record["item"]["cleanup_status"] = (
+                                "retained_upload_failed"
+                                if transfer_mode == "move"
+                                else "not_requested"
+                            )
+                            persist_record(
+                                record,
+                                "failed",
+                                retryable=False,
+                                error_code="RCLONE_EMPTY_FILE_UNSUPPORTED",
+                                error="TeraBox (bclone) tidak mendukung upload file kosong (0 byte).",
+                            )
+                            failures.append(record["item"])
+                            completed_count += 1
+
                     copy_files = [record["target_relative"] for record in transfer_candidates]
                     verify_files = [record["target_relative"] for record in verification_candidates]
                     copy_candidate_paths = set(copy_files)

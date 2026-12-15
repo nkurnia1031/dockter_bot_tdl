@@ -120,18 +120,50 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         del actor
         return _terabox_service(context).session_status()
 
+    def _sync_terabox_rclone_remote(cookie: str | None) -> dict | None:
+        import logging
+        from pathlib import Path
+        from tme3bot.rclone_config_manager import RcloneConfigManager, sync_rclone_fleet
+
+        logger = logging.getLogger(__name__)
+        manager = getattr(context, "rclone_config_manager", None)
+        if manager is None:
+            manager = RcloneConfigManager(
+                Path(getattr(context.config, "rclone_config_path", "/data/.config/rclone.conf"))
+            )
+            try:
+                context.rclone_config_manager = manager
+            except Exception:
+                pass
+        try:
+            manager.sync_managed_terabox(cookie)
+        except Exception:
+            logger.warning("Failed to sync managed [terabox] section in rclone.conf", exc_info=True)
+            return None
+        return sync_rclone_fleet(context, secrets=manager.secret_values())
+
     @app.put("/api/v1/pikpak/terabox/session")
     def save_terabox_session(
         body: TeraBoxSessionRequest,
         actor=Depends(current_actor),
     ):
         del actor
-        return _terabox_service(context).save_session(body.cookie)
+        svc = _terabox_service(context)
+        status = svc.save_session(body.cookie)
+        cookie = svc.store.get_cookie()
+        sync_result = _sync_terabox_rclone_remote(cookie)
+        if sync_result is not None:
+            return {**status, "rclone_sync": sync_result}
+        return status
 
     @app.delete("/api/v1/pikpak/terabox/session")
     def delete_terabox_session(actor=Depends(current_actor)):
         del actor
-        return _terabox_service(context).remove_session()
+        status = _terabox_service(context).remove_session()
+        sync_result = _sync_terabox_rclone_remote(None)
+        if sync_result is not None:
+            return {**status, "rclone_sync": sync_result}
+        return status
 
     @app.get("/api/v1/pikpak/accounts")
     def list_pikpak_accounts(actor=Depends(current_actor)):

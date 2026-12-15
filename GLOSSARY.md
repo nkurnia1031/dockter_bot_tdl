@@ -259,8 +259,12 @@ _Avoid_: Job konversi media, antrean global Aria2.
 ## TeraBox
 
 **Sesi TeraBox**:
-Kredensial satu akun TeraBox yang dipakai untuk memeriksa tautan berbagi dan menghasilkan akses unduh. Satu sesi aktif dapat diganti ketika tidak lagi berlaku.
+Kredensial satu akun TeraBox yang dipakai untuk memeriksa tautan berbagi, menghasilkan akses unduh, dan menyinkronkan **Remote TeraBox terkelola**. Satu sesi aktif dapat diganti ketika tidak lagi berlaku.
 _Avoid_: sesi PikPak, cookie per tautan.
+
+**Remote TeraBox terkelola**:
+Section `[terabox]` pada konfigurasi Rclone Gateway yang dibuat, diperbarui, dan dihapus otomatis mengikuti **Sesi TeraBox** aktif, lalu disebarkan ke worker dengan izin file terbatas. Remote TeraBox tambahan dengan nama lain tetap dapat dikelola manual lewat **Manajer Konfigurasi Rclone**.
+_Avoid_: input cookie terpisah untuk `[terabox]`, penyuntingan SSH manual di tiap worker.
 
 **Import Share TeraBox**:
 Penelusuran isi tautan berbagi TeraBox, pemilihan file atau folder, lalu pengunduhan item terpilih ke folder Workspace pada Worker.
@@ -281,8 +285,12 @@ Jumlah file dan subfolder serta ukuran seluruh file di folder dan semua turunann
 _Avoid_: hitungan isi langsung, total ukuran parsial tanpa penanda.
 
 **Pengelolaan remote rclone**:
-Pengaturan file dan folder pada root `rclone_destination` di worker terpilih: membuat folder, rename, copy, move, Trash, restore, dan hapus permanen. Operasi batch atau folder rekursif melaporkan hasil per item; benturan tidak menimpa data.
+Pengaturan file dan folder pada root `rclone_destination` atau remote rclone pilihan di worker: membuat folder, rename, copy, move, Trash, restore, dan hapus permanen pada seluruh backend yang menyediakan API-nya (untuk backend `terabox`, hapus permanen mengosongkan seluruh Recycle Bin akun setelah konfirmasi eksplisit). Operasi batch atau folder rekursif melaporkan hasil per item; benturan tidak menimpa data.
 _Avoid_: akses ke remote atau path di luar root yang dikonfigurasi.
+
+**Manajer Konfigurasi Rclone**:
+Antarmuka terpusat pada Gateway untuk melihat, menambah, mengubah, menguji koneksi, dan menghapus remote `rclone.conf` (baik lewat form maupun editor INI) dengan nilai rahasia disamarkan, lalu menyinkronkannya otomatis ke worker aktif.
+_Avoid_: menyalin file `rclone.conf` manual lewat SSH, mengembalikan nilai rahasia ke UI.
 
 ## Telegram
 

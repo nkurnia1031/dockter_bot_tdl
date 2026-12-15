@@ -6,8 +6,10 @@
   import { formatBytes, formatDate } from '$lib/presentation';
   import { session } from '$lib/session.svelte';
   import { runtimeReadinessFor, runtimeReadinessForWorker } from '$lib/profile-catalog';
+  import { rcloneTypeLabel } from '$lib/rclone-utils';
   import WorkspaceExplorer from './WorkspaceExplorer.svelte';
   import TargetPicker from './TargetPicker.svelte';
+  import RcloneConfigManager from './RcloneConfigManager.svelte';
   import JobTable from './JobTable.svelte';
   import {
     ArchiveRestore, ArrowUp, ChevronDown, ChevronRight, CirclePlus, Cloud, CloudUpload, Download,
@@ -35,13 +37,13 @@
   };
   type RcloneRemote = {name:string; type:string};
   type RcloneEntry = {id?:string; ambiguous?:boolean; name:string; path:string; is_dir:boolean; size:number|null; updated_at:string; file_count?:number; folder_count?:number; size_bytes?:number; size_complete?:boolean};
-  type RcloneBrowserResponse = {path:string; breadcrumbs:string[]; items:RcloneEntry[]; total:number; limit:number; offset:number; trash_supported?:boolean; permanent_delete_supported?:boolean};
+  type RcloneBrowserResponse = {path:string; breadcrumbs:string[]; items:RcloneEntry[]; total:number; limit:number; offset:number; backend_type?:string; trash_supported?:boolean; permanent_delete_supported?:boolean};
   type RcloneSummary = {path:string; file_count:number; folder_count:number; size_bytes:number; size_complete:boolean};
   type PublicDownloadLink = {id:string; worker:string; relative_path:string; file_name:string; provider:string; job_id:string; created_at:string; url:string};
   type StorageScanOperation = {operation_id:string; status:string; phase:string; progress?:Record<string, any>; job_id?:string|null; error?:{code?:string;message?:string}|null};
   type StorageScanProfile = {profile:string; ready:boolean; error_code?:string; checked_at?:string};
 
-  let provider = $state<'telegram'|'rclone'>('telegram');
+  let provider = $state<'telegram'|'rclone'|'rclone-config'>('telegram');
   let folderId = $state<number|null>(null);
   let scope = $state<'current'|'global'|'recent'|'trash'>('current');
   let query = $state('');
@@ -141,24 +143,6 @@
   const rcloneReadiness = $derived(runtimeReadinessFor(session.runtimeReadiness, null, worker, 'rclone_storage'));
   const rcloneWorkerAvailable = $derived(workerAdmissionEnabled);
   const selectedRcloneRemoteInfo = $derived(rcloneRemotes.find((item) => item.name === selectedRcloneRemote) || null);
-
-  function rcloneTypeLabel(type: string) {
-    const normalized = String(type || '').trim().toLowerCase();
-    const labels: Record<string, string> = {
-      drive: 'Google Drive',
-      webdav: 'WebDAV',
-      'google photos': 'Google Photos',
-      ftp: 'FTP',
-      sftp: 'SFTP',
-      s3: 'S3',
-      onedrive: 'OneDrive',
-      pikpak: 'PikPak',
-      dropbox: 'Dropbox',
-      mega: 'MEGA',
-      local: 'Local',
-    };
-    return labels[normalized] || (normalized ? normalized.toUpperCase() : 'Remote');
-  }
   const workerPublicUrl = $derived(session.workers.find((item) => item.name === worker)?.public_url || '');
   const downloadProfiles = $derived(workerAdmissionEnabled ? session.current.profiles : []);
   const downloadReadiness = $derived(
@@ -712,7 +696,7 @@
       if (request===remoteSummaryGeneration) remoteSummaryLoading=false;
     }
   }
-  function setProvider(next:'telegram'|'rclone') {
+  function setProvider(next:'telegram'|'rclone'|'rclone-config') {
     provider=next;
     rcloneRemotesGeneration++;
     rcloneRemotes=[];
@@ -725,7 +709,7 @@
     remoteSummaryReady=false;
     clearSelection(); clearRcloneSelection();
     if (next==='rclone') { rclonePath=''; rcloneView='active'; remoteOffset=0; remoteTarget=''; remoteTargetSelected=false; }
-    else void load();
+    else if (next==='telegram') void load();
   }
   function handleWorkerChange() {
     storageScanGeneration++;
@@ -805,12 +789,18 @@
   }
 
   onMount(() => {
+    const tabParam = new URLSearchParams(window.location.search).get('tab');
+    if (tabParam === 'rclone-config' || window.location.hash === '#rclone-config') {
+      provider = 'rclone-config';
+    } else if (tabParam === 'rclone') {
+      provider = 'rclone';
+    }
     folderId=urlFolder();
     view=(localStorage.getItem('storage-view') as 'list'|'grid') || 'grid';
     sort=localStorage.getItem('storage-sort') || 'name';
     void session.refreshProfileCatalog();
     window.addEventListener('tme3:job-finished', handleJobFinished);
-    load();
+    if (provider === 'telegram') load();
     return () => {
       window.removeEventListener('tme3:job-finished', handleJobFinished);
       storageScanGeneration++;
@@ -835,16 +825,19 @@
 </script>
 
 <header class="flex flex-wrap items-center justify-between gap-3">
-  <div class="min-w-0 flex-1"><p class="eyebrow">STORAGE</p><h1 class="mt-1 text-2xl font-black tracking-tight sm:text-3xl">Cloud Storage</h1><p class="muted mt-1 text-sm">{provider==='telegram'?'Kelola katalog Telegram seperti file hosting—folder bersama untuk seluruh user.':'Pilih cloud rclone pada worker terpilih, jelajahi folder, atau tentukan tujuan upload.'}</p></div>
+  <div class="min-w-0 flex-1"><p class="eyebrow">STORAGE</p><h1 class="mt-1 text-2xl font-black tracking-tight sm:text-3xl">Cloud Storage</h1><p class="muted mt-1 text-sm">{provider==='telegram'?'Kelola katalog Telegram seperti file hosting—folder bersama untuk seluruh user.':provider==='rclone-config'?'Kelola remote rclone.conf terpusat di Gateway dengan penyamaran rahasia dan sinkronisasi otomatis ke worker.':'Pilih cloud rclone pada worker terpilih, jelajahi folder, atau tentukan tujuan upload.'}</p></div>
   <div class="page-icon shrink-0"><HardDrive size={21}/></div>
 </header>
 
+{#if provider !== 'rclone-config'}
 <div class="mt-4"><TargetPicker purpose="storage" requireProfile={false} requiresVerification={false} readinessRuntime={provider==='telegram'?'storage':'rclone_storage'} allowDisabledWorkerSelection bind:worker onWorkerChange={handleWorkerChange} /></div>
+{/if}
 
 <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
-  <div class="inline-flex rounded-xl border border-[var(--line)] bg-[var(--panel)] p-1" role="tablist" aria-label="Sumber Storage">
+  <div class="inline-flex flex-wrap rounded-xl border border-[var(--line)] bg-[var(--panel)] p-1" role="tablist" aria-label="Sumber Storage">
     <button role="tab" aria-selected={provider==='telegram'} class={`rounded-lg px-3.5 py-1.5 text-sm font-bold transition-colors ${provider==='telegram'?'bg-[var(--brand-soft)] text-[var(--brand)]':'muted hover:text-[var(--ink)]'}`} onclick={() => setProvider('telegram')}>Telegram</button>
     <button role="tab" aria-selected={provider==='rclone'} class={`rounded-lg px-3.5 py-1.5 text-sm font-bold transition-colors ${provider==='rclone'?'bg-[var(--brand-soft)] text-[var(--brand)]':'muted hover:text-[var(--ink)]'}`} onclick={() => setProvider('rclone')}>Rclone</button>
+    <button role="tab" aria-selected={provider==='rclone-config'} class={`rounded-lg px-3.5 py-1.5 text-sm font-bold transition-colors ${provider==='rclone-config'?'bg-[var(--brand-soft)] text-[var(--brand)]':'muted hover:text-[var(--ink)]'}`} onclick={() => setProvider('rclone-config')}>Konfigurasi Rclone</button>
   </div>
   {#if provider==='rclone' && selectedRcloneRemote}
     <span class="inline-flex items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-soft)] px-3 py-1 text-xs font-bold">
@@ -970,7 +963,14 @@
       {#if selectedRclone.length && rcloneView==='active'}
         <button class="button secondary !px-3 !py-1.5 text-xs sm:text-sm" disabled={!rcloneWorkerAvailable || rcloneManageSubmitting} onclick={() => requestRcloneManage('copy')}><Copy size={15}/>Copy ke sini</button>
         <button class="button secondary !px-3 !py-1.5 text-xs sm:text-sm" disabled={!rcloneWorkerAvailable || rcloneManageSubmitting} onclick={() => requestRcloneManage('move')}><Move size={15}/>Move ke sini</button>
-        <button class="button danger !px-3 !py-1.5 text-xs sm:text-sm" disabled={!rcloneWorkerAvailable || rcloneManageSubmitting || (!remoteData.trash_supported&&!remoteData.permanent_delete_supported)} onclick={() => requestRcloneManage(remoteData.trash_supported?'trash':'purge')}><Trash2 size={15}/>{remoteData.trash_supported?'Pindahkan ke Trash':remoteData.permanent_delete_supported?'Hapus permanen':'Hapus tidak didukung'}</button>
+        {#if remoteData.trash_supported}
+          <button class="button secondary !px-3 !py-1.5 text-xs sm:text-sm" disabled={!rcloneWorkerAvailable || rcloneManageSubmitting} onclick={() => requestRcloneManage('trash')}><Trash2 size={15}/>Pindahkan ke Trash</button>
+        {/if}
+        {#if remoteData.permanent_delete_supported}
+          <button class="button danger !px-3 !py-1.5 text-xs sm:text-sm" disabled={!rcloneWorkerAvailable || rcloneManageSubmitting} onclick={() => requestRcloneManage('purge')}><Trash2 size={15}/>Hapus permanen</button>
+        {:else if !remoteData.trash_supported}
+          <button class="button danger !px-3 !py-1.5 text-xs sm:text-sm" disabled><Trash2 size={15}/>Hapus tidak didukung</button>
+        {/if}
       {:else if selectedRclone.length && rcloneView==='trash'}
         <button class="button secondary !px-3 !py-1.5 text-xs sm:text-sm" disabled={!rcloneWorkerAvailable || rcloneManageSubmitting || !remoteData.trash_supported} onclick={() => requestRcloneManage('restore')}><ArchiveRestore size={15}/>Pulihkan</button>
         <button class="button danger !px-3 !py-1.5 text-xs sm:text-sm" disabled={!rcloneWorkerAvailable || rcloneManageSubmitting || !remoteData.trash_supported || !remoteData.permanent_delete_supported} onclick={() => requestRcloneManage('purge')}><Trash2 size={15}/>Hapus permanen</button>
@@ -1091,7 +1091,9 @@
   </div>
   <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm"><span class="muted">{remoteData.total} entri{rcloneView==='active'?` · tujuan: ${remoteTargetSelected?(`${selectedRcloneRemote?`${selectedRcloneRemote}:`:''}${remoteTarget||'root'}`):'belum dipilih'}`:''}</span><div class="flex items-center gap-1.5 sm:gap-2"><button class="button secondary !px-3 !py-1.5 text-xs" disabled={remoteOffset<=0||remoteLoading} onclick={()=>{remoteOffset=Math.max(0,remoteOffset-100);loadRclone()}}>Sebelumnya</button><span class="muted self-center">Hal {Math.floor(remoteOffset/100)+1}</span><button class="button secondary !px-3 !py-1.5 text-xs" disabled={remoteOffset+remoteData.limit>=remoteData.total||remoteLoading} onclick={()=>{remoteOffset+=100;loadRclone()}}>Berikutnya</button></div></div>
 </section>
-{:else}
+{:else if provider==='rclone-config'}
+<RcloneConfigManager {worker} />
+{:else if provider==='telegram'}
 <section class="card mt-4 overflow-hidden">
   <div class="grid min-h-[480px] xl:grid-cols-[230px_minmax(0,1fr)]">
     <aside class="border-b border-[var(--line)] bg-[var(--surface-soft)] px-3.5 py-2 xl:border-b-0 xl:border-r xl:bg-[var(--panel)] xl:p-4">
@@ -1233,7 +1235,12 @@
 <Modal class="themed-modal" transition={modalMotion} transitionParams={{ y: 10, duration: 220 }} open={Boolean(editRcloneEntry)} onclose={() => {editRcloneEntry=null;newFolderName=''}} title="Rename file atau folder rclone" size="sm"><label class="text-sm font-bold">Nama file atau folder<input class="field mt-2" bind:value={newFolderName} maxlength="120" aria-label="Nama file atau folder"/></label><p class="muted mt-2 text-xs">Benturan nama gagal tanpa menimpa item yang ada.</p><div class="mt-5 flex justify-end gap-2"><button class="button secondary" onclick={() => {editRcloneEntry=null;newFolderName=''}}>Batal</button><button class="button" disabled={!newFolderName.trim() || rcloneMutationSubmitting} onclick={renameRcloneEntry}>Simpan rename</button></div></Modal>
 
 <Modal class="themed-modal" transition={modalMotion} transitionParams={{ y: 10, duration: 220 }} open={Boolean(rcloneConfirmAction)} onclose={() => !rcloneManageSubmitting&&(rcloneConfirmAction=null)} title={rcloneConfirmAction==='purge'?'Hapus permanen?':rcloneConfirmAction==='move'?'Pindahkan item rclone?':rcloneConfirmAction==='trash'?'Pindahkan ke Trash?':rcloneConfirmAction==='restore'?'Pulihkan item?':'Copy item rclone?'} size="md">
-  <p class="text-sm">{#if rcloneConfirmAction==='copy'}{selectedRclone.length} item akan disalin ke <b>{rclonePath||'root remote'}</b>. Item tujuan yang bentrok gagal tanpa overwrite.{:else if rcloneConfirmAction==='move'}{selectedRclone.length} item akan dipindahkan langsung ke <b>{rclonePath||'root remote'}</b> pada remote yang sama. Item tujuan yang bentrok gagal tanpa overwrite.{:else if rcloneConfirmAction==='trash'}{selectedRclone.length} item dipindahkan ke Trash. Item dapat dipulihkan selama backend remote mempertahankannya.{:else if rcloneConfirmAction==='restore'}{selectedRclone.length} item akan dipulihkan ke lokasi asal. Google Drive hanya menyediakan restore seluruh item Trash di folder induk secara rekursif; pilih semua item Trash pada folder induk yang sama dalam satu batch. Jika pilihan tidak mencakup seluruh cakupan, job menolak restore agar item lain tidak ikut berubah. Jika satu item pilihan berbenturan dengan item aktif, seluruh grup folder induk itu dibatalkan sebelum restore; grup folder induk lain tetap diproses.{:else if rcloneView==='trash'}{selectedRclone.length} item Trash akan dihapus permanen dan tidak dapat dipulihkan.{:else}Backend remote ini tidak menyediakan Trash melalui adapter. {selectedRclone.length} item akan dihapus permanen.{/if}</p>
+  <p class="text-sm">{#if rcloneConfirmAction==='copy'}{selectedRclone.length} item akan disalin ke <b>{rclonePath||'root remote'}</b>. Item tujuan yang bentrok gagal tanpa overwrite.{:else if rcloneConfirmAction==='move'}{selectedRclone.length} item akan dipindahkan langsung ke <b>{rclonePath||'root remote'}</b> pada remote yang sama. Item tujuan yang bentrok gagal tanpa overwrite.{:else if rcloneConfirmAction==='trash'}{selectedRclone.length} item dipindahkan ke Trash. Item dapat dipulihkan selama backend remote mempertahankannya.{:else if rcloneConfirmAction==='restore'}{selectedRclone.length} item akan dipulihkan ke lokasi asal. Google Drive hanya menyediakan restore seluruh item Trash di folder induk secara rekursif; pilih semua item Trash pada folder induk yang sama dalam satu batch. Jika pilihan tidak mencakup seluruh cakupan, job menolak restore agar item lain tidak ikut berubah. Jika satu item pilihan berbenturan dengan item aktif, seluruh grup folder induk itu dibatalkan sebelum restore; grup folder induk lain tetap diproses.{:else if rcloneView==='trash'}{selectedRclone.length} item Trash akan dihapus permanen dan tidak dapat dipulihkan.{:else}Backend remote ini akan menghapus {selectedRclone.length} item secara permanen dan tidak dapat dipulihkan.{/if}</p>
+  {#if rcloneConfirmAction==='purge' && (remoteData.backend_type || selectedRcloneRemoteInfo?.type) === 'terabox'}
+    <p role="alert" class="mt-3 rounded-xl border border-rose-400 bg-rose-50 p-3 text-xs font-bold text-rose-900 dark:border-rose-800 dark:bg-rose-950/70 dark:text-rose-100">
+      PERINGATAN TERABOX: Hapus permanen pada backend TeraBox (bclone) memanggil <code>/api/recycle/clear</code> yang mengosongkan <u>SELURUH Recycle Bin</u> akun TeraBox Anda, bukan hanya item terpilih!
+    </p>
+  {/if}
   {#if rcloneConfirmAction==='move'}<label class="mt-4 flex cursor-pointer items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-100"><input class="mt-1" type="checkbox" bind:checked={rcloneManageConfirmed}/><span>Saya memahami lokasi item pada remote akan dipindahkan ke folder tujuan.</span></label>{/if}
   {#if rcloneConfirmAction==='purge'}<label class="mt-4 block text-sm font-bold">Ketik HAPUS untuk mengonfirmasi<input class="field mt-2" bind:value={rclonePurgeConfirmation} autocomplete="off"/></label>{/if}
   <div class="mt-5 flex justify-end gap-2"><button class="button secondary" disabled={rcloneManageSubmitting} onclick={() => rcloneConfirmAction=null}>Batal</button><button class={`button ${['trash','purge'].includes(rcloneConfirmAction||'')?'danger':''}`} disabled={rcloneManageSubmitting || (rcloneConfirmAction==='move'&&!rcloneManageConfirmed) || (rcloneConfirmAction==='purge'&&rclonePurgeConfirmation!=='HAPUS')} onclick={confirmRcloneManage}>{rcloneManageSubmitting?'Membuat job…':rcloneConfirmAction==='purge'?'Hapus permanen':rcloneConfirmAction==='move'?'Move':rcloneConfirmAction==='trash'?'Pindahkan ke Trash':rcloneConfirmAction==='restore'?'Pulihkan':'Copy'}</button></div>

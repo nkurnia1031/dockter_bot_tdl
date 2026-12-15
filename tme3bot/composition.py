@@ -375,14 +375,17 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
     )
     from pathlib import Path
     from tme3bot.application.fleet_reconciler import FleetReconciler
+    from tme3bot.rclone_config_manager import RcloneConfigManager
 
+    rclone_conf_path = Path(getattr(config, "rclone_config_path", "/data/.config/rclone.conf"))
+    rclone_config_manager = RcloneConfigManager(rclone_conf_path)
     fleet_reconciler = FleetReconciler(
         worker_registry=registry,
         worker_dispatcher=dispatcher,
         profile_provisioner=profile_provisioner,
         profile_distribution_store=profile_distribution_store,
         profile_distribution_service=profile_distribution_service,
-        rclone_config_path=Path(getattr(config, "rclone_config_path", "/data/.config/rclone.conf")),
+        rclone_config_path=rclone_conf_path,
         default_actor_user_id=int(getattr(config, "admin_user_id", 0) or 0),
     )
 
@@ -425,6 +428,7 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         getlink_runner=getlink_runner,
         pikpak_service=pikpak_service,
         terabox_share_service=terabox_share_service,
+        rclone_config_manager=rclone_config_manager,
     )
     return context, scheduler
 
