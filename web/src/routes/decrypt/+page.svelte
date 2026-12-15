@@ -26,6 +26,11 @@
     created_at: string;
     updated_at: string;
     finished_at?: string | null;
+    terabox_download?: {
+      downloaded: boolean;
+      file_names: string[];
+      total_files: number;
+    } | null;
   }
   interface SafelinkFormatter {
     stringify(params: CryptoJS.lib.CipherParams): string;
@@ -751,8 +756,11 @@
         {#each getlinkHistory as item (item.id)}
           <article class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex min-w-0 flex-1 items-center gap-2">
+              <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                 <span class={getlinkStatusBadgeClass(item.status)}>{getlinkStatusLabel(item.status)}</span>
+                {#if item.terabox_download?.downloaded}
+                  <span class="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">Sudah diunduh</span>
+                {/if}
                 <span class="muted text-xs">{formatHistoryDate(item.finished_at || item.updated_at)}</span>
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
@@ -762,7 +770,7 @@
                     type="button"
                     onclick={() => openTeraBoxDownload(item.final_url || '')}
                   >
-                    <Download size={13}/>Download
+                    <Download size={13}/>{item.terabox_download?.downloaded ? 'Download ulang' : 'Download'}
                   </button>
                 {/if}
                 {#if item.status === 'succeeded' && item.final_url}
@@ -794,6 +802,17 @@
                 target="_blank"
                 rel="noopener noreferrer"
               >{httpLink(item.final_url)}</a>
+              {#if item.terabox_download?.downloaded && item.terabox_download.file_names?.length}
+                {@const names = item.terabox_download.file_names}
+                {@const preview = names.slice(0, 2).join(', ')}
+                {@const remaining = Math.max(0, (item.terabox_download.total_files || names.length) - 2)}
+                <p
+                  class="muted mt-1.5 truncate text-xs"
+                  title={names.join('\n')}
+                >
+                  File diunduh: {preview}{remaining > 0 ? ` (+${remaining} lainnya)` : ''}
+                </p>
+              {/if}
             {:else if item.error_message}
               <p class="mt-2 rounded-lg border border-rose-300/80 bg-rose-50/70 p-2 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">{item.error_message}</p>
             {/if}

@@ -389,4 +389,43 @@ describe('DecryptPage', () => {
     expect(link.getAttribute('href')).toBe('/pikpak/');
     expect(screen.getByText(/bot\.worker1\.naufix\.space/)).toBeTruthy();
   });
+
+  it('marks TeraBox Getlink history item as Sudah diunduh with file summary and Download ulang button', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = String(input);
+      if (url.startsWith('/api/v1/decrypt/getlink/jobs?scope=history')) {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'gl-done-1',
+              target_url: 'https://short.example/terabox-done',
+              status: 'succeeded',
+              final_url: 'https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A',
+              last_log_line: 'Done',
+              error_message: null,
+              error_log: null,
+              created_at: '2026-12-15T10:00:00Z',
+              updated_at: '2026-12-15T10:01:00Z',
+              finished_at: '2026-12-15T10:01:00Z',
+              terabox_download: {
+                downloaded: true,
+                file_names: ['Video A.mp4', 'Sub B.srt', 'Bonus.mkv'],
+                total_files: 3,
+              },
+            },
+          ],
+          total: 1,
+          active_count: 0,
+          next_offset: null,
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [], total: 0, active_count: 0, next_offset: null }), { status: 200 });
+    }));
+
+    render(DecryptPage);
+
+    expect(await screen.findByText('Sudah diunduh')).toBeTruthy();
+    expect(screen.getByText(/Video A\.mp4, Sub B\.srt \(\+1 lainnya\)/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Download ulang' })).toBeTruthy();
+  });
 });

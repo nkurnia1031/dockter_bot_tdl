@@ -22,6 +22,41 @@ def _sanitize_getlink_chunk(text: str) -> str:
     return sanitize_getlink_chunk(text)
 
 
+def _enrich_getlink_terabox_downloads(context: Any, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not items:
+        return items
+    from tme3bot.application.pikpak_jobs import terabox_share_download_summaries
+    from tme3bot.terabox import detect_share_provider, parse_terabox_share_url
+
+    share_ids_by_index: dict[int, str] = {}
+    for index, item in enumerate(items):
+        if item.get("status") != "succeeded":
+            continue
+        final_url = str(item.get("final_url") or "").strip()
+        if not final_url:
+            continue
+        try:
+            if detect_share_provider(final_url) != "terabox":
+                continue
+            share_id = parse_terabox_share_url(final_url).share_id
+        except DomainError:
+            continue
+        if share_id:
+            share_ids_by_index[index] = share_id
+
+    summaries = (
+        terabox_share_download_summaries(context, set(share_ids_by_index.values()))
+        if share_ids_by_index
+        else {}
+    )
+    enriched: list[dict[str, Any]] = []
+    for index, item in enumerate(items):
+        share_id = share_ids_by_index.get(index)
+        summary = summaries.get(share_id) if share_id else None
+        enriched.append({**item, "terabox_download": summary})
+    return enriched
+
+
 def _validate_getlink_url(raw_url: str) -> str:
     validated = validate_http_url(raw_url)
     if not validated:
@@ -218,6 +253,7 @@ def register_decrypt_history(app, context, *, current_actor) -> None:
         else:
             items = store.list_history(actor_id, limit=limit, offset=offset)
             total = store.count_history(actor_id)
+            items = _enrich_getlink_terabox_downloads(context, items)
         next_offset = offset + len(items) if offset + len(items) < total else None
         return {
             "items": items,

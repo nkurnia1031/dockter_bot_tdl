@@ -260,6 +260,103 @@ class GetlinkJobStoreAndRunnerTests(unittest.TestCase):
             "https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A",
         )
 
+    def test_list_getlink_history_marks_terabox_downloaded_with_file_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store, _, _ = self._make_store(temp_dir)
+
+            class _FakeJobs:
+                def __init__(self, jobs):
+                    self._jobs = jobs
+
+                def list(self, *, kind=None, status=None, limit=200, offset=0):
+                    filtered = [
+                        job
+                        for job in self._jobs
+                        if (kind is None or job.kind == kind)
+                        and (status is None or job.status == status)
+                    ]
+                    return filtered[offset : offset + limit]
+
+            jobs = [
+                SimpleNamespace(
+                    kind="pikpak_download",
+                    status="succeeded",
+                    payload={
+                        "source": "share_import",
+                        "provider": "terabox",
+                        "share_id": "1EH00si-gz1IIQVxT7FQw4A",
+                        "selected_names": ["Video A.mp4", "Sub B.srt"],
+                    },
+                ),
+                SimpleNamespace(
+                    kind="pikpak_download",
+                    status="succeeded",
+                    payload={
+                        "source": "share_import",
+                        "provider": "terabox",
+                        "share_id": "1EH00si-gz1IIQVxT7FQw4A",
+                        "selected_names": ["Sub B.srt", "Bonus.mkv"],
+                    },
+                ),
+                SimpleNamespace(
+                    kind="pikpak_download",
+                    status="failed",
+                    payload={
+                        "source": "share_import",
+                        "provider": "terabox",
+                        "share_id": "1FAILED999",
+                        "selected_names": ["ShouldNotShow.mp4"],
+                    },
+                ),
+            ]
+            created = store.create_many(
+                101,
+                [
+                    "https://short.example/tb-done",
+                    "https://short.example/tb-failed-only",
+                    "https://short.example/other",
+                ],
+            )
+            store.mark_succeeded(
+                created[0]["id"],
+                "https://www.1024tera.com/sharing/link?surl=1EH00si-gz1IIQVxT7FQw4A",
+            )
+            store.mark_succeeded(
+                created[1]["id"],
+                "https://1024terabox.com/s/1FAILED999",
+            )
+            store.mark_succeeded(
+                created[2]["id"],
+                "https://cdn.example.com/archive.zip",
+            )
+
+            app = FastAPI()
+            context = SimpleNamespace(
+                getlink_job_store=store,
+                getlink_runner=SimpleNamespace(submit_batch=lambda *_: [], cancel=lambda *_: None, retry=lambda *_: None),
+                control_plane=SimpleNamespace(jobs=_FakeJobs(jobs)),
+            )
+            register_decrypt_history(
+                app,
+                context,
+                current_actor=lambda: SimpleNamespace(telegram_user_id=101, profile="default"),
+            )
+            client = TestClient(app)
+
+            res = client.get("/api/v1/decrypt/getlink/jobs?scope=history&limit=10&offset=0")
+            self.assertEqual(res.status_code, 200)
+            by_url = {item["target_url"]: item for item in res.json()["items"]}
+            self.assertEqual(
+                by_url["https://short.example/tb-done"]["terabox_download"],
+                {
+                    "downloaded": True,
+                    "file_names": ["Video A.mp4", "Sub B.srt", "Bonus.mkv"],
+                    "total_files": 3,
+                },
+            )
+            self.assertIsNone(by_url["https://short.example/tb-failed-only"]["terabox_download"])
+            self.assertIsNone(by_url["https://short.example/other"]["terabox_download"])
+
 
 if __name__ == "__main__":
     unittest.main()

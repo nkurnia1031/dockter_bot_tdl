@@ -1358,4 +1358,61 @@ describe('PikpakPage', () => {
       });
     });
   });
+
+  it('paginates Tugas Unduhan PikPak batch summaries 10 items per page', async () => {
+    const batches = Array.from({ length: 12 }, (_, idx) => ({
+      worker: 'bot.worker1.naufix.space',
+      batch_id: `batch-${idx + 1}`,
+      account_id: 'pp-user-1',
+      account_label: 'Utama',
+      target_dir: `/workspace/aria2/batch-${idx + 1}`,
+      file_names: [`file-${idx + 1}.zip`],
+      total_files: 1,
+      total_folders: 0,
+      done_tasks: 1,
+      error_count: 0,
+      total_bytes: 1000,
+      completed_bytes: 1000,
+      download_speed: 0,
+      percent: 100,
+      has_active: false,
+      pausable_count: 0,
+      resumable_count: 0,
+      cancellable_count: 0,
+      all_terminal: true,
+      preparing: false,
+      error: '',
+      retryable: false,
+      created_at: 2000 - idx,
+      updated_at: 2000 - idx,
+    }));
+
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({ items: [account], active_account_id: 'pp-user-1' });
+      }
+      if (path === '/workers') {
+        return Promise.resolve({ items: [{ name: 'bot.worker1.naufix.space', enabled: true }] });
+      }
+      if (path.startsWith('/pikpak/workers/bot.worker1.naufix.space/batches')) {
+        return Promise.resolve({ items: batches });
+      }
+      if (path.includes('/files')) return Promise.resolve({ items: [] });
+      return Promise.resolve({});
+    });
+
+    render(PikpakPage);
+    await openTab(/Unduhan Worker/);
+
+    expect(await screen.findByText('/workspace/aria2/batch-1')).toBeTruthy();
+    expect(screen.getByText('/workspace/aria2/batch-10')).toBeTruthy();
+    expect(screen.queryByText('/workspace/aria2/batch-11')).toBeNull();
+    expect(screen.getByText('Halaman 1 / 2')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Berikutnya' }));
+
+    expect(await screen.findByText('/workspace/aria2/batch-11')).toBeTruthy();
+    expect(screen.queryByText('/workspace/aria2/batch-1')).toBeNull();
+    expect(screen.getByText('Halaman 2 / 2')).toBeTruthy();
+  });
 });

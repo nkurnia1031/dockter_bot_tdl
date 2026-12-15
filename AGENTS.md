@@ -20,9 +20,10 @@ yang disetujui pengguna.
   di repo ini, selalu jalankan `/ask-matt` terlebih dahulu (baca
   `.agents/skills/ask-matt/SKILL.md`) dan langsung lanjutkan ke skill berikutnya
   yang direkomendasikan oleh alur tersebut.
-- **Review wajib di akhir**: Setelah implementasi dan verifikasi selesai, selalu
-  lakukan tahap review akhir (periksa diff, edge case, kompatibilitas, test, dan
-  keamanan perubahan) sebelum menyatakan tugas selesai.
+- **Review wajib di akhir, lalu langsung commit & push**: Setelah implementasi dan
+  verifikasi selesai, selalu lakukan tahap review akhir (periksa diff, edge case,
+  kompatibilitas, test, dan keamanan perubahan), perbaiki temuan jika ada, lalu
+  **langsung `commit` dan `push`** ke `origin/main` sebelum menyatakan tugas selesai.
 
 ## Status handoff
 

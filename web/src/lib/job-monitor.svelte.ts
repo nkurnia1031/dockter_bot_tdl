@@ -38,6 +38,8 @@ export type PollDelayInput = {
 
 type JobsCacheEntry = {
   items: MonitorJob[];
+  total?: number;
+  next_offset?: number | null;
   etag: string | null;
   fetchedAt: number;
 };
@@ -50,6 +52,8 @@ type MetricsCacheEntry = {
 
 export type JobsFetchResult = {
   items: MonitorJob[];
+  total?: number;
+  next_offset?: number | null;
   notModified: boolean;
 };
 
@@ -119,31 +123,39 @@ class SharedJobMonitorStore {
     const requestVersion = this.version;
     const cached = this.jobsCache.get(path);
     const request = (async (): Promise<JobsFetchResult> => {
-      const response = await fetchConditional<{ items?: MonitorJob[] }>(
+      const response = await fetchConditional<{ items?: MonitorJob[]; total?: number; next_offset?: number | null }>(
         path,
         cached?.etag ?? null,
         { quiet }
       );
       if (response.notModified) {
         const items = cached?.items ?? [];
+        const total = cached?.total;
+        const next_offset = cached?.next_offset;
         if (requestVersion === this.version) {
           this.jobsCache.set(path, {
             items,
+            total,
+            next_offset,
             etag: response.etag ?? cached?.etag ?? null,
             fetchedAt: Date.now()
           });
         }
-        return { items, notModified: true };
+        return { items, total, next_offset, notModified: true };
       }
       const items = Array.isArray(response.data?.items) ? response.data.items : [];
+      const total = typeof response.data?.total === 'number' ? response.data.total : undefined;
+      const next_offset = response.data?.next_offset;
       if (requestVersion === this.version) {
         this.jobsCache.set(path, {
           items,
+          total,
+          next_offset,
           etag: response.etag,
           fetchedAt: Date.now()
         });
       }
-      return { items, notModified: false };
+      return { items, total, next_offset, notModified: false };
     })();
 
     this.inFlightJobs.set(path, request);

@@ -143,6 +143,11 @@
   let hasLoaded = false;
   let idleStreak = 0;
   let lastJobSignature = '';
+  const HISTORY_PAGE_SIZE = 10;
+  let historyPage = $state(0);
+  let historyTotal = $state(0);
+  let historyNextOffset = $state<number | null>(null);
+  const historyTotalPages = $derived(Math.max(1, Math.ceil(historyTotal / HISTORY_PAGE_SIZE)));
   const isLite = $derived($gatewayMode === 'lite');
 
   const activeStates = ['queued', 'dispatched', 'running', 'paused'];
@@ -349,6 +354,11 @@
     return items.map((item) => `${item.id}:${item.status}:${item.updated_at || ''}`).join('|');
   }
 
+  function goToHistoryPage(nextPage: number) {
+    historyPage = Math.max(0, nextPage);
+    void load({ manual: true });
+  }
+
   async function load({ scheduled = false, manual = false }: { scheduled?: boolean; manual?: boolean } = {}) {
     if (!scheduled) {
       stopPolling();
@@ -357,23 +367,34 @@
     const request = ++loadGeneration;
     const previousActiveIds = new Set(jobs.filter(active).map((job) => String(job.id)));
     try {
-      const params = new URLSearchParams({ limit: '30', scope, view: 'summary' });
-      if (profile) params.set('profile', profile);
-      if (worker) params.set('worker', worker);
-      if (view === 'active') {
-        params.set('status', 'queued,dispatched,running,paused');
-      } else if (view === 'history') {
-        params.set('status', status || 'succeeded,failed,cancelled');
-      } else if (status) {
-        params.set('status', status);
-      }
-      if (quickMode) params.set('quick_mode', 'true');
+      const baseParams = new URLSearchParams({ scope, view: 'summary' });
+      if (profile) baseParams.set('profile', profile);
+      if (worker) baseParams.set('worker', worker);
+      if (quickMode) baseParams.set('quick_mode', 'true');
+      const applyKind = (target: URLSearchParams, overrideKind?: string) => {
+        if (overrideKind) target.set('kind', overrideKind);
+        else if (kind === 'storage_upload') target.set('kind', 'storage_upload,storage_reconcile');
+        else if (kind) target.set('kind', kind);
+      };
+
       const queryPaths: string[] = [];
-      if (kind === 'storage_upload') {
-        const storageParams = new URLSearchParams(params);
-        storageParams.set('kind', 'storage_upload,storage_reconcile');
-        queryPaths.push(`/jobs?${storageParams.toString()}`);
-        if (view === 'history' && reportOpen && selected?.kind === 'storage_upload') {
+      let historyQueryIndex = -1;
+
+      if (view === 'active') {
+        const activeParams = new URLSearchParams(baseParams);
+        activeParams.set('limit', '30');
+        activeParams.set('status', 'queued,dispatched,running,paused');
+        applyKind(activeParams);
+        queryPaths.push(`/jobs?${activeParams.toString()}`);
+      } else if (view === 'history') {
+        const histParams = new URLSearchParams(baseParams);
+        histParams.set('limit', String(HISTORY_PAGE_SIZE));
+        histParams.set('offset', String(historyPage * HISTORY_PAGE_SIZE));
+        histParams.set('status', status || 'succeeded,failed,cancelled');
+        applyKind(histParams);
+        historyQueryIndex = queryPaths.length;
+        queryPaths.push(`/jobs?${histParams.toString()}`);
+        if (kind === 'storage_upload' && reportOpen && selected?.kind === 'storage_upload') {
           const activeReconcileParams = new URLSearchParams({
             limit: '10',
             scope,
@@ -385,10 +406,29 @@
           if (worker) activeReconcileParams.set('worker', worker);
           queryPaths.push(`/jobs?${activeReconcileParams.toString()}`);
         }
+      } else if (historyPage === 0) {
+        const combinedParams = new URLSearchParams(baseParams);
+        combinedParams.set('limit', '30');
+        if (status) combinedParams.set('status', status);
+        applyKind(combinedParams);
+        historyQueryIndex = queryPaths.length;
+        queryPaths.push(`/jobs?${combinedParams.toString()}`);
       } else {
-        if (kind) params.set('kind', kind);
-        queryPaths.push(`/jobs?${params.toString()}`);
+        const activeParams = new URLSearchParams(baseParams);
+        activeParams.set('limit', '30');
+        activeParams.set('status', 'queued,dispatched,running,paused');
+        applyKind(activeParams);
+        queryPaths.push(`/jobs?${activeParams.toString()}`);
+
+        const histParams = new URLSearchParams(baseParams);
+        histParams.set('limit', String(HISTORY_PAGE_SIZE));
+        histParams.set('offset', String(historyPage * HISTORY_PAGE_SIZE));
+        histParams.set('status', status || 'succeeded,failed,cancelled');
+        applyKind(histParams);
+        historyQueryIndex = queryPaths.length;
+        queryPaths.push(`/jobs?${histParams.toString()}`);
       }
+
       const selectedReportId = reportOpen && selected && (selected.kind === 'storage_upload' || active(selected))
         ? String(selected.id)
         : '';
@@ -406,7 +446,28 @@
           : jobMonitor.fetchMetrics(`/jobs/metrics?${metricsParams.toString()}`, { quiet: scheduled, force: manual }).catch(() => null),
         selectedReportRequest,
       ]);
+      if (request !== loadGeneration) return;
       const allNotModified = jobResponses.every((response) => response.notModified);
+      if (historyQueryIndex >= 0) {
+        const histResp = jobResponses[historyQueryIndex];
+        if (histResp && (!histResp.notModified || !hasLoaded)) {
+          const histItems = histResp.items || [];
+          const activeInCombined = view === 'all' && historyPage === 0
+            ? histItems.filter(active).length
+            : 0;
+          const rawTotal = typeof histResp.total === 'number'
+            ? Math.max(0, histResp.total - activeInCombined)
+            : histItems.filter((item) => !active(item)).length;
+          historyTotal = rawTotal;
+          historyNextOffset = histResp.next_offset ?? (rawTotal > (historyPage + 1) * HISTORY_PAGE_SIZE ? (historyPage + 1) * HISTORY_PAGE_SIZE : null);
+          const totalPages = Math.max(1, Math.ceil(historyTotal / HISTORY_PAGE_SIZE));
+          if (historyPage > 0 && historyPage >= totalPages) {
+            historyPage = totalPages - 1;
+            void load({ scheduled });
+            return;
+          }
+        }
+      }
       const seenIds = new Set<string>();
       let next = jobResponses
         .flatMap((response) => response.items || [])
@@ -417,8 +478,7 @@
           return true;
         })
         .sort((left, right) => Date.parse(String(right.created_at || '')) - Date.parse(String(left.created_at || '')))
-        .slice(0, 30);
-      if (request !== loadGeneration) return;
+        .slice(0, 40);
       if (selectedReport && selected?.id === selectedReportId) {
         next = next.map((job) => job.id === selectedReport.id ? selectedReport : job);
       }
@@ -711,6 +771,9 @@
       logOpen = false;
       idleStreak = 0;
       lastJobSignature = '';
+      historyPage = 0;
+      historyTotal = 0;
+      historyNextOffset = null;
       void load();
     };
     const visibilityChanged = () => {
@@ -800,7 +863,7 @@
 
   {#if view !== 'active' && historyJobs.length}<div class="px-4 pt-4 sm:px-5"><h3 class="text-sm font-extrabold">History terbaru</h3></div>{/if}
   <div class="divide-y divide-[var(--line)] px-4 sm:px-5">
-    {#each (view === 'active' ? [] : historyJobs) as job (job.id)}
+    {#each (view === 'active' ? [] : historyJobs.slice(0, HISTORY_PAGE_SIZE)) as job (job.id)}
       {@const stageId = job.payload?.quick_retry?.stage_job_id || (job.payload?.quick_mode ? job.id : null)}
       {@const mediaSummary = isMediaUtilityJob(job) ? normalizeJobProgress(job).media : undefined}
       {@const cpuMode = utilityCpuMode(job)}
@@ -887,6 +950,30 @@
         </div>
       </article>
     {/each}
+    {#if view !== 'active' && historyTotal > HISTORY_PAGE_SIZE}
+      <div class="flex flex-wrap items-center justify-between gap-2 py-3 text-xs">
+        <span class="muted">{historyTotal} item</span>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            class="button secondary !px-2.5 !py-1 text-xs"
+            disabled={historyPage === 0}
+            onclick={() => goToHistoryPage(historyPage - 1)}
+          >
+            Sebelumnya
+          </button>
+          <span class="font-semibold">Halaman {historyPage + 1} / {historyTotalPages}</span>
+          <button
+            type="button"
+            class="button secondary !px-2.5 !py-1 text-xs"
+            disabled={historyNextOffset === null && historyPage + 1 >= historyTotalPages}
+            onclick={() => goToHistoryPage(historyPage + 1)}
+          >
+            Berikutnya
+          </button>
+        </div>
+      </div>
+    {/if}
     {#if !historyJobs.length && !activeJobs.length}<div class="py-14 text-center"><ClipboardList class="mx-auto mb-2 text-violet-500"/><b>{view === 'active' ? 'Tidak ada job yang sedang berjalan atau antri.' : 'Belum ada job.'}</b></div>{/if}
   </div>
 </section>

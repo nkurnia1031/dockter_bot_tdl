@@ -1193,6 +1193,64 @@ def share_import_status(context: Any, share_id: str) -> dict[str, Any]:
     }
 
 
+def terabox_share_download_summaries(
+    context: Any, share_ids: set[str] | list[str] | tuple[str, ...]
+) -> dict[str, dict[str, Any]]:
+    """Return succeeded TeraBox download file summaries keyed by share_id."""
+    wanted = {str(item or "").strip() for item in share_ids if str(item or "").strip()}
+    store = _job_store(context)
+    if not wanted or store is None:
+        return {}
+
+    names_by_share: dict[str, list[str]] = {}
+    seen_by_share: dict[str, set[str]] = {}
+
+    page_size = 200
+    offset = 0
+    while offset < 1000:
+        batch = store.list(
+            kind="pikpak_download",
+            status="succeeded",
+            limit=page_size,
+            offset=offset,
+        )
+        if not batch:
+            break
+        for job in batch:
+            payload = getattr(job, "payload", None) or {}
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("source") != "share_import":
+                continue
+            if str(payload.get("provider") or "").strip().lower() != "terabox":
+                continue
+            share_id = str(payload.get("share_id") or "").strip()
+            if not share_id or share_id not in wanted:
+                continue
+            bucket = names_by_share.setdefault(share_id, [])
+            seen = seen_by_share.setdefault(share_id, set())
+            raw_names = payload.get("selected_names") or []
+            if not raw_names and isinstance(payload.get("selections"), list):
+                raw_names = [
+                    str(sel.get("name") or "").strip()
+                    for sel in payload["selections"]
+                    if isinstance(sel, dict)
+                ]
+            _append_unique_strings(bucket, seen, raw_names)
+        if len(batch) < page_size:
+            break
+        offset += len(batch)
+
+    return {
+        share_id: {
+            "downloaded": True,
+            "file_names": file_names,
+            "total_files": len(file_names),
+        }
+        for share_id, file_names in names_by_share.items()
+    }
+
+
 def sync_pikpak_worker_batches(
     context: Any,
     worker_name: str,

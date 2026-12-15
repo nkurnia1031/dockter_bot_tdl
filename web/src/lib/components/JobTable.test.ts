@@ -1582,4 +1582,56 @@ describe('JobTable', () => {
     const restoredAnchor = await screen.findByRole('link', { name: 'Unduh ZIP' });
     expect(restoredAnchor.getAttribute('href')).toBe('https://worker.example.test/public/download/' + 'c'.repeat(43));
   });
+
+  it('paginates job history 10 items per page and fetches next offset', async () => {
+    const requestedUrls: string[] = [];
+    const allHistory = Array.from({ length: 25 }, (_, idx) => ({
+      id: `hist-${idx + 1}`,
+      kind: 'export',
+      status: 'succeeded',
+      profile: 'default',
+      worker: 'worker-1',
+      created_at: `2026-12-15T00:${String(25 - idx).padStart(2, '0')}:00Z`,
+      updated_at: `2026-12-15T00:${String(25 - idx).padStart(2, '0')}:30Z`,
+    }));
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/jobs/metrics?')) {
+        return new Response(JSON.stringify({ active_jobs: 0, queued_jobs: 0, workers: [] }), { status: 200 });
+      }
+      if (url.includes('/jobs?')) {
+        const parsed = new URL(url, 'http://local.test');
+        const status = parsed.searchParams.get('status') || '';
+        const limit = Number(parsed.searchParams.get('limit') || '10');
+        const offset = Number(parsed.searchParams.get('offset') || '0');
+        if (status.includes('running')) {
+          return new Response(JSON.stringify({ items: [], total: 0, next_offset: null }), { status: 200 });
+        }
+        const items = allHistory.slice(offset, offset + limit);
+        return new Response(JSON.stringify({
+          items,
+          total: allHistory.length,
+          next_offset: offset + items.length < allHistory.length ? offset + items.length : null,
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    jobMonitor.invalidate();
+    render(JobTable, { kind: 'export', scope: 'global', view: 'history' });
+
+    expect(await screen.findByText('#hist-1')).toBeTruthy();
+    expect(screen.getByText('#hist-10')).toBeTruthy();
+    expect(screen.queryByText('#hist-11')).toBeNull();
+    expect(screen.getByText('Halaman 1 / 3')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Berikutnya' }));
+
+    expect(await screen.findByText('#hist-11')).toBeTruthy();
+    expect(screen.queryByText('#hist-1')).toBeNull();
+    expect(screen.getByText('Halaman 2 / 3')).toBeTruthy();
+    expect(requestedUrls.some((u) => u.includes('limit=10') && u.includes('offset=10'))).toBe(true);
+  });
 });

@@ -194,6 +194,13 @@
   // Task panel state (2-phase: Ringkasan lintas worker -> Detail 1 batch)
   let taskWorkerFilter = $state('');
   let batchSummaries = $state<PikpakBatchSummary[]>([]);
+  const BATCH_PAGE_SIZE = 10;
+  let batchPage = $state(0);
+  let totalBatchPages = $derived(Math.max(1, Math.ceil(batchSummaries.length / BATCH_PAGE_SIZE)));
+  let currentBatchPage = $derived(Math.min(batchPage, totalBatchPages - 1));
+  let paginatedBatches = $derived(
+    batchSummaries.slice(currentBatchPage * BATCH_PAGE_SIZE, (currentBatchPage + 1) * BATCH_PAGE_SIZE),
+  );
   let loadingBatches = $state(false);
   let selectedDetailBatch = $state<PikpakBatchSummary | null>(null);
   let tasks = $state<PikpakTask[]>([]);
@@ -604,6 +611,7 @@
     selectedDetailBatch = null;
     tasks = [];
     expandedTaskNodes = {};
+    batchPage = 0;
     void loadBatches();
   }
 
@@ -1871,7 +1879,7 @@
         <p class="muted text-sm">Belum ada tugas Unduhan PikPak.</p>
       {:else}
         <div class="space-y-3">
-          {#each batchSummaries as batch (`${batch.worker}:${batch.batch_id}`)}
+          {#each paginatedBatches as batch (`${batch.worker}:${batch.batch_id}`)}
             {@const batchKey = `${batch.worker}:${batch.batch_id}`}
             {@const batchBusy = busyBatchKey === batchKey}
             {@const fileSummary = formatBatchFileSummary(batch)}
@@ -2031,6 +2039,30 @@
             </section>
           {/each}
         </div>
+        {#if batchSummaries.length > BATCH_PAGE_SIZE}
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs">
+            <span class="muted">{batchSummaries.length} batch</span>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="button secondary !px-2.5 !py-1 text-xs"
+                disabled={currentBatchPage === 0}
+                onclick={() => { batchPage = Math.max(0, currentBatchPage - 1); }}
+              >
+                Sebelumnya
+              </button>
+              <span class="font-semibold">Halaman {currentBatchPage + 1} / {totalBatchPages}</span>
+              <button
+                type="button"
+                class="button secondary !px-2.5 !py-1 text-xs"
+                disabled={currentBatchPage + 1 >= totalBatchPages}
+                onclick={() => { batchPage = Math.min(totalBatchPages - 1, currentBatchPage + 1); }}
+              >
+                Berikutnya
+              </button>
+            </div>
+          </div>
+        {/if}
       {/if}
     {:else if loadingTasks}
       <p class="muted text-sm">Memuat detail batch {selectedDetailBatch.target_dir}…</p>
