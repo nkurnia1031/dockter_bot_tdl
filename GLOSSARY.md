@@ -256,6 +256,16 @@ _Avoid_: Unduhan Aria2 (link statis), Unduhan Storage, fallback diam-diam ke `/w
 Pengelompokan tampilan **Unduhan PikPak** pada satu folder tujuan `/workspace` di Worker yang berisi pohon folder bertingkat (collapsible) sesuai struktur relatif sumber. Setiap simpul folder menampilkan hitungan file langsung dan subfolder langsung di level tersebut serta ringkasan progres agregat.
 _Avoid_: Job konversi media, antrean global Aria2.
 
+## TeraBox
+
+**Sesi TeraBox**:
+Kredensial satu akun TeraBox yang dipakai untuk memeriksa tautan berbagi dan menghasilkan akses unduh. Satu sesi aktif dapat diganti ketika tidak lagi berlaku.
+_Avoid_: sesi PikPak, cookie per tautan.
+
+**Import Share TeraBox**:
+Penelusuran isi tautan berbagi TeraBox, pemilihan file atau folder, lalu pengunduhan item terpilih ke folder Workspace pada Worker.
+_Avoid_: remote TeraBox via Rclone, link unduhan publik.
+
 ## Storage
 
 **Unduhan Storage**:

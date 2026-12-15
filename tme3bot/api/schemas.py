@@ -712,8 +712,14 @@ class InternalPikpakTrashRequest(BaseModel):
 class PikpakShareInspectRequest(BaseModel):
     url: str
     pass_code: str = Field(default="", max_length=128)
-    parent_id: str = Field(default="", max_length=256)
+    parent_id: str = Field(default="", max_length=4096)
     pass_code_token: str = Field(default="", max_length=8192)
+
+
+class TeraBoxSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Kept unconstrained here so validation errors can never echo the secret.
+    cookie: Any
 
 
 class PikpakShareImportRequest(BaseModel):

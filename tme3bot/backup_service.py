@@ -210,6 +210,14 @@ class BackupService:
                 pikpak_key_target.chmod(0o600)
             except OSError:
                 pass
+        terabox_key = data_root / "terabox" / "terabox.key"
+        if terabox_key.is_file():
+            terabox_key_target = data_target / "terabox" / "terabox.key"
+            self._copy_file(terabox_key, terabox_key_target)
+            try:
+                terabox_key_target.chmod(0o600)
+            except OSError:
+                pass
         self._copy_profile_metadata(
             Path(self.config.profiles_root), data_target / "profiles"
         )

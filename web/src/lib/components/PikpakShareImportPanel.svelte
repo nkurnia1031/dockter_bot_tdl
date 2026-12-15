@@ -11,6 +11,7 @@
   } from '@lucide/svelte';
   import { api, post } from '$lib/api';
   import PikpakWorkerDownloadModal from '$lib/components/PikpakWorkerDownloadModal.svelte';
+  import TeraBoxSessionManager from '$lib/components/TeraBoxSessionManager.svelte';
   import {
     applyPikpakRangeSelection,
     canPikpakManage,
@@ -47,6 +48,7 @@
   };
 
   type ShareInspectResponse = {
+    provider?: 'pikpak' | 'terabox';
     share_id: string;
     url: string;
     title: string;
@@ -73,6 +75,7 @@
   } = $props();
 
   let shareUrlInput = $state('');
+  let shareProvider = $state<'pikpak' | 'terabox'>('pikpak');
   let passCodeInput = $state('');
   let showUrlForm = $state(true);
   let loadingShare = $state(false);
@@ -119,6 +122,7 @@
     Boolean(activeAccount && activeAccount.status === 'valid' && canPikpakManage(activeAccount.scope))
   );
   let importDisabledReason = $derived.by(() => {
+    if (shareProvider === 'terabox') return '';
     if (!activeAccount) return 'Pilih akun PikPak aktif terlebih dahulu untuk mengimpor & mengunduh.';
     if (activeAccount.status !== 'valid') return 'Akun PikPak aktif memerlukan token baru.';
     if (!canPikpakManage(activeAccount.scope)) {
@@ -293,6 +297,7 @@
       });
       if (seq !== reqSeq) return;
       loadedUrl = res.url || cleanUrl;
+      shareProvider = res.provider || 'pikpak';
       shareId = res.share_id;
       if (!parentId) {
         shareTitle = res.title || res.share_id;
@@ -325,11 +330,19 @@
           .filter((item) => Boolean(item.id))
           .map((item) => ({ id: item.id, name: String(item.name || '').trim() }))
       };
-      if (res.share_id) {
+      if (res.share_id && shareProvider === 'pikpak') {
         await refreshImportStatus(res.share_id, seq);
       }
     } catch (cause) {
       if (seq !== reqSeq) return;
+      if (
+        cause &&
+        typeof cause === 'object' &&
+        'code' in cause &&
+        cause.code === 'TERABOX_SESSION_INVALID'
+      ) {
+        window.dispatchEvent(new Event('tme3:terabox-session-invalid'));
+      }
       shareError =
         cause instanceof Error ? cause.message : 'Isi link share PikPak tidak dapat dimuat.';
       if (options?.resetBreadcrumbs) {
@@ -399,6 +412,14 @@
     sizeFilter = 'all';
     resetPage();
     passCodeToken = '';
+    if (!passCodeInput.trim()) {
+      try {
+        const parsed = new URL(shareUrlInput.trim());
+        passCodeInput = parsed.searchParams.get('pwd') || parsed.searchParams.get('pass_code') || '';
+      } catch {
+        // The Gateway returns the provider-specific invalid-link message.
+      }
+    }
     await fetchShareFolder(shareUrlInput, '', {
       resetBreadcrumbs: true,
       passCode: passCodeInput.trim(),
@@ -408,10 +429,11 @@
 
   async function openShareFolder(folder: DriveEntry) {
     if (!loadedUrl) return;
-    breadcrumbs = [...breadcrumbs, { id: folder.id, name: folder.name }];
+    const parentId = shareProvider === 'terabox' ? folder.path || folder.id : folder.id;
+    breadcrumbs = [...breadcrumbs, { id: parentId, name: folder.name }];
     filterText = '';
     resetPage();
-    await fetchShareFolder(loadedUrl, folder.id);
+    await fetchShareFolder(loadedUrl, parentId);
   }
 
   async function jumpBreadcrumb(index: number) {
@@ -500,6 +522,8 @@
 <section
   class="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-3.5 sm:p-4"
 >
+  <TeraBoxSessionManager />
+
   {#if isShareOpen}
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="min-w-0 flex-1">
@@ -532,11 +556,10 @@
     </div>
   {:else}
     <div>
-      <h2 class="text-lg font-extrabold">Import dari Link Share PikPak</h2>
+      <h2 class="text-lg font-extrabold">Import dari Link Share</h2>
       <p class="muted mt-1 text-xs">
-        Tempel tautan berbagi PikPak (<code>https://mypikpak.com/s/...</code>) untuk menjelajahi
-        isi folder, memilih item, lalu langsung mengimpor melalui folder staging sementara dan
-        mengunduh ke Worker (sumber di PikPak otomatis masuk ke Trash).
+        Tempel tautan berbagi PikPak atau TeraBox untuk menjelajahi isi folder dan memilih item.
+        Tautan TeraBox memerlukan sesi TeraBox yang tersimpan di atas.
       </p>
     </div>
   {/if}
@@ -550,12 +573,12 @@
       }}
     >
       <div class="min-w-0">
-        <label class="block text-xs font-bold" for="pikpak-share-url">Link Share PikPak</label>
+        <label class="block text-xs font-bold" for="pikpak-share-url">Link Share PikPak atau TeraBox</label>
         <input
           id="pikpak-share-url"
           class="field mt-1 text-sm"
           type="url"
-          placeholder="https://mypikpak.com/s/..."
+          placeholder="https://mypikpak.com/s/... atau https://terabox.com/s/..."
           bind:value={shareUrlInput}
           disabled={loadingShare}
           required
@@ -588,7 +611,7 @@
     </form>
   {/if}
 
-  {#if importDisabledReason}
+  {#if importDisabledReason && shareProvider === 'pikpak'}
     <p class="rounded-xl bg-amber-50 p-2.5 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
       {importDisabledReason} Anda tetap dapat menelusuri isi link share, namun tombol Import &amp;
       Unduh dinonaktifkan hingga akun memiliki izin <code>files:manage</code>.
@@ -681,7 +704,7 @@
         </button>
       </div>
 
-      <nav aria-label="Breadcrumb Link Share PikPak" class="flex flex-wrap items-center gap-1 text-xs">
+      <nav aria-label="Breadcrumb Link Share" class="flex flex-wrap items-center gap-1 text-xs">
         {#each breadcrumbs as crumb, index (crumb.id || 'share-root')}
           {#if index > 0}<span class="muted">/</span>{/if}
           <button
@@ -835,16 +858,18 @@
                   {/if}
                 </div>
               </div>
-              <button
+              {#if shareProvider === 'pikpak'}
+                <button
                 type="button"
                 class="button shrink-0 px-2.5 py-1 text-xs"
                 aria-label="Import & Unduh {entry.name}"
                 disabled={!hasManageAccess}
                 title={importDisabledReason || `Import & Unduh ${entry.name} ke Worker`}
                 onclick={() => openImportDialog([entry])}
-              >
-                <Import size={13} /> Import &amp; Unduh
-              </button>
+                >
+                  <Import size={13} /> Import &amp; Unduh
+                </button>
+              {/if}
             </li>
           {/each}
         </ul>
@@ -861,15 +886,19 @@
               : ''}
           </span>
           <div class="flex flex-wrap items-center gap-1.5">
-            <button
+            {#if shareProvider === 'pikpak'}
+              <button
               type="button"
               class="button primary px-2.5 py-1 text-xs"
               disabled={!hasManageAccess}
               title={importDisabledReason || 'Import & Unduh item terpilih ke Worker'}
               onclick={() => openImportDialog(selectedEntries)}
-            >
-              <Import size={13} /> Import &amp; Unduh terpilih ({selectedEntries.length})
-            </button>
+              >
+                <Import size={13} /> Import &amp; Unduh terpilih ({selectedEntries.length})
+              </button>
+            {:else}
+              <span class="muted">Pilihan TeraBox: {selectedEntries.length} item.</span>
+            {/if}
             <button
               type="button"
               class="button px-2.5 py-1 text-xs"
@@ -884,7 +913,7 @@
   {/if}
 </section>
 
-{#if activeAccount}
+{#if activeAccount && shareProvider === 'pikpak'}
   <PikpakWorkerDownloadModal
     open={importDialogOpen}
     title="Import & Unduh ke Worker"

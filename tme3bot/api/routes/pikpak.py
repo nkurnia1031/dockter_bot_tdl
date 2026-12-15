@@ -16,6 +16,7 @@ from tme3bot.api.schemas import (
     PikpakFolderCreateRequest,
     PikpakShareImportRequest,
     PikpakShareInspectRequest,
+    TeraBoxSessionRequest,
 )
 from tme3bot.application.pikpak_jobs import (
     control_pikpak_job,
@@ -27,6 +28,7 @@ from tme3bot.application.pikpak_jobs import (
 from tme3bot.domain.models import DomainError
 from tme3bot.infrastructure.http_client import JsonHttpError
 from tme3bot.pikpak import PIKPAK_TASK_ACTIONS
+from tme3bot.terabox import detect_share_provider
 
 
 def _service(context):
@@ -35,6 +37,17 @@ def _service(context):
         raise DomainError(
             "PIKPAK_UNAVAILABLE",
             "Layanan akun PikPak belum tersedia.",
+            status_code=503,
+        )
+    return service
+
+
+def _terabox_service(context):
+    service = getattr(context, "terabox_share_service", None)
+    if service is None:
+        raise DomainError(
+            "TERABOX_UNAVAILABLE",
+            "Layanan TeraBox belum tersedia.",
             status_code=503,
         )
     return service
@@ -95,6 +108,24 @@ def _dispatch_worker_pikpak(context, worker: str, method_name: str, *args, requi
 
 
 def register_pikpak(app, context, *, current_actor, require_internal=None) -> None:
+    @app.get("/api/v1/pikpak/terabox/session")
+    def get_terabox_session(actor=Depends(current_actor)):
+        del actor
+        return _terabox_service(context).session_status()
+
+    @app.put("/api/v1/pikpak/terabox/session")
+    def save_terabox_session(
+        body: TeraBoxSessionRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        return _terabox_service(context).save_session(body.cookie)
+
+    @app.delete("/api/v1/pikpak/terabox/session")
+    def delete_terabox_session(actor=Depends(current_actor)):
+        del actor
+        return _terabox_service(context).remove_session()
+
     @app.get("/api/v1/pikpak/accounts")
     def list_pikpak_accounts(actor=Depends(current_actor)):
         del actor
@@ -196,12 +227,20 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         actor=Depends(current_actor),
     ):
         del actor
-        return _service(context).inspect_share(
+        provider = detect_share_provider(body.url)
+        if provider == "terabox":
+            return _terabox_service(context).inspect_share(
+                body.url,
+                pass_code=body.pass_code,
+                parent_id=body.parent_id,
+            )
+        result = _service(context).inspect_share(
             body.url,
             pass_code=body.pass_code,
             parent_id=body.parent_id,
             pass_code_token=body.pass_code_token,
         )
+        return {**result, "provider": "pikpak"}
 
     @app.post("/api/v1/pikpak/accounts/{account_id}/shares/import", status_code=202)
     def import_pikpak_share(

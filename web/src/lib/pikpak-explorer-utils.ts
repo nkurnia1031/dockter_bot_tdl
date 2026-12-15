@@ -2,6 +2,7 @@ export type DriveEntry = {
   id: string;
   kind: 'drive#folder' | 'drive#file';
   name: string;
+  path?: string;
   parent_id?: string;
   size: number;
   total_count?: number;

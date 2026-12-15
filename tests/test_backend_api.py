@@ -34,7 +34,10 @@ from tme3bot.infrastructure.activity_journal import ActivityJournalStore
 from tme3bot.infrastructure.database_compaction import DatabaseCompactionService
 from tme3bot.infrastructure.decrypt_history_store import SqliteDecryptHistoryStore
 from tme3bot.infrastructure.pikpak_store import SqlitePikpakAccountStore
+from tme3bot.infrastructure.terabox_store import SqliteTeraBoxSessionStore
 from tme3bot.pikpak import PikpakAccountService, PikpakClient
+from tme3bot.terabox import TeraBoxShareService, TeraBoxUpstreamError
+from tests.test_terabox_share import FakeTeraBoxApi
 from tests.pikpak_fake import FakePikpakServer, make_jwt
 from tme3bot.infrastructure.device_auth import DeviceAuthService, challenge_payload
 from tme3bot.infrastructure.job_store import SqliteJobRepository
@@ -841,6 +844,64 @@ class BackendApiTests(unittest.TestCase):
         self.context = context
         self.app = create_backend_app(context)
         self.client = TestClient(self.app)
+
+    def test_terabox_session_and_share_inspect_api_redact_cookie(self):
+        root = Path(self.temp.name)
+        fake_api = FakeTeraBoxApi()
+        service = TeraBoxShareService(
+            SqliteTeraBoxSessionStore(
+                root / "app.db", root / "terabox" / "terabox.key"
+            ),
+            fake_api,
+        )
+        self.context.terabox_share_service = service
+        auth = self.login(42)
+        cookie = "ndus=private-session-value-123456789"
+
+        saved = self.client.put(
+            "/api/v1/pikpak/terabox/session",
+            headers=auth,
+            json={"cookie": cookie},
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json(), {"configured": True, "needs_replacement": False})
+        self.assertNotIn(cookie, saved.text)
+
+        unsupported = self.client.post(
+            "/api/v1/pikpak/shares/inspect",
+            headers=auth,
+            json={"url": "https://terabox.com.evil.example/s/1ShareKey"},
+        )
+        self.assertEqual(unsupported.status_code, 422)
+        self.assertEqual(fake_api.calls, [])
+
+        inspected = self.client.post(
+            "/api/v1/pikpak/shares/inspect",
+            headers=auth,
+            json={
+                "url": "https://www.terabox.com/s/1ShareKey?pwd=abcd",
+                "parent_id": "/Folder",
+            },
+        )
+        self.assertEqual(inspected.status_code, 200, inspected.text)
+        self.assertEqual(inspected.json()["provider"], "terabox")
+        self.assertEqual(inspected.json()["items"][0]["id"], "fs-root")
+        self.assertNotIn(cookie, inspected.text)
+        self.assertEqual(fake_api.calls[0]["cookie"], "private-session-value-123456789")
+
+        fake_api.error = TeraBoxUpstreamError("session_invalid")
+        expired = self.client.post(
+            "/api/v1/pikpak/shares/inspect",
+            headers=auth,
+            json={"url": "https://www.terabox.com/s/1ShareKey"},
+        )
+        self.assertEqual(expired.status_code, 409)
+        self.assertNotIn(cookie, expired.text)
+        self.assertTrue(
+            self.client.get(
+                "/api/v1/pikpak/terabox/session", headers=auth
+            ).json()["needs_replacement"]
+        )
 
     def test_management_gateway_origin_update_requires_management_auth_and_records_ack(self):
         self.workers.values["remote-1"] = {

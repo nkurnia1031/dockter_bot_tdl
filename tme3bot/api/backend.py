@@ -126,6 +126,7 @@ class BackendContext:
     activity_journal: Any = None
     decrypt_history_store: Any = None
     pikpak_service: Any = None
+    terabox_share_service: Any = None
 
 
 def _model_dict(model) -> dict[str, Any]:
