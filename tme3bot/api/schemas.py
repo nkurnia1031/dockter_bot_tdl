@@ -731,6 +731,23 @@ class PikpakShareImportRequest(BaseModel):
     selected_names: list[str] = Field(default_factory=list, max_length=500)
 
 
+class TeraBoxShareSelectionRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=256)
+    kind: Literal["drive#file", "drive#folder"]
+    name: str = Field(min_length=1, max_length=300)
+    size: int = Field(default=0, ge=0)
+    path: str = Field(min_length=1, max_length=4096)
+
+
+class TeraBoxShareDownloadRequest(BaseModel):
+    share_id: str = Field(min_length=1, max_length=256)
+    # Validate in the domain layer so a validation response never echoes the passcode.
+    pass_code: str = ""
+    worker: str = Field(min_length=1, max_length=120)
+    directory: str = Field(min_length=1, max_length=500)
+    selections: list[TeraBoxShareSelectionRequest] = Field(min_length=1, max_length=500)
+
+
 class WorkerEventRequest(BaseModel):
     sequence: int
     status: str

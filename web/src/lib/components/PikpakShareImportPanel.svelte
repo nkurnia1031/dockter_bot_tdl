@@ -121,6 +121,7 @@
   let hasManageAccess = $derived(
     Boolean(activeAccount && activeAccount.status === 'valid' && canPikpakManage(activeAccount.scope))
   );
+  let canImportSelection = $derived(shareProvider === 'terabox' || hasManageAccess);
   let importDisabledReason = $derived.by(() => {
     if (shareProvider === 'terabox') return '';
     if (!activeAccount) return 'Pilih akun PikPak aktif terlebih dahulu untuk mengimpor & mengunduh.';
@@ -145,13 +146,14 @@
   let selectedEntries = $derived(entries.filter((item) => selectedIdSet.has(item.id)));
   let selectedSizeLabel = $derived(formatPikpakSelectionSize(selectedEntries));
   let importSubtitle = $derived.by(() => {
-    if (!activeAccount || !importTargets.length) return '';
+    if (!importTargets.length) return '';
     const prefix =
       importTargets.length === 1
         ? `Item: ${importTargets[0].name}`
         : `${importTargets.length} item dipilih`;
     const sizeLabel = formatPikpakSelectionSize(importTargets);
-    return `${prefix}${sizeLabel ? ` (${sizeLabel})` : ''} · akun ${activeAccount.label}`;
+    const suffix = shareProvider === 'terabox' ? ' · TeraBox' : ` · akun ${activeAccount?.label || ''}`;
+    return `${prefix}${sizeLabel ? ` (${sizeLabel})` : ''}${suffix}`;
   });
   let allPageSelected = $derived(
     pageEntries.length > 0 && pageEntries.every((item) => selectedIdSet.has(item.id))
@@ -465,7 +467,7 @@
   }
 
   function openImportDialog(items: DriveEntry[]) {
-    if (!items.length || !hasManageAccess) return;
+    if (!items.length || !canImportSelection) return;
     importTargets = items;
     importError = '';
     importDialogOpen = true;
@@ -479,23 +481,37 @@
   }
 
   async function confirmImport(target: { worker: string; directory: string }) {
-    if (!activeAccount || !shareId || !importTargets.length || importSubmitting) return;
+    if ((shareProvider === 'pikpak' && !activeAccount) || !shareId || !importTargets.length || importSubmitting) return;
     importSubmitting = true;
     importError = '';
     shareError = '';
     lastQueuedImport = null;
     try {
-      const res = await post<QueuedShareImport>(
-        `/pikpak/accounts/${encodeURIComponent(activeAccount.id)}/shares/import`,
-        {
-          share_id: shareId,
-          pass_code_token: passCodeToken,
-          file_ids: importTargets.map((item) => item.id),
-          selected_names: importTargets.map((item) => item.name),
-          worker: target.worker,
-          directory: target.directory,
-        }
-      );
+      const res = shareProvider === 'terabox'
+        ? await post<QueuedShareImport>('/pikpak/shares/terabox/downloads', {
+            share_id: shareId,
+            pass_code: passCodeInput.trim(),
+            selections: importTargets.map((item) => ({
+              id: item.id,
+              kind: item.kind,
+              name: item.name,
+              size: item.size || 0,
+              path: item.path || '',
+            })),
+            worker: target.worker,
+            directory: target.directory,
+          })
+        : await post<QueuedShareImport>(
+            `/pikpak/accounts/${encodeURIComponent(activeAccount!.id)}/shares/import`,
+            {
+              share_id: shareId,
+              pass_code_token: passCodeToken,
+              file_ids: importTargets.map((item) => item.id),
+              selected_names: importTargets.map((item) => item.name),
+              worker: target.worker,
+              directory: target.directory,
+            }
+          );
       const queuedInfo: QueuedShareImport = {
         job_id: res.job_id,
         batch_id: res.batch_id,
@@ -510,7 +526,7 @@
       onqueued?.(queuedInfo);
     } catch (cause) {
       importError =
-        cause instanceof Error ? cause.message : 'Gagal mengimpor item dari link share PikPak.';
+        cause instanceof Error ? cause.message : 'Gagal mengunduh item dari link share.';
     } finally {
       importSubmitting = false;
     }
@@ -858,18 +874,16 @@
                   {/if}
                 </div>
               </div>
-              {#if shareProvider === 'pikpak'}
-                <button
+              <button
                 type="button"
                 class="button shrink-0 px-2.5 py-1 text-xs"
-                aria-label="Import & Unduh {entry.name}"
-                disabled={!hasManageAccess}
-                title={importDisabledReason || `Import & Unduh ${entry.name} ke Worker`}
+                aria-label={shareProvider === 'terabox' ? `Unduh ${entry.name} dari TeraBox` : `Import & Unduh ${entry.name}`}
+                disabled={!canImportSelection}
+                title={importDisabledReason || `Unduh ${entry.name} ke Worker`}
                 onclick={() => openImportDialog([entry])}
-                >
-                  <Import size={13} /> Import &amp; Unduh
-                </button>
-              {/if}
+              >
+                <Import size={13} /> {shareProvider === 'terabox' ? 'Unduh' : 'Import & Unduh'}
+              </button>
             </li>
           {/each}
         </ul>
@@ -886,19 +900,15 @@
               : ''}
           </span>
           <div class="flex flex-wrap items-center gap-1.5">
-            {#if shareProvider === 'pikpak'}
-              <button
+            <button
               type="button"
               class="button primary px-2.5 py-1 text-xs"
-              disabled={!hasManageAccess}
-              title={importDisabledReason || 'Import & Unduh item terpilih ke Worker'}
+              disabled={!canImportSelection}
+              title={importDisabledReason || 'Unduh item terpilih ke Worker'}
               onclick={() => openImportDialog(selectedEntries)}
-              >
-                <Import size={13} /> Import &amp; Unduh terpilih ({selectedEntries.length})
-              </button>
-            {:else}
-              <span class="muted">Pilihan TeraBox: {selectedEntries.length} item.</span>
-            {/if}
+            >
+              <Import size={13} /> {shareProvider === 'terabox' ? 'Unduh' : 'Import & Unduh'} terpilih ({selectedEntries.length})
+            </button>
             <button
               type="button"
               class="button px-2.5 py-1 text-xs"
@@ -913,12 +923,13 @@
   {/if}
 </section>
 
-{#if activeAccount && shareProvider === 'pikpak'}
+{#if (activeAccount && shareProvider === 'pikpak') || shareProvider === 'terabox'}
   <PikpakWorkerDownloadModal
     open={importDialogOpen}
     title="Import & Unduh ke Worker"
     confirmLabel="Import & Unduh ke Worker"
     summaryText={importSubtitle}
+    provider={shareProvider}
     {workers}
     submitting={importSubmitting}
     error={importError}

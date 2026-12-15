@@ -800,6 +800,181 @@ def submit_pikpak_share_import_download_job(
     }
 
 
+def submit_terabox_share_download_job(
+    context: Any,
+    *,
+    actor: Any,
+    share_id: str,
+    pass_code: str,
+    selections: list[dict[str, Any]],
+    worker_name: str,
+    directory: str,
+    dispatch_fn: Callable[..., dict[str, Any]],
+    service: Any,
+    run_inline: bool = False,
+) -> dict[str, Any]:
+    """Expand a TeraBox share selection and queue its files on the selected Worker."""
+    clean_dir = validate_pikpak_workspace_directory(directory)
+    if not isinstance(selections, list) or not selections or len(selections) > 500:
+        raise DomainError("TERABOX_SELECTION_INVALID", "Pilih setidaknya satu item share TeraBox.", status_code=422)
+    clean_names = [str(item.get("name") or "").strip()[:255] for item in selections if isinstance(item, dict)]
+    batch_id = uuid.uuid4().hex
+    job_id = uuid.uuid4().hex
+    store = _job_store(context)
+    initial_progress = {
+        "phase": "preparing",
+        "message": "Menyiapkan file dari share TeraBox…",
+        "indeterminate": True,
+        "overall": {"percent": 0, "current": 0, "total": len(selections), "unit": "files"},
+        "pikpak": {
+            "batch_id": batch_id,
+            "target_dir": clean_dir,
+            "account_id": "terabox",
+            "account_label": "TeraBox",
+            "total_files": 0,
+            "total_folders": 0,
+            "done_tasks": 0,
+            "total_bytes": 0,
+            "completed_bytes": 0,
+            "download_speed": 0,
+            "percent": 0,
+            "has_active": True,
+            "pausable_count": 0,
+            "resumable_count": 0,
+            "cancellable_count": 0,
+            "all_terminal": False,
+            "cleaned_tasks": 0,
+            "cleanup_pending_count": 0,
+            "cleanup_error_count": 0,
+            "folder_cleanup_status": "",
+            "folder_cleanup_message": "",
+            "preparing": True,
+        },
+    }
+    if store is not None:
+        store.create(Job(
+            id=job_id,
+            kind="pikpak_download",
+            profile=str(getattr(actor, "profile", "default") or "default"),
+            actor_user_id=int(getattr(actor, "telegram_user_id", 0) or 0),
+            worker=worker_name,
+            status=JobStatus.QUEUED,
+            payload={
+                "source": "share_import",
+                "provider": "terabox",
+                "batch_id": batch_id,
+                "account_id": "terabox",
+                "account_label": "TeraBox",
+                "directory": clean_dir,
+                "selected_count": len(selections),
+                "selected_names": clean_names[:500],
+            },
+            progress=initial_progress,
+        ))
+
+    def _is_cancelled() -> bool:
+        if store is None:
+            return False
+        current = store.get(job_id)
+        return current is not None and current.status == JobStatus.CANCELLED
+
+    def _prepare_and_enqueue() -> None:
+        context_saved = False
+        dispatch_attempted = False
+        dispatch_rejected = False
+        try:
+            if _is_cancelled():
+                return
+            if store is not None:
+                _append_state(store, job_id, JobStatus.RUNNING, "terabox.preparing", progress=initial_progress)
+            prepared = service.prepare_download_manifest(
+                share_id,
+                pass_code=pass_code,
+                selections=selections,
+            )
+            manifest = {
+                "account_id": "terabox",
+                "items": prepared["items"],
+                "empty_dirs": prepared["empty_dirs"],
+            }
+            if not manifest["items"] and not manifest["empty_dirs"]:
+                raise DomainError("TERABOX_SELECTION_EMPTY", "Pilihan share tidak berisi file.", status_code=422)
+            service.store.save_download_context(batch_id, prepared["context"])
+            context_saved = True
+            if _is_cancelled():
+                service.store.delete_download_context(batch_id)
+                return
+            dispatch_attempted = True
+            try:
+                worker_result = dispatch_fn(
+                    context,
+                    worker_name,
+                    "aria2_pikpak_enqueue",
+                    {
+                        "provider": "terabox",
+                        "batch_id": batch_id,
+                        "account_id": "terabox",
+                        "directory": clean_dir,
+                        "items": manifest["items"],
+                        "empty_dirs": manifest["empty_dirs"],
+                        "cleanup_mode": "none",
+                    },
+                    require_enabled=True,
+                )
+            except DomainError as exc:
+                # A definitive 4xx means no batch was accepted. For a 5xx or
+                # transport failure, the response may have been lost after the
+                # worker accepted it, so keep the context available for it.
+                dispatch_rejected = (
+                    400 <= exc.status_code < 500
+                    or bool(getattr(exc, "dispatch_rejected", False))
+                )
+                raise
+            _finalize_enqueued_job(
+                store=store,
+                job_id=job_id,
+                batch_id=batch_id,
+                clean_dir=clean_dir,
+                account_id="terabox",
+                account_label="TeraBox",
+                manifest=manifest,
+                worker_result=worker_result,
+                cleanup_folder_ids=[],
+            )
+            current_job = store.get(job_id) if store is not None else None
+            if current_job is not None and current_job.status.terminal:
+                service.store.delete_download_context(batch_id)
+        except Exception as exc:
+            if context_saved and (not dispatch_attempted or dispatch_rejected):
+                service.store.delete_download_context(batch_id)
+            LOGGER.warning("Async TeraBox share download failed (job=%s): %s", job_id, exc)
+            _mark_prepare_failed(
+                store=store,
+                job_id=job_id,
+                initial_progress=initial_progress,
+                exc=exc,
+            )
+
+    if run_inline:
+        _prepare_and_enqueue()
+    else:
+        threading.Thread(
+            target=_prepare_and_enqueue,
+            daemon=True,
+            name=f"terabox-download-{batch_id[:8]}",
+        ).start()
+    return {
+        "accepted": True,
+        "job_id": job_id,
+        "worker": worker_name,
+        "directory": clean_dir,
+        "account_id": "terabox",
+        "account_label": "TeraBox",
+        "batch_id": batch_id,
+        "count": len(selections),
+    }
+
+
 def _append_unique_strings(target: list[str], seen: set[str], values: Any) -> None:
     if not isinstance(values, (list, tuple)):
         return
@@ -893,7 +1068,8 @@ def sync_pikpak_worker_batches(
         acc_id = str(batch.get("account_id") or "").strip()
         linked_job = jobs_by_batch.get(bid)
         payload_label = str((linked_job.payload or {}).get("account_label") or "").strip() if linked_job else ""
-        acc_label = labels.get(acc_id) or payload_label or acc_id
+        is_terabox = bool(linked_job and (linked_job.payload or {}).get("provider") == "terabox")
+        acc_label = "TeraBox" if is_terabox else (labels.get(acc_id) or payload_label or acc_id)
         batch["account_label"] = acc_label
         batch["preparing"] = False
         batch["error"] = ""
@@ -903,7 +1079,7 @@ def sync_pikpak_worker_batches(
                 target_status = _target_status_for_batch(batch)
                 next_progress = _batch_to_progress(batch, account_label=acc_label)
                 try:
-                    _append_state(
+                    updated_job = _append_state(
                         store,
                         linked_job.id,
                         target_status,
@@ -917,6 +1093,10 @@ def sync_pikpak_worker_batches(
                         if target_status == JobStatus.SUCCEEDED
                         else None,
                     )
+                    if is_terabox and updated_job is not None and updated_job.status.terminal:
+                        terabox_service = getattr(context, "terabox_share_service", None)
+                        if terabox_service is not None:
+                            terabox_service.store.delete_download_context(bid)
                 except Exception:
                     pass
         enriched.append(batch)
@@ -1047,6 +1227,7 @@ def control_pikpak_job(
     """Control a pikpak_download job from Activity via the worker's batch control endpoint."""
     store = _job_store(context)
     batch_id = str((job.payload or {}).get("batch_id") or "").strip()
+    is_terabox = (job.payload or {}).get("provider") == "terabox"
     preparing = bool(((job.progress or {}).get("pikpak") or {}).get("preparing"))
     if action == "cancel" and preparing:
         updated = _append_state(
@@ -1056,6 +1237,10 @@ def control_pikpak_job(
             "pikpak.cancelled",
             progress={**(job.progress or {}), "phase": "cancelled", "message": "Dibatalkan operator."},
         )
+        if is_terabox and batch_id:
+            terabox_service = getattr(context, "terabox_share_service", None)
+            if terabox_service is not None:
+                terabox_service.store.delete_download_context(batch_id)
         return updated or job
     if not batch_id:
         raise DomainError("PIKPAK_BATCH_MISSING", "Batch ID PikPak tidak ditemukan pada job.", status_code=409)
@@ -1079,4 +1264,8 @@ def control_pikpak_job(
         f"pikpak.{action}",
         progress=dict(job.progress or {}),
     )
+    if is_terabox and action == "cancel" and batch_id:
+        terabox_service = getattr(context, "terabox_share_service", None)
+        if terabox_service is not None:
+            terabox_service.store.delete_download_context(batch_id)
     return updated or job

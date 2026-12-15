@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import json
+import re
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -52,6 +54,10 @@ class SqliteTeraBoxSessionStore:
                     return False
                 return connection.execute(
                     "SELECT 1 FROM terabox_session WHERE cookie_ciphertext IS NOT NULL LIMIT 1"
+                ).fetchone() is not None or connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='terabox_download_context'"
+                ).fetchone() is not None and connection.execute(
+                    "SELECT 1 FROM terabox_download_context WHERE context_ciphertext IS NOT NULL LIMIT 1"
                 ).fetchone() is not None
         except sqlite3.DatabaseError as exc:
             raise RuntimeError("Database sesi TeraBox tidak dapat dibuka.") from exc
@@ -71,6 +77,59 @@ class SqliteTeraBoxSessionStore:
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )"""
             )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS terabox_download_context (
+                    batch_id TEXT PRIMARY KEY,
+                    context_ciphertext BLOB NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+
+    @staticmethod
+    def _context_aad(batch_id: str) -> bytes:
+        return f"terabox-download-context:v1:{batch_id}".encode("ascii")
+
+    def save_download_context(self, batch_id: str, context: dict) -> None:
+        key = str(batch_id or "").strip()
+        if not re.fullmatch(r"[a-f0-9]{32}", key) or not isinstance(context, dict):
+            raise ValueError("Konteks unduhan TeraBox tidak valid.")
+        serialized = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+        if len(serialized.encode("utf-8")) > 2_000_000:
+            raise ValueError("Konteks unduhan TeraBox melebihi batas.")
+        ciphertext = self._secrets.encrypt(serialized, self._context_aad(key))
+        with self._db() as connection:
+            connection.execute(
+                """INSERT INTO terabox_download_context(batch_id,context_ciphertext)
+                   VALUES(?,?) ON CONFLICT(batch_id) DO UPDATE SET
+                     context_ciphertext=excluded.context_ciphertext,
+                     created_at=CURRENT_TIMESTAMP""",
+                (key, ciphertext),
+            )
+
+    def get_download_context(self, batch_id: str) -> dict | None:
+        key = str(batch_id or "").strip()
+        if not re.fullmatch(r"[a-f0-9]{32}", key):
+            return None
+        with self._db() as connection:
+            row = connection.execute(
+                "SELECT context_ciphertext FROM terabox_download_context WHERE batch_id=?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            decoded = self._secrets.decrypt(bytes(row["context_ciphertext"]), self._context_aad(key))
+            value = json.loads(decoded)
+        except Exception as exc:
+            raise RuntimeError("Konteks unduhan TeraBox terenkripsi tidak dapat dibuka.") from exc
+        return value if isinstance(value, dict) else None
+
+    def delete_download_context(self, batch_id: str) -> None:
+        key = str(batch_id or "").strip()
+        if not re.fullmatch(r"[a-f0-9]{32}", key):
+            return
+        with self._db() as connection:
+            connection.execute("DELETE FROM terabox_download_context WHERE batch_id=?", (key,))
 
     def save(self, cookie: str) -> None:
         ciphertext = self._secrets.encrypt(cookie, self._aad())

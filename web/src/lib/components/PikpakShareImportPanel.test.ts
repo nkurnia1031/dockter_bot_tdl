@@ -90,6 +90,16 @@ describe('PikpakShareImportPanel split-screen UX', () => {
           count: 25,
         });
       }
+      if (path === '/pikpak/shares/terabox/downloads') {
+        return Promise.resolve({
+          accepted: true,
+          job_id: 'tb-job-1',
+          batch_id: 'tb-batch-1',
+          worker: 'bot.worker1.naufix.space',
+          directory: '/workspace',
+          count: 2,
+        });
+      }
       return Promise.resolve({});
     });
   });
@@ -174,7 +184,21 @@ describe('PikpakShareImportPanel split-screen UX', () => {
     await fireEvent.click(screen.getByLabelText('Pilih share Satu.mp4'));
     await fireEvent.click(screen.getByLabelText('Pilih share Dua.mp4'));
     expect(screen.getByTestId('pikpak-share-sticky-bar').textContent).toContain('2 item dipilih');
-    expect(screen.queryByRole('button', { name: /Import & Unduh/ })).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: /Unduh terpilih \(2\)/ }));
+    expect(await screen.findByText(/diunduh langsung ke Workspace worker/)).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Import & Unduh ke Worker' }));
+    await waitFor(() => {
+      expect(postMock).toHaveBeenCalledWith('/pikpak/shares/terabox/downloads', {
+        share_id: '1TB_SHARE',
+        pass_code: '',
+        selections: [
+          { id: 'fs-a', kind: 'drive#file', name: 'Satu.mp4', size: 100, path: '/Folder/Satu.mp4' },
+          { id: 'fs-b', kind: 'drive#file', name: 'Dua.mp4', size: 200, path: '/Folder/Dua.mp4' },
+        ],
+        worker: 'bot.worker1.naufix.space',
+        directory: '/workspace',
+      });
+    });
   });
 
   it('marks the TeraBox session for replacement after the Gateway rejects it', async () => {

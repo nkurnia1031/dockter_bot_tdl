@@ -270,6 +270,7 @@ class WorkerJobExecutor(
             workspace_root=Path(getattr(config, "utility_workspace_root", "/workspace")),
             rpc_url=str(getattr(config, "aria2_rpc_url", "http://aria2:6800/jsonrpc")),
             pikpak_link_provider=self._fetch_pikpak_download_link,
+            terabox_link_provider=self._fetch_terabox_download_link,
             pikpak_trash_provider=self._trash_pikpak_entries,
         )
         self._pikpak_stop = threading.Event()
@@ -343,6 +344,36 @@ class WorkerJobExecutor(
         except Exception as exc:
             raise PikpakLinkTransientError(
                 "Gateway tidak dapat dihubungi untuk membuat link PikPak."
+            ) from exc
+
+    def _fetch_terabox_download_link(self, batch_id: str, file_id: str) -> dict[str, Any]:
+        from urllib.parse import quote
+        from tme3bot.worker.aria2_pikpak import (
+            PikpakLinkTransientError,
+            TeraBoxLinkRejectedError,
+        )
+
+        backend_url, internal_token = self._pikpak_internal_credentials()
+        if not backend_url or not internal_token:
+            raise PikpakLinkTransientError("Gateway internal API belum dikonfigurasi pada worker.")
+        path = (
+            f"/internal/v1/pikpak/terabox/batches/{quote(str(batch_id), safe='')}"
+            f"/files/{quote(str(file_id), safe='')}/link"
+        )
+        try:
+            return request_json(backend_url, internal_token, "POST", path, {}, timeout=30)
+        except JsonHttpError as exc:
+            error = exc.payload.get("error") if isinstance(exc.payload, dict) else None
+            code = str(error.get("code") or "") if isinstance(error, dict) else ""
+            message = str(error.get("message") or "") if isinstance(error, dict) else ""
+            if code.startswith("TERABOX_") and exc.status in {404, 409, 422}:
+                raise TeraBoxLinkRejectedError(code, message) from None
+            raise PikpakLinkTransientError(
+                message or "Gagal sementara meminta link TeraBox dari Gateway."
+            ) from None
+        except Exception as exc:
+            raise PikpakLinkTransientError(
+                "Gateway tidak dapat dihubungi untuk membuat link TeraBox."
             ) from exc
 
     def _trash_pikpak_entries(

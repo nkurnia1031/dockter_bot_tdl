@@ -28,6 +28,7 @@ class _OriginHandler(BaseHTTPRequestHandler):
 
     def _serve_file(self):
         self.server.received_cookies.append(self.headers.get("Cookie", ""))
+        self.server.received_referers.append(self.headers.get("Referer", ""))
         if self.path == "/start":
             self.send_response(302)
             self.send_header("Location", self.server.redirect_target)
@@ -108,6 +109,8 @@ class Aria2CookieRelayTests(unittest.TestCase):
         self.https_origin.socket = tls.wrap_socket(self.https_origin.socket, server_side=True)
         self.http_origin.received_cookies = []
         self.https_origin.received_cookies = []
+        self.http_origin.received_referers = []
+        self.https_origin.received_referers = []
         self.http_origin.redirect_target = ""
         self.https_origin_thread = threading.Thread(target=self.https_origin.serve_forever, daemon=True)
         self.http_origin_thread = threading.Thread(target=self.http_origin.serve_forever, daemon=True)
@@ -162,13 +165,17 @@ class Aria2CookieRelayTests(unittest.TestCase):
                 "jsonrpc": "2.0",
                 "id": "cookie-task",
                 "method": "aria2.addUri",
-                "params": [[http_url], {"out": "archive.zip"}],
+                "params": [[http_url], {
+                    "out": "archive.zip",
+                    "header": ["Referer: https://www.terabox.com/"],
+                }],
             },
             cookie_file=cookie_file,
         )
 
         self.assertEqual(result["result"], self.rpc.gid)
         self.assertNotIn("per-task-cookie", json.dumps(result))
+        self.assertEqual(self.rpc.options["header"], ["Referer: https://www.terabox.com/"])
         relay_uri = self.rpc.uris[0]
         relay_token = urlsplit(relay_uri).path.split("/")[2]
         redacted_uri = redact_cookie_task_urls(relay_uri)
@@ -214,12 +221,13 @@ class Aria2CookieRelayTests(unittest.TestCase):
             rpc_url="http://127.0.0.1:1/jsonrpc",
         )
 
-        with urlopen(Request(relay_uri, method="HEAD"), context=self.ssl_unverified) as response:
+        referer_headers = {"Referer": "https://www.terabox.com/"}
+        with urlopen(Request(relay_uri, headers=referer_headers, method="HEAD"), context=self.ssl_unverified) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers.get("Content-Length"), "22")
             self.assertIsNone(response.headers.get("X-Upstream-Private"))
             self.assertEqual(response.read(), b"")
-        with urlopen(Request(relay_uri, headers={"Range": "bytes=0-5"}), context=self.ssl_unverified) as response:
+        with urlopen(Request(relay_uri, headers={**referer_headers, "Range": "bytes=0-5"}), context=self.ssl_unverified) as response:
             self.assertEqual(response.status, 206)
             self.assertEqual(response.read(), b"secure")
             self.assertEqual(response.headers.get("Content-Range"), "bytes 0-5/22")
@@ -233,6 +241,10 @@ class Aria2CookieRelayTests(unittest.TestCase):
         self.assertEqual(http_cookies, [
             {"host_cookie=valid-host"}, {"host_cookie=valid-host"},
         ])
+        self.assertEqual(
+            self.https_origin.received_referers,
+            ["https://www.terabox.com/", "https://www.terabox.com/"],
+        )
 
         self.rpc.status = "removed"
         self.relay.reconcile(force=True)

@@ -17,12 +17,14 @@ from tme3bot.api.schemas import (
     PikpakShareImportRequest,
     PikpakShareInspectRequest,
     TeraBoxSessionRequest,
+    TeraBoxShareDownloadRequest,
 )
 from tme3bot.application.pikpak_jobs import (
     control_pikpak_job,
     share_import_status,
     submit_pikpak_download_job,
     submit_pikpak_share_import_download_job,
+    submit_terabox_share_download_job,
     sync_pikpak_worker_batches,
 )
 from tme3bot.domain.models import DomainError
@@ -87,11 +89,15 @@ def _dispatch_worker_pikpak(context, worker: str, method_name: str, *args, requi
                 str(message or "Worker menolak permintaan Unduhan PikPak.")[:240],
                 status_code=exc.status,
             ) from None
-        raise DomainError(
+        error = DomainError(
             "ARIA2_WORKER_UNAVAILABLE",
             "Worker Unduhan PikPak tidak dapat dihubungi.",
             status_code=503,
-        ) from None
+        )
+        # Keep this cleanup hint on the exception object; `details` is part
+        # of the public API error response.
+        error.dispatch_rejected = 400 <= exc.status < 500
+        raise error from None
     except Exception:
         raise DomainError(
             "ARIA2_WORKER_UNAVAILABLE",
@@ -264,6 +270,25 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
             service=_service(context),
         )
 
+    @app.post("/api/v1/pikpak/shares/terabox/downloads", status_code=202)
+    def start_terabox_share_download(
+        body: TeraBoxShareDownloadRequest,
+        actor=Depends(current_actor),
+    ):
+        worker_name = str(body.worker).strip()
+        _require_worker(context, worker_name, require_enabled=True)
+        return submit_terabox_share_download_job(
+            context,
+            actor=actor,
+            share_id=body.share_id,
+            pass_code=body.pass_code,
+            selections=[item.model_dump() for item in body.selections],
+            worker_name=worker_name,
+            directory=str(body.directory).strip(),
+            dispatch_fn=_dispatch_worker_pikpak,
+            service=_terabox_service(context),
+        )
+
     @app.get("/api/v1/pikpak/shares/{share_id}/import-status")
     def get_pikpak_share_import_status(
         share_id: str,
@@ -398,6 +423,14 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         )
 
     if require_internal is not None:
+        @app.post(
+            "/internal/v1/pikpak/terabox/batches/{batch_id}/files/{file_id}/link",
+            include_in_schema=False,
+            dependencies=[Depends(require_internal)],
+        )
+        def internal_mint_terabox_download_link(batch_id: str, file_id: str):
+            return _terabox_service(context).resolve_download_link(batch_id, file_id)
+
         @app.post(
             "/internal/v1/pikpak/accounts/{account_id}/files/{file_id}/link",
             include_in_schema=False,

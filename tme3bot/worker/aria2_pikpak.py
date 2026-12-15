@@ -63,6 +63,20 @@ class PikpakLinkTransientError(RuntimeError):
     """Temporary Gateway/PikPak failure while minting a link (safe to retry)."""
 
 
+class TeraBoxLinkRejectedError(RuntimeError):
+    """Definitive TeraBox session/share error with a safe public message."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code if code in {
+            "TERABOX_SESSION_INVALID", "TERABOX_SHARE_UNAVAILABLE",
+            "TERABOX_SESSION_REQUIRED", "TERABOX_SHARE_PASSCODE_REQUIRED",
+            "TERABOX_SHARE_PASSCODE_INVALID", "TERABOX_VERIFICATION_REQUIRED",
+            "TERABOX_DOWNLOAD_CONTEXT_NOT_FOUND", "TERABOX_UPSTREAM_UNAVAILABLE",
+        } else "TERABOX_UPSTREAM_UNAVAILABLE"
+        self.safe_message = str(message or "TeraBox menolak permintaan unduhan.")[:240]
+        super().__init__(self.safe_message)
+
+
 class PikpakTrashBlockedError(PikpakLinkBlockedError):
     """PikPak demanded interactive captcha verification while moving items to Trash."""
 
@@ -134,6 +148,7 @@ class PikpakTaskStore:
                     batch_id TEXT NOT NULL DEFAULT '',
                     gid TEXT NOT NULL DEFAULT '',
                     account_id TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT 'pikpak',
                     file_id TEXT NOT NULL,
                     file_name TEXT NOT NULL,
                     relative_dir TEXT NOT NULL DEFAULT '',
@@ -184,6 +199,10 @@ class PikpakTaskStore:
                 db.execute(
                     "ALTER TABLE aria2_pikpak_tasks ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''"
                 )
+            if "provider" not in cols:
+                db.execute(
+                    "ALTER TABLE aria2_pikpak_tasks ADD COLUMN provider TEXT NOT NULL DEFAULT 'pikpak'"
+                )
             if "cleanup_status" not in cols:
                 db.execute(
                     "ALTER TABLE aria2_pikpak_tasks ADD COLUMN cleanup_status TEXT NOT NULL DEFAULT ''"
@@ -216,6 +235,7 @@ class PikpakTaskStore:
             "batch_id": str(row["batch_id"] or ""),
             "gid": str(row["gid"]),
             "account_id": str(row["account_id"]),
+            "provider": str(row["provider"] or "pikpak"),
             "file_id": str(row["file_id"]),
             "file_name": str(row["file_name"]),
             "relative_dir": str(row["relative_dir"]),
@@ -287,19 +307,20 @@ class PikpakTaskStore:
             db.execute(
                 """
                 INSERT INTO aria2_pikpak_tasks(
-                    task_key, batch_id, gid, account_id, file_id, file_name, relative_dir,
+                    task_key, batch_id, gid, account_id, provider, file_id, file_name, relative_dir,
                     destination, expected_size, status, reason_code, reason_message,
                     captcha_url, completed_length, total_length, download_speed,
                     refresh_attempts, next_refresh_at,
                     cleanup_status, cleanup_attempts, next_cleanup_at, cleanup_message,
                     created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     task_key,
                     str(record.get("batch_id") or ""),
                     str(record.get("gid") or ""),
                     str(record["account_id"]),
+                    str(record.get("provider") or "pikpak"),
                     str(record["file_id"]),
                     str(record["file_name"]),
                     str(record.get("relative_dir") or ""),
@@ -529,6 +550,8 @@ class Aria2PikpakDownloads:
         state_root: Path | str,
         rpc: Callable[..., Any],
         link_provider: Callable[[str, str], dict[str, Any]] | None = None,
+        terabox_link_provider: Callable[[str, str], dict[str, Any]] | None = None,
+        terabox_cookie_add: Callable[[str, dict[str, Any], str], Any] | None = None,
         trash_provider: Callable[[str, list[str], bool], dict[str, Any]] | None = None,
         clock: Callable[[], float] = time.time,
         max_active_per_account: int = PIKPAK_MAX_ACTIVE_PER_ACCOUNT,
@@ -537,6 +560,8 @@ class Aria2PikpakDownloads:
         self.state_root = Path(state_root)
         self.rpc = rpc
         self.link_provider = link_provider
+        self.terabox_link_provider = terabox_link_provider
+        self.terabox_cookie_add = terabox_cookie_add
         self.trash_provider = trash_provider
         self.clock = clock
         self.max_active_per_account = max(1, int(max_active_per_account))
@@ -618,6 +643,7 @@ class Aria2PikpakDownloads:
         self,
         *,
         batch_id: str = "",
+        provider: str = "pikpak",
         account_id: str,
         file_id: str,
         file_name: str,
@@ -628,6 +654,7 @@ class Aria2PikpakDownloads:
         record = self.store.insert(
             {
                 "batch_id": batch_id,
+                "provider": provider,
                 "account_id": account_id,
                 "file_id": file_id,
                 "file_name": file_name,
@@ -638,7 +665,7 @@ class Aria2PikpakDownloads:
                 "reason_code": "FILE_EXISTS",
                 "reason_message": "File tujuan sudah ada; dilewati tanpa menimpa.",
                 "total_length": size,
-                "cleanup_status": "pending",
+                "cleanup_status": "pending" if provider == "pikpak" else "",
                 "created_at": self.clock(),
             }
         )
@@ -652,7 +679,7 @@ class Aria2PikpakDownloads:
         self.store.update(
             task["task_key"],
             status="refreshing" if is_refresh else "pending",
-            reason_code="PIKPAK_LINK_RETRYING",
+            reason_code=("TERABOX_LINK_RETRYING" if task.get("provider") == "terabox" else "PIKPAK_LINK_RETRYING"),
             reason_message=message,
             refresh_attempts=attempts,
             next_refresh_at=self.clock() + delay,
@@ -691,9 +718,14 @@ class Aria2PikpakDownloads:
     def enqueue(self, payload: object) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise PikpakDownloadError("Format permintaan Unduhan PikPak tidak valid.")
-        account_id = str(payload.get("account_id") or "").strip()
+        provider = str(payload.get("provider") or "pikpak").strip().lower()
+        if provider not in {"pikpak", "terabox"}:
+            raise PikpakDownloadError("Provider unduhan tidak didukung.")
+        account_id = str(payload.get("account_id") or ("terabox" if provider == "terabox" else "")).strip()
         if not account_id:
             raise PikpakDownloadError("ID akun PikPak wajib diisi.")
+        if provider == "terabox" and not re.fullmatch(r"[a-f0-9]{32}", str(payload.get("batch_id") or "")):
+            raise PikpakDownloadError("Batch unduhan TeraBox tidak valid.")
         items = payload.get("items")
         if items is None:
             items = []
@@ -763,6 +795,7 @@ class Aria2PikpakDownloads:
                 if should_skip:
                     skipped = self._insert_skipped(
                         batch_id=batch_id,
+                        provider=provider,
                         account_id=account_id,
                         file_id=file_id,
                         file_name=file_name,
@@ -781,6 +814,7 @@ class Aria2PikpakDownloads:
                     except FileExistsError:
                         skipped = self._insert_skipped(
                             batch_id=batch_id,
+                            provider=provider,
                             account_id=account_id,
                             file_id=file_id,
                             file_name=file_name,
@@ -794,6 +828,7 @@ class Aria2PikpakDownloads:
                     record = self.store.insert(
                         {
                             "batch_id": batch_id,
+                            "provider": provider,
                             "account_id": account_id,
                             "file_id": file_id,
                             "file_name": file_name,
@@ -805,7 +840,7 @@ class Aria2PikpakDownloads:
                             "reason_message": "File 0-byte dibuat langsung di disk.",
                             "completed_length": 0,
                             "total_length": 0,
-                            "cleanup_status": "pending",
+                            "cleanup_status": "pending" if provider == "pikpak" else "",
                             "created_at": self.clock(),
                         }
                     )
@@ -816,6 +851,7 @@ class Aria2PikpakDownloads:
                 record = self.store.insert(
                     {
                         "batch_id": batch_id,
+                        "provider": provider,
                         "account_id": account_id,
                         "file_id": file_id,
                         "file_name": file_name,
@@ -874,7 +910,7 @@ class Aria2PikpakDownloads:
                     "reason_code": "",
                     "reason_message": "",
                 }
-                if not task.get("cleanup_status"):
+                if task.get("provider") == "pikpak" and not task.get("cleanup_status"):
                     fields["cleanup_status"] = "pending"
                 self.store.update(task["task_key"], **fields)
             elif aria_status == "active":
@@ -917,8 +953,12 @@ class Aria2PikpakDownloads:
                         completed_length=completed,
                         total_length=total,
                         download_speed=0,
-                        reason_code="PIKPAK_LINK_REFRESH_PENDING",
-                        reason_message="Link unduh kedaluwarsa; meminta link segar dari Gateway…",
+                        reason_code=("TERABOX_LINK_REFRESH_PENDING" if task.get("provider") == "terabox" else "PIKPAK_LINK_REFRESH_PENDING"),
+                        reason_message=(
+                            "Link TeraBox kedaluwarsa; meminta link segar dari Gateway…"
+                            if task.get("provider") == "terabox"
+                            else "Link unduh kedaluwarsa; meminta link segar dari Gateway…"
+                        ),
                         next_refresh_at=0,
                     )
                 else:
@@ -929,7 +969,11 @@ class Aria2PikpakDownloads:
                         total_length=total,
                         download_speed=0,
                         reason_code=f"ARIA2_ERROR_{error_code}" if error_code else "ARIA2_ERROR",
-                        reason_message="Unduhan PikPak terhenti karena error.",
+                        reason_message=(
+                            "Unduhan TeraBox terhenti karena error."
+                            if task.get("provider") == "terabox"
+                            else "Unduhan PikPak terhenti karena error."
+                        ),
                     )
 
     @staticmethod
@@ -937,21 +981,25 @@ class Aria2PikpakDownloads:
         return error_code == "24" or bool(_EXPIRED_LINK_ERR.search(error_message or ""))
 
     def _process_refreshing_tasks(self) -> None:
-        if self.link_provider is None:
-            return
         now = self.clock()
         for task in self.store.list_by_status(("refreshing",)):
             if task["next_refresh_at"] > now:
                 continue
+            if task.get("provider") == "terabox" and self.terabox_link_provider is None:
+                continue
+            if task.get("provider") != "terabox" and self.link_provider is None:
+                continue
             self._mint_and_start(task, is_refresh=True)
 
     def _dispatch_pending_tasks(self) -> None:
-        if self.link_provider is None:
-            return
         now = self.clock()
         pending = self.store.list_by_status(("pending",))
         for task in pending:
             if task["next_refresh_at"] > now:
+                continue
+            if task.get("provider") == "terabox" and self.terabox_link_provider is None:
+                continue
+            if task.get("provider") != "terabox" and self.link_provider is None:
                 continue
             if self.store.count_in_flight(task["account_id"]) >= self.max_active_per_account:
                 continue
@@ -1095,9 +1143,16 @@ class Aria2PikpakDownloads:
                 )
 
     def _mint_and_start(self, task: dict[str, Any], *, is_refresh: bool) -> None:
-        assert self.link_provider is not None
+        is_terabox = task.get("provider") == "terabox"
         try:
-            link_info = self.link_provider(task["account_id"], task["file_id"])
+            if is_terabox:
+                if self.terabox_link_provider is None:
+                    raise PikpakLinkTransientError("Gateway TeraBox belum dapat membuat link unduh.")
+                link_info = self.terabox_link_provider(task["batch_id"], task["file_id"])
+            else:
+                if self.link_provider is None:
+                    raise PikpakLinkTransientError("Gateway PikPak belum dapat membuat link unduh.")
+                link_info = self.link_provider(task["account_id"], task["file_id"])
         except PikpakLinkBlockedError as exc:
             self.store.update(
                 task["task_key"],
@@ -1113,8 +1168,21 @@ class Aria2PikpakDownloads:
             self.store.update(
                 task["task_key"],
                 status="error",
-                reason_code="PIKPAK_TOKEN_REJECTED",
-                reason_message=str(exc) or "Token akun PikPak ditolak; perbarui token.",
+                reason_code=("TERABOX_SESSION_INVALID" if is_terabox else "PIKPAK_TOKEN_REJECTED"),
+                reason_message=(
+                    str(exc) or "Cookie TeraBox ditolak; ganti sesi TeraBox."
+                    if is_terabox
+                    else str(exc) or "Token akun PikPak ditolak; perbarui token."
+                ),
+                download_speed=0,
+            )
+            return
+        except TeraBoxLinkRejectedError as exc:
+            self.store.update(
+                task["task_key"],
+                status="error",
+                reason_code=exc.code,
+                reason_message=exc.safe_message,
                 download_speed=0,
             )
             return
@@ -1122,14 +1190,20 @@ class Aria2PikpakDownloads:
             self._schedule_transient_retry(
                 task,
                 is_refresh=is_refresh,
-                message=str(exc) or "Gagal sementara meminta link PikPak; mencoba ulang…",
+                message=str(exc) or (
+                    "Gagal sementara meminta link TeraBox; mencoba ulang…"
+                    if is_terabox else "Gagal sementara meminta link PikPak; mencoba ulang…"
+                ),
             )
             return
         except Exception:
             self._schedule_transient_retry(
                 task,
                 is_refresh=is_refresh,
-                message="Gagal sementara menghubungi Gateway untuk link PikPak.",
+                message=(
+                    "Gagal sementara menghubungi Gateway untuk link TeraBox."
+                    if is_terabox else "Gagal sementara menghubungi Gateway untuk link PikPak."
+                ),
             )
             return
 
@@ -1138,8 +1212,11 @@ class Aria2PikpakDownloads:
             self.store.update(
                 task["task_key"],
                 status="error",
-                reason_code="PIKPAK_LINK_UNAVAILABLE",
-                reason_message="Gateway tidak mengembalikan link unduh PikPak.",
+                reason_code="TERABOX_LINK_UNAVAILABLE" if is_terabox else "PIKPAK_LINK_UNAVAILABLE",
+                reason_message=(
+                    "Gateway tidak mengembalikan link unduh TeraBox."
+                    if is_terabox else "Gateway tidak mengembalikan link unduh PikPak."
+                ),
                 download_speed=0,
             )
             return
@@ -1159,7 +1236,13 @@ class Aria2PikpakDownloads:
             except Exception:
                 pass
         try:
-            gid = self.rpc("addUri", [signed_url], options)
+            if is_terabox:
+                cookie = str(link_info.get("cookie") or "")
+                if self.terabox_cookie_add is None or not cookie:
+                    raise RuntimeError("TERABOX_COOKIE_RELAY_UNAVAILABLE")
+                gid = self.terabox_cookie_add(signed_url, options, cookie)
+            else:
+                gid = self.rpc("addUri", [signed_url], options)
             if not isinstance(gid, str) or not _GID.fullmatch(gid):
                 raise RuntimeError("ARIA2_ADD_FAILED")
         except Exception:
@@ -1167,7 +1250,10 @@ class Aria2PikpakDownloads:
                 task["task_key"],
                 status="error",
                 reason_code="ARIA2_ADD_FAILED",
-                reason_message="Gagal menambahkan tugas PikPak ke Aria2.",
+                reason_message=(
+                    "Gagal menambahkan tugas TeraBox ke relay Aria2."
+                    if is_terabox else "Gagal menambahkan tugas PikPak ke Aria2."
+                ),
                 download_speed=0,
             )
             return
@@ -1203,7 +1289,7 @@ class Aria2PikpakDownloads:
             "refresh_attempts": 0,
             "next_refresh_at": 0,
         }
-        if initial_status == "complete" and not task.get("cleanup_status"):
+        if initial_status == "complete" and not is_terabox and not task.get("cleanup_status"):
             update_fields["cleanup_status"] = "pending"
         self.store.update(task["task_key"], **update_fields)
 

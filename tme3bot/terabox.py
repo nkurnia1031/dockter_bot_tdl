@@ -9,6 +9,7 @@ never included in application errors or logs.
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import urllib.error
 import urllib.parse
@@ -37,10 +38,19 @@ TERABOX_SHARE_HOSTS = frozenset(
 )
 TERABOX_WEB_BASE_URL = "https://www.terabox.com"
 _SHARE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 _COOKIE_VALUE_RE = re.compile(r"^[A-Za-z0-9._~-]{8,8192}$")
 _TOKEN_PATTERNS = (
     re.compile(r"(?:window\.)?jsToken\s*[:=]\s*['\"]([^'\"]+)['\"]"),
     re.compile(r"jsToken%22%3A%22([^%]+)"),
+)
+_TERABOX_WEB_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_DOWNLOAD_HOST_SUFFIXES = (
+    ".terabox.com", ".terabox.app", ".1024terabox.com", ".1024tera.com",
+    ".dubox.com", ".teraboxcdn.com",
 )
 
 
@@ -158,7 +168,7 @@ class TeraBoxClient:
                 continue
             item_id = str(entry.get("fs_id") or entry.get("id") or "").strip()
             name = str(entry.get("server_filename") or entry.get("name") or "").strip()
-            if not item_id or not name:
+            if not _FILE_ID_RE.fullmatch(item_id) or not name:
                 continue
             try:
                 size = max(0, int(entry.get("size") or 0))
@@ -191,6 +201,87 @@ class TeraBoxClient:
             "items": items,
         }
 
+    def resolve_download_link(
+        self,
+        *,
+        share_id: str,
+        share_url: str,
+        parent_id: str,
+        pass_code: str,
+        cookie: str,
+        file_id: str,
+    ) -> str:
+        """Resolve one file from its parent listing without exposing upstream data."""
+        try:
+            page, final_url = self._request(share_url, cookie)
+            final = urllib.parse.urlsplit(final_url)
+            if (
+                final.scheme != "https"
+                or (final.hostname or "").lower() not in TERABOX_SHARE_HOSTS
+                or final.username or final.password or final.port is not None
+            ):
+                raise TeraBoxUpstreamError("unavailable")
+            final_surl = urllib.parse.parse_qs(final.query).get("surl", [""])[0]
+            short_id = final_surl or share_id
+            if not _SHARE_ID_RE.fullmatch(short_id):
+                raise TeraBoxUpstreamError("share_not_found")
+            params = {"app_id": "250528", "shorturl": short_id}
+            js_token = self._extract_js_token(page)
+            if js_token:
+                params["jsToken"] = js_token
+            if parent_id:
+                params["dir"] = parent_id
+            else:
+                params["root"] = "1"
+            if pass_code:
+                params["pwd"] = pass_code
+            raw, _ = self._request(
+                f"{TERABOX_WEB_BASE_URL}/share/list?{urllib.parse.urlencode(params)}",
+                cookie,
+            )
+            payload = json.loads(raw.decode("utf-8"))
+        except TeraBoxUpstreamError:
+            raise
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise TeraBoxUpstreamError("session_invalid") from None
+            if exc.code == 403:
+                raise TeraBoxUpstreamError("verification_required") from None
+            if exc.code == 404:
+                raise TeraBoxUpstreamError("share_not_found") from None
+            raise TeraBoxUpstreamError("unavailable") from None
+        except Exception:
+            raise TeraBoxUpstreamError("unavailable") from None
+        if not isinstance(payload, dict):
+            raise TeraBoxUpstreamError("unavailable")
+        self._raise_for_upstream_payload(payload, pass_code)
+        raw_items = payload.get("list")
+        if not isinstance(raw_items, list):
+            raise TeraBoxUpstreamError("unavailable")
+        selected = next(
+            (entry for entry in raw_items
+             if isinstance(entry, dict)
+             and str(entry.get("fs_id") or entry.get("id") or "").strip() == file_id),
+            None,
+        )
+        if selected is None or str(selected.get("isdir") or "0").lower() in {"1", "true"}:
+            raise TeraBoxUpstreamError("share_not_found")
+        direct_url = str(selected.get("dlink") or "").strip()
+        try:
+            parsed = urllib.parse.urlsplit(direct_url)
+            host = (parsed.hostname or "").lower()
+            safe_host = host in {suffix[1:] for suffix in _DOWNLOAD_HOST_SUFFIXES} or any(
+                host.endswith(suffix) for suffix in _DOWNLOAD_HOST_SUFFIXES
+            )
+            if (
+                parsed.scheme != "https" or not safe_host or parsed.username
+                or parsed.password or parsed.port is not None or not parsed.path.startswith("/")
+            ):
+                raise ValueError("invalid direct link")
+        except (TypeError, ValueError):
+            raise TeraBoxUpstreamError("unavailable") from None
+        return direct_url
+
     def _request(self, url: str, cookie: str) -> tuple[bytes, str]:
         parsed = urllib.parse.urlsplit(url)
         if (
@@ -207,10 +298,7 @@ class TeraBoxClient:
                 "Accept": "text/html,application/json, */*",
                 "Cookie": f"ndus={cookie}",
                 "Referer": "https://www.terabox.com/",
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                ),
+                "User-Agent": _TERABOX_WEB_UA,
             },
         )
         opener = urllib.request.build_opener(_RestrictedRedirectHandler())
@@ -481,6 +569,161 @@ class TeraBoxShareService:
             ) from None
         return self._normalize_inspection(link, clean_parent, result)
 
+    def prepare_download_manifest(
+        self,
+        share_id: str,
+        *,
+        pass_code: str = "",
+        selections: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Expand selected share entries into a bounded file manifest and private refresh map."""
+        clean_share_id = str(share_id or "").strip()
+        if not _SHARE_ID_RE.fullmatch(clean_share_id):
+            raise DomainError("TERABOX_SHARE_URL_INVALID", "Link share TeraBox tidak valid.", status_code=422)
+        clean_code = str(pass_code or "").strip()
+        if len(clean_code) > 128 or any(ord(char) < 32 for char in clean_code):
+            raise DomainError("TERABOX_SHARE_PASSCODE_INVALID", "Kode ekstraksi TeraBox tidak valid.", status_code=422)
+        if not isinstance(selections, list) or not selections or len(selections) > 500:
+            raise DomainError("TERABOX_SELECTION_INVALID", "Pilihan item TeraBox tidak valid.", status_code=422)
+        canonical_url = f"https://www.terabox.com/s/{clean_share_id}"
+        manifest: list[dict[str, Any]] = []
+        empty_dirs: list[str] = []
+        file_context: dict[str, dict[str, str]] = {}
+        seen_files: set[str] = set()
+        seen_dirs: set[str] = set()
+
+        def clean_path(value: object) -> str:
+            raw = str(value or "").strip()
+            if (not raw.startswith("/") or "\\" in raw or len(raw) > 4096
+                    or any(ord(char) < 32 for char in raw)):
+                raise DomainError("TERABOX_SHARE_PARENT_INVALID", "Path item share TeraBox tidak valid.", status_code=422)
+            parts = [part for part in raw.split("/") if part]
+            if any(part in {".", ".."} for part in parts):
+                raise DomainError("TERABOX_SHARE_PARENT_INVALID", "Path item share TeraBox tidak valid.", status_code=422)
+            return "/" + "/".join(parts)
+
+        def listing(parent_id: str) -> list[dict[str, Any]]:
+            result = self.inspect_share(canonical_url, pass_code=clean_code, parent_id=parent_id)
+            return [item for item in result.get("items", []) if isinstance(item, dict)]
+
+        def add_file(item: dict[str, Any], relative_dir: str, parent_id: str) -> None:
+            file_id = str(item.get("id") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not _FILE_ID_RE.fullmatch(file_id) or not name or file_id in seen_files:
+                return
+            if len(manifest) >= 500:
+                raise DomainError("TERABOX_SELECTION_TOO_LARGE", "Pilihan share berisi lebih dari 500 file.", status_code=422)
+            try:
+                size = max(0, int(item.get("size") or 0))
+            except (TypeError, ValueError, OverflowError):
+                size = 0
+            manifest.append({
+                "file_id": file_id,
+                "file_name": name,
+                "size": size,
+                "relative_dir": relative_dir,
+            })
+            file_context[file_id] = {"parent_id": parent_id}
+            seen_files.add(file_id)
+
+        def walk_folder(folder: dict[str, Any], relative_dir: str, depth: int = 0) -> None:
+            if depth > 32 or len(seen_dirs) >= 2000:
+                raise DomainError("TERABOX_SELECTION_TOO_LARGE", "Struktur folder share terlalu dalam atau besar.", status_code=422)
+            folder_path = clean_path(folder.get("path"))
+            if folder_path in seen_dirs:
+                return
+            seen_dirs.add(folder_path)
+            children = listing(folder_path)
+            if not children:
+                empty_dirs.append(relative_dir)
+                return
+            for child in children:
+                child_path = clean_path(child.get("path"))
+                child_kind = str(child.get("kind") or "")
+                if child_kind == "drive#folder":
+                    name = str(child.get("name") or "").strip()
+                    walk_folder(child, f"{relative_dir}/{name}" if relative_dir else name, depth + 1)
+                elif child_kind == "drive#file":
+                    child_parent = posixpath.dirname(child_path)
+                    add_file(child, relative_dir, child_parent)
+
+        for raw in selections:
+            if not isinstance(raw, dict):
+                raise DomainError("TERABOX_SELECTION_INVALID", "Pilihan item TeraBox tidak valid.", status_code=422)
+            selected_id = str(raw.get("id") or "").strip()
+            selected_kind = str(raw.get("kind") or "")
+            selected_path = clean_path(raw.get("path"))
+            if not _FILE_ID_RE.fullmatch(selected_id) or selected_kind not in {"drive#file", "drive#folder"}:
+                raise DomainError("TERABOX_SELECTION_INVALID", "Pilihan item TeraBox tidak valid.", status_code=422)
+            parent_path = posixpath.dirname(selected_path)
+            if parent_path == "/":
+                parent_path = ""
+            actual = next((item for item in listing(parent_path) if str(item.get("id") or "") == selected_id), None)
+            if actual is None or str(actual.get("kind") or "") != selected_kind or clean_path(actual.get("path")) != selected_path:
+                raise DomainError("TERABOX_SELECTION_STALE", "Isi share berubah. Muat ulang folder lalu pilih kembali item.", status_code=409)
+            if selected_kind == "drive#file":
+                add_file(actual, parent_path.strip("/"), parent_path)
+            else:
+                name = str(actual.get("name") or "").strip()
+                walk_folder(actual, name)
+        if not manifest and not empty_dirs:
+            raise DomainError("TERABOX_SELECTION_EMPTY", "Pilihan tidak berisi file atau folder yang dapat diunduh.", status_code=422)
+        return {
+            "items": manifest,
+            "empty_dirs": list(dict.fromkeys(empty_dirs)),
+            "context": {
+                "share_id": clean_share_id,
+                "pass_code": clean_code,
+                "files": file_context,
+            },
+        }
+
+    def resolve_download_link(self, batch_id: str, file_id: str) -> dict[str, str]:
+        """Resolve a fresh signed URL for an allowlisted file in an encrypted batch context."""
+        context = self.store.get_download_context(batch_id)
+        file_context = context.get("files", {}).get(str(file_id)) if isinstance(context, dict) else None
+        if not isinstance(file_context, dict):
+            raise DomainError("TERABOX_DOWNLOAD_CONTEXT_NOT_FOUND", "Konteks unduhan TeraBox sudah tidak tersedia.", status_code=404)
+        status = self.store.status()
+        if not status["configured"]:
+            raise DomainError("TERABOX_SESSION_REQUIRED", "Sesi TeraBox tidak tersedia.", status_code=409)
+        if status["needs_replacement"]:
+            raise DomainError("TERABOX_SESSION_INVALID", "Cookie TeraBox perlu diganti.", status_code=409)
+        cookie = self.store.get_cookie()
+        if not cookie:
+            raise DomainError("TERABOX_SESSION_REQUIRED", "Sesi TeraBox tidak tersedia.", status_code=409)
+        share_id = str(context.get("share_id") or "")
+        pass_code = str(context.get("pass_code") or "")
+        try:
+            url = self.client.resolve_download_link(
+                share_id=share_id,
+                share_url=f"https://www.terabox.com/s/{share_id}",
+                parent_id=str(file_context.get("parent_id") or ""),
+                pass_code=pass_code,
+                cookie=cookie,
+                file_id=str(file_id),
+            )
+        except TeraBoxUpstreamError as exc:
+            if exc.outcome == "session_invalid":
+                self.store.mark_needs_replacement()
+                raise DomainError("TERABOX_SESSION_INVALID", "Cookie TeraBox sudah kedaluwarsa atau ditolak.", status_code=409) from None
+            errors = {
+                "passcode_required": ("TERABOX_SHARE_PASSCODE_REQUIRED", "Share meminta kode ekstraksi.", 422),
+                "passcode_invalid": ("TERABOX_SHARE_PASSCODE_INVALID", "Kode ekstraksi TeraBox salah.", 422),
+                "verification_required": ("TERABOX_VERIFICATION_REQUIRED", "TeraBox meminta verifikasi tambahan.", 409),
+                "share_not_found": ("TERABOX_SHARE_UNAVAILABLE", "Item share tidak tersedia.", 404),
+            }
+            code, message, http_status = errors.get(exc.outcome, ("TERABOX_UPSTREAM_UNAVAILABLE", "TeraBox sementara tidak dapat dihubungi.", 502))
+            raise DomainError(code, message, status_code=http_status) from None
+        except Exception:
+            raise DomainError("TERABOX_UPSTREAM_UNAVAILABLE", "TeraBox sementara tidak dapat dihubungi.", status_code=502) from None
+        return {
+            "url": url,
+            "cookie": cookie,
+            "user_agent": _TERABOX_WEB_UA,
+            "headers": {"Referer": "https://www.terabox.com/"},
+        }
+
     @staticmethod
     def _normalize_inspection(
         link: TeraBoxShareLink, parent_id: str, result: dict[str, Any]
@@ -493,7 +736,7 @@ class TeraBoxShareService:
             item_id = str(item.get("id") or "").strip()[:256]
             name = str(item.get("name") or "").strip()[:300]
             kind = str(item.get("kind") or "")
-            if not item_id or not name or kind not in {"drive#file", "drive#folder"}:
+            if not _FILE_ID_RE.fullmatch(item_id) or not name or kind not in {"drive#file", "drive#folder"}:
                 continue
             try:
                 size = max(0, int(item.get("size") or 0))

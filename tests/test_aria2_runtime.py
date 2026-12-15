@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -138,6 +139,27 @@ class Aria2RuntimeTests(unittest.TestCase):
         self.assertEqual(health["engine"]["version"], "1.36.0")
         self.assertNotIn(first_secret, json.dumps(health))
         self.assertNotIn(first_proxy_token, json.dumps(health))
+
+    def test_terabox_cookie_add_formats_ephemeral_cookie_for_existing_relay(self):
+        calls = []
+
+        def fake_rpc(request, **kwargs):
+            calls.append((request, kwargs))
+            return {"result": "0123456789abcdef"}
+
+        with patch.object(self.runtime, "rpc", side_effect=fake_rpc):
+            gid = self.runtime._terabox_cookie_add(
+                "https://d.terabox.com/file?sign=signed-secret",
+                {"dir": str(self.destination), "out": "video.bin", "continue": "true"},
+                "private-cookie-value-123456789",
+            )
+        self.assertEqual(gid, "0123456789abcdef")
+        request, kwargs = calls[0]
+        self.assertEqual(request["method"], "aria2.addUri")
+        self.assertEqual(kwargs["requested_directory"], str(self.destination))
+        self.assertIn(b"ndus\tprivate-cookie-value-123456789", kwargs["cookie_file"])
+        self.assertNotIn("signed-secret", repr(gid))
+        self.assertNotIn("private-cookie-value", repr(gid))
 
     def test_health_is_not_ready_when_the_custom_hook_is_missing(self):
         self.hook.unlink()

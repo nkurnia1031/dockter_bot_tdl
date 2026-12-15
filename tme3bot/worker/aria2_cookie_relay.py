@@ -36,7 +36,7 @@ _COOKIE_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 _TASK_PATH = re.compile(r"^/task/([a-f0-9]{64})/(\d+)(?:/[^/]*)?$")
 _COOKIE_TASK_URL = re.compile(r"(?P<prefix>https?://[^/\s]+/task/)[a-f0-9]{64}(?=/)", re.I)
 _RELAY_HEADERS = frozenset({
-    "accept", "if-modified-since", "if-none-match", "if-range", "range", "user-agent",
+    "accept", "if-modified-since", "if-none-match", "if-range", "range", "referer", "user-agent",
 })
 _RESPONSE_HEADERS = frozenset({
     "accept-ranges", "cache-control", "content-disposition", "content-encoding", "content-range",

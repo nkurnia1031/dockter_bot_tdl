@@ -17,6 +17,7 @@
     title = 'Unduh ke Worker',
     confirmLabel = 'Mulai unduhan',
     summaryText = '',
+    provider = 'pikpak',
     workers = [],
     submitting = false,
     error = '',
@@ -27,6 +28,7 @@
     title?: string;
     confirmLabel?: string;
     summaryText?: string;
+    provider?: 'pikpak' | 'terabox';
     workers: WorkerOption[];
     submitting?: boolean;
     error?: string;
@@ -192,16 +194,22 @@
         </button>
       </header>
 
-      <div class="rounded-xl border border-amber-300 bg-amber-50/90 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-100">
-        <div class="flex items-start gap-2">
-          <AlertTriangle size={16} class="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
-          <p>
-            Setiap file yang berhasil diunduh ke worker (termasuk item impor link share dari folder
-            staging PikPak) akan <b>otomatis dipindahkan ke Trash PikPak</b>. Folder sumber/staging
-            yang sudah kosong ikut dibersihkan. Memerlukan izin token PikPak <code>files:manage</code>.
-          </p>
+      {#if provider === 'terabox'}
+        <div class="rounded-xl border border-sky-300 bg-sky-50/90 p-3 text-xs text-sky-950 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-100">
+          File dari share TeraBox diunduh langsung ke Workspace worker. Konten sumber di TeraBox tidak diubah.
         </div>
-      </div>
+      {:else}
+        <div class="rounded-xl border border-amber-300 bg-amber-50/90 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-100">
+          <div class="flex items-start gap-2">
+            <AlertTriangle size={16} class="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <p>
+              Setiap file yang berhasil diunduh ke worker (termasuk item impor link share dari folder
+              staging PikPak) akan <b>otomatis dipindahkan ke Trash PikPak</b>. Folder sumber/staging
+              yang sudah kosong ikut dibersihkan. Memerlukan izin token PikPak <code>files:manage</code>.
+            </p>
+          </div>
+        </div>
+      {/if}
 
       <label class="block space-y-1">
         <span class="text-xs font-bold">Worker tujuan</span>

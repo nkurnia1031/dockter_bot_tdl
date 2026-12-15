@@ -24,12 +24,21 @@ class FakeTeraBoxApi:
             ],
         }
         self.error: TeraBoxUpstreamError | None = None
+        self.responses: dict[str, dict] = {}
+        self.resolve_result = "https://d.terabox.com/file?sign=signed-secret"
+        self.resolve_calls: list[dict[str, str]] = []
 
     def inspect_share(self, **kwargs):
         self.calls.append(dict(kwargs))
         if self.error is not None:
             raise self.error
-        return dict(self.response)
+        return dict(self.responses.get(str(kwargs.get("parent_id") or ""), self.response))
+
+    def resolve_download_link(self, **kwargs):
+        self.resolve_calls.append(dict(kwargs))
+        if self.error is not None:
+            raise self.error
+        return self.resolve_result
 
 
 class TeraBoxShareServiceTests(unittest.TestCase):
@@ -140,6 +149,46 @@ class TeraBoxShareServiceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             SqliteTeraBoxSessionStore(self.store.database, key_path)
 
+    def test_download_manifest_expands_nested_folders_and_encrypts_refresh_context(self) -> None:
+        self.service.save_session("ndus=private-session-value-123456789")
+        self.api.responses = {
+            "": {"items": [{"id": "folder", "kind": "drive#folder", "name": "Folder", "path": "/Folder"}]},
+            "/Folder": {
+                "items": [
+                    {"id": "root-file", "kind": "drive#file", "name": "a.bin", "size": 10, "path": "/Folder/a.bin"},
+                    {"id": "nested", "kind": "drive#folder", "name": "Nested", "path": "/Folder/Nested"},
+                ]
+            },
+            "/Folder/Nested": {
+                "items": [{"id": "nested-file", "kind": "drive#file", "name": "b.bin", "size": 20, "path": "/Folder/Nested/b.bin"}]
+            },
+        }
+        prepared = self.service.prepare_download_manifest(
+            "1ShareKey",
+            pass_code="secret-passcode",
+            selections=[{"id": "folder", "kind": "drive#folder", "name": "Folder", "path": "/Folder"}],
+        )
+        self.assertEqual(
+            [(item["file_id"], item["relative_dir"]) for item in prepared["items"]],
+            [("root-file", "Folder"), ("nested-file", "Folder/Nested")],
+        )
+        self.assertEqual(prepared["context"]["files"]["nested-file"]["parent_id"], "/Folder/Nested")
+        batch_id = "a" * 32
+        self.store.save_download_context(batch_id, prepared["context"])
+        with sqlite3.connect(self.store.database) as db:
+            context_ciphertext = db.execute(
+                "SELECT context_ciphertext FROM terabox_download_context WHERE batch_id=?", (batch_id,)
+            ).fetchone()[0]
+        self.assertNotIn(b"secret-passcode", bytes(context_ciphertext))
+        resolved = self.service.resolve_download_link(batch_id, "nested-file")
+        self.assertEqual(resolved["url"], self.api.resolve_result)
+        self.assertEqual(resolved["cookie"], "private-session-value-123456789")
+        self.assertEqual(self.api.resolve_calls[0]["parent_id"], "/Folder/Nested")
+        self.store.delete_download_context(batch_id)
+        with self.assertRaises(DomainError) as caught:
+            self.service.resolve_download_link(batch_id, "nested-file")
+        self.assertEqual(caught.exception.code, "TERABOX_DOWNLOAD_CONTEXT_NOT_FOUND")
+
 
 class TeraBoxClientTests(unittest.TestCase):
     def test_fake_upstream_response_is_normalized_without_signed_urls(self) -> None:
@@ -197,6 +246,32 @@ class TeraBoxClientTests(unittest.TestCase):
                         cookie="private-cookie-value",
                     )
                 self.assertEqual(caught.exception.outcome, expected)
+
+    def test_download_link_is_resolved_from_share_listing_and_requires_terabox_https_host(self) -> None:
+        client = TeraBoxClient()
+        with patch.object(client, "_request", side_effect=[
+            (b'<script>window.jsToken = "page-token";</script>', "https://www.terabox.com/s/1ShareKey"),
+            (b'{"errno":0,"list":[{"fs_id":"42","isdir":"0","dlink":"https://d.terabox.com/file?sign=private-sign"}]}', "https://www.terabox.com/share/list"),
+        ]):
+            direct = client.resolve_download_link(
+                share_id="1ShareKey",
+                share_url="https://www.terabox.com/s/1ShareKey",
+                parent_id="/Folder",
+                pass_code="abcd",
+                cookie="private-cookie-value",
+                file_id="42",
+            )
+        self.assertEqual(direct, "https://d.terabox.com/file?sign=private-sign")
+
+        with patch.object(client, "_request", side_effect=[
+            (b"<html></html>", "https://www.terabox.com/s/1ShareKey"),
+            (b'{"errno":0,"list":[{"fs_id":"42","isdir":"0","dlink":"https://127.0.0.1/private"}]}', "https://www.terabox.com/share/list"),
+        ]):
+            with self.assertRaises(TeraBoxUpstreamError):
+                client.resolve_download_link(
+                    share_id="1ShareKey", share_url="https://www.terabox.com/s/1ShareKey",
+                    parent_id="", pass_code="", cookie="private-cookie-value", file_id="42",
+                )
 
 
 if __name__ == "__main__":
