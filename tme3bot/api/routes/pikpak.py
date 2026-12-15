@@ -224,6 +224,34 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
             service=_service(context),
         )
 
+    @app.get("/api/v1/pikpak/shares/{share_id}/import-status")
+    def get_pikpak_share_import_status(
+        share_id: str,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        clean_share_id = str(share_id or "").strip()
+        store = getattr(context, "job_store", None)
+        if not clean_share_id or store is None:
+            return {"share_id": clean_share_id, "imported_file_ids": []}
+        jobs = store.list_jobs(kind="pikpak_download", status="succeeded", limit=1000)
+        seen: set[str] = set()
+        imported_ids: list[str] = []
+        for job in jobs:
+            payload = getattr(job, "payload", None) or {}
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("source") != "share_import":
+                continue
+            if str(payload.get("share_id") or "").strip() != clean_share_id:
+                continue
+            for raw_fid in payload.get("file_ids") or []:
+                fid = str(raw_fid or "").strip()
+                if fid and fid not in seen:
+                    seen.add(fid)
+                    imported_ids.append(fid)
+        return {"share_id": clean_share_id, "imported_file_ids": imported_ids}
+
     @app.post("/api/v1/pikpak/accounts/{account_id}/downloads", status_code=202)
     def start_pikpak_downloads(
         account_id: str,

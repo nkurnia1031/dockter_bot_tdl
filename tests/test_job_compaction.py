@@ -17,8 +17,8 @@ from tme3bot.infrastructure.job_compaction import (
 
 class JobCompactionTests(unittest.TestCase):
     def test_limits_match_agreed_retention_and_log_caps(self) -> None:
-        self.assertEqual(TERMINAL_SUCCEEDED_HISTORY_LIMIT, 20)
-        self.assertEqual(TERMINAL_ERROR_HISTORY_LIMIT, 30)
+        self.assertEqual(TERMINAL_SUCCEEDED_HISTORY_LIMIT, 1000)
+        self.assertEqual(TERMINAL_ERROR_HISTORY_LIMIT, 20)
         self.assertEqual(FAILED_JOB_LOG_MAX_LINES, 300)
         self.assertEqual(FAILED_JOB_LOG_MAX_CHARS, 131_072)
 

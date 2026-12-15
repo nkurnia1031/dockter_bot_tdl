@@ -204,7 +204,7 @@ class JobStoreTests(unittest.TestCase):
                 db.execute("CREATE TABLE operational_sentinel (value TEXT)")
                 db.execute("INSERT INTO operational_sentinel VALUES('keep')")
 
-            pruned = store.prune_terminal_history()
+            pruned = store.prune_terminal_history(retain=20)
 
             self.assertEqual(pruned, 3)
             self.assertEqual(store.count(statuses=("succeeded",)), 20)
@@ -256,7 +256,7 @@ class JobStoreTests(unittest.TestCase):
                     ((base.isoformat()), '{"error":"TTS_DELIVERY_NOT_VERIFIED"}', job_ids[0]),
                 )
 
-            pruned = store.prune_terminal_history()
+            pruned = store.prune_terminal_history(retain=30)
 
             self.assertEqual(pruned, 1)
             self.assertIsNotNone(store.get(job_ids[0]))
@@ -292,6 +292,7 @@ class JobStoreTests(unittest.TestCase):
                     )
 
             SqliteJobRepository(path)
+            store.prune_terminal_history(retain=20)
 
             self.assertIsNone(store.get(job_ids[0]))
             self.assertTrue(all(store.get(job_id) is not None for job_id in job_ids[1:]))
@@ -324,6 +325,8 @@ class JobStoreTests(unittest.TestCase):
                 job_id="terminal-00", sequence=2, status=JobStatus.SUCCEEDED,
                 event_type="completed", created_at=completed_at,
             ))
+
+            store.prune_terminal_history(retain=20)
 
             self.assertIsNotNone(store.get("terminal-00"))
             self.assertIsNone(store.get("terminal-01"))
@@ -1172,13 +1175,13 @@ class JobStoreTests(unittest.TestCase):
                 with store._db() as db:
                     db.execute("UPDATE jobs SET terminal_at=? WHERE id=?", (ts.isoformat(), jid))
 
-            store.prune_terminal_history()
+            store.prune_terminal_history(retain_succeeded=20, retain_failed=20, retain_cancelled=10)
             self.assertEqual(store.count(statuses=("succeeded",)), 20)
-            self.assertEqual(store.count(statuses=("failed", "cancelled")), 32)  # 30 failed + upload-unresolved-1 + reconcile-proof-old
+            self.assertEqual(store.count(statuses=("failed", "cancelled")), 28)
             self.assertIsNotNone(store.get(reconcile_job_id))
             self.assertIsNotNone(store.get("upload-unresolved-1"))
-            self.assertTrue(all(store.get(fid) is None for fid in failed_ids[:2]))
-            self.assertTrue(all(store.get(fid) is not None for fid in failed_ids[2:]))
+            self.assertEqual(store.count(statuses=("cancelled",)), 10)
+            self.assertEqual(store.count(statuses=("failed",)), 18)
             self.assertTrue(all(store.get(sid) is None for sid in succeeded_ids[:5]))
             self.assertTrue(all(store.get(sid) is not None for sid in succeeded_ids[5:]))
 

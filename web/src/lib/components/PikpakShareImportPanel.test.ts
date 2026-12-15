@@ -2,11 +2,12 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiMock = vi.fn();
+const getMock = vi.fn().mockResolvedValue({ account_id: 'pp-1', parent_id: '', items: [] });
 const postMock = vi.fn();
 
 vi.mock('$lib/api', () => ({
   api: (...args: unknown[]) => apiMock(...args),
-  get: vi.fn().mockResolvedValue({ account_id: 'pp-1', parent_id: '', items: [] }),
+  get: (...args: unknown[]) => getMock(...args),
   post: (...args: unknown[]) => postMock(...args),
 }));
 
@@ -290,5 +291,64 @@ describe('PikpakShareImportPanel split-screen UX', () => {
         })
       )
     );
+  });
+
+  it('shows Sudah di-import and Partial badges from succeeded share_import status', async () => {
+    postMock.mockImplementation(async (path: string, body?: unknown) => {
+      if (path === '/pikpak/shares/inspect') {
+        const parentId = (body as { parent_id?: string } | undefined)?.parent_id || '';
+        if (parentId === 'folder-partial') {
+          return {
+            share_id: 'sh-badges',
+            title: 'Folder Partial',
+            items: [
+              { id: 'f-done', name: 'done.mkv', kind: 'drive#file', size: 100 },
+              { id: 'f-todo', name: 'todo.mkv', kind: 'drive#file', size: 200 },
+            ],
+          };
+        }
+        return {
+          share_id: 'sh-badges',
+          title: 'Root Share',
+          items: [
+            { id: 'folder-partial', name: 'Folder Partial', kind: 'drive#folder', size: 0 },
+            { id: 'folder-full', name: 'Folder Full', kind: 'drive#folder', size: 0 },
+            { id: 'f-root-done', name: 'root-done.mkv', kind: 'drive#file', size: 50 },
+          ],
+        };
+      }
+      return {};
+    });
+    const prevApiImpl = apiMock.getMockImplementation();
+    apiMock.mockImplementation(async (path: string, ...rest: unknown[]) => {
+      if (path === '/pikpak/shares/sh-badges/import-status') {
+        return { share_id: 'sh-badges', imported_file_ids: ['folder-full', 'f-root-done', 'f-done'] };
+      }
+      return prevApiImpl ? prevApiImpl(path, ...rest) : { items: [] };
+    });
+
+    render(PikpakShareImportPanel, {
+      props: {
+        workers,
+      },
+    });
+
+    await fireEvent.input(screen.getByPlaceholderText(/https:\/\/mypikpak\.com\/s\//i), {
+      target: { value: 'https://mypikpak.com/s/sh-badges' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/i }));
+
+    await screen.findByText('Folder Full');
+    await waitFor(() => {
+      expect(apiMock).toHaveBeenCalledWith('/pikpak/shares/sh-badges/import-status');
+      expect(screen.getAllByText('Sudah di-import').length).toBeGreaterThanOrEqual(2);
+    });
+
+    // Open Folder Partial to populate its children, then navigate back to Root Share
+    await fireEvent.click(screen.getByRole('button', { name: 'Buka folder share Folder Partial' }));
+    await screen.findByText('done.mkv');
+    await fireEvent.click(screen.getByRole('button', { name: 'Root Share' }));
+    await screen.findByText('Folder Partial');
+    expect(screen.getByText('Partial')).toBeTruthy();
   });
 });

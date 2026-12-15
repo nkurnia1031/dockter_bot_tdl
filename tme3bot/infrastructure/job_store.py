@@ -14,6 +14,7 @@ from typing import Any
 
 from tme3bot.domain.models import Job, JobEvent, JobStatus
 from tme3bot.infrastructure.job_compaction import (
+    TERMINAL_CANCELLED_HISTORY_LIMIT,
     TERMINAL_ERROR_HISTORY_LIMIT,
     TERMINAL_SUCCEEDED_HISTORY_LIMIT,
     compact_job_result,
@@ -2368,20 +2369,27 @@ class SqliteJobRepository:
         *,
         retain_succeeded: int | None = None,
         retain_failed: int | None = None,
+        retain_cancelled: int | None = None,
     ) -> int:
         if retain is not None:
             succeeded_limit = max(0, int(retain))
-            error_limit = max(0, int(retain))
+            failed_limit = max(0, int(retain))
+            cancelled_limit = max(0, int(retain))
         else:
             succeeded_limit = (
                 TERMINAL_SUCCEEDED_HISTORY_LIMIT
                 if retain_succeeded is None
                 else max(0, int(retain_succeeded))
             )
-            error_limit = (
+            failed_limit = (
                 TERMINAL_ERROR_HISTORY_LIMIT
                 if retain_failed is None
                 else max(0, int(retain_failed))
+            )
+            cancelled_limit = (
+                TERMINAL_CANCELLED_HISTORY_LIMIT
+                if retain_cancelled is None
+                else max(0, int(retain_cancelled))
             )
 
         rows = db.execute(
@@ -2407,7 +2415,8 @@ class SqliteJobRepository:
             )
 
         retained_succeeded = 0
-        retained_errors = 0
+        retained_failed = 0
+        retained_cancelled = 0
         expired: list[str] = []
         for row in rows:
             job_id = str(row["id"])
@@ -2425,8 +2434,11 @@ class SqliteJobRepository:
                 if status_val == "succeeded" and retained_succeeded < succeeded_limit:
                     retained_succeeded += 1
                     keep_row = True
-                elif status_val != "succeeded" and retained_errors < error_limit:
-                    retained_errors += 1
+                elif status_val == "failed" and retained_failed < failed_limit:
+                    retained_failed += 1
+                    keep_row = True
+                elif status_val == "cancelled" and retained_cancelled < cancelled_limit:
+                    retained_cancelled += 1
                     keep_row = True
             if keep_row:
                 if kind_val == "storage_upload":
@@ -2459,14 +2471,16 @@ class SqliteJobRepository:
         *,
         retain_succeeded: int | None = None,
         retain_failed: int | None = None,
+        retain_cancelled: int | None = None,
     ) -> int:
-        """Keep separate terminal windows for succeeded and error jobs; protect unresolved work."""
+        """Keep separate terminal windows for succeeded, failed, and cancelled jobs; protect unresolved work."""
         with self._db() as db:
             return self._prune_terminal_history_in_transaction(
                 db,
                 retain,
                 retain_succeeded=retain_succeeded,
                 retain_failed=retain_failed,
+                retain_cancelled=retain_cancelled,
             )
 
     def compact_database_if_idle(

@@ -9,7 +9,7 @@
     Lock,
     RefreshCw,
   } from '@lucide/svelte';
-  import { post } from '$lib/api';
+  import { api, post } from '$lib/api';
   import PikpakWorkerDownloadModal from '$lib/components/PikpakWorkerDownloadModal.svelte';
   import {
     applyPikpakRangeSelection,
@@ -90,6 +90,8 @@
 
   let breadcrumbs = $state<Crumb[]>([{ id: '', name: 'Root Share' }]);
   let entries = $state<DriveEntry[]>([]);
+  let importedFileIds = $state<string[]>([]);
+  let folderChildrenById = $state<Record<string, string[]>>({});
   let selectedIds = $state<string[]>([]);
   let lastAnchorId = $state<string | null>(null);
   let filterText = $state('');
@@ -300,6 +302,14 @@
         breadcrumbs = [{ id: '', name: res.title || 'Root Share' }];
       }
       entries = res.items || [];
+      const currentParentKey = parentId || '__root__';
+      folderChildrenById = {
+        ...folderChildrenById,
+        [currentParentKey]: entries.map((item) => item.id).filter(Boolean)
+      };
+      if (res.share_id) {
+        await refreshImportStatus(res.share_id);
+      }
     } catch (cause) {
       if (seq !== reqSeq) return;
       shareError =
@@ -311,6 +321,41 @@
       if (seq === reqSeq) loadingShare = false;
     }
   }
+
+  async function refreshImportStatus(targetShareId: string) {
+    const cleanId = targetShareId.trim();
+    if (!cleanId) return;
+    try {
+      const res = await api<{ share_id?: string; imported_file_ids?: string[] }>(
+        `/pikpak/shares/${encodeURIComponent(cleanId)}/import-status`
+      );
+      importedFileIds = Array.isArray(res.imported_file_ids)
+        ? res.imported_file_ids.map((id: unknown) => String(id || '').trim()).filter(Boolean)
+        : [];
+    } catch {
+      // Ignore status fetch failures so share browsing remains usable
+    }
+  }
+
+  let importBadgeById = $derived.by(() => {
+    const map: Record<string, 'imported' | 'partial'> = {};
+    for (const entry of entries) {
+      if (importedFileIds.includes(entry.id)) {
+        map[entry.id] = 'imported';
+      } else if (entry.kind === 'drive#folder') {
+        const childIds = folderChildrenById[entry.id];
+        if (childIds && childIds.length > 0) {
+          const importedCount = childIds.filter((id) => importedFileIds.includes(id)).length;
+          if (importedCount === childIds.length) {
+            map[entry.id] = 'imported';
+          } else if (importedCount > 0) {
+            map[entry.id] = 'partial';
+          }
+        }
+      }
+    }
+    return map;
+  });
 
   async function submitShareInspect() {
     lastQueuedImport = null;
@@ -740,6 +785,11 @@
                     >
                       {entry.name}
                     </span>
+                  {/if}
+                  {#if importBadgeById[entry.id] === 'imported'}
+                    <span class="badge done shrink-0 text-[10px]">Sudah di-import</span>
+                  {:else if importBadgeById[entry.id] === 'partial'}
+                    <span class="badge queued shrink-0 text-[10px]">Partial</span>
                   {/if}
                 </div>
                 <div class="muted mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px]">
