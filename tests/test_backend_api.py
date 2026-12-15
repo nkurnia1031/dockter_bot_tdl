@@ -4151,6 +4151,59 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(payload["cleanup_folder_ids"], ["dir-imp-stage-1"])
         self.assertEqual([item["file_id"] for item in payload["items"]], ["sf-staged-1"])
 
+        stored_job = self.context.control_plane.jobs.get(imp_body["job_id"])
+        self.assertIsNotNone(stored_job)
+        self.assertEqual(stored_job.payload["file_ids"], ["sf-1"])
+        self.assertEqual(stored_job.payload["selected_names"], ["Video.mp4"])
+
+        # Mark succeeded and add a legacy share_import job (without file_ids) past page-1 limit (>200)
+        self.context.control_plane.jobs.append_event(
+            JobEvent(
+                job_id=imp_body["job_id"],
+                sequence=int(stored_job.progress_sequence) + 1,
+                event_type="job.succeeded",
+                status=JobStatus.SUCCEEDED,
+            )
+        )
+        legacy_job = Job(
+            id="legacy-share-imp-1",
+            kind="pikpak_download",
+            profile="default",
+            actor_user_id=1,
+            worker="local",
+            status=JobStatus.SUCCEEDED,
+            payload={
+                "source": "share_import",
+                "share_id": "SH1",
+                "selected_names": ["Folder Lama"],
+            },
+        )
+        self.context.control_plane.jobs.create(legacy_job)
+        for idx in range(205):
+            self.context.control_plane.jobs.create(
+                Job(
+                    id=f"pad-share-imp-{idx}",
+                    kind="pikpak_download",
+                    profile="default",
+                    actor_user_id=1,
+                    worker="local",
+                    status=JobStatus.SUCCEEDED,
+                    payload={
+                        "source": "share_import",
+                        "share_id": "OTHER",
+                        "file_ids": [f"other-{idx}"],
+                    },
+                )
+            )
+
+        import_status = client.get("/api/v1/pikpak/shares/SH1/import-status", headers=auth)
+        self.assertEqual(import_status.status_code, 200, import_status.text)
+        status_json = import_status.json()
+        self.assertEqual(status_json["share_id"], "SH1")
+        self.assertEqual(status_json["imported_file_ids"], ["sf-1"])
+        # Jobs that already carry file_ids (e.g. Video.mp4) must not populate imported_names
+        self.assertEqual(status_json["imported_names"], ["Folder Lama"])
+
 
     def test_decrypt_history_rejects_oversized_result_without_echoing_it(self):
         oversized = "private-" + ("x" * 65536)

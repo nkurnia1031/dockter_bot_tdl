@@ -351,4 +351,104 @@ describe('PikpakShareImportPanel split-screen UX', () => {
     await screen.findByText('Folder Partial');
     expect(screen.getByText('Partial')).toBeTruthy();
   });
+
+  it('supports historical imported_names fallback and shows Partial on single root wrapper folder', async () => {
+    postMock.mockImplementation(async (path: string, body?: unknown) => {
+      if (path === '/pikpak/shares/inspect') {
+        const parentId = (body as { parent_id?: string } | undefined)?.parent_id || '';
+        if (parentId === 'wrapper-root') {
+          return {
+            share_id: 'sh-legacy',
+            title: 'Wrapper Folder',
+            items: [
+              { id: 'f-150', name: '150', kind: 'drive#folder', size: 0 },
+              { id: 'f-151', name: '151', kind: 'drive#folder', size: 0 },
+            ],
+          };
+        }
+        return {
+          share_id: 'sh-legacy',
+          title: 'Root Legacy Share',
+          items: [
+            { id: 'wrapper-root', name: 'Wrapper Folder', kind: 'drive#folder', size: 0 },
+          ],
+        };
+      }
+      return {};
+    });
+    const prevApiImpl = apiMock.getMockImplementation();
+    apiMock.mockImplementation(async (path: string, ...rest: unknown[]) => {
+      if (path === '/pikpak/shares/sh-legacy/import-status') {
+        return { share_id: 'sh-legacy', imported_file_ids: [], imported_names: ['150'] };
+      }
+      return prevApiImpl ? prevApiImpl(path, ...rest) : { items: [] };
+    });
+
+    render(PikpakShareImportPanel, {
+      props: {
+        workers,
+      },
+    });
+
+    await fireEvent.input(screen.getByPlaceholderText(/https:\/\/mypikpak\.com\/s\//i), {
+      target: { value: 'https://mypikpak.com/s/sh-legacy' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/i }));
+
+    await screen.findByText('Wrapper Folder');
+    await waitFor(() => {
+      expect(screen.getByText('Partial')).toBeTruthy();
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Buka folder share Wrapper Folder' }));
+    await screen.findByText('150');
+    await waitFor(() => {
+      expect(screen.getByText('Sudah di-import')).toBeTruthy();
+    });
+
+    // Switching to another share clears prior badge state even through a passcode prompt
+    postMock.mockImplementation(async (path: string, body?: unknown) => {
+      if (path === '/pikpak/shares/inspect') {
+        const req = (body as { url?: string; parent_id?: string; pass_code?: string } | undefined) || {};
+        if (req.url?.includes('sh-other') && !req.pass_code) {
+          return { share_id: 'sh-other', needs_pass_code: true, status: 'PASS_CODE_EMPTY' };
+        }
+        if (req.url?.includes('sh-other') && req.parent_id === 'empty-wrap') {
+          return { share_id: 'sh-other', title: 'Empty Wrapper', items: [] };
+        }
+        return {
+          share_id: 'sh-other',
+          title: 'Other Share',
+          items: [{ id: 'empty-wrap', name: 'Empty Wrapper', kind: 'drive#folder', size: 0 }],
+        };
+      }
+      return {};
+    });
+    apiMock.mockImplementation(async (path: string, ...rest: unknown[]) => {
+      if (path === '/pikpak/shares/sh-other/import-status') {
+        return { share_id: 'sh-other', imported_file_ids: ['150'], imported_names: [] };
+      }
+      return prevApiImpl ? prevApiImpl(path, ...rest) : { items: [] };
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: /Ganti link/i }));
+    await fireEvent.input(screen.getByPlaceholderText(/https:\/\/mypikpak\.com\/s\//i), {
+      target: { value: 'https://mypikpak.com/s/sh-other' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/i }));
+    await screen.findByText(/dilindungi kode ekstraksi/i);
+    expect(screen.queryByText('Partial')).toBeNull();
+    expect(screen.queryByText('Sudah di-import')).toBeNull();
+    await fireEvent.input(screen.getByLabelText(/Kode ekstraksi/i), {
+      target: { value: '1234' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/i }));
+    await screen.findByText('Empty Wrapper');
+    // Open the empty folder and return to root; empty opened folder must not be marked Partial
+    await fireEvent.click(screen.getByRole('button', { name: 'Buka folder share Empty Wrapper' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Other Share' }));
+    await screen.findByText('Empty Wrapper');
+    expect(screen.queryByText('Partial')).toBeNull();
+    expect(screen.queryByText('Sudah di-import')).toBeNull();
+  });
 });

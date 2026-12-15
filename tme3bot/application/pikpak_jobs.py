@@ -578,7 +578,7 @@ def submit_pikpak_share_import_download_job(
         file_ids=file_ids,
         pass_code_token=pass_code_token,
     )
-    clean_names = [str(name).strip() for name in (selected_names or []) if str(name).strip()]
+    clean_names = [str(name).strip()[:255] for name in (selected_names or []) if str(name).strip()]
     labels = account_label_map(service)
     account_label = labels.get(clean_account) or clean_account
     batch_id = uuid.uuid4().hex
@@ -634,7 +634,8 @@ def submit_pikpak_share_import_download_job(
                 "batch_id": batch_id,
                 "directory": clean_dir,
                 "selected_count": len(clean_ids),
-                "selected_names": clean_names[:5],
+                "file_ids": list(clean_ids),
+                "selected_names": clean_names[:500],
             },
             progress=initial_progress,
         )
@@ -796,6 +797,68 @@ def submit_pikpak_share_import_download_job(
         "count": len(clean_ids),
         "items": [],
         "created_dirs": [],
+    }
+
+
+def _append_unique_strings(target: list[str], seen: set[str], values: Any) -> None:
+    if not isinstance(values, (list, tuple)):
+        return
+    for raw in values:
+        item = str(raw or "").strip()
+        if item and item not in seen:
+            seen.add(item)
+            target.append(item)
+
+
+def share_import_status(context: Any, share_id: str) -> dict[str, Any]:
+    """Return distinct imported IDs and legacy name fallbacks for one PikPak share."""
+    clean_share_id = str(share_id or "").strip()
+    store = _job_store(context)
+    if not clean_share_id or store is None:
+        return {
+            "share_id": clean_share_id,
+            "imported_file_ids": [],
+            "imported_names": [],
+        }
+
+    seen_ids: set[str] = set()
+    imported_ids: list[str] = []
+    seen_names: set[str] = set()
+    imported_names: list[str] = []
+
+    page_size = 200
+    offset = 0
+    while offset < 1000:
+        batch = store.list(
+            kind="pikpak_download",
+            status="succeeded",
+            limit=page_size,
+            offset=offset,
+        )
+        if not batch:
+            break
+        for job in batch:
+            payload = getattr(job, "payload", None) or {}
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("source") != "share_import":
+                continue
+            if str(payload.get("share_id") or "").strip() != clean_share_id:
+                continue
+            raw_ids = payload.get("file_ids") or []
+            _append_unique_strings(imported_ids, seen_ids, raw_ids)
+            if not raw_ids:
+                _append_unique_strings(
+                    imported_names, seen_names, payload.get("selected_names") or []
+                )
+        if len(batch) < page_size:
+            break
+        offset += len(batch)
+
+    return {
+        "share_id": clean_share_id,
+        "imported_file_ids": imported_ids,
+        "imported_names": imported_names,
     }
 
 

@@ -91,7 +91,8 @@
   let breadcrumbs = $state<Crumb[]>([{ id: '', name: 'Root Share' }]);
   let entries = $state<DriveEntry[]>([]);
   let importedFileIds = $state<string[]>([]);
-  let folderChildrenById = $state<Record<string, string[]>>({});
+  let importedNames = $state<string[]>([]);
+  let folderChildrenById = $state<Record<string, { id: string; name: string }[]>>({});
   let selectedIds = $state<string[]>([]);
   let lastAnchorId = $state<string | null>(null);
   let filterText = $state('');
@@ -255,6 +256,18 @@
     selectedIds = [...new Set([...selectedIds, ...visibleEntryIds])];
   }
 
+  function normalizeStringList(values: unknown): string[] {
+    return Array.isArray(values)
+      ? values.map((item: unknown) => String(item || '').trim()).filter(Boolean)
+      : [];
+  }
+
+  function resetShareBadgeState() {
+    folderChildrenById = {};
+    importedFileIds = [];
+    importedNames = [];
+  }
+
   async function fetchShareFolder(
     url: string,
     parentId: string,
@@ -268,6 +281,9 @@
     selectedIds = [];
     lastAnchorId = null;
     resetPage();
+    if (options?.resetBreadcrumbs) {
+      resetShareBadgeState();
+    }
     try {
       const res = await post<ShareInspectResponse>('/pikpak/shares/inspect', {
         url: cleanUrl,
@@ -305,10 +321,12 @@
       const currentParentKey = parentId || '__root__';
       folderChildrenById = {
         ...folderChildrenById,
-        [currentParentKey]: entries.map((item) => item.id).filter(Boolean)
+        [currentParentKey]: entries
+          .filter((item) => Boolean(item.id))
+          .map((item) => ({ id: item.id, name: String(item.name || '').trim() }))
       };
       if (res.share_id) {
-        await refreshImportStatus(res.share_id);
+        await refreshImportStatus(res.share_id, seq);
       }
     } catch (cause) {
       if (seq !== reqSeq) return;
@@ -322,16 +340,20 @@
     }
   }
 
-  async function refreshImportStatus(targetShareId: string) {
+  async function refreshImportStatus(targetShareId: string, expectedSeq: number) {
     const cleanId = targetShareId.trim();
     if (!cleanId) return;
     try {
-      const res = await api<{ share_id?: string; imported_file_ids?: string[] }>(
+      const res = await api<{
+        share_id?: string;
+        imported_file_ids?: string[];
+        imported_names?: string[];
+      }>(
         `/pikpak/shares/${encodeURIComponent(cleanId)}/import-status`
       );
-      importedFileIds = Array.isArray(res.imported_file_ids)
-        ? res.imported_file_ids.map((id: unknown) => String(id || '').trim()).filter(Boolean)
-        : [];
+      if (expectedSeq !== reqSeq) return;
+      importedFileIds = normalizeStringList(res.imported_file_ids);
+      importedNames = normalizeStringList(res.imported_names);
     } catch {
       // Ignore status fetch failures so share browsing remains usable
     }
@@ -339,18 +361,32 @@
 
   let importBadgeById = $derived.by(() => {
     const map: Record<string, 'imported' | 'partial'> = {};
+    const isImported = (id: string, name: string) =>
+      importedFileIds.includes(id) || (Boolean(name) && importedNames.includes(name));
+    const singleRootWrapperFolder =
+      breadcrumbs.length === 1 &&
+      entries.length === 1 &&
+      entries[0].kind === 'drive#folder';
+    const hasNonRootImports =
+      (importedFileIds.length > 0 || importedNames.length > 0) &&
+      (importedFileIds.some((id) => !entries.some((item) => item.id === id)) ||
+        importedNames.some((name) => !entries.some((item) => String(item.name || '').trim() === name)));
+
     for (const entry of entries) {
-      if (importedFileIds.includes(entry.id)) {
+      const entryName = String(entry.name || '').trim();
+      if (isImported(entry.id, entryName)) {
         map[entry.id] = 'imported';
       } else if (entry.kind === 'drive#folder') {
-        const childIds = folderChildrenById[entry.id];
-        if (childIds && childIds.length > 0) {
-          const importedCount = childIds.filter((id) => importedFileIds.includes(id)).length;
-          if (importedCount === childIds.length) {
+        const children = folderChildrenById[entry.id];
+        if (children && children.length > 0) {
+          const importedCount = children.filter((child) => isImported(child.id, child.name)).length;
+          if (importedCount === children.length) {
             map[entry.id] = 'imported';
           } else if (importedCount > 0) {
             map[entry.id] = 'partial';
           }
+        } else if (children === undefined && singleRootWrapperFolder && hasNonRootImports) {
+          map[entry.id] = 'partial';
         }
       }
     }
