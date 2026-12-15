@@ -190,6 +190,7 @@ describe('PikpakShareImportPanel split-screen UX', () => {
     await waitFor(() => {
       expect(postMock).toHaveBeenCalledWith('/pikpak/shares/terabox/downloads', {
         share_id: '1TB_SHARE',
+        share_url: 'https://www.terabox.com/s/1TB_SHARE',
         pass_code: '',
         selections: [
           { id: 'fs-a', kind: 'drive#file', name: 'Satu.mp4', size: 100, path: '/Folder/Satu.mp4' },

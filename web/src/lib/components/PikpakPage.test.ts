@@ -1244,4 +1244,118 @@ describe('PikpakPage', () => {
     const filterSelect = screen.getByLabelText('Filter worker tugas PikPak') as HTMLSelectElement;
     expect(filterSelect.value).toBe('bot.worker1.naufix.space');
   });
+
+  it('shows file summary before Detail and retries failed retryable TeraBox batches', async () => {
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({
+          items: [
+            {
+              id: 'pp-user-1',
+              label: 'Akun Utama',
+              status: 'valid',
+              scope: ['files:read', 'files:write', 'files:manage'],
+              quota: { limit: '100', usage: '10' },
+            },
+          ],
+          active_account_id: 'pp-user-1',
+        });
+      }
+      if (path === '/workers') {
+        return Promise.resolve({ items: [{ name: 'bot.utama.naufix.space', enabled: true }] });
+      }
+      if (path.startsWith('/pikpak/workers/bot.utama.naufix.space/batches')) {
+        return Promise.resolve({
+          items: [
+            {
+              batch_id: 'tb-fail-1',
+              job_id: 'job-fail-1',
+              account_id: 'terabox',
+              account_label: 'TeraBox',
+              target_dir: '/workspace/aria2',
+              sample_names: ['devi_@coszip.zip'],
+              selected_count: 1,
+              total_files: 0,
+              total_folders: 0,
+              done_tasks: 0,
+              total_bytes: 0,
+              completed_bytes: 0,
+              download_speed: 0,
+              percent: 0,
+              has_active: false,
+              pausable_count: 0,
+              resumable_count: 0,
+              cancellable_count: 0,
+              all_terminal: true,
+              preparing: false,
+              error: 'TeraBox meminta verifikasi tambahan untuk link ini.',
+              retryable: true,
+              created_at: 2000,
+              updated_at: 2000,
+            },
+            {
+              batch_id: 'tb-ok-1',
+              job_id: 'job-ok-1',
+              account_id: 'terabox',
+              account_label: 'TeraBox',
+              target_dir: '/workspace/aria2/part2',
+              sample_names: ['a.zip', 'b.zip', 'c.zip'],
+              selected_count: 5,
+              total_files: 5,
+              total_folders: 0,
+              done_tasks: 4,
+              error_count: 1,
+              total_bytes: 500,
+              completed_bytes: 400,
+              download_speed: 0,
+              percent: 80,
+              has_active: false,
+              pausable_count: 0,
+              resumable_count: 1,
+              cancellable_count: 1,
+              all_terminal: false,
+              preparing: false,
+              error: '',
+              retryable: false,
+              created_at: 1000,
+              updated_at: 1000,
+            },
+          ],
+        });
+      }
+      if (path.includes('/files')) return Promise.resolve({ items: [] });
+      return Promise.resolve({});
+    });
+    postMock.mockResolvedValue({ accepted: true, job_id: 'job-retry-2', batch_id: 'tb-retry-2' });
+
+    render(PikpakPage);
+    await openTab(/Unduhan Worker/);
+
+    const summaries = await screen.findAllByTestId('batch-file-summary');
+    expect(summaries.map((el) => el.textContent?.trim())).toEqual([
+      'devi_@coszip.zip',
+      'a.zip, b.zip, c.zip (+2 lainnya)',
+    ]);
+
+    const retryBtn = screen.getByRole('button', {
+      name: 'Coba lagi batch bot.utama.naufix.space /workspace/aria2',
+    });
+    await fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(postMock).toHaveBeenCalledWith('/pikpak/jobs/job-fail-1/retry', {});
+    });
+
+    const workerRetryBtn = screen.getByRole('button', {
+      name: 'Coba lagi batch bot.utama.naufix.space /workspace/aria2/part2',
+    }) as HTMLButtonElement;
+    await waitFor(() => {
+      expect(workerRetryBtn.disabled).toBe(false);
+    });
+    await fireEvent.click(workerRetryBtn);
+    await waitFor(() => {
+      expect(postMock).toHaveBeenCalledWith('/pikpak/workers/bot.utama.naufix.space/batches/resume', {
+        batch_id: 'tb-ok-1',
+      });
+    });
+  });
 });

@@ -369,6 +369,7 @@ describe('DecryptPage', () => {
     expect(dlReq).toBeTruthy();
     expect(JSON.parse(dlReq?.body || '{}')).toEqual({
       share_id: '1EH00si-gz1IIQVxT7FQw4A',
+      share_url: 'https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A',
       pass_code: '',
       selections: [
         {

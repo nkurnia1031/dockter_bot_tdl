@@ -459,6 +459,140 @@ class TeraBoxClientTests(unittest.TestCase):
                 )
         self.assertEqual(req_403.call_count, 1)
 
+    def test_retries_once_when_js_token_missing_and_errno_4000020_and_classifies_400141_verify(self) -> None:
+        client = TeraBoxClient()
+        token = "B" * 128
+        page_ok = (
+            f"<script>eval(decodeURIComponent(`function%20fn%28a%29%7Bwindow.jsToken%20%3D%20a%7D%3B"
+            f"fn%28%22{token}%22%29`));</script>"
+        ).encode("utf-8")
+        with patch.object(
+            client,
+            "_request",
+            side_effect=[
+                (b"<html>no token</html>", "https://www.terabox.app/sharing/link?surl=dPIAnMo"),
+                (b'{"errno":4000020,"errmsg":"need verify"}', "https://www.terabox.app/share/list"),
+                (page_ok, "https://www.1024tera.com/sharing/link?surl=dPIAnMo"),
+                (
+                    b'{"errno":0,"list":[{"fs_id":"77","isdir":"0","server_filename":"devi.zip","size":"123","path":"/devi.zip"}]}',
+                    "https://www.1024tera.com/share/list",
+                ),
+            ],
+        ) as req:
+            result = client.inspect_share(
+                share_id="1dPIAnMo",
+                share_url="https://1024terabox.com/s/1dPIAnMo",
+                parent_id="",
+                pass_code="",
+                cookie="private-cookie-value",
+            )
+        self.assertEqual(req.call_count, 4)
+        self.assertEqual(result["items"][0]["name"], "devi.zip")
+
+        with patch.object(
+            client,
+            "_request",
+            side_effect=[
+                (page_ok, "https://www.terabox.app/sharing/link?surl=dPIAnMo"),
+                (b'{"errno":400141,"errmsg":"need verify"}', "https://www.terabox.app/share/list"),
+            ],
+        ):
+            with self.assertRaises(TeraBoxUpstreamError) as caught:
+                client.inspect_share(
+                    share_id="1dPIAnMo",
+                    share_url="https://1024terabox.com/s/1dPIAnMo",
+                    parent_id="",
+                    pass_code="",
+                    cookie="private-cookie-value",
+                )
+        self.assertEqual(caught.exception.outcome, "verification_required")
+
+    def test_retry_failed_terabox_download_job_and_batch_summary_file_names(self) -> None:
+        from types import SimpleNamespace
+        from tme3bot.application.pikpak_jobs import (
+            retry_pikpak_download_job,
+            submit_terabox_share_download_job,
+            sync_pikpak_worker_batches,
+        )
+        from tme3bot.infrastructure.job_store import SqliteJobRepository
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "storage.db"
+            job_store = SqliteJobRepository(db_path)
+            tb_store = SqliteTeraBoxSessionStore(db_path, Path(temp_dir) / "terabox.key")
+            tb_store.save("ndus=valid-session-value")
+            api = FakeTeraBoxApi()
+            api.error = TeraBoxUpstreamError("verification_required")
+            service = TeraBoxShareService(tb_store, api)
+            ctx = SimpleNamespace(control_plane=SimpleNamespace(jobs=job_store), terabox_share_service=service)
+            actor = SimpleNamespace(profile="default", telegram_user_id=1234)
+            dispatched: list[dict] = []
+
+            def fake_dispatch(_ctx, worker, action, payload, **_kwargs):
+                dispatched.append({"worker": worker, "action": action, "payload": payload})
+                return {"items": payload.get("items", [])}
+
+            first = submit_terabox_share_download_job(
+                ctx,
+                actor=actor,
+                share_id="EH00si-gz1IIQVxT7FQw4A",
+                share_url="https://www.1024tera.com/sharing/link?surl=EH00si-gz1IIQVxT7FQw4A&pwd=9999",
+                pass_code="9999",
+                selections=[{"id": "10", "kind": "drive#file", "name": "devi_@coszip.zip", "size": 500, "path": "/devi_@coszip.zip"}],
+                worker_name="bot.utama.naufix.space",
+                directory="/workspace/aria2",
+                dispatch_fn=fake_dispatch,
+                service=service,
+                run_inline=True,
+            )
+            saved_job = job_store.get(first["job_id"])
+            self.assertNotIn("9999", str((saved_job.payload or {}).get("share_url") or ""))
+            self.assertEqual(
+                (saved_job.payload or {}).get("share_url"),
+                "https://www.1024tera.com/sharing/link?surl=EH00si-gz1IIQVxT7FQw4A",
+            )
+            batches_before = sync_pikpak_worker_batches(ctx, "bot.utama.naufix.space", [], service=None)
+            self.assertEqual(len(batches_before), 1)
+            self.assertEqual(batches_before[0]["sample_names"], ["devi_@coszip.zip"])
+            self.assertTrue(batches_before[0]["retryable"])
+            self.assertTrue(batches_before[0]["error"])
+
+            # Clear upstream error and retry the failed job
+            api.error = None
+            api.responses = {
+                "": {
+                    "items": [
+                        {"id": "10", "kind": "drive#file", "name": "devi_@coszip.zip", "size": 500, "path": "/devi_@coszip.zip"}
+                    ]
+                }
+            }
+            retried = retry_pikpak_download_job(
+                ctx,
+                job_id=first["job_id"],
+                actor=actor,
+                dispatch_fn=fake_dispatch,
+                terabox_service=service,
+                run_inline=True,
+            )
+            self.assertTrue(retried["accepted"])
+            self.assertEqual(len(dispatched), 1)
+            self.assertEqual(api.calls[-1]["share_url"], "https://www.1024tera.com/sharing/link?surl=EH00si-gz1IIQVxT7FQw4A")
+            self.assertEqual(api.calls[-1]["pass_code"], "9999")
+            # Duplicate retry is rejected with 409 JOB_ALREADY_RETRIED
+            with self.assertRaises(DomainError) as dup:
+                retry_pikpak_download_job(
+                    ctx,
+                    job_id=first["job_id"],
+                    actor=actor,
+                    dispatch_fn=fake_dispatch,
+                    terabox_service=service,
+                    run_inline=True,
+                )
+            self.assertEqual(dup.exception.code, "JOB_ALREADY_RETRIED")
+            # Old failed job is hidden once retried
+            batches_after = sync_pikpak_worker_batches(ctx, "bot.utama.naufix.space", [], service=None)
+            self.assertEqual([b["job_id"] for b in batches_after if b["error"]], [])
+
 
 if __name__ == "__main__":
     unittest.main()

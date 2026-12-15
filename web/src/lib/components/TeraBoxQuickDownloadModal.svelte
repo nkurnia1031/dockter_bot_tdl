@@ -301,6 +301,7 @@
       writeStorage(`${FOLDER_STORAGE_PREFIX}${selectedWorker}`, target.path);
       const res = await post<TeraBoxQueuedResult>('/pikpak/shares/terabox/downloads', {
         share_id: shareId,
+        share_url: shareUrl.trim(),
         pass_code: passCode.trim(),
         selections: selectedEntries.map((item) => ({
           id: item.id,

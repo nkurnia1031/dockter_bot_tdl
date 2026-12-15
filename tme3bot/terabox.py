@@ -8,6 +8,7 @@ never included in application errors or logs.
 
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import posixpath
 import re
@@ -111,16 +112,23 @@ class TeraBoxClient:
         self.timeout = float(timeout)
         self.max_response_bytes = int(max_response_bytes)
 
-    def _fetch_share_page(self, share_url: str, share_id: str, cookie: str) -> tuple[bytes, str]:
+    def _fetch_share_page(
+        self,
+        share_url: str,
+        share_id: str,
+        cookie: str,
+        *,
+        jar: http.cookiejar.CookieJar | None = None,
+    ) -> tuple[bytes, str]:
         try:
-            return self._request(share_url, cookie)
+            return self._request(share_url, cookie, jar=jar)
         except urllib.error.HTTPError as exc:
             parsed = urllib.parse.urlsplit(share_url)
             host = (parsed.hostname or "").lower()
             base = f"https://{host}" if host in TERABOX_SHARE_HOSTS else TERABOX_WEB_BASE_URL
             if exc.code == 404 and parsed.path.startswith("/s/") and _SHARE_ID_RE.fullmatch(share_id):
                 fallback_url = f"{base}/sharing/link?surl={share_id}"
-                return self._request(fallback_url, cookie)
+                return self._request(fallback_url, cookie, jar=jar)
             raise
 
     def _fetch_share_listing(
@@ -132,53 +140,70 @@ class TeraBoxClient:
         pass_code: str,
         cookie: str,
     ) -> dict[str, Any]:
-        try:
-            page, final_url = self._fetch_share_page(share_url, share_id, cookie)
-            final = urllib.parse.urlsplit(final_url)
-            if (
-                final.scheme != "https"
-                or (final.hostname or "").lower() not in TERABOX_SHARE_HOSTS
-                or final.username
-                or final.password
-                or final.port is not None
-            ):
-                raise TeraBoxUpstreamError("unavailable")
-            query = urllib.parse.parse_qs(final.query)
-            final_surl = next(iter(query.get("surl", [])), "")
-            short_id = final_surl or share_id
-            if not _SHARE_ID_RE.fullmatch(short_id):
-                raise TeraBoxUpstreamError("share_not_found")
-            js_token = self._extract_js_token(page)
-            params = {"app_id": "250528", "shorturl": short_id}
-            if js_token:
-                params["jsToken"] = js_token
-            if parent_id:
-                params["dir"] = parent_id
-            else:
-                params["root"] = "1"
-            if pass_code:
-                params["pwd"] = pass_code
-            api_base = f"https://{final.hostname}" if final.hostname else TERABOX_WEB_BASE_URL
-            api_url = f"{api_base}/share/list?{urllib.parse.urlencode(params)}"
-            raw, _ = self._request(api_url, cookie)
-            payload = json.loads(raw.decode("utf-8"))
-        except TeraBoxUpstreamError:
-            raise
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                raise TeraBoxUpstreamError("session_invalid") from None
-            if exc.code == 403:
-                raise TeraBoxUpstreamError("verification_required") from None
-            if exc.code == 404:
-                raise TeraBoxUpstreamError("share_not_found") from None
-            raise TeraBoxUpstreamError("unavailable") from None
-        except Exception:
-            raise TeraBoxUpstreamError("unavailable") from None
+        payload: Any = None
+        for attempt in range(2):
+            jar = http.cookiejar.CookieJar()
+            try:
+                page, final_url = self._fetch_share_page(share_url, share_id, cookie, jar=jar)
+                final = urllib.parse.urlsplit(final_url)
+                if (
+                    final.scheme != "https"
+                    or (final.hostname or "").lower() not in TERABOX_SHARE_HOSTS
+                    or final.username
+                    or final.password
+                    or final.port is not None
+                ):
+                    raise TeraBoxUpstreamError("unavailable")
+                query = urllib.parse.parse_qs(final.query)
+                final_surl = next(iter(query.get("surl", [])), "")
+                short_id = final_surl or share_id
+                if not _SHARE_ID_RE.fullmatch(short_id):
+                    raise TeraBoxUpstreamError("share_not_found")
+                js_token = self._extract_js_token(page)
+                params = {
+                    "app_id": "250528",
+                    "web": "1",
+                    "channel": "dubox",
+                    "clienttype": "0",
+                    "shorturl": short_id,
+                }
+                if js_token:
+                    params["jsToken"] = js_token
+                if parent_id:
+                    params["dir"] = parent_id
+                else:
+                    params["root"] = "1"
+                if pass_code:
+                    params["pwd"] = pass_code
+                api_base = f"https://{final.hostname}" if final.hostname else TERABOX_WEB_BASE_URL
+                api_url = f"{api_base}/share/list?{urllib.parse.urlencode(params)}"
+                raw, _ = self._request(api_url, cookie, jar=jar, referer=final_url)
+                payload = json.loads(raw.decode("utf-8"))
+            except TeraBoxUpstreamError:
+                raise
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401:
+                    raise TeraBoxUpstreamError("session_invalid") from None
+                if exc.code == 403:
+                    raise TeraBoxUpstreamError("verification_required") from None
+                if exc.code == 404:
+                    raise TeraBoxUpstreamError("share_not_found") from None
+                raise TeraBoxUpstreamError("unavailable") from None
+            except Exception:
+                raise TeraBoxUpstreamError("unavailable") from None
 
-        if not isinstance(payload, dict):
-            raise TeraBoxUpstreamError("unavailable")
-        self._raise_for_upstream_payload(payload, pass_code)
-        return payload
+            if not isinstance(payload, dict):
+                raise TeraBoxUpstreamError("unavailable")
+            try:
+                errno = int(payload.get("errno", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                errno = -1
+            if attempt == 0 and not js_token and errno == 4000020:
+                continue
+            self._raise_for_upstream_payload(payload, pass_code)
+            return payload
+
+        raise TeraBoxUpstreamError("unavailable")
 
     def inspect_share(
         self,
@@ -283,7 +308,14 @@ class TeraBoxClient:
             raise TeraBoxUpstreamError("unavailable") from None
         return direct_url
 
-    def _request(self, url: str, cookie: str) -> tuple[bytes, str]:
+    def _request(
+        self,
+        url: str,
+        cookie: str,
+        *,
+        jar: http.cookiejar.CookieJar | None = None,
+        referer: str = "https://www.terabox.com/",
+    ) -> tuple[bytes, str]:
         parsed = urllib.parse.urlsplit(url)
         if (
             parsed.scheme != "https"
@@ -293,16 +325,24 @@ class TeraBoxClient:
             or parsed.port is not None
         ):
             raise TeraBoxUpstreamError("unavailable")
+        cookie_parts = [f"ndus={cookie}"]
+        if jar is not None:
+            for item in jar:
+                if item.name and item.name != "ndus" and item.value is not None:
+                    cookie_parts.append(f"{item.name}={item.value}")
         request = urllib.request.Request(
             url,
             headers={
                 "Accept": "text/html,application/json, */*",
-                "Cookie": f"ndus={cookie}",
-                "Referer": "https://www.terabox.com/",
+                "Cookie": "; ".join(cookie_parts),
+                "Referer": referer or "https://www.terabox.com/",
                 "User-Agent": _TERABOX_WEB_UA,
             },
         )
-        opener = urllib.request.build_opener(_RestrictedRedirectHandler())
+        handlers: list[Any] = [_RestrictedRedirectHandler()]
+        if jar is not None:
+            handlers.append(urllib.request.HTTPCookieProcessor(jar))
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(request, timeout=self.timeout) as response:
             body = response.read(self.max_response_bytes + 1)
             if len(body) > self.max_response_bytes:
@@ -332,6 +372,8 @@ class TeraBoxClient:
         ):
             raise TeraBoxUpstreamError("session_invalid")
         if errno == 400141:
+            if any(word in message for word in ("captcha", "verification", "verify")):
+                raise TeraBoxUpstreamError("verification_required")
             raise TeraBoxUpstreamError(
                 "verification_required" if pass_code else "passcode_required"
             )
@@ -591,6 +633,7 @@ class TeraBoxShareService:
         self,
         share_id: str,
         *,
+        share_url: str = "",
         pass_code: str = "",
         selections: list[dict[str, Any]],
     ) -> dict[str, Any]:
@@ -603,7 +646,14 @@ class TeraBoxShareService:
             raise DomainError("TERABOX_SHARE_PASSCODE_INVALID", "Kode ekstraksi TeraBox tidak valid.", status_code=422)
         if not isinstance(selections, list) or not selections or len(selections) > 500:
             raise DomainError("TERABOX_SELECTION_INVALID", "Pilihan item TeraBox tidak valid.", status_code=422)
-        canonical_url = _share_url_for_id(clean_share_id)
+        clean_share_url = str(share_url or "").strip()
+        if clean_share_url:
+            parsed_share = parse_terabox_share_url(clean_share_url)
+            if parsed_share.share_id != clean_share_id:
+                raise DomainError("TERABOX_SHARE_URL_INVALID", "Link share TeraBox tidak cocok dengan ID share.", status_code=422)
+            canonical_url = parsed_share.canonical_url
+        else:
+            canonical_url = _share_url_for_id(clean_share_id)
         manifest: list[dict[str, Any]] = []
         empty_dirs: list[str] = []
         file_context: dict[str, dict[str, str]] = {}
@@ -691,6 +741,7 @@ class TeraBoxShareService:
             "empty_dirs": list(dict.fromkeys(empty_dirs)),
             "context": {
                 "share_id": clean_share_id,
+                "share_url": canonical_url,
                 "pass_code": clean_code,
                 "files": file_context,
             },
@@ -711,11 +762,12 @@ class TeraBoxShareService:
         if not cookie:
             raise DomainError("TERABOX_SESSION_REQUIRED", "Sesi TeraBox tidak tersedia.", status_code=409)
         share_id = str(context.get("share_id") or "")
+        saved_share_url = str(context.get("share_url") or "").strip()
         pass_code = str(context.get("pass_code") or "")
         try:
             url = self.client.resolve_download_link(
                 share_id=share_id,
-                share_url=_share_url_for_id(share_id),
+                share_url=saved_share_url or _share_url_for_id(share_id),
                 parent_id=str(file_context.get("parent_id") or ""),
                 pass_code=pass_code,
                 cookie=cookie,

@@ -741,6 +741,7 @@ class TeraBoxShareSelectionRequest(BaseModel):
 
 class TeraBoxShareDownloadRequest(BaseModel):
     share_id: str = Field(min_length=1, max_length=256)
+    share_url: str = Field(default="", max_length=8192)
     # Validate in the domain layer so a validation response never echoes the passcode.
     pass_code: str = ""
     worker: str = Field(min_length=1, max_length=120)

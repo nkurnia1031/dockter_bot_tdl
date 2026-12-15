@@ -652,6 +652,8 @@ def submit_pikpak_share_import_download_job(
         enqueued = False
         try:
             if _is_cancelled():
+                if clean_pass_code and hasattr(service, "store") and hasattr(service.store, "delete_download_context"):
+                    service.store.delete_download_context(job_id)
                 return
             if store is not None:
                 _append_state(
@@ -805,6 +807,7 @@ def submit_terabox_share_download_job(
     *,
     actor: Any,
     share_id: str,
+    share_url: str = "",
     pass_code: str,
     selections: list[dict[str, Any]],
     worker_name: str,
@@ -812,15 +815,47 @@ def submit_terabox_share_download_job(
     dispatch_fn: Callable[..., dict[str, Any]],
     service: Any,
     run_inline: bool = False,
+    retried_from_job_id: str = "",
 ) -> dict[str, Any]:
     """Expand a TeraBox share selection and queue its files on the selected Worker."""
     clean_dir = validate_pikpak_workspace_directory(directory)
     if not isinstance(selections, list) or not selections or len(selections) > 500:
         raise DomainError("TERABOX_SELECTION_INVALID", "Pilih setidaknya satu item share TeraBox.", status_code=422)
+    clean_share_id = str(share_id or "").strip()
+    raw_share_url = str(share_url or "").strip()
+    clean_share_url = ""
+    if raw_share_url:
+        from tme3bot.terabox import parse_terabox_share_url
+
+        parsed_share = parse_terabox_share_url(raw_share_url)
+        if parsed_share.share_id != clean_share_id:
+            raise DomainError(
+                "TERABOX_SHARE_URL_INVALID",
+                "Link share TeraBox tidak cocok dengan ID share.",
+                status_code=422,
+            )
+        clean_share_url = parsed_share.canonical_url
     clean_names = [str(item.get("name") or "").strip()[:255] for item in selections if isinstance(item, dict)]
+    sanitized_selections = [
+        {
+            "id": str(item.get("id") or "").strip()[:256],
+            "kind": str(item.get("kind") or "").strip()[:32],
+            "name": str(item.get("name") or "").strip()[:255],
+            "size": max(0, int(item.get("size") or 0)) if str(item.get("size") or "0").isdigit() else 0,
+            "path": str(item.get("path") or "").strip()[:4096],
+        }
+        for item in selections
+        if isinstance(item, dict)
+    ]
     batch_id = uuid.uuid4().hex
     job_id = uuid.uuid4().hex
     store = _job_store(context)
+    clean_pass_code = str(pass_code or "").strip()
+    if clean_pass_code and hasattr(service, "store") and hasattr(service.store, "save_download_context"):
+        try:
+            service.store.save_download_context(job_id, {"pass_code": clean_pass_code})
+        except Exception:
+            pass
     initial_progress = {
         "phase": "preparing",
         "message": "Menyiapkan file dari share TeraBox…",
@@ -852,6 +887,21 @@ def submit_terabox_share_download_job(
         },
     }
     if store is not None:
+        job_payload: dict[str, Any] = {
+            "source": "share_import",
+            "provider": "terabox",
+            "batch_id": batch_id,
+            "account_id": "terabox",
+            "account_label": "TeraBox",
+            "directory": clean_dir,
+            "share_id": clean_share_id,
+            "share_url": clean_share_url,
+            "selected_count": len(selections),
+            "selected_names": clean_names[:500],
+            "selections": sanitized_selections[:500],
+        }
+        if retried_from_job_id:
+            job_payload["retried_from_job_id"] = str(retried_from_job_id).strip()
         store.create(Job(
             id=job_id,
             kind="pikpak_download",
@@ -859,16 +909,7 @@ def submit_terabox_share_download_job(
             actor_user_id=int(getattr(actor, "telegram_user_id", 0) or 0),
             worker=worker_name,
             status=JobStatus.QUEUED,
-            payload={
-                "source": "share_import",
-                "provider": "terabox",
-                "batch_id": batch_id,
-                "account_id": "terabox",
-                "account_label": "TeraBox",
-                "directory": clean_dir,
-                "selected_count": len(selections),
-                "selected_names": clean_names[:500],
-            },
+            payload=job_payload,
             progress=initial_progress,
         ))
 
@@ -884,12 +925,15 @@ def submit_terabox_share_download_job(
         dispatch_rejected = False
         try:
             if _is_cancelled():
+                if clean_pass_code and hasattr(service, "store") and hasattr(service.store, "delete_download_context"):
+                    service.store.delete_download_context(job_id)
                 return
             if store is not None:
                 _append_state(store, job_id, JobStatus.RUNNING, "terabox.preparing", progress=initial_progress)
             prepared = service.prepare_download_manifest(
-                share_id,
-                pass_code=pass_code,
+                clean_share_id,
+                share_url=clean_share_url,
+                pass_code=clean_pass_code,
                 selections=selections,
             )
             manifest = {
@@ -903,6 +947,8 @@ def submit_terabox_share_download_job(
             context_saved = True
             if _is_cancelled():
                 service.store.delete_download_context(batch_id)
+                if clean_pass_code and hasattr(service, "store") and hasattr(service.store, "delete_download_context"):
+                    service.store.delete_download_context(job_id)
                 return
             dispatch_attempted = True
             try:
@@ -944,6 +990,8 @@ def submit_terabox_share_download_job(
             current_job = store.get(job_id) if store is not None else None
             if current_job is not None and current_job.status.terminal:
                 service.store.delete_download_context(batch_id)
+            if clean_pass_code and hasattr(service, "store") and hasattr(service.store, "delete_download_context"):
+                service.store.delete_download_context(job_id)
         except Exception as exc:
             if context_saved and (not dispatch_attempted or dispatch_rejected):
                 service.store.delete_download_context(batch_id)
@@ -977,6 +1025,102 @@ def submit_terabox_share_download_job(
         "batch_id": batch_id,
         "count": len(selections),
     }
+
+
+def retry_pikpak_download_job(
+    context: Any,
+    *,
+    job_id: str,
+    actor: Any,
+    dispatch_fn: Callable[..., dict[str, Any]],
+    terabox_service: Any,
+    run_inline: bool = False,
+) -> dict[str, Any]:
+    """Retry a failed PikPak/TeraBox prepare job using its saved selection metadata."""
+    store = _job_store(context)
+    if store is None:
+        raise DomainError("JOB_STORE_UNAVAILABLE", "Penyimpanan job tidak tersedia.", status_code=503)
+    job = store.get(str(job_id or "").strip())
+    if job is None or job.kind != "pikpak_download":
+        raise DomainError("JOB_NOT_FOUND", "Job unduhan tidak ditemukan.", status_code=404)
+    if job.status != JobStatus.FAILED:
+        raise DomainError("JOB_NOT_RETRYABLE", "Hanya job unduhan yang gagal yang dapat diulang.", status_code=409)
+    recent_for_worker = store.list(kind="pikpak_download", worker=job.worker, limit=50)
+    if any(str((j.payload or {}).get("retried_from_job_id") or "").strip() == job.id for j in recent_for_worker):
+        raise DomainError("JOB_ALREADY_RETRIED", "Job gagal ini sudah diulang sebelumnya.", status_code=409)
+    payload = job.payload or {}
+    provider = str(payload.get("provider") or "").strip().lower()
+    share_id = str(payload.get("share_id") or "").strip()
+    share_url = str(payload.get("share_url") or "").strip()
+    selections = payload.get("selections")
+    directory = str(payload.get("directory") or "").strip()
+    worker_name = str(job.worker or "").strip()
+    if provider != "terabox" or not share_id or not isinstance(selections, list) or not selections or not worker_name:
+        raise DomainError(
+            "JOB_NOT_RETRYABLE",
+            "Job gagal lama ini tidak menyimpan detail sumber share untuk diulang otomatis. Silakan inspect ulang link share.",
+            status_code=409,
+        )
+    pass_code = ""
+    if terabox_service is not None and hasattr(terabox_service, "store") and hasattr(terabox_service.store, "get_download_context"):
+        saved = terabox_service.store.get_download_context(job.id)
+        if isinstance(saved, dict):
+            pass_code = str(saved.get("pass_code") or "")
+    result = submit_terabox_share_download_job(
+        context,
+        actor=actor,
+        share_id=share_id,
+        share_url=share_url,
+        pass_code=pass_code,
+        selections=selections,
+        worker_name=worker_name,
+        directory=directory,
+        dispatch_fn=dispatch_fn,
+        service=terabox_service,
+        run_inline=run_inline,
+        retried_from_job_id=job.id,
+    )
+    if pass_code and hasattr(terabox_service, "store") and hasattr(terabox_service.store, "delete_download_context"):
+        terabox_service.store.delete_download_context(job.id)
+    return result
+
+
+def _sample_names_from_payload(payload: dict[str, Any], fallback: Any = None) -> tuple[list[str], int]:
+    raw_names = payload.get("selected_names") if isinstance(payload, dict) else None
+    clean: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw_names, list):
+        for item in raw_names:
+            text = str(item or "").strip()
+            if text and text not in seen:
+                seen.add(text)
+                clean.append(text)
+    if not clean and isinstance(fallback, list):
+        for item in fallback:
+            text = str(item or "").strip()
+            if text and text not in seen:
+                seen.add(text)
+                clean.append(text)
+    selected_count = 0
+    if isinstance(payload, dict):
+        try:
+            selected_count = max(0, int(payload.get("selected_count") or 0))
+        except (TypeError, ValueError):
+            selected_count = 0
+    return clean[:3], max(selected_count, len(clean))
+
+
+def _is_retryable_failed_job(job: Job) -> bool:
+    if job.status != JobStatus.FAILED:
+        return False
+    payload = job.payload or {}
+    return (
+        str(payload.get("provider") or "").strip().lower() == "terabox"
+        and bool(str(payload.get("share_id") or "").strip())
+        and isinstance(payload.get("selections"), list)
+        and len(payload.get("selections") or []) > 0
+        and bool(str(job.worker or "").strip())
+    )
 
 
 def _append_unique_strings(target: list[str], seen: set[str], values: Any) -> None:
@@ -1077,6 +1221,18 @@ def sync_pikpak_worker_batches(
         batch["account_label"] = acc_label
         batch["preparing"] = False
         batch["error"] = ""
+        batch["retryable"] = False
+        worker_sample_names = batch.get("sample_names") if isinstance(batch.get("sample_names"), list) else []
+        if worker_sample_names:
+            sample_names = [str(n).strip() for n in worker_sample_names if str(n).strip()][:3]
+            selected_count = max(int(batch.get("total_files") or 0), len(sample_names))
+        else:
+            sample_names, selected_count = _sample_names_from_payload(
+                (linked_job.payload or {}) if linked_job is not None else {},
+            )
+            selected_count = max(selected_count, int(batch.get("total_files") or 0))
+        batch["sample_names"] = sample_names
+        batch["selected_count"] = selected_count
         if linked_job is not None:
             batch["job_id"] = linked_job.id
             if not linked_job.status.terminal and store is not None:
@@ -1106,12 +1262,21 @@ def sync_pikpak_worker_batches(
         enriched.append(batch)
 
     cutoff = utc_now() - timedelta(hours=24)
+    retried_job_ids = {
+        str((j.payload or {}).get("retried_from_job_id") or "").strip()
+        for j in recent_jobs
+        if str((j.payload or {}).get("retried_from_job_id") or "").strip()
+    }
     for job in recent_jobs:
         bid = str((job.payload or {}).get("batch_id") or "").strip()
         if not bid or bid in seen_batch_ids:
             continue
         is_preparing = job.status in {JobStatus.QUEUED, JobStatus.RUNNING}
-        is_recent_failure = job.status == JobStatus.FAILED and job.created_at >= cutoff
+        is_recent_failure = (
+            job.status == JobStatus.FAILED
+            and job.created_at >= cutoff
+            and job.id not in retried_job_ids
+        )
         if not is_preparing and not is_recent_failure:
             continue
         acc_id = str((job.payload or {}).get("account_id") or "").strip()
@@ -1119,6 +1284,7 @@ def sync_pikpak_worker_batches(
         err_msg = ""
         if job.status == JobStatus.FAILED:
             err_msg = str((job.error or {}).get("message") or (job.progress or {}).get("message") or "Gagal menyiapkan unduhan.")
+        sample_names, selected_count = _sample_names_from_payload(job.payload or {})
         created_ts = job.created_at.timestamp() if isinstance(job.created_at, datetime) else time.time()
         updated_ts = job.updated_at.timestamp() if isinstance(job.updated_at, datetime) else created_ts
         enriched.append(
@@ -1130,9 +1296,12 @@ def sync_pikpak_worker_batches(
                 "target_dir": str((job.payload or {}).get("directory") or ""),
                 "phase": str((job.progress or {}).get("phase") or ""),
                 "message": str((job.progress or {}).get("message") or ""),
+                "sample_names": sample_names,
+                "selected_count": selected_count,
                 "total_files": 0,
                 "total_folders": 0,
                 "done_tasks": 0,
+                "error_count": 0,
                 "total_bytes": 0,
                 "completed_bytes": 0,
                 "download_speed": 0,
@@ -1149,6 +1318,7 @@ def sync_pikpak_worker_batches(
                 "folder_cleanup_message": "",
                 "preparing": is_preparing,
                 "error": err_msg,
+                "retryable": _is_retryable_failed_job(job),
                 "created_at": created_ts,
                 "updated_at": updated_ts,
             }

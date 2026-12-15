@@ -164,9 +164,12 @@
     target_dir: string;
     phase?: string;
     message?: string;
+    sample_names?: string[];
+    selected_count?: number;
     total_files: number;
     total_folders: number;
     done_tasks: number;
+    error_count?: number;
     total_bytes: number;
     completed_bytes: number;
     download_speed: number;
@@ -183,6 +186,7 @@
     folder_cleanup_message?: string;
     preparing?: boolean;
     error?: string;
+    retryable?: boolean;
     created_at: number;
     updated_at: number;
   };
@@ -523,6 +527,39 @@
         cause instanceof Error ? cause.message : 'Gagal menjalankan aksi tugas PikPak.';
     } finally {
       busyTaskKey = '';
+    }
+  }
+
+  function formatBatchFileSummary(batch: PikpakBatchSummary): string {
+    const names = (batch.sample_names || [])
+      .map((name) => String(name || '').trim())
+      .filter(Boolean);
+    if (!names.length) return '';
+    const totalCount = Math.max(
+      Number(batch.selected_count || 0),
+      Number(batch.total_files || 0),
+      names.length,
+    );
+    const remaining = Math.max(0, totalCount - names.length);
+    return remaining > 0 ? `${names.join(', ')} (+${remaining} lainnya)` : names.join(', ');
+  }
+
+  async function retryFailedBatch(batch: PikpakBatchSummary) {
+    if (!batch.job_id || busyBatchKey) return;
+    const key = `${batch.worker}:${batch.batch_id}`;
+    busyBatchKey = key;
+    tasksError = '';
+    try {
+      await post<{ accepted: boolean; job_id: string; batch_id: string }>(
+        `/pikpak/jobs/${encodeURIComponent(batch.job_id)}/retry`,
+        {},
+      );
+      await loadBatches(true, [batch.worker]);
+    } catch (cause) {
+      tasksError =
+        cause instanceof Error ? cause.message : 'Gagal mengulang batch unduhan.';
+    } finally {
+      busyBatchKey = '';
     }
   }
 
@@ -1837,56 +1874,80 @@
           {#each batchSummaries as batch (`${batch.worker}:${batch.batch_id}`)}
             {@const batchKey = `${batch.worker}:${batch.batch_id}`}
             {@const batchBusy = busyBatchKey === batchKey}
+            {@const fileSummary = formatBatchFileSummary(batch)}
             <section class="space-y-2.5 rounded-2xl border border-[var(--line)] bg-[var(--surface-soft)]/30 p-3.5">
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex min-w-0 flex-wrap items-center gap-2">
-                  <Folder size={16} class="shrink-0 text-sky-500" />
-                  <span class="break-all font-mono text-xs font-extrabold sm:text-sm">{batch.target_dir}</span>
-                  <span class="rounded bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-800 dark:bg-sky-950 dark:text-sky-200">
-                    {batch.worker}
-                  </span>
-                  {#if batch.account_label}
-                    <span class="rounded bg-violet-100 px-2 py-0.5 text-xs font-semibold text-violet-800 dark:bg-violet-950 dark:text-violet-200">
-                      {batch.account_label}
+                <div class="min-w-0 flex-1 space-y-1">
+                  <div class="flex min-w-0 flex-wrap items-center gap-2">
+                    <Folder size={16} class="shrink-0 text-sky-500" />
+                    <span class="break-all font-mono text-xs font-extrabold sm:text-sm">{batch.target_dir}</span>
+                    <span class="rounded bg-sky-100 px-2 py-0.5 text-xs font-semibold text-sky-800 dark:bg-sky-950 dark:text-sky-200">
+                      {batch.worker}
                     </span>
-                  {/if}
-                  {#if batch.preparing}
-                    <span class="rounded bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200">
-                      {batch.phase === 'importing_share'
-                        ? 'Mengimpor dari link share…'
-                        : 'Menyiapkan daftar file…'}
-                    </span>
-                  {:else if batch.error}
-                    <span class="rounded bg-rose-100 px-2 py-0.5 text-xs font-semibold text-rose-800 dark:bg-rose-950 dark:text-rose-200">
-                      Gagal
-                    </span>
-                  {:else if !batch.has_active && ((batch.cleanup_error_count || 0) > 0 || batch.folder_cleanup_status === 'error' || batch.folder_cleanup_status === 'captcha_blocked')}
-                    <span
-                      class={batch.folder_cleanup_status === 'captcha_blocked'
-                        ? 'rounded bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200'
-                        : 'rounded bg-rose-100 px-2 py-0.5 text-xs font-semibold text-rose-800 dark:bg-rose-950 dark:text-rose-200'}
-                    >
-                      {batch.folder_cleanup_status === 'captcha_blocked'
-                        ? 'Hapus PikPak tertahan captcha'
-                        : 'Gagal hapus di PikPak'}
-                    </span>
-                  {:else if batch.done_tasks === batch.total_files && ((batch.cleanup_pending_count || 0) > 0 || batch.folder_cleanup_status === 'pending')}
-                    <span class="rounded bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200">
-                      Membersihkan PikPak…
-                    </span>
-                  {:else if batch.all_terminal}
-                    <span class="rounded bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
-                      Selesai
-                    </span>
-                    {#if batch.folder_cleanup_status === 'done' || (batch.cleaned_tasks || 0) > 0}
-                      <span class="rounded bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
-                        Dihapus ke Trash
+                    {#if batch.account_label}
+                      <span class="rounded bg-violet-100 px-2 py-0.5 text-xs font-semibold text-violet-800 dark:bg-violet-950 dark:text-violet-200">
+                        {batch.account_label}
                       </span>
                     {/if}
+                    {#if batch.preparing}
+                      <span class="rounded bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                        {batch.phase === 'importing_share'
+                          ? 'Mengimpor dari link share…'
+                          : 'Menyiapkan daftar file…'}
+                      </span>
+                    {:else if batch.error}
+                      <span class="rounded bg-rose-100 px-2 py-0.5 text-xs font-semibold text-rose-800 dark:bg-rose-950 dark:text-rose-200">
+                        Gagal
+                      </span>
+                    {:else if !batch.has_active && ((batch.cleanup_error_count || 0) > 0 || batch.folder_cleanup_status === 'error' || batch.folder_cleanup_status === 'captcha_blocked')}
+                      <span
+                        class={batch.folder_cleanup_status === 'captcha_blocked'
+                          ? 'rounded bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200'
+                          : 'rounded bg-rose-100 px-2 py-0.5 text-xs font-semibold text-rose-800 dark:bg-rose-950 dark:text-rose-200'}
+                      >
+                        {batch.folder_cleanup_status === 'captcha_blocked'
+                          ? 'Hapus PikPak tertahan captcha'
+                          : 'Gagal hapus di PikPak'}
+                      </span>
+                    {:else if batch.done_tasks === batch.total_files && ((batch.cleanup_pending_count || 0) > 0 || batch.folder_cleanup_status === 'pending')}
+                      <span class="rounded bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                        Membersihkan PikPak…
+                      </span>
+                    {:else if batch.all_terminal}
+                      <span class="rounded bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                        Selesai
+                      </span>
+                      {#if batch.folder_cleanup_status === 'done' || (batch.cleaned_tasks || 0) > 0}
+                        <span class="rounded bg-emerald-100 px-2 py-0.5 text-xs font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                          Dihapus ke Trash
+                        </span>
+                      {/if}
+                    {/if}
+                  </div>
+                  {#if fileSummary}
+                    <p
+                      class="muted flex items-center gap-1.5 text-xs"
+                      data-testid="batch-file-summary"
+                      title={fileSummary}
+                    >
+                      <FileText size={13} class="shrink-0" />
+                      <span class="truncate">{fileSummary}</span>
+                    </p>
                   {/if}
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="text-xs font-bold">{batch.percent}%</span>
+                  {#if batch.error && batch.retryable && batch.job_id}
+                    <button
+                      type="button"
+                      class="button text-xs"
+                      aria-label="Coba lagi batch {batch.worker} {batch.target_dir}"
+                      disabled={Boolean(busyBatchKey) && !batchBusy ? true : batchBusy}
+                      onclick={() => void retryFailedBatch(batch)}
+                    >
+                      <RefreshCw size={13} /> Coba lagi
+                    </button>
+                  {/if}
                   {#if batch.pausable_count > 0}
                     <button
                       type="button"
@@ -1902,11 +1963,15 @@
                     <button
                       type="button"
                       class="button text-xs"
-                      aria-label="Lanjutkan batch {batch.worker} {batch.target_dir}"
+                      aria-label="{(batch.error_count || 0) > 0 ? 'Coba lagi' : 'Lanjutkan'} batch {batch.worker} {batch.target_dir}"
                       disabled={Boolean(busyBatchKey) && !batchBusy ? true : batchBusy}
                       onclick={() => void controlBatchSummary(batch, 'resume')}
                     >
-                      <Play size={13} /> Lanjutkan
+                      {#if (batch.error_count || 0) > 0}
+                        <RefreshCw size={13} /> Coba lagi
+                      {:else}
+                        <Play size={13} /> Lanjutkan
+                      {/if}
                     </button>
                   {/if}
                   {#if batch.cancellable_count > 0}

@@ -21,6 +21,7 @@ from tme3bot.api.schemas import (
 )
 from tme3bot.application.pikpak_jobs import (
     control_pikpak_job,
+    retry_pikpak_download_job,
     share_import_status,
     submit_pikpak_download_job,
     submit_pikpak_share_import_download_job,
@@ -281,12 +282,30 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
             context,
             actor=actor,
             share_id=body.share_id,
+            share_url=body.share_url,
             pass_code=body.pass_code,
             selections=[item.model_dump() for item in body.selections],
             worker_name=worker_name,
             directory=str(body.directory).strip(),
             dispatch_fn=_dispatch_worker_pikpak,
             service=_terabox_service(context),
+        )
+
+    @app.post("/api/v1/pikpak/jobs/{job_id}/retry", status_code=202)
+    def retry_pikpak_job_route(
+        job_id: str,
+        actor=Depends(current_actor),
+    ):
+        store = getattr(getattr(context, "control_plane", None), "jobs", None)
+        existing = store.get(str(job_id or "").strip()) if store is not None else None
+        if existing is not None and existing.kind == "pikpak_download" and existing.worker:
+            _require_worker(context, str(existing.worker).strip(), require_enabled=True)
+        return retry_pikpak_download_job(
+            context,
+            job_id=job_id,
+            actor=actor,
+            dispatch_fn=_dispatch_worker_pikpak,
+            terabox_service=_terabox_service(context),
         )
 
     @app.get("/api/v1/pikpak/shares/{share_id}/import-status")

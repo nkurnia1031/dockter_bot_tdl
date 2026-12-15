@@ -491,6 +491,7 @@
       const res = shareProvider === 'terabox'
         ? await post<QueuedShareImport>('/pikpak/shares/terabox/downloads', {
             share_id: shareId,
+            share_url: loadedUrl || shareUrlInput.trim(),
             pass_code: passCodeInput.trim(),
             selections: importTargets.map((item) => ({
               id: item.id,

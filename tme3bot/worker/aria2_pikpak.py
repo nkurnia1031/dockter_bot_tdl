@@ -1376,8 +1376,10 @@ class Aria2PikpakDownloads:
                     "account_id": str(row.get("account_id") or ""),
                     "target_dir": (batch_meta or {}).get("target_dir") or self._task_target_dir(row),
                     "folders": set(),
+                    "sample_names": [],
                     "total_files": 0,
                     "done_tasks": 0,
+                    "error_count": 0,
                     "cleaned_tasks": 0,
                     "cleanup_pending_count": 0,
                     "cleanup_error_count": 0,
@@ -1395,6 +1397,9 @@ class Aria2PikpakDownloads:
                 groups[key] = entry
 
             entry["total_files"] += 1
+            file_name = str(row.get("file_name") or "").strip()
+            if file_name and len(entry["sample_names"]) < 3 and file_name not in entry["sample_names"]:
+                entry["sample_names"].append(file_name)
             rel = str(row.get("relative_dir") or "").replace("\\", "/").strip("/")
             if rel:
                 acc = []
@@ -1420,6 +1425,8 @@ class Aria2PikpakDownloads:
                 "captcha_blocked",
             }:
                 entry["resumable_count"] += 1
+            if status in {"error", "captcha_blocked"}:
+                entry["error_count"] += 1
             if status not in {"complete", "skipped", "cancelled"}:
                 entry["cancellable_count"] += 1
                 entry["all_terminal"] = False
@@ -1444,8 +1451,10 @@ class Aria2PikpakDownloads:
                 "account_id": str(meta.get("account_id") or ""),
                 "target_dir": str(meta.get("target_dir") or ""),
                 "folders": set(),
+                "sample_names": [],
                 "total_files": 0,
                 "done_tasks": 0,
+                "error_count": 0,
                 "cleaned_tasks": 0,
                 "cleanup_pending_count": 0,
                 "cleanup_error_count": 0,
@@ -1496,7 +1505,9 @@ class Aria2PikpakDownloads:
                     "target_dir": entry["target_dir"],
                     "total_files": entry["total_files"],
                     "total_folders": len(entry["folders"]),
+                    "sample_names": list(entry["sample_names"]),
                     "done_tasks": entry["done_tasks"],
+                    "error_count": entry["error_count"],
                     "cleaned_tasks": entry["cleaned_tasks"],
                     "cleanup_pending_count": entry["cleanup_pending_count"],
                     "cleanup_error_count": entry["cleanup_error_count"],
