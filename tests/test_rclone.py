@@ -357,10 +357,27 @@ class RcloneRunnerTests(unittest.TestCase):
 
     def test_same_remote_move_uses_direct_moveto_without_copy_or_delete(self):
         class DirectMoveRunner(FakeSubprocessRunner):
+            def __init__(self) -> None:
+                super().__init__()
+                self.docs_entries = [
+                    {"Name": "report.zip", "ID": "f1", "IsDir": False, "Size": 42},
+                    {"Name": "album", "ID": "d1", "IsDir": True},
+                ]
+                self.archive_entries: list[dict[str, object]] = []
+
             def run(self, command, **kwargs):
                 self.commands.append((command, kwargs))
                 if command[1] == "lsjson":
-                    return SimpleNamespace(returncode=0, stdout=json.dumps([]), stderr="")
+                    if command[2] == "remote:backup/docs":
+                        return SimpleNamespace(returncode=0, stdout=json.dumps(self.docs_entries), stderr="")
+                    if command[2] == "remote:backup/archive":
+                        return SimpleNamespace(returncode=0, stdout=json.dumps(self.archive_entries), stderr="")
+                    return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+                if command[1] == "moveto":
+                    leaf = command[2].rsplit("/", 1)[-1]
+                    moved = [e for e in self.docs_entries if e["Name"] == leaf]
+                    self.docs_entries = [e for e in self.docs_entries if e["Name"] != leaf]
+                    self.archive_entries.extend(moved)
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -383,36 +400,85 @@ class RcloneRunnerTests(unittest.TestCase):
         self.assertEqual(dir_result["status"], "succeeded")
         self.assertEqual(dir_result["target_path"], "archive/album")
         commands = [command for command, _ in fake.commands]
-        # Each move: 1 lsjson target check + 1 direct moveto (no copy, no stage, no deletefile/purge)
-        self.assertEqual(len(commands), 4)
-        self.assertEqual(commands[1][1:4], ["moveto", "remote:backup/docs/report.zip", "remote:backup/archive/report.zip"])
-        self.assertIn("--ignore-existing", commands[1])
-        self.assertEqual(commands[3][1:4], ["moveto", "remote:backup/docs/album", "remote:backup/archive/album"])
-        self.assertIn("--ignore-existing", commands[3])
+        movetos = [cmd for cmd in commands if cmd[1] == "moveto"]
+        self.assertEqual(len(movetos), 2)
+        self.assertEqual(movetos[0][2:4], ["remote:backup/docs/report.zip", "remote:backup/archive/report.zip"])
+        self.assertIn("--ignore-existing", movetos[0])
+        self.assertEqual(movetos[1][2:4], ["remote:backup/docs/album", "remote:backup/archive/album"])
+        self.assertIn("--ignore-existing", movetos[1])
         self.assertFalse(any(cmd[1] in {"copy", "copyto", "deletefile", "purge"} for cmd in commands))
+        self.assertFalse(any("-R" in cmd for cmd in commands))
 
-    def test_same_remote_move_raises_operation_failed_on_nonzero_moveto(self):
-        class FailingMoveRunner(FakeSubprocessRunner):
+    def test_same_remote_move_validates_self_target_source_and_concurrent_race(self):
+        class RunnerByScenario(FakeSubprocessRunner):
+            def __init__(self, mode: str) -> None:
+                super().__init__()
+                self.mode = mode
+
             def run(self, command, **kwargs):
                 self.commands.append((command, kwargs))
                 if command[1] == "lsjson":
-                    return SimpleNamespace(returncode=0, stdout=json.dumps([]), stderr="")
-                return SimpleNamespace(returncode=1, stdout="", stderr="backend move error")
+                    if command[2] == "remote:backup/archive":
+                        if self.mode == "race" and any(c[1] == "moveto" for c, _ in self.commands):
+                            return SimpleNamespace(
+                                returncode=0,
+                                stdout=json.dumps([{"Name": "report.zip", "IsDir": False}]),
+                                stderr="",
+                            )
+                        return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+                    if command[2] == "remote:backup/docs":
+                        if self.mode == "missing":
+                            return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+                        if self.mode == "ambiguous":
+                            return SimpleNamespace(
+                                returncode=0,
+                                stdout=json.dumps([
+                                    {"Name": "report.zip", "ID": "1", "IsDir": False},
+                                    {"Name": "report.zip", "ID": "2", "IsDir": False},
+                                ]),
+                                stderr="",
+                            )
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout=json.dumps([{"Name": "report.zip", "ID": "1", "IsDir": False}]),
+                            stderr="",
+                        )
+                    return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+                if self.mode == "oserror":
+                    raise OSError("spawn failed")
+                if self.mode == "nonzero":
+                    return SimpleNamespace(returncode=1, stdout="", stderr="backend move error")
+                # "race" simulates --ignore-existing skipping the move because another writer created target
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = root / "rclone.conf"
             config.write_text("[remote]\ntype = drive\n", encoding="utf-8")
-            fake = FailingMoveRunner()
             with patch("tme3bot.rclone.shutil.which", return_value="/usr/bin/rclone"):
-                with self.assertRaises(RcloneError) as raised:
-                    RcloneRunner(fake).manage_storage_item(
+                # File self-move -> RCLONE_TARGET_INVALID
+                with self.assertRaises(RcloneError) as self_err:
+                    RcloneRunner(RunnerByScenario("nonzero")).manage_storage_item(
                         "remote:backup", action="move", path="docs/report.zip", is_dir=False,
-                        destination_path="archive", config_path=config, config_root=root,
+                        destination_path="docs", config_path=config, config_root=root,
                     )
+                self.assertEqual(self_err.exception.code, "RCLONE_TARGET_INVALID")
 
-        self.assertEqual(raised.exception.code, "RCLONE_OPERATION_FAILED")
-        self.assertEqual(len(fake.commands), 2)
+                expected_codes = {
+                    "missing": "RCLONE_SOURCE_NOT_FOUND",
+                    "ambiguous": "RCLONE_SOURCE_AMBIGUOUS",
+                    "nonzero": "RCLONE_OPERATION_FAILED",
+                    "oserror": "RCLONE_OPERATION_FAILED",
+                    "race": "RCLONE_TARGET_EXISTS",
+                }
+                for mode, expected_code in expected_codes.items():
+                    with self.subTest(mode=mode):
+                        with self.assertRaises(RcloneError) as err:
+                            RcloneRunner(RunnerByScenario(mode)).manage_storage_item(
+                                "remote:backup", action="move", path="docs/report.zip", is_dir=False,
+                                destination_path="archive", config_path=config, config_root=root,
+                            )
+                        self.assertEqual(err.exception.code, expected_code)
 
     def test_commit_race_keeps_existing_destination_and_cleans_only_unique_stage(self):
         class RacingTargetRunner(FakeSubprocessRunner):

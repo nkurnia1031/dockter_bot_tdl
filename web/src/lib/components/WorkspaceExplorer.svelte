@@ -44,11 +44,6 @@
 
   async function load(path = current, fallbackToRoot = false) {
     if (!path.startsWith('/workspace')) return;
-    const prevCurrent = current;
-    if (single && path !== current) {
-      selected = [];
-    }
-    current = path;
     loading = true;
     try {
       const workerQuery = worker ? `&worker=${encodeURIComponent(worker)}` : '';
@@ -62,7 +57,6 @@
         await load('/workspace', false);
         return;
       }
-      current = prevCurrent;
       error = cause instanceof Error ? cause.message : 'Worker tidak dapat membaca workspace.';
     } finally { loading = false; }
   }

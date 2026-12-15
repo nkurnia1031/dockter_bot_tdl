@@ -1426,16 +1426,15 @@ class RcloneRunner:
             str(entry.get("ModTime") or ""),
         )
 
-    def _source_snapshot(
+    def _verify_unique_source(
         self,
         destination: str,
         relative_path: str,
-        remote_path: str,
         *,
         is_dir: bool,
         config: Path,
-    ) -> list[dict[str, object]]:
-        """Capture the selected entry and all descendants for safe Move cleanup."""
+    ) -> dict[str, object]:
+        """Confirm the selected entry exists unambiguously in its parent folder."""
         parent_relative = relative_path.rpartition("/")[0]
         leaf = relative_path.rsplit("/", 1)[-1]
         parent_remote, _ = self._remote_path(destination, parent_relative)
@@ -1456,24 +1455,45 @@ class RcloneRunner:
                 "Nama sumber tidak unik pada remote; operasi dibatalkan.",
                 code="RCLONE_SOURCE_AMBIGUOUS",
             )
-        root_entry = dict(matches[0])
-        root_entry["_relative_path"] = relative_path
-        snapshot = [root_entry]
-        if not is_dir:
-            return snapshot
-        children = self._list_recursive_entries(
-            remote_path, config, log_prefix="rclone-storage-manage-source"
+        return dict(matches[0])
+
+    def _run_storage_transfer_command(
+        self,
+        command: list[str],
+        *,
+        config: Path,
+        file_name: str,
+        progress_callback: Callable[[dict[str, object]], None] | None,
+        log_prefix: str,
+        failure_message: str,
+    ) -> None:
+        full_command = [
+            *command,
+            "--config", str(config),
+            "--log-level", "NOTICE",
+            "--stats", "1s",
+            "--stats-log-level", "NOTICE",
+            "--use-json-log",
+        ]
+        transfer_output = self._transfer_log_callback(
+            progress_callback,
+            file_name=file_name,
+            file_size=None,
+            log_callback=self.log_callback,
         )
-        for entry in children:
-            child_relative = str(entry.get("_relative_path") or "")
-            if child_relative == relative_path or child_relative.startswith(relative_path + "/"):
-                normalized = child_relative
-            else:
-                normalized = relative_path + "/" + child_relative
-            child = dict(entry)
-            child["_relative_path"] = normalized
-            snapshot.append(child)
-        return snapshot
+        try:
+            result = self.runner.run(
+                full_command,
+                log_prefix=log_prefix,
+                output_callback=transfer_output,
+                output_filter=self._keep_non_stats_output_line,
+                stall_timeout_seconds=self.stall_timeout_seconds,
+                command_callback=self.command_callback,
+            )
+        except (TDLStalledError, TDLCommandError, OSError) as exc:
+            raise RcloneError(failure_message, code="RCLONE_OPERATION_FAILED") from exc
+        if result.returncode != 0:
+            raise RcloneError(failure_message, code="RCLONE_OPERATION_FAILED")
 
     def manage_storage_item(
         self,
@@ -1513,14 +1533,13 @@ class RcloneRunner:
                 part for part in (normalized_parent, source_name) if part
             )
             target_remote, target_relative = self._remote_path(destination, target_relative)
-            if is_dir and (
-                target_relative == source_relative
-                or target_relative.startswith(source_relative + "/")
+            if target_relative == source_relative or (
+                is_dir and target_relative.startswith(source_relative + "/")
             ):
                 raise RcloneError(
-                    "Folder tidak dapat dipindahkan ke dalam dirinya sendiri."
+                    "Item tidak dapat dipindahkan ke lokasi asalnya sendiri."
                     if action == "move"
-                    else "Folder tidak dapat disalin ke dalam dirinya sendiri.",
+                    else "Item tidak dapat disalin ke lokasi asalnya sendiri.",
                     code="RCLONE_TARGET_INVALID",
                 )
             parent_entries = self._list_storage_children(
@@ -1531,33 +1550,47 @@ class RcloneRunner:
                     "Nama tujuan rclone sudah ada.", code="RCLONE_TARGET_EXISTS"
                 )
 
+            self._verify_unique_source(
+                destination, source_relative, is_dir=is_dir, config=config
+            )
+
             if action == "move":
-                move_command = [
-                    "rclone", "moveto", source_remote, target_remote,
-                    "--ignore-existing",
-                    "--config", str(config),
-                    "--log-level", "NOTICE",
-                    "--stats", "1s",
-                    "--stats-log-level", "NOTICE",
-                    "--use-json-log",
-                ]
-                move_output = self._transfer_log_callback(
-                    progress_callback,
+                self._run_storage_transfer_command(
+                    ["rclone", "moveto", source_remote, target_remote, "--ignore-existing"],
+                    config=config,
                     file_name=source_name,
-                    file_size=None,
-                    log_callback=self.log_callback,
-                )
-                move_result = self.runner.run(
-                    move_command,
+                    progress_callback=progress_callback,
                     log_prefix="rclone-storage-manage-move",
-                    output_callback=move_output,
-                    output_filter=self._keep_non_stats_output_line,
-                    stall_timeout_seconds=self.stall_timeout_seconds,
-                    command_callback=self.command_callback,
+                    failure_message="rclone gagal memindahkan item.",
                 )
-                if move_result.returncode != 0:
+                committed = self._list_storage_children(
+                    destination_remote, config, log_prefix="rclone-storage-manage-verify"
+                )
+                if not any(
+                    str(item.get("Name") or "") == source_name
+                    and (item.get("IsDir") is True) == is_dir
+                    for item in committed
+                ):
                     raise RcloneError(
-                        "rclone gagal memindahkan item.", code="RCLONE_OPERATION_FAILED"
+                        "Hasil pemindahan remote belum dapat dipastikan.",
+                        code="RCLONE_OPERATION_AMBIGUOUS",
+                    )
+                source_parent_remote, _ = self._remote_path(
+                    destination, source_relative.rpartition("/")[0]
+                )
+                remaining_sources = self._list_storage_children(
+                    source_parent_remote,
+                    config,
+                    log_prefix="rclone-storage-manage-verify-source",
+                )
+                if any(
+                    str(item.get("Name") or "") == source_name
+                    and (item.get("IsDir") is True) == is_dir
+                    for item in remaining_sources
+                ):
+                    raise RcloneError(
+                        "Nama tujuan dibuat bersamaan; pemindahan dibatalkan.",
+                        code="RCLONE_TARGET_EXISTS",
                     )
                 return {
                     "action": "move",
@@ -1567,11 +1600,6 @@ class RcloneRunner:
                     "cleanup_status": "deleted",
                 }
 
-            before_entries = self._source_snapshot(
-                destination, source_relative, source_remote,
-                is_dir=is_dir, config=config,
-            )
-
             stage_name = f".tme3bot-stage-{uuid.uuid4().hex}"
             stage_relative = "/".join(
                 part for part in (normalized_parent, stage_name) if part
@@ -1579,30 +1607,18 @@ class RcloneRunner:
             stage_remote, _ = self._remote_path(destination, stage_relative)
             transfer_command = [
                 "rclone", "copy" if is_dir else "copyto", source_remote, stage_remote,
-                "--config", str(config), "--log-level", "NOTICE", "--stats", "1s",
-                "--stats-log-level", "NOTICE", "--use-json-log",
             ]
             if is_dir:
                 transfer_command.append("--create-empty-src-dirs")
-            transfer_output = self._transfer_log_callback(
-                progress_callback,
-                file_name=source_name,
-                file_size=None,
-                log_callback=self.log_callback,
-            )
             try:
-                result = self.runner.run(
+                self._run_storage_transfer_command(
                     transfer_command,
+                    config=config,
+                    file_name=source_name,
+                    progress_callback=progress_callback,
                     log_prefix="rclone-storage-manage-copy",
-                    output_callback=transfer_output,
-                    output_filter=self._keep_non_stats_output_line,
-                    stall_timeout_seconds=self.stall_timeout_seconds,
-                    command_callback=self.command_callback,
+                    failure_message="rclone gagal menyalin item.",
                 )
-                if result.returncode != 0:
-                    raise RcloneError(
-                        "rclone gagal menyalin item.", code="RCLONE_OPERATION_FAILED"
-                    )
                 self._run_storage_command(
                     [
                         "rclone", "moveto", stage_remote, target_remote,

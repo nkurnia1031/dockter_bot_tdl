@@ -77,11 +77,14 @@
     return checked.error ? '/workspace' : checked.path;
   }
 
+  let lastBrowsedFolder = '/workspace';
+
   function initModalState() {
     const chosenWorker = pickInitialWorker(workers);
     const savedDir = readSavedFolder(chosenWorker);
     selectedWorker = chosenWorker;
     selectedFolders = [];
+    lastBrowsedFolder = savedDir;
     browsedFolder = savedDir;
     initialFolder = savedDir;
     subfolder = '';
@@ -106,6 +109,16 @@
     }
   });
 
+  $effect(() => {
+    const currentDir = browsedFolder;
+    if (currentDir !== lastBrowsedFolder) {
+      lastBrowsedFolder = currentDir;
+      untrack(() => {
+        selectedFolders = [];
+      });
+    }
+  });
+
   let selectedWorkerEnabled = $derived(
     Boolean(selectedWorker && workers.some((w) => w.name === selectedWorker && w.enabled !== false))
   );
@@ -116,6 +129,7 @@
   function handleWorkerChange() {
     const nextDir = readSavedFolder(selectedWorker);
     selectedFolders = [];
+    lastBrowsedFolder = nextDir;
     browsedFolder = nextDir;
     initialFolder = nextDir;
     localError = '';

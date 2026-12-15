@@ -270,6 +270,7 @@ describe('PikpakShareImportPanel split-screen UX', () => {
     expect(folderButton).toBeTruthy();
 
     postMock.mockClear();
+    await fireEvent.click(screen.getByRole('button', { name: 'Pilih' }));
     await fireEvent.click(folderButton!);
 
     // Clicking the folder must only browse into /workspace/biasa, NOT trigger shares/import

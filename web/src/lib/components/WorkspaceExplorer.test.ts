@@ -54,7 +54,7 @@ describe('WorkspaceExplorer', () => {
     });
   });
 
-  it('uses explicit type=button on all buttons and clears stale single-mode selection on navigation', async () => {
+  it('uses explicit type=button on all buttons and preserves explicit selection across navigation for standalone callers', async () => {
     const fetcher = vi.fn(async (input: string) => {
       const path = new URL(input, 'https://ui.test').searchParams.get('path');
       if (path === '/workspace/media') {
@@ -94,8 +94,8 @@ describe('WorkspaceExplorer', () => {
 
     await fireEvent.click(mediaText.closest('button')!);
     expect(await screen.findByText('/workspace/media')).toBeTruthy();
-    // Navigating into /workspace/media in single mode must clear the stale /workspace chip
-    expect(screen.queryByRole('button', { name: '/workspace ×' })).toBeNull();
+    // Navigating to inspect another folder preserves standalone selection
+    expect(screen.getByRole('button', { name: '/workspace ×' })).toBeTruthy();
     expect(onSubmit).not.toHaveBeenCalled();
 
     form.remove();
