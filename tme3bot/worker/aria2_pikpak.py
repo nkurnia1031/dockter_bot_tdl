@@ -1380,6 +1380,7 @@ class Aria2PikpakDownloads:
                     "total_files": 0,
                     "done_tasks": 0,
                     "error_count": 0,
+                    "cancelled_count": 0,
                     "cleaned_tasks": 0,
                     "cleanup_pending_count": 0,
                     "cleanup_error_count": 0,
@@ -1427,6 +1428,8 @@ class Aria2PikpakDownloads:
                 entry["resumable_count"] += 1
             if status in {"error", "captcha_blocked"}:
                 entry["error_count"] += 1
+            if status == "cancelled":
+                entry["cancelled_count"] += 1
             if status not in {"complete", "skipped", "cancelled"}:
                 entry["cancellable_count"] += 1
                 entry["all_terminal"] = False
@@ -1455,6 +1458,7 @@ class Aria2PikpakDownloads:
                 "total_files": 0,
                 "done_tasks": 0,
                 "error_count": 0,
+                "cancelled_count": 0,
                 "cleaned_tasks": 0,
                 "cleanup_pending_count": 0,
                 "cleanup_error_count": 0,
@@ -1508,6 +1512,7 @@ class Aria2PikpakDownloads:
                     "sample_names": list(entry["sample_names"]),
                     "done_tasks": entry["done_tasks"],
                     "error_count": entry["error_count"],
+                    "cancelled_count": entry["cancelled_count"],
                     "cleaned_tasks": entry["cleaned_tasks"],
                     "cleanup_pending_count": entry["cleanup_pending_count"],
                     "cleanup_error_count": entry["cleanup_error_count"],

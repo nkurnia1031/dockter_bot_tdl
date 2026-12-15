@@ -2854,6 +2854,98 @@ class SqliteJobRepository:
             )
             return replace(job, progress=progress), True
 
+    def recover_false_absent_pikpak_job(
+        self,
+        job_id: str,
+        *,
+        status: JobStatus,
+        progress: dict[str, Any],
+        result: dict[str, Any] | None = None,
+    ) -> Job | None:
+        """Recover a pikpak_download job falsely cancelled as WORKER_JOB_NOT_ACTIVE."""
+        if status not in {JobStatus.RUNNING, JobStatus.PAUSED, JobStatus.SUCCEEDED}:
+            return None
+        now = datetime.now(timezone.utc)
+        with self._db() as db:
+            row = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            job = self._job(row)
+            if (
+                job is None
+                or job.kind != "pikpak_download"
+                or job.status != JobStatus.CANCELLED
+                or str((job.error or {}).get("code") or "") != "WORKER_JOB_NOT_ACTIVE"
+            ):
+                return None
+            max_seq_row = db.execute(
+                "SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM job_events WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            next_seq = max(int(job.progress_sequence or 0), int(max_seq_row["max_seq"] or 0)) + 1
+            merged_progress = {**(job.progress or {}), **(progress or {})}
+            merged_progress.pop("worker_confirmation", None)
+            merged_progress.pop("worker_confirmed_absent", None)
+            merged_progress.pop("stale_seconds", None)
+            merged_progress.pop("worker_boot_id", None)
+            merged_progress.pop("worker_started_at", None)
+            merged_progress.pop("terminal_phase", None)
+            merged_progress.pop("finished_at", None)
+            if status.terminal:
+                merged_progress["terminal_phase"] = status.value
+                merged_progress["finished_at"] = now.isoformat()
+            compacted_result = (
+                compact_job_result(job.kind, status, job.payload, result)
+                if status.terminal
+                else result
+            )
+            db.execute(
+                """
+                INSERT INTO job_events(
+                    job_id, sequence, status, event_type, progress, result,
+                    error, created_at
+                ) VALUES(?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    job_id,
+                    next_seq,
+                    status.value,
+                    "pikpak.recovered_from_false_absent",
+                    _dump(merged_progress),
+                    _dump(compacted_result) if compacted_result is not None else None,
+                    now.isoformat(),
+                ),
+            )
+            db.execute(
+                """
+                UPDATE jobs
+                SET status = ?, progress = ?, result = ?, error = NULL,
+                    progress_sequence = MAX(progress_sequence, ?), updated_at = ?,
+                    terminal_at = CASE WHEN ? IN ('succeeded','failed','cancelled') THEN ? ELSE NULL END
+                WHERE id = ?
+                """,
+                (
+                    status.value,
+                    _dump(merged_progress),
+                    _dump(compacted_result) if compacted_result is not None else None,
+                    next_seq,
+                    now.isoformat(),
+                    status.value,
+                    now.isoformat() if status.terminal else None,
+                    job_id,
+                ),
+            )
+            if status.terminal:
+                compact_terminal_job_events_in_transaction(
+                    db,
+                    job_id,
+                    kind=job.kind,
+                    status=status,
+                    error=None,
+                    terminal_sequence=next_seq,
+                )
+                self._prune_terminal_history_in_transaction(db)
+            updated_row = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._job(updated_row)
+
     def update_result(self, job_id: str, result: dict[str, Any]) -> Job:
         """Update a terminal job's result without changing its lifecycle state."""
         now = datetime.now(timezone.utc).isoformat()

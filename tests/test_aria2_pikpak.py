@@ -1030,5 +1030,284 @@ class Aria2PikpakAutoTrashTests(unittest.TestCase):
                     executor._trash_pikpak_entries("acc-1", ["f1"])
 
 
+class PikpakJobRecoveryTests(unittest.TestCase):
+    def test_recover_stale_jobs_skips_pikpak_download_jobs(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from tme3bot.application.control_plane import ControlPlane
+        from tme3bot.domain.models import Job, JobStatus
+        from tme3bot.infrastructure.job_store import SqliteJobRepository
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = SqliteJobRepository(Path(tmp) / "storage.db")
+            old_ts = datetime.now(timezone.utc) - timedelta(minutes=10)
+            job = Job(
+                id="pp-active-1",
+                kind="pikpak_download",
+                profile="default",
+                actor_user_id=1,
+                worker="bot.worker1.naufix.space",
+                status=JobStatus.RUNNING,
+                payload={"source": "share_import", "share_id": "SH1", "batch_id": "b1", "file_ids": ["f1"]},
+                progress={"phase": "downloading"},
+                created_at=old_ts,
+                updated_at=old_ts,
+            )
+            jobs.create(job)
+
+            cp = ControlPlane.__new__(ControlPlane)
+            cp.jobs = jobs
+            cp._stale_job_lock = __import__("threading").RLock()
+            cp._absent_job_checks = {}
+            cp._stale_cancel_requested = {}
+            cp._high_latency_cancel_attempts = {}
+            cp._worker_active_snapshot_cache = {}
+            cp.job_absence_check_after_seconds = 30.0
+            cp.job_absence_confirm_seconds = 10.0
+            cp._worker_active_jobs_reader = lambda _w: {
+                "authoritative": True,
+                "boot_id": "boot-1",
+                "started_at": old_ts.isoformat(),
+                "active_job_ids": [],
+                "pending_outbox_job_ids": [],
+            }
+            cp._worker_probe = lambda _w: True
+            cp._refresh_worker_unresponsive_state = lambda _w: None
+
+            cp._recover_stale_jobs()
+            cancelled = cp._cancel_absent_worker_job(
+                job,
+                now=datetime.now(timezone.utc),
+                age_seconds=600.0,
+                boot_id="boot-1",
+                started_at=old_ts.isoformat(),
+            )
+            self.assertFalse(cancelled)
+            current = jobs.get("pp-active-1")
+            self.assertIsNotNone(current)
+            self.assertEqual(current.status, JobStatus.RUNNING)
+
+    def test_sync_pikpak_worker_batches_recovers_false_absent_job_and_restores_import_status(self) -> None:
+        from types import SimpleNamespace
+        from tme3bot.application.pikpak_jobs import share_import_status, sync_pikpak_worker_batches
+        from tme3bot.domain.models import Job, JobEvent, JobStatus
+        from tme3bot.infrastructure.job_store import SqliteJobRepository
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = SqliteJobRepository(Path(tmp) / "storage.db")
+            # 1) Job falsely cancelled by WORKER_JOB_NOT_ACTIVE
+            jobs.create(
+                Job(
+                    id="pp-false-cancel",
+                    kind="pikpak_download",
+                    profile="default",
+                    actor_user_id=1,
+                    worker="bot.worker1.naufix.space",
+                    status=JobStatus.RUNNING,
+                    payload={
+                        "source": "share_import",
+                        "share_id": "SH_RECOVER",
+                        "batch_id": "batch-recover",
+                        "account_id": "acc-1",
+                        "account_label": "Acc 1",
+                        "file_ids": ["fid-1", "fid-2"],
+                        "selected_names": ["187", "186"],
+                    },
+                    progress={"phase": "downloading"},
+                )
+            )
+            jobs.append_event(
+                JobEvent(
+                    job_id="pp-false-cancel",
+                    sequence=2,
+                    status=JobStatus.CANCELLED,
+                    event_type="worker_job_absent",
+                    progress={"phase": "cancelled", "worker_confirmed_absent": True},
+                    error={"code": "WORKER_JOB_NOT_ACTIVE", "message": "absent"},
+                )
+            )
+            # 2) Manually cancelled job must NOT be recovered
+            jobs.create(
+                Job(
+                    id="pp-manual-cancel",
+                    kind="pikpak_download",
+                    profile="default",
+                    actor_user_id=1,
+                    worker="bot.worker1.naufix.space",
+                    status=JobStatus.RUNNING,
+                    payload={
+                        "source": "share_import",
+                        "share_id": "SH_RECOVER",
+                        "batch_id": "batch-manual",
+                        "account_id": "acc-1",
+                        "account_label": "Acc 1",
+                        "file_ids": ["fid-manual"],
+                        "selected_names": ["199"],
+                    },
+                    progress={"phase": "downloading"},
+                )
+            )
+            jobs.append_event(
+                JobEvent(
+                    job_id="pp-manual-cancel",
+                    sequence=2,
+                    status=JobStatus.CANCELLED,
+                    event_type="pikpak.cancelled",
+                    progress={"phase": "cancelled"},
+                )
+            )
+
+            ctx = SimpleNamespace(control_plane=SimpleNamespace(jobs=jobs))
+            self.assertEqual(share_import_status(ctx, "SH_RECOVER")["imported_file_ids"], [])
+
+            live_batches = [
+                {
+                    "batch_id": "batch-recover",
+                    "account_id": "acc-1",
+                    "target_dir": "/workspace/aria2",
+                    "total_files": 26,
+                    "total_folders": 26,
+                    "done_tasks": 26,
+                    "error_count": 0,
+                    "total_bytes": 1000,
+                    "completed_bytes": 1000,
+                    "download_speed": 0,
+                    "percent": 100,
+                    "has_active": False,
+                    "pausable_count": 0,
+                    "resumable_count": 0,
+                    "cancellable_count": 0,
+                    "all_terminal": True,
+                },
+                {
+                    "batch_id": "batch-manual",
+                    "account_id": "acc-1",
+                    "target_dir": "/workspace/aria2",
+                    "total_files": 1,
+                    "total_folders": 1,
+                    "done_tasks": 1,
+                    "error_count": 0,
+                    "total_bytes": 100,
+                    "completed_bytes": 100,
+                    "download_speed": 0,
+                    "percent": 100,
+                    "has_active": False,
+                    "pausable_count": 0,
+                    "resumable_count": 0,
+                    "cancellable_count": 0,
+                    "all_terminal": True,
+                },
+            ]
+            sync_pikpak_worker_batches(ctx, "bot.worker1.naufix.space", live_batches, service=None)
+
+            recovered = jobs.get("pp-false-cancel")
+            self.assertEqual(recovered.status, JobStatus.SUCCEEDED)
+            self.assertIsNone(recovered.error)
+            self.assertEqual(recovered.result["total_files"], 26)
+            self.assertEqual(recovered.progress.get("terminal_phase"), "succeeded")
+
+            manual = jobs.get("pp-manual-cancel")
+            self.assertEqual(manual.status, JobStatus.CANCELLED)
+
+            status_after = share_import_status(ctx, "SH_RECOVER")
+            self.assertEqual(status_after["imported_file_ids"], ["fid-1", "fid-2"])
+
+            # 3) Worker-cancelled batch must NOT recover to SUCCEEDED; active batch recovers to RUNNING
+            jobs.create(
+                Job(
+                    id="pp-worker-cancelled",
+                    kind="pikpak_download",
+                    profile="default",
+                    actor_user_id=1,
+                    worker="bot.worker1.naufix.space",
+                    status=JobStatus.RUNNING,
+                    payload={"source": "share_import", "share_id": "SH_RECOVER", "batch_id": "batch-wc", "file_ids": ["fid-wc"]},
+                    progress={"phase": "downloading"},
+                )
+            )
+            jobs.append_event(
+                JobEvent(
+                    job_id="pp-worker-cancelled",
+                    sequence=2,
+                    status=JobStatus.CANCELLED,
+                    event_type="worker_job_absent",
+                    progress={"phase": "cancelled", "terminal_phase": "cancelled"},
+                    error={"code": "WORKER_JOB_NOT_ACTIVE", "message": "absent"},
+                )
+            )
+            jobs.create(
+                Job(
+                    id="pp-still-running",
+                    kind="pikpak_download",
+                    profile="default",
+                    actor_user_id=1,
+                    worker="bot.worker1.naufix.space",
+                    status=JobStatus.RUNNING,
+                    payload={"source": "share_import", "share_id": "SH_RECOVER", "batch_id": "batch-run", "file_ids": ["fid-run"]},
+                    progress={"phase": "downloading"},
+                )
+            )
+            jobs.append_event(
+                JobEvent(
+                    job_id="pp-still-running",
+                    sequence=2,
+                    status=JobStatus.CANCELLED,
+                    event_type="worker_job_absent",
+                    progress={"phase": "cancelled", "terminal_phase": "cancelled", "finished_at": "2026-12-15T10:00:00+00:00"},
+                    error={"code": "WORKER_JOB_NOT_ACTIVE", "message": "absent"},
+                )
+            )
+            sync_pikpak_worker_batches(
+                ctx,
+                "bot.worker1.naufix.space",
+                [
+                    {
+                        "batch_id": "batch-wc",
+                        "account_id": "acc-1",
+                        "target_dir": "/workspace/aria2",
+                        "total_files": 2,
+                        "total_folders": 1,
+                        "done_tasks": 2,
+                        "error_count": 0,
+                        "cancelled_count": 1,
+                        "total_bytes": 100,
+                        "completed_bytes": 50,
+                        "download_speed": 0,
+                        "percent": 50,
+                        "has_active": False,
+                        "pausable_count": 0,
+                        "resumable_count": 0,
+                        "cancellable_count": 0,
+                        "all_terminal": True,
+                    },
+                    {
+                        "batch_id": "batch-run",
+                        "account_id": "acc-1",
+                        "target_dir": "/workspace/aria2",
+                        "total_files": 10,
+                        "total_folders": 1,
+                        "done_tasks": 3,
+                        "error_count": 0,
+                        "cancelled_count": 0,
+                        "total_bytes": 1000,
+                        "completed_bytes": 300,
+                        "download_speed": 100,
+                        "percent": 30,
+                        "has_active": True,
+                        "pausable_count": 1,
+                        "resumable_count": 0,
+                        "cancellable_count": 7,
+                        "all_terminal": False,
+                    },
+                ],
+                service=None,
+            )
+            self.assertEqual(jobs.get("pp-worker-cancelled").status, JobStatus.CANCELLED)
+            running_recovered = jobs.get("pp-still-running")
+            self.assertEqual(running_recovered.status, JobStatus.RUNNING)
+            self.assertIsNone(running_recovered.error)
+            self.assertNotIn("terminal_phase", running_recovered.progress)
+            self.assertNotIn("finished_at", running_recovered.progress)
+
+
 if __name__ == "__main__":
     unittest.main()

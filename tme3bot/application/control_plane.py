@@ -4217,7 +4217,7 @@ class ControlPlane:
     ) -> bool:
         with self._stale_job_lock:
             current = self.jobs.get(job.id)
-            if current is None or current.status.terminal:
+            if current is None or current.status.terminal or current.kind == "pikpak_download":
                 self._absent_job_checks.pop(job.id, None)
                 return False
             if (
@@ -4310,6 +4310,8 @@ class ControlPlane:
                 offset=0,
                 limit=1000,
             ):
+                if job.kind == "pikpak_download":
+                    continue
                 if (
                     status == JobStatus.PAUSED.value
                     and str((job.progress or {}).get("pause_kind") or "") != "worker"

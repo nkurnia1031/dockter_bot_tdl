@@ -1301,30 +1301,68 @@ def sync_pikpak_worker_batches(
         batch["selected_count"] = selected_count
         if linked_job is not None:
             batch["job_id"] = linked_job.id
-            if not linked_job.status.terminal and store is not None:
+            if store is not None:
                 target_status = _target_status_for_batch(batch)
                 next_progress = _batch_to_progress(batch, account_label=acc_label)
-                try:
-                    updated_job = _append_state(
-                        store,
-                        linked_job.id,
-                        target_status,
-                        "pikpak.sync",
-                        progress=next_progress,
-                        result={
-                            "batch_id": bid,
-                            "total_files": batch.get("total_files", 0),
-                            "total_folders": batch.get("total_folders", 0),
-                        }
-                        if target_status == JobStatus.SUCCEEDED
-                        else None,
+                batch_result = (
+                    {
+                        "batch_id": bid,
+                        "total_files": batch.get("total_files", 0),
+                        "total_folders": batch.get("total_folders", 0),
+                    }
+                    if target_status == JobStatus.SUCCEEDED
+                    else None
+                )
+                synced_job: Job | None = None
+                if not linked_job.status.terminal:
+                    try:
+                        synced_job = _append_state(
+                            store,
+                            linked_job.id,
+                            target_status,
+                            "pikpak.sync",
+                            progress=next_progress,
+                            result=batch_result,
+                        )
+                    except Exception:
+                        pass
+                elif (
+                    linked_job.status == JobStatus.CANCELLED
+                    and str((linked_job.error or {}).get("code") or "") == "WORKER_JOB_NOT_ACTIVE"
+                    and hasattr(store, "recover_false_absent_pikpak_job")
+                ):
+                    total_files = int(batch.get("total_files") or 0)
+                    done_tasks = int(batch.get("done_tasks") or 0)
+                    error_count = int(batch.get("error_count") or 0)
+                    cancelled_count = int(batch.get("cancelled_count") or 0)
+                    can_recover = (
+                        target_status in {JobStatus.RUNNING, JobStatus.PAUSED}
+                        or (
+                            target_status == JobStatus.SUCCEEDED
+                            and error_count == 0
+                            and cancelled_count == 0
+                            and total_files > 0
+                            and done_tasks >= total_files
+                        )
                     )
-                    if is_terabox and updated_job is not None and updated_job.status.terminal:
-                        terabox_service = getattr(context, "terabox_share_service", None)
-                        if terabox_service is not None:
-                            terabox_service.store.delete_download_context(bid)
-                except Exception:
-                    pass
+                    if can_recover:
+                        try:
+                            synced_job = store.recover_false_absent_pikpak_job(
+                                linked_job.id,
+                                status=target_status,
+                                progress=next_progress,
+                                result=batch_result,
+                            )
+                        except Exception as exc:
+                            LOGGER.warning(
+                                "Failed to recover false-absent pikpak job (job=%s, error=%s)",
+                                linked_job.id,
+                                type(exc).__name__,
+                            )
+                if is_terabox and synced_job is not None and synced_job.status.terminal:
+                    terabox_service = getattr(context, "terabox_share_service", None)
+                    if terabox_service is not None:
+                        terabox_service.store.delete_download_context(bid)
         enriched.append(batch)
 
     cutoff = utc_now() - timedelta(hours=24)
