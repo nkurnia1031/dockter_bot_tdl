@@ -457,8 +457,9 @@ def run_backend(config: AppConfig) -> None:
             log_level=config.log_level.lower(),
         )
     finally:
-        if context.getlink_runner is not None:
-            context.getlink_runner.shutdown(wait=False)
+        getlink_runner = getattr(context, "getlink_runner", None)
+        if getlink_runner is not None:
+            getlink_runner.shutdown(wait=False)
         if context.database_compaction_service is not None:
             context.database_compaction_service.stop()
         if context.worker_health_monitor is not None:
