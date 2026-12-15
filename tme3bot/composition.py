@@ -20,7 +20,9 @@ from tme3bot.database_paths import ensure_private_directory
 from tme3bot.infrastructure.auth import BotAuthService, SqliteAuthRepository
 from tme3bot.infrastructure.activity_journal import ActivityJournalStore
 from tme3bot.infrastructure.database_compaction import DatabaseCompactionService
+from tme3bot.application.getlink_runner import GetlinkBackgroundRunner
 from tme3bot.infrastructure.decrypt_history_store import SqliteDecryptHistoryStore
+from tme3bot.infrastructure.getlink_job_store import SqliteGetlinkJobStore
 from tme3bot.infrastructure.pikpak_store import SqlitePikpakAccountStore
 from tme3bot.pikpak import PIKPAK_DRIVE_BASE_URL, PikpakAccountService, PikpakClient
 from tme3bot.infrastructure.device_auth import DeviceAuthService
@@ -94,6 +96,11 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         config.storage_db_file,
         config.state_file.parent / "runtime-settings" / "settings.key",
     )
+    getlink_job_store = SqliteGetlinkJobStore(
+        config.storage_db_file,
+        config.state_file.parent / "runtime-settings" / "settings.key",
+    )
+    getlink_runner = GetlinkBackgroundRunner(getlink_job_store)
     pikpak_service = PikpakAccountService(
         SqlitePikpakAccountStore(
             config.storage_db_file,
@@ -405,6 +412,8 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         runtime_readiness_store=runtime_readiness_store,
         activity_journal=activity_journal,
         decrypt_history_store=decrypt_history_store,
+        getlink_job_store=getlink_job_store,
+        getlink_runner=getlink_runner,
         pikpak_service=pikpak_service,
     )
     return context, scheduler
@@ -438,6 +447,8 @@ def run_backend(config: AppConfig) -> None:
             log_level=config.log_level.lower(),
         )
     finally:
+        if context.getlink_runner is not None:
+            context.getlink_runner.shutdown(wait=False)
         if context.database_compaction_service is not None:
             context.database_compaction_service.stop()
         if context.worker_health_monitor is not None:

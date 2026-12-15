@@ -71,16 +71,16 @@ describe('Decrypt page shortlink resolver', () => {
     expect(screen.getByText('Hasil dekripsi dimuat dari riwayat.')).toBeTruthy();
   });
 
-  it('shows an error when Getlink proxy returns an error response', async () => {
+  it('shows an error when Getlink job submit returns an error response', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
       const path = String(input);
       const method = (init?.method || 'GET').toUpperCase();
-      if (path.includes('/decrypt/history')) {
-        return new Response(JSON.stringify({ items: [], total: 0, next_offset: null }), { status: 200 });
+      if (path.includes('/decrypt/history') || path.includes('/decrypt/getlink/jobs?')) {
+        return new Response(JSON.stringify({ items: [], total: 0, active_count: 0, next_offset: null }), { status: 200 });
       }
-      if (path === '/api/v1/decrypt/getlink' && method === 'POST') {
+      if (path === '/api/v1/decrypt/getlink/jobs' && method === 'POST') {
         return new Response(JSON.stringify({
-          error: { code: 'GETLINK_URL_INVALID', message: 'URL harus berupa http:// atau https:// tanpa kredensial.' }
+          error: { code: 'GETLINK_URL_INVALID', message: 'Baris ke-1 bukan URL http:// atau https:// yang valid tanpa kredensial.' }
         }), { status: 422 });
       }
       return new Response(JSON.stringify({ items: [] }), { status: 200 });
@@ -90,23 +90,51 @@ describe('Decrypt page shortlink resolver', () => {
     await fireEvent.input(screen.getByLabelText('URL target'), { target: { value: 'ftp://bad.example/file' } });
     await fireEvent.click(screen.getByRole('button', { name: 'Jalankan Getlink' }));
 
-    expect(await screen.findByText('URL harus berupa http:// atau https:// tanpa kredensial.')).toBeTruthy();
+    expect(await screen.findByText('Baris ke-1 bukan URL http:// atau https:// yang valid tanpa kredensial.')).toBeTruthy();
   });
 
-  it('streams Getlink log, displays destination URL without auto-opening it, and sends CSRF header', async () => {
+  it('submits background Getlink job, shows succeeded destination URL in history without auto-opening it', async () => {
     const shortlink = 'https://pndk.to/opaque-code';
     const destination = 'https://files.example.test/book.zip';
-    const requests: { path: string; method: string; body?: Record<string, unknown>; headers?: HeadersInit }[] = [];
+    const requests: { path: string; method: string; body?: Record<string, unknown> }[] = [];
+    let submitted = false;
     vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
       const path = String(input);
       const method = (init?.method || 'GET').toUpperCase();
       const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
-      requests.push({ path, method, body, headers: init?.headers });
+      requests.push({ path, method, body });
       if (path.includes('/decrypt/history')) {
         return new Response(JSON.stringify({ items: [], total: 0, next_offset: null }), { status: 200 });
       }
-      if (path === '/api/v1/decrypt/getlink' && method === 'POST') {
-        return new Response(`Step 1: checking\nResult: ${destination}\n`, { status: 200 });
+      if (path === '/api/v1/decrypt/getlink/jobs' && method === 'POST') {
+        submitted = true;
+        return new Response(JSON.stringify({
+          items: [{
+            id: 'gl-1',
+            status: 'queued',
+            target_url: shortlink,
+            last_log_line: 'Menunggu antrean…',
+            created_at: '2026-12-15T10:00:00Z',
+            updated_at: '2026-12-15T10:00:00Z',
+          }]
+        }), { status: 202 });
+      }
+      if (path.includes('/decrypt/getlink/jobs?scope=active')) {
+        return new Response(JSON.stringify({ items: [], total: 0, active_count: 0, next_offset: null }), { status: 200 });
+      }
+      if (path.includes('/decrypt/getlink/jobs?scope=history')) {
+        const items = submitted
+          ? [{
+              id: 'gl-1',
+              status: 'succeeded',
+              target_url: shortlink,
+              final_url: destination,
+              created_at: '2026-12-15T10:00:00Z',
+              updated_at: '2026-12-15T10:00:05Z',
+              finished_at: '2026-12-15T10:00:05Z',
+            }]
+          : [];
+        return new Response(JSON.stringify({ items, total: items.length, active_count: 0, next_offset: null }), { status: 200 });
       }
       return new Response(JSON.stringify({}), { status: 200 });
     }));
@@ -119,9 +147,9 @@ describe('Decrypt page shortlink resolver', () => {
     const outputLink = await screen.findByRole('link', { name: destination });
     expect(outputLink.getAttribute('href')).toBe(destination);
     expect(outputLink.getAttribute('target')).toBe('_blank');
-    expect(requests.find((request) => request.path === '/api/v1/decrypt/getlink' && request.method === 'POST')?.body)
-      .toEqual({ url: shortlink });
-    expect(await screen.findByText('Proses Getlink selesai.')).toBeTruthy();
+    expect(requests.find((request) => request.path === '/api/v1/decrypt/getlink/jobs' && request.method === 'POST')?.body)
+      .toEqual({ urls: [shortlink] });
+    expect(await screen.findByText('Job Getlink ditambahkan ke antrean latar belakang.')).toBeTruthy();
     expect(open).not.toHaveBeenCalled();
   });
 });

@@ -1,42 +1,83 @@
 from __future__ import annotations
 
-import html
 import os
-import re
 import urllib.error
 import urllib.request
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 from fastapi import Depends, Query
 from fastapi.responses import StreamingResponse
 
 from tme3bot.api.schemas import DecryptHistoryCreateRequest
+from tme3bot.application.getlink_runner import (
+    GETLINK_MAX_BATCH_URLS,
+    sanitize_getlink_chunk,
+    validate_http_url,
+)
 from tme3bot.domain.models import DomainError
-
-_HTML_BREAK_RE = re.compile(r"<(?:br\s*/?|/p|/div|/li|/tr)>", re.IGNORECASE)
-_HTML_BLOCK_STRIP_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def _sanitize_getlink_chunk(text: str) -> str:
-    cleaned = _HTML_BLOCK_STRIP_RE.sub("", text)
-    cleaned = _HTML_BREAK_RE.sub("\n", cleaned)
-    cleaned = _HTML_TAG_RE.sub("", cleaned)
-    return html.unescape(cleaned)
+    return sanitize_getlink_chunk(text)
 
 
 def _validate_getlink_url(raw_url: str) -> str:
-    candidate = str(raw_url or "").strip()
-    if not candidate or len(candidate) > 4096:
-        raise DomainError("GETLINK_URL_INVALID", "URL tidak valid atau terlalu panjang.", status_code=422)
-    try:
-        parsed = urlparse(candidate)
-    except ValueError as exc:
-        raise DomainError("GETLINK_URL_INVALID", "Format URL tidak valid.", status_code=422) from exc
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
-        raise DomainError("GETLINK_URL_INVALID", "URL harus berupa http:// atau https:// tanpa kredensial.", status_code=422)
-    return candidate
+    validated = validate_http_url(raw_url)
+    if not validated:
+        raise DomainError(
+            "GETLINK_URL_INVALID",
+            "URL harus berupa http:// atau https:// yang valid tanpa kredensial.",
+            status_code=422,
+        )
+    return validated
+
+
+def _extract_getlink_batch_urls(body: dict[str, Any] | None) -> list[str]:
+    payload = body if isinstance(body, dict) else {}
+    raw_entries: list[str] = []
+    if isinstance(payload.get("urls"), list):
+        for entry in payload["urls"]:
+            for line in str(entry or "").splitlines():
+                stripped = line.strip()
+                if stripped:
+                    raw_entries.append(stripped)
+    if payload.get("url"):
+        for line in str(payload.get("url") or "").splitlines():
+            stripped = line.strip()
+            if stripped:
+                raw_entries.append(stripped)
+    if not raw_entries:
+        raise DomainError("GETLINK_URL_INVALID", "Tempel minimal satu URL terlebih dahulu.", status_code=422)
+    if len(raw_entries) > GETLINK_MAX_BATCH_URLS:
+        raise DomainError(
+            "GETLINK_BATCH_TOO_LARGE",
+            f"Maksimal {GETLINK_MAX_BATCH_URLS} URL dalam sekali kirim.",
+            status_code=422,
+        )
+    validated: list[str] = []
+    for idx, raw_url in enumerate(raw_entries, start=1):
+        clean = validate_http_url(raw_url)
+        if not clean:
+            raise DomainError(
+                "GETLINK_URL_INVALID",
+                f"Baris ke-{idx} bukan URL http:// atau https:// yang valid tanpa kredensial.",
+                status_code=422,
+            )
+        validated.append(clean)
+    return validated
+
+
+def _require_getlink_runner(context):
+    runner = getattr(context, "getlink_runner", None)
+    store = getattr(context, "getlink_job_store", None)
+    if runner is None or store is None:
+        raise DomainError(
+            "GETLINK_JOBS_UNAVAILABLE",
+            "Layanan antrean Getlink latar belakang belum tersedia.",
+            status_code=503,
+        )
+    return runner, store
 
 
 def register_decrypt_history(app, context, *, current_actor) -> None:
@@ -150,3 +191,62 @@ def register_decrypt_history(app, context, *, current_actor) -> None:
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.post("/api/v1/decrypt/getlink/jobs", status_code=202)
+    def submit_getlink_jobs(
+        body: dict[str, Any],
+        actor=Depends(current_actor),
+    ):
+        runner, _ = _require_getlink_runner(context)
+        urls = _extract_getlink_batch_urls(body)
+        items = runner.submit_batch(actor.telegram_user_id, urls)
+        return {"items": items}
+
+    @app.get("/api/v1/decrypt/getlink/jobs")
+    def list_getlink_jobs(
+        scope: str = Query("history", pattern="^(active|history)$"),
+        limit: int = Query(10, ge=1, le=100),
+        offset: int = Query(0, ge=0),
+        actor=Depends(current_actor),
+    ):
+        _, store = _require_getlink_runner(context)
+        actor_id = actor.telegram_user_id
+        active_count = store.count_active(actor_id)
+        if scope == "active":
+            items = store.list_active(actor_id, limit=limit, offset=offset)
+            total = active_count
+        else:
+            items = store.list_history(actor_id, limit=limit, offset=offset)
+            total = store.count_history(actor_id)
+        next_offset = offset + len(items) if offset + len(items) < total else None
+        return {
+            "items": items,
+            "total": total,
+            "active_count": active_count,
+            "next_offset": next_offset,
+        }
+
+    @app.post("/api/v1/decrypt/getlink/jobs/{job_id}/cancel")
+    def cancel_getlink_job(
+        job_id: str,
+        actor=Depends(current_actor),
+    ):
+        runner, _ = _require_getlink_runner(context)
+        item = runner.cancel(actor.telegram_user_id, job_id)
+        if item is None:
+            raise DomainError("GETLINK_JOB_NOT_FOUND", "Job Getlink tidak ditemukan.", status_code=404)
+        return {"item": item}
+
+    @app.post("/api/v1/decrypt/getlink/jobs/{job_id}/retry", status_code=202)
+    def retry_getlink_job(
+        job_id: str,
+        actor=Depends(current_actor),
+    ):
+        runner, _ = _require_getlink_runner(context)
+        try:
+            item = runner.retry(actor.telegram_user_id, job_id)
+        except ValueError as exc:
+            raise DomainError("GETLINK_JOB_NOT_RETRYABLE", str(exc), status_code=409) from exc
+        if item is None:
+            raise DomainError("GETLINK_JOB_NOT_FOUND", "Job Getlink tidak ditemukan.", status_code=404)
+        return {"item": item}

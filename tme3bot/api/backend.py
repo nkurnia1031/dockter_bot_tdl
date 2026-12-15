@@ -125,6 +125,8 @@ class BackendContext:
     runtime_readiness_store: Any = None
     activity_journal: Any = None
     decrypt_history_store: Any = None
+    getlink_job_store: Any = None
+    getlink_runner: Any = None
     pikpak_service: Any = None
 
 

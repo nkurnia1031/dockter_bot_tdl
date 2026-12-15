@@ -2,16 +2,29 @@
   import CryptoJS from 'crypto-js';
   import { onMount } from 'svelte';
   import { Check, ChevronLeft, ChevronRight, Clipboard, KeyRound, RotateCcw, ShieldCheck, Trash2, Link, RefreshCw, XCircle } from '@lucide/svelte';
-  import { api, csrf } from '$lib/api';
+  import { api } from '$lib/api';
 
   const PASSPHRASE = 'root';
   const EXAMPLE = 'a77894319ebfd94509a5db3c280d9aee30d8f20e48773993e3a07eda5632fcf4050a8da670fb4831a28b1f68f6cef20af063b32024485302';
   const DECRYPT_HISTORY_PAGE_SIZE = 5;
-  type DecryptHistoryPageToken = number | `ellipsis-${number}-${number}`;
+  const GETLINK_HISTORY_PAGE_SIZE = 5;
+  type HistoryPageToken = number | `ellipsis-${number}-${number}`;
   interface DecryptHistoryItem {
     id: string;
     result: string;
     created_at: string;
+  }
+  interface GetlinkJobItem {
+    id: string;
+    status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+    target_url: string;
+    final_url?: string | null;
+    last_log_line?: string | null;
+    error_message?: string | null;
+    error_log?: string | null;
+    created_at: string;
+    updated_at: string;
+    finished_at?: string | null;
   }
   interface SafelinkFormatter {
     stringify(params: CryptoJS.lib.CipherParams): string;
@@ -42,28 +55,34 @@
   let error = $state('');
   let notice = $state('');
   let copied = $state(false);
+
   let getlinkUrl = $state('');
-  let getlinkLog = $state('');
+  let getlinkSubmitting = $state(false);
   let getlinkError = $state('');
   let getlinkNotice = $state('');
-  let getlinkBusy = $state(false);
-  let getlinkCopied = $state(false);
-  let getlinkController: AbortController | null = null;
+  let getlinkActiveJobs = $state<GetlinkJobItem[]>([]);
+  let getlinkHistory = $state<GetlinkJobItem[]>([]);
+  let getlinkHistoryTotal = $state(0);
+  let getlinkHistoryPage = $state(1);
+  let getlinkHistoryLoading = $state(false);
+  let getlinkHistoryError = $state('');
+  let getlinkBusyJobIds = $state<string[]>([]);
+  let getlinkCopiedJobId = $state('');
+  let getlinkPollTimer: ReturnType<typeof setTimeout> | null = null;
+  let unmounted = false;
 
-  const getlinkFinalUrl = $derived.by(() => {
-    const matches = getlinkLog.match(/https?:\/\/[^\s<>"'`)\]]+/gi) || [];
-    for (let i = matches.length - 1; i >= 0; i -= 1) {
-      const candidate = httpLink(matches[i].replace(/[.,;:!?]+$/, ''));
-      if (candidate) return candidate;
-    }
-    return '';
-  });
   const plaintextLink = $derived(httpLink(plaintext));
   const decryptHistoryPageCount = $derived(
     Math.max(1, Math.ceil(decryptHistoryTotal / DECRYPT_HISTORY_PAGE_SIZE))
   );
   const decryptHistoryPageTokens = $derived(
-    getDecryptHistoryPageTokens(decryptHistoryPage, decryptHistoryPageCount)
+    getHistoryPageTokens(decryptHistoryPage, decryptHistoryPageCount)
+  );
+  const getlinkHistoryPageCount = $derived(
+    Math.max(1, Math.ceil(getlinkHistoryTotal / GETLINK_HISTORY_PAGE_SIZE))
+  );
+  const getlinkHistoryPageTokens = $derived(
+    getHistoryPageTokens(getlinkHistoryPage, getlinkHistoryPageCount)
   );
 
   function httpLink(value: string): string {
@@ -195,13 +214,13 @@
     }
   }
 
-  function getDecryptHistoryPageTokens(currentPage: number, pageCount: number): DecryptHistoryPageToken[] {
+  function getHistoryPageTokens(currentPage: number, pageCount: number): HistoryPageToken[] {
     const pages = new Set<number>([1, pageCount]);
     for (let page = currentPage - 1; page <= currentPage + 1; page += 1) {
       if (page >= 1 && page <= pageCount) pages.add(page);
     }
     const sortedPages = [...pages].sort((left, right) => left - right);
-    const tokens: DecryptHistoryPageToken[] = [];
+    const tokens: HistoryPageToken[] = [];
     sortedPages.forEach((page, index) => {
       if (index > 0) {
         const previous = sortedPages[index - 1];
@@ -215,6 +234,21 @@
   function formatHistoryDate(value: string): string {
     const date = new Date(value);
     return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  }
+
+  function getlinkStatusLabel(status: GetlinkJobItem['status']): string {
+    if (status === 'queued') return 'Antre';
+    if (status === 'running') return 'Berjalan';
+    if (status === 'succeeded') return 'Selesai';
+    if (status === 'cancelled') return 'Dibatalkan';
+    return 'Gagal';
+  }
+
+  function getlinkStatusBadgeClass(status: GetlinkJobItem['status']): string {
+    if (status === 'running') return 'badge running';
+    if (status === 'queued') return 'badge queued';
+    if (status === 'succeeded') return 'badge done';
+    return 'badge failed';
   }
 
   async function copyOutput() {
@@ -237,100 +271,191 @@
     notice = 'Contoh siap. Tekan Dekripsi untuk memprosesnya.';
   }
 
-  function requestKey() {
-    return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  function clearGetlinkPoll() {
+    if (getlinkPollTimer !== null) {
+      clearTimeout(getlinkPollTimer);
+      getlinkPollTimer = null;
+    }
+  }
+
+  function scheduleGetlinkPoll() {
+    clearGetlinkPoll();
+    if (unmounted || !getlinkActiveJobs.length) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    getlinkPollTimer = setTimeout(() => {
+      getlinkPollTimer = null;
+      void pollGetlinkActiveJobs();
+    }, 2000);
+  }
+
+  async function loadGetlinkActiveJobs(): Promise<void> {
+    const previousIds = new Set(getlinkActiveJobs.map((item) => item.id));
+    try {
+      const result = await api<{
+        items?: GetlinkJobItem[];
+        total?: number;
+        active_count?: number;
+      }>('/decrypt/getlink/jobs?scope=active&limit=50&offset=0');
+      const nextActive = result.items || [];
+      const nextIds = new Set(nextActive.map((item) => item.id));
+      const finishedCount = [...previousIds].filter((id) => !nextIds.has(id)).length;
+      getlinkActiveJobs = nextActive;
+      if (finishedCount > 0) {
+        void loadGetlinkHistory(1);
+      }
+      scheduleGetlinkPoll();
+    } catch {
+      // Keep existing active list if transient poll fails
+      scheduleGetlinkPoll();
+    }
+  }
+
+  async function pollGetlinkActiveJobs(): Promise<void> {
+    if (unmounted) return;
+    await loadGetlinkActiveJobs();
+  }
+
+  async function loadGetlinkHistory(page = getlinkHistoryPage): Promise<void> {
+    if (getlinkHistoryLoading) return;
+    const targetPage = Math.max(1, Math.floor(page));
+    const offset = (targetPage - 1) * GETLINK_HISTORY_PAGE_SIZE;
+    getlinkHistoryLoading = true;
+    try {
+      const result = await api<{
+        items?: GetlinkJobItem[];
+        total?: number;
+        active_count?: number;
+      }>(`/decrypt/getlink/jobs?scope=history&limit=${GETLINK_HISTORY_PAGE_SIZE}&offset=${offset}`);
+      getlinkHistory = result.items || [];
+      getlinkHistoryTotal = Number(result.total || 0);
+      getlinkHistoryPage = Math.min(
+        targetPage,
+        Math.max(1, Math.ceil(getlinkHistoryTotal / GETLINK_HISTORY_PAGE_SIZE))
+      );
+      getlinkHistoryError = '';
+      if (Number(result.active_count || 0) > 0 && getlinkActiveJobs.length === 0) {
+        void loadGetlinkActiveJobs();
+      }
+    } catch (cause) {
+      getlinkHistoryError = cause instanceof Error ? cause.message : 'Riwayat Getlink tidak dapat dimuat.';
+    } finally {
+      getlinkHistoryLoading = false;
+    }
   }
 
   async function runGetlink() {
-    if (getlinkBusy) return;
+    if (getlinkSubmitting) return;
     getlinkError = '';
     getlinkNotice = '';
-    getlinkCopied = false;
-    const target = getlinkUrl.trim();
-    if (!target) {
-      getlinkError = 'Tempel URL terlebih dahulu.';
+    const urls = getlinkUrl
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (!urls.length) {
+      getlinkError = 'Tempel minimal satu URL terlebih dahulu.';
       return;
     }
-    getlinkLog = '';
-    getlinkBusy = true;
-    const controller = new AbortController();
-    getlinkController = controller;
+    getlinkSubmitting = true;
     try {
-      const response = await fetch('/api/v1/decrypt/getlink', {
+      const result = await api<{ items?: GetlinkJobItem[] }>('/decrypt/getlink/jobs', {
         method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'tme3bot-web',
-          'x-csrf-token': csrf()
-        },
-        body: JSON.stringify({ url: target }),
-        signal: controller.signal
+        body: JSON.stringify({ urls })
       });
-      if (!response.ok) {
-        let message = `Permintaan Getlink gagal (${response.status}).`;
-        try {
-          const payload = await response.json();
-          if (payload?.error?.message) message = String(payload.error.message);
-        } catch {
-          // keep default status message
-        }
-        throw new Error(message);
+      const created = result.items || [];
+      getlinkUrl = '';
+      getlinkNotice = created.length > 1
+        ? `${created.length} job Getlink ditambahkan ke antrean latar belakang.`
+        : 'Job Getlink ditambahkan ke antrean latar belakang.';
+      if (created.length) {
+        const existingIds = new Set(getlinkActiveJobs.map((item) => item.id));
+        const fresh = created.filter((item) => !existingIds.has(item.id));
+        getlinkActiveJobs = [...getlinkActiveJobs, ...fresh];
       }
-      if (response.body && typeof response.body.getReader === 'function') {
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            getlinkLog += decoder.decode(value, { stream: true });
-          }
-        }
-        getlinkLog += decoder.decode();
-      } else {
-        getlinkLog = await response.text();
-      }
-      getlinkNotice = 'Proses Getlink selesai.';
+      await loadGetlinkActiveJobs();
+      await loadGetlinkHistory(1);
     } catch (cause) {
-      if (cause instanceof Error && cause.name === 'AbortError') {
-        getlinkNotice = 'Proses Getlink dibatalkan.';
-      } else {
-        getlinkError = cause instanceof Error ? cause.message : 'Gagal menjalankan Getlink.';
-      }
+      getlinkError = cause instanceof Error ? cause.message : 'Gagal menjalankan Getlink.';
     } finally {
-      if (getlinkController === controller) {
-        getlinkController = null;
-      }
-      getlinkBusy = false;
+      getlinkSubmitting = false;
     }
   }
 
-  function cancelGetlink() {
-    getlinkController?.abort();
+  async function cancelGetlinkJob(jobId: string) {
+    if (getlinkBusyJobIds.includes(jobId)) return;
+    getlinkBusyJobIds = [...getlinkBusyJobIds, jobId];
+    getlinkError = '';
+    try {
+      await api(`/decrypt/getlink/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
+      getlinkNotice = 'Job Getlink dibatalkan.';
+      await loadGetlinkActiveJobs();
+      await loadGetlinkHistory(1);
+    } catch (cause) {
+      getlinkError = cause instanceof Error ? cause.message : 'Gagal membatalkan job Getlink.';
+    } finally {
+      getlinkBusyJobIds = getlinkBusyJobIds.filter((id) => id !== jobId);
+    }
   }
 
-  async function copyGetlinkOutput() {
-    if (!getlinkFinalUrl) return;
+  async function retryGetlinkJob(jobId: string) {
+    if (getlinkBusyJobIds.includes(jobId)) return;
+    getlinkBusyJobIds = [...getlinkBusyJobIds, jobId];
+    getlinkError = '';
     try {
-      await navigator.clipboard.writeText(getlinkFinalUrl);
-      getlinkCopied = true;
+      await api(`/decrypt/getlink/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' });
+      getlinkNotice = 'Job Getlink dimasukkan kembali ke antrean.';
+      await loadGetlinkActiveJobs();
+      await loadGetlinkHistory(1);
+    } catch (cause) {
+      getlinkError = cause instanceof Error ? cause.message : 'Gagal mencoba ulang job Getlink.';
+    } finally {
+      getlinkBusyJobIds = getlinkBusyJobIds.filter((id) => id !== jobId);
+    }
+  }
+
+  async function copyGetlinkFinalUrl(jobId: string, url: string) {
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      getlinkCopiedJobId = jobId;
       getlinkNotice = 'URL tujuan disalin ke clipboard.';
-      window.setTimeout(() => getlinkCopied = false, 1800);
+      window.setTimeout(() => {
+        if (getlinkCopiedJobId === jobId) getlinkCopiedJobId = '';
+      }, 1800);
     } catch {
       getlinkError = 'Clipboard tidak dapat diakses. Pilih dan salin hasil secara manual.';
     }
   }
 
+  function appendPlaintextLinkToGetlink() {
+    if (!plaintextLink) return;
+    const current = getlinkUrl.trim();
+    getlinkUrl = current ? `${current}\n${plaintextLink}` : plaintextLink;
+  }
+
   onMount(() => {
-    const refresh = () => { void loadDecryptHistory(); };
+    unmounted = false;
+    const refresh = () => {
+      void loadDecryptHistory();
+      void loadGetlinkActiveJobs();
+      void loadGetlinkHistory();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && getlinkActiveJobs.length > 0) {
+        void loadGetlinkActiveJobs();
+      } else if (document.visibilityState === 'hidden') {
+        clearGetlinkPoll();
+      }
+    };
     window.addEventListener('tme3:data-mutated', refresh);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     void loadDecryptHistory();
+    void loadGetlinkActiveJobs();
+    void loadGetlinkHistory();
     return () => {
-      getlinkController?.abort();
+      unmounted = true;
+      clearGetlinkPoll();
       window.removeEventListener('tme3:data-mutated', refresh);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   });
 
@@ -479,31 +604,31 @@
     <div>
       <p class="eyebrow">GETLINK</p>
       <h2 id="getlink-title" class="mt-1 font-extrabold">Getlink</h2>
-      <p class="muted mt-1 max-w-2xl text-sm">Teruskan URL ke layanan Getlink melalui Gateway dan tampilkan log prosesnya secara langsung.</p>
+      <p class="muted mt-1 max-w-2xl text-sm">Jalankan satu atau banyak URL di latar belakang Gateway secara paralel, pantau satu baris log terbaru per job, dan buka kembali hasilnya dari riwayat.</p>
     </div>
+    <button class="button secondary" type="button" onclick={() => { void loadGetlinkActiveJobs(); void loadGetlinkHistory(); }} disabled={getlinkHistoryLoading}>
+      <RefreshCw size={15} class={getlinkHistoryLoading ? 'animate-spin' : ''}/>Muat ulang Getlink
+    </button>
   </div>
 
   <label class="mt-4 block text-sm font-bold" for="getlink-input">URL target</label>
+  <p class="muted mt-1 text-xs">Tempel satu URL per baris untuk mengirim beberapa job sekaligus. Anda dapat mengirim lagi saat job lain masih berjalan.</p>
   <textarea
     id="getlink-input"
     class="field mt-2 min-h-24 resize-y font-mono text-sm leading-6"
     bind:value={getlinkUrl}
-    maxlength="4096"
-    placeholder="https://..."
+    placeholder="https://...&#10;https://..."
     spellcheck="false"
     autocomplete="off"
     autocapitalize="off"
   ></textarea>
 
   <div class="mt-3 flex flex-wrap items-center gap-2">
-    <button class="button" type="button" onclick={runGetlink} disabled={getlinkBusy}>
-      <Link size={16} class={getlinkBusy ? 'animate-pulse' : ''}/>{getlinkBusy ? 'Memproses…' : 'Jalankan Getlink'}
+    <button class="button" type="button" onclick={runGetlink} disabled={getlinkSubmitting}>
+      <Link size={16} class={getlinkSubmitting ? 'animate-pulse' : ''}/>{getlinkSubmitting ? 'Mengirim…' : 'Jalankan Getlink'}
     </button>
-    {#if getlinkBusy}
-      <button class="button danger" type="button" onclick={cancelGetlink}><XCircle size={15}/>Batalkan</button>
-    {/if}
     {#if plaintextLink}
-      <button class="button secondary" type="button" onclick={() => { getlinkUrl = plaintextLink; }}>Pakai hasil dekripsi</button>
+      <button class="button secondary" type="button" onclick={appendPlaintextLinkToGetlink}>Pakai hasil dekripsi</button>
     {/if}
   </div>
 
@@ -511,28 +636,126 @@
   {#if getlinkNotice}<p class="mt-4 flex items-center gap-2 text-sm text-emerald-700 dark:text-emerald-300" role="status"><Check size={16}/>{getlinkNotice}</p>{/if}
 
   <div class="mt-6 border-t border-[var(--line)] pt-5">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div><h3 class="font-extrabold">Hasil URL tujuan</h3><p class="muted mt-1 text-xs">Tautan terakhir yang terdeteksi dari log Getlink.</p></div>
-      <button class="button secondary" type="button" onclick={copyGetlinkOutput} disabled={!getlinkFinalUrl}><Clipboard size={15}/>{getlinkCopied ? 'Tersalin' : 'Salin URL'}</button>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h3 class="font-extrabold">Job Getlink aktif</h3>
+      <span class="muted text-xs">{getlinkActiveJobs.length} aktif</span>
     </div>
-    {#if getlinkFinalUrl}
-      <a
-        class="mt-3 block break-all rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-4 font-mono text-sm leading-6 text-sky-700 underline decoration-sky-500/50 underline-offset-4 hover:text-sky-900 dark:text-sky-300 dark:hover:text-sky-100"
-        href={getlinkFinalUrl}
-        target="_blank"
-        rel="noopener noreferrer"
-      >{getlinkFinalUrl}</a>
+    {#if getlinkActiveJobs.length}
+      <div class="mt-3 space-y-2.5">
+        {#each getlinkActiveJobs as job (job.id)}
+          <article class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3" aria-label={`Job Getlink aktif ${job.target_url}`}>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex min-w-0 flex-1 items-center gap-2">
+                <span class={getlinkStatusBadgeClass(job.status)}>{getlinkStatusLabel(job.status)}</span>
+                <span class="truncate font-mono text-xs" title={job.target_url}>{job.target_url}</span>
+              </div>
+              <button
+                class="button danger shrink-0 !px-2.5 !py-1 text-xs"
+                type="button"
+                onclick={() => void cancelGetlinkJob(job.id)}
+                disabled={getlinkBusyJobIds.includes(job.id)}
+              >
+                <XCircle size={14}/>Batalkan
+              </button>
+            </div>
+            <p class="muted mt-2 truncate rounded-lg border border-[var(--line)] bg-[var(--panel-strong)] px-2.5 py-1.5 font-mono text-xs" title={job.last_log_line || ''}>
+              {job.last_log_line || 'Menunggu output…'}
+            </p>
+          </article>
+        {/each}
+      </div>
     {:else}
-      <p class="muted mt-3 rounded-xl border border-dashed border-[var(--line)] p-4 text-sm">URL tujuan muncul jika terdeteksi di log Getlink.</p>
+      <p class="muted mt-3 rounded-xl border border-dashed border-[var(--line)] p-4 text-center text-sm">Tidak ada job Getlink yang sedang berjalan.</p>
     {/if}
   </div>
 
   <div class="mt-6 border-t border-[var(--line)] pt-5">
-    <h3 class="font-extrabold">Log Getlink</h3>
-    {#if getlinkLog}
-      <pre class="mt-3 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-4 font-mono text-xs leading-6">{getlinkLog}</pre>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h3 class="font-extrabold">Riwayat Getlink</h3>
+        <p class="muted mt-0.5 text-xs">{getlinkHistory.length} dari {getlinkHistoryTotal} riwayat tersimpan</p>
+      </div>
+    </div>
+    {#if getlinkHistoryError}<p class="mt-3 text-sm text-rose-700 dark:text-rose-300" role="alert">{getlinkHistoryError}</p>{/if}
+    {#if getlinkHistory.length}
+      <div class="mt-3 space-y-2.5">
+        {#each getlinkHistory as item (item.id)}
+          <article class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex min-w-0 flex-1 items-center gap-2">
+                <span class={getlinkStatusBadgeClass(item.status)}>{getlinkStatusLabel(item.status)}</span>
+                <span class="muted text-xs">{formatHistoryDate(item.finished_at || item.updated_at)}</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#if item.status === 'succeeded' && item.final_url}
+                  <button
+                    class="button secondary !px-2.5 !py-1 text-xs"
+                    type="button"
+                    onclick={() => void copyGetlinkFinalUrl(item.id, item.final_url || '')}
+                  >
+                    <Clipboard size={13}/>{getlinkCopiedJobId === item.id ? 'Tersalin' : 'Salin URL'}
+                  </button>
+                {/if}
+                {#if item.status === 'failed' || item.status === 'cancelled'}
+                  <button
+                    class="button secondary !px-2.5 !py-1 text-xs"
+                    type="button"
+                    onclick={() => void retryGetlinkJob(item.id)}
+                    disabled={getlinkBusyJobIds.includes(item.id)}
+                  >
+                    <RotateCcw size={13}/>Coba lagi
+                  </button>
+                {/if}
+              </div>
+            </div>
+            <p class="muted mt-1.5 truncate font-mono text-xs" title={item.target_url}>Sumber: {item.target_url}</p>
+            {#if item.status === 'succeeded' && item.final_url && httpLink(item.final_url)}
+              <a
+                class="mt-2 block break-all rounded-lg border border-[var(--line)] bg-[var(--panel-strong)] p-2.5 font-mono text-xs leading-5 text-sky-700 underline decoration-sky-500/50 underline-offset-4 hover:text-sky-900 dark:text-sky-300 dark:hover:text-sky-100"
+                href={httpLink(item.final_url)}
+                target="_blank"
+                rel="noopener noreferrer"
+              >{item.final_url}</a>
+            {:else if item.error_message}
+              <p class="mt-2 rounded-lg border border-rose-300/80 bg-rose-50/70 p-2 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">{item.error_message}</p>
+            {/if}
+            {#if (item.status === 'failed' || item.status === 'cancelled') && item.error_log}
+              <details class="mt-2 rounded-lg border border-[var(--line)] bg-[var(--panel-strong)] p-2">
+                <summary class="muted cursor-pointer text-xs font-bold">Cuplikan Log Error</summary>
+                <pre class="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-5">{item.error_log}</pre>
+              </details>
+            {/if}
+          </article>
+        {/each}
+      </div>
+    {:else if getlinkHistoryLoading}
+      <p class="muted mt-3 text-sm" role="status">Memuat riwayat Getlink…</p>
     {:else}
-      <p class="muted mt-3 rounded-xl border border-dashed border-[var(--line)] p-4 text-sm">Log proses Getlink akan tampil di sini secara langsung.</p>
+      <p class="muted mt-3 rounded-xl border border-dashed border-[var(--line)] p-4 text-center text-sm">Belum ada riwayat Getlink tersimpan.</p>
+    {/if}
+    {#if getlinkHistoryPageCount > 1}
+      <nav class="mt-4 flex flex-wrap items-center justify-center gap-2" aria-label="Navigasi halaman riwayat Getlink">
+        <button class="button secondary" type="button" onclick={() => void loadGetlinkHistory(getlinkHistoryPage - 1)} disabled={getlinkHistoryLoading || getlinkHistoryPage <= 1} aria-label="Riwayat Getlink sebelumnya">
+          <ChevronLeft size={15}/>Sebelumnya
+        </button>
+        {#each getlinkHistoryPageTokens as token (`getlink-${token}`)}
+          {#if typeof token === 'number'}
+            <button
+              class={token === getlinkHistoryPage ? 'button' : 'button secondary'}
+              type="button"
+              onclick={() => void loadGetlinkHistory(token)}
+              disabled={getlinkHistoryLoading || token === getlinkHistoryPage}
+              aria-label={`Halaman Getlink ${token}`}
+              aria-current={token === getlinkHistoryPage ? 'page' : undefined}
+            >{token}</button>
+          {:else}
+            <span class="muted px-1" aria-hidden="true">…</span>
+          {/if}
+        {/each}
+        <button class="button secondary" type="button" onclick={() => void loadGetlinkHistory(getlinkHistoryPage + 1)} disabled={getlinkHistoryLoading || getlinkHistoryPage >= getlinkHistoryPageCount} aria-label="Riwayat Getlink berikutnya">
+          Berikutnya<ChevronRight size={15}/>
+        </button>
+      </nav>
     {/if}
   </div>
 </section>

@@ -286,6 +286,10 @@ _Avoid_: upload Storage, artifact Export, entri katalog cloud.
 JavaScript bookmark yang disalin operator dan dijalankan pada halaman Safelink yang sedang dibuka. Setiap klik memajukan paling banyak satu tahap; operator mengulanginya setelah halaman berpindah sampai URL akhir ditampilkan dan dapat disalin.
 _Avoid_: resolver otomatis seluruh tahap di worker.
 
+**Job Getlink**:
+Tugas resolusi tautan latar belakang di Gateway yang meneruskan satu URL target ke layanan Getlink, menampilkan satu baris log terbaru per job saat berjalan, dan menyimpan hasilnya secara terenkripsi per pengguna. Job sukses hanya menyimpan URL tujuan akhir; job gagal atau dibatalkan menyimpan cuplikan log error untuk debug dan dapat dicoba ulang.
+_Avoid_: streaming penuh di browser yang memblokir input lain, penyimpanan log panjang untuk job sukses.
+
 ## Utility
 
 **Kumpulan kandidat password arsip**:

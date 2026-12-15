@@ -116,7 +116,7 @@ describe('DecryptPage', () => {
     ).toBe('page'));
   });
 
-  it('streams Getlink logs from Gateway proxy and exposes detected destination URL', async () => {
+  it('submits multi-line background Getlink jobs, renders per-job single-line live log, and displays history actions', async () => {
     const requests: { url: string; method: string; body?: string; csrfToken?: string | null }[] = [];
     const writeText = vi.fn().mockResolvedValue(undefined);
     document.cookie = 'tme3_csrf=test-csrf; Path=/';
@@ -124,6 +124,34 @@ describe('DecryptPage', () => {
       configurable: true,
       value: { writeText },
     });
+
+    let activeJobs: Record<string, unknown>[] = [];
+    let historyJobs: Record<string, unknown>[] = [
+      {
+        id: 'gl-done-1',
+        status: 'succeeded',
+        target_url: 'https://pndk.to/done',
+        final_url: 'https://cdn.example.com/file.mp4',
+        last_log_line: null,
+        error_message: null,
+        error_log: null,
+        created_at: '2026-12-15T10:00:00Z',
+        updated_at: '2026-12-15T10:00:10Z',
+        finished_at: '2026-12-15T10:00:10Z',
+      },
+      {
+        id: 'gl-fail-1',
+        status: 'failed',
+        target_url: 'https://pndk.to/broken',
+        final_url: null,
+        last_log_line: 'Step 2 failed',
+        error_message: 'Tidak ada URL tujuan yang terdeteksi dari output Getlink.',
+        error_log: 'Step 1\nStep 2 failed',
+        created_at: '2026-12-15T09:59:00Z',
+        updated_at: '2026-12-15T09:59:10Z',
+        finished_at: '2026-12-15T09:59:10Z',
+      },
+    ];
 
     vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
       const url = String(input);
@@ -137,38 +165,81 @@ describe('DecryptPage', () => {
       if (url.startsWith('/api/v1/decrypt/history?')) {
         return new Response(JSON.stringify({ items: [], total: 0, next_offset: null }), { status: 200 });
       }
-      if (url === '/api/v1/decrypt/getlink' && method === 'POST') {
-        const encoder = new TextEncoder();
-        const stream = new ReadableStream({
-          start(controller) {
-            controller.enqueue(encoder.encode('Resolving...\n'));
-            controller.enqueue(encoder.encode('Final: https://cdn.example.com/file.mp4\n'));
-            controller.close();
-          }
-        });
-        return new Response(stream, { status: 200 });
+      if (url.startsWith('/api/v1/decrypt/getlink/jobs?scope=active')) {
+        return new Response(JSON.stringify({ items: activeJobs, total: activeJobs.length, active_count: activeJobs.length, next_offset: null }), { status: 200 });
+      }
+      if (url.startsWith('/api/v1/decrypt/getlink/jobs?scope=history')) {
+        return new Response(JSON.stringify({ items: historyJobs, total: historyJobs.length, active_count: activeJobs.length, next_offset: null }), { status: 200 });
+      }
+      if (url === '/api/v1/decrypt/getlink/jobs' && method === 'POST') {
+        activeJobs = [
+          {
+            id: 'gl-live-1',
+            status: 'running',
+            target_url: 'https://pndk.to/a',
+            final_url: null,
+            last_log_line: 'Step 2: bypass captcha…',
+            error_message: null,
+            error_log: null,
+            created_at: '2026-12-15T10:01:00Z',
+            updated_at: '2026-12-15T10:01:01Z',
+            finished_at: null,
+          },
+          {
+            id: 'gl-live-2',
+            status: 'queued',
+            target_url: 'https://pndk.to/b',
+            final_url: null,
+            last_log_line: 'Menunggu antrean…',
+            error_message: null,
+            error_log: null,
+            created_at: '2026-12-15T10:01:00Z',
+            updated_at: '2026-12-15T10:01:00Z',
+            finished_at: null,
+          },
+        ];
+        return new Response(JSON.stringify({ items: activeJobs }), { status: 202 });
+      }
+      if (url === '/api/v1/decrypt/getlink/jobs/gl-live-1/cancel' && method === 'POST') {
+        activeJobs = activeJobs.filter((item) => item.id !== 'gl-live-1');
+        return new Response(JSON.stringify({ item: { id: 'gl-live-1', status: 'cancelled' } }), { status: 200 });
+      }
+      if (url === '/api/v1/decrypt/getlink/jobs/gl-fail-1/retry' && method === 'POST') {
+        historyJobs = historyJobs.filter((item) => item.id !== 'gl-fail-1');
+        return new Response(JSON.stringify({ item: { id: 'gl-fail-1', status: 'queued' } }), { status: 202 });
       }
       return new Response(JSON.stringify({ items: [] }), { status: 200 });
     }));
 
     render(DecryptPage);
 
+    expect(await screen.findByRole('link', { name: 'https://cdn.example.com/file.mp4' })).toBeTruthy();
+    expect(screen.getByText('Cuplikan Log Error')).toBeTruthy();
+
     await fireEvent.input(screen.getByRole('textbox', { name: 'URL target' }), {
-      target: { value: 'https://pndk.to/example' },
+      target: { value: 'https://pndk.to/a\nhttps://pndk.to/b' },
     });
     await fireEvent.click(screen.getByRole('button', { name: 'Jalankan Getlink' }));
 
-    await waitFor(() => expect(requests).toContainEqual({
-      url: '/api/v1/decrypt/getlink',
-      method: 'POST',
-      body: JSON.stringify({ url: 'https://pndk.to/example' }),
+    expect(await screen.findByText('Step 2: bypass captcha…')).toBeTruthy();
+    expect(screen.getByText('Menunggu antrean…')).toBeTruthy();
+    expect(requests.find((r) => r.url === '/api/v1/decrypt/getlink/jobs' && r.method === 'POST')).toMatchObject({
+      body: JSON.stringify({ urls: ['https://pndk.to/a', 'https://pndk.to/b'] }),
       csrfToken: 'test-csrf',
-    }));
-    expect(await screen.findByText(/Resolving\.\.\./)).toBeTruthy();
-    const link = await screen.findByRole('link', { name: 'https://cdn.example.com/file.mp4' });
-    expect(link.getAttribute('href')).toBe('https://cdn.example.com/file.mp4');
+    });
 
     await fireEvent.click(screen.getByRole('button', { name: 'Salin URL' }));
     expect(writeText).toHaveBeenCalledWith('https://cdn.example.com/file.mp4');
+
+    const cancelButtons = screen.getAllByRole('button', { name: 'Batalkan' });
+    await fireEvent.click(cancelButtons[0]);
+    await waitFor(() =>
+      expect(requests.some((r) => r.url === '/api/v1/decrypt/getlink/jobs/gl-live-1/cancel' && r.method === 'POST')).toBe(true)
+    );
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Coba lagi' }));
+    await waitFor(() =>
+      expect(requests.some((r) => r.url === '/api/v1/decrypt/getlink/jobs/gl-fail-1/retry' && r.method === 'POST')).toBe(true)
+    );
   });
 });
