@@ -44,9 +44,11 @@ TERABOX_WEB_BASE_URL = "https://www.terabox.com"
 _SHARE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 _FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 _COOKIE_VALUE_RE = re.compile(r"^[A-Za-z0-9._~-]{8,8192}$")
+_TRAILING_ELLIPSIS_RE = re.compile(r"(?:\u2026|%e2%80%a6)+$", re.IGNORECASE)
 _TOKEN_PATTERNS = (
     re.compile(r"(?:window\.)?jsToken\s*[:=]\s*['\"]([^'\"]+)['\"]"),
     re.compile(r"jsToken%22%3A%22([^%]+)"),
+    re.compile(r"fn%28(?:%22|%27)([A-Za-z0-9_-]{16,512})(?:%22|%27)%29", re.IGNORECASE),
 )
 _TERABOX_WEB_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -109,7 +111,19 @@ class TeraBoxClient:
         self.timeout = float(timeout)
         self.max_response_bytes = int(max_response_bytes)
 
-    def inspect_share(
+    def _fetch_share_page(self, share_url: str, share_id: str, cookie: str) -> tuple[bytes, str]:
+        try:
+            return self._request(share_url, cookie)
+        except urllib.error.HTTPError as exc:
+            parsed = urllib.parse.urlsplit(share_url)
+            host = (parsed.hostname or "").lower()
+            base = f"https://{host}" if host in TERABOX_SHARE_HOSTS else TERABOX_WEB_BASE_URL
+            if exc.code == 404 and parsed.path.startswith("/s/") and _SHARE_ID_RE.fullmatch(share_id):
+                fallback_url = f"{base}/sharing/link?surl={share_id}"
+                return self._request(fallback_url, cookie)
+            raise
+
+    def _fetch_share_listing(
         self,
         *,
         share_id: str,
@@ -119,7 +133,7 @@ class TeraBoxClient:
         cookie: str,
     ) -> dict[str, Any]:
         try:
-            page, final_url = self._request(share_url, cookie)
+            page, final_url = self._fetch_share_page(share_url, share_id, cookie)
             final = urllib.parse.urlsplit(final_url)
             if (
                 final.scheme != "https"
@@ -164,6 +178,24 @@ class TeraBoxClient:
         if not isinstance(payload, dict):
             raise TeraBoxUpstreamError("unavailable")
         self._raise_for_upstream_payload(payload, pass_code)
+        return payload
+
+    def inspect_share(
+        self,
+        *,
+        share_id: str,
+        share_url: str,
+        parent_id: str,
+        pass_code: str,
+        cookie: str,
+    ) -> dict[str, Any]:
+        payload = self._fetch_share_listing(
+            share_id=share_id,
+            share_url=share_url,
+            parent_id=parent_id,
+            pass_code=pass_code,
+            cookie=cookie,
+        )
         raw_items = payload.get("list")
         if not isinstance(raw_items, list):
             raise TeraBoxUpstreamError("unavailable")
@@ -217,49 +249,13 @@ class TeraBoxClient:
         file_id: str,
     ) -> str:
         """Resolve one file from its parent listing without exposing upstream data."""
-        try:
-            page, final_url = self._request(share_url, cookie)
-            final = urllib.parse.urlsplit(final_url)
-            if (
-                final.scheme != "https"
-                or (final.hostname or "").lower() not in TERABOX_SHARE_HOSTS
-                or final.username or final.password or final.port is not None
-            ):
-                raise TeraBoxUpstreamError("unavailable")
-            final_surl = urllib.parse.parse_qs(final.query).get("surl", [""])[0]
-            short_id = final_surl or share_id
-            if not _SHARE_ID_RE.fullmatch(short_id):
-                raise TeraBoxUpstreamError("share_not_found")
-            params = {"app_id": "250528", "shorturl": short_id}
-            js_token = self._extract_js_token(page)
-            if js_token:
-                params["jsToken"] = js_token
-            if parent_id:
-                params["dir"] = parent_id
-            else:
-                params["root"] = "1"
-            if pass_code:
-                params["pwd"] = pass_code
-            raw, _ = self._request(
-                f"{TERABOX_WEB_BASE_URL}/share/list?{urllib.parse.urlencode(params)}",
-                cookie,
-            )
-            payload = json.loads(raw.decode("utf-8"))
-        except TeraBoxUpstreamError:
-            raise
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                raise TeraBoxUpstreamError("session_invalid") from None
-            if exc.code == 403:
-                raise TeraBoxUpstreamError("verification_required") from None
-            if exc.code == 404:
-                raise TeraBoxUpstreamError("share_not_found") from None
-            raise TeraBoxUpstreamError("unavailable") from None
-        except Exception:
-            raise TeraBoxUpstreamError("unavailable") from None
-        if not isinstance(payload, dict):
-            raise TeraBoxUpstreamError("unavailable")
-        self._raise_for_upstream_payload(payload, pass_code)
+        payload = self._fetch_share_listing(
+            share_id=share_id,
+            share_url=share_url,
+            parent_id=parent_id,
+            pass_code=pass_code,
+            cookie=cookie,
+        )
         raw_items = payload.get("list")
         if not isinstance(raw_items, list):
             raise TeraBoxUpstreamError("unavailable")
@@ -352,8 +348,17 @@ class TeraBoxClient:
         raise TeraBoxUpstreamError("unavailable")
 
 
+def _share_url_for_id(share_id: str) -> str:
+    clean = str(share_id or "").strip()
+    if not _SHARE_ID_RE.fullmatch(clean):
+        raise DomainError("TERABOX_SHARE_URL_INVALID", "Link share TeraBox tidak valid.", status_code=422)
+    if clean.startswith("1") and len(clean) > 1:
+        return f"{TERABOX_WEB_BASE_URL}/s/{clean}"
+    return f"{TERABOX_WEB_BASE_URL}/sharing/link?surl={clean}"
+
+
 def parse_terabox_share_url(raw_url: str) -> TeraBoxShareLink:
-    raw = str(raw_url or "").strip()
+    raw = _TRAILING_ELLIPSIS_RE.sub("", str(raw_url or "").strip())
     try:
         parsed = urllib.parse.urlsplit(raw)
         host = (parsed.hostname or "").lower()
@@ -383,11 +388,11 @@ def parse_terabox_share_url(raw_url: str) -> TeraBoxShareLink:
     share_id = ""
     from_surl_query = False
     if len(segments) == 2 and segments[0].lower() == "s":
-        share_id = segments[1]
+        share_id = _TRAILING_ELLIPSIS_RE.sub("", segments[1])
     elif len(segments) == 2 and segments[0].lower() == "sharing" and segments[1].lower() == "link":
         values = urllib.parse.parse_qs(parsed.query, keep_blank_values=True).get("surl", [])
         if len(values) == 1:
-            share_id = values[0]
+            share_id = _TRAILING_ELLIPSIS_RE.sub("", values[0])
             from_surl_query = True
     if not _SHARE_ID_RE.fullmatch(share_id):
         raise DomainError(
@@ -530,7 +535,7 @@ class TeraBoxShareService:
         try:
             result = self.client.inspect_share(
                 share_id=link.share_id,
-                share_url=url,
+                share_url=link.canonical_url,
                 parent_id=clean_parent,
                 pass_code=clean_code,
                 cookie=cookie,
@@ -598,7 +603,7 @@ class TeraBoxShareService:
             raise DomainError("TERABOX_SHARE_PASSCODE_INVALID", "Kode ekstraksi TeraBox tidak valid.", status_code=422)
         if not isinstance(selections, list) or not selections or len(selections) > 500:
             raise DomainError("TERABOX_SELECTION_INVALID", "Pilihan item TeraBox tidak valid.", status_code=422)
-        canonical_url = f"https://www.terabox.com/s/{clean_share_id}"
+        canonical_url = _share_url_for_id(clean_share_id)
         manifest: list[dict[str, Any]] = []
         empty_dirs: list[str] = []
         file_context: dict[str, dict[str, str]] = {}
@@ -710,7 +715,7 @@ class TeraBoxShareService:
         try:
             url = self.client.resolve_download_link(
                 share_id=share_id,
-                share_url=f"https://www.terabox.com/s/{share_id}",
+                share_url=_share_url_for_id(share_id),
                 parent_id=str(file_context.get("parent_id") or ""),
                 pass_code=pass_code,
                 cookie=cookie,

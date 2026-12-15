@@ -305,6 +305,160 @@ class TeraBoxClientTests(unittest.TestCase):
             self.assertEqual(by_name["sibling.bin"]["relative_dir"], "A/B")
             self.assertEqual(by_name["child.bin"]["relative_dir"], "A/B/Sub")
 
+    def test_parse_terabox_share_url_strips_trailing_ellipsis_and_uses_canonical_url(self) -> None:
+        from tme3bot.terabox import parse_terabox_share_url
+
+        for raw in (
+            "https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A%E2%80%A6",
+            "https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A%e2%80%a6",
+            "https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A\u2026",
+            "https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A%E2%80%A6?pwd=abcd",
+        ):
+            with self.subTest(raw=raw):
+                parsed = parse_terabox_share_url(raw)
+                self.assertEqual(parsed.share_id, "1EH00si-gz1IIQVxT7FQw4A")
+                self.assertEqual(
+                    parsed.canonical_url,
+                    "https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A",
+                )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SqliteTeraBoxSessionStore(Path(temp_dir) / "storage.db", Path(temp_dir) / "terabox.key")
+            store.save("ndus=valid-session-value")
+            api = FakeTeraBoxApi()
+            service = TeraBoxShareService(store, api)
+            service.inspect_share("https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A%E2%80%A6")
+            self.assertEqual(
+                api.calls[0]["share_url"],
+                "https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A",
+            )
+
+    def test_extracts_url_encoded_fn_js_token_and_uses_redirect_host_in_resolve(self) -> None:
+        client = TeraBoxClient()
+        token = "A" * 128
+        page = (
+            f"<script>eval(decodeURIComponent(`function%20fn%28a%29%7Bwindow.jsToken%20%3D%20a%7D%3B"
+            f"fn%28%22{token}%22%29`));</script>"
+        ).encode("utf-8")
+        listing_body = (
+            b'{"errno":0,"list":[{"fs_id":"1027180290032660","isdir":"0",'
+            b'"server_filename":"sample.zip","size":"222735625","path":"/sample.zip",'
+            b'"dlink":"https://d.1024tera.com/file?sign=private-sign"}]}'
+        )
+
+        with patch.object(
+            client,
+            "_request",
+            side_effect=[
+                (page, "https://www.1024tera.com/sharing/link?surl=EH00si-gz1IIQVxT7FQw4A"),
+                (listing_body, "https://www.1024tera.com/share/list"),
+            ],
+        ) as req_inspect:
+            inspected = client.inspect_share(
+                share_id="EH00si-gz1IIQVxT7FQw4A",
+                share_url="https://www.1024tera.com/sharing/link?surl=EH00si-gz1IIQVxT7FQw4A",
+                parent_id="",
+                pass_code="",
+                cookie="private-cookie-value",
+            )
+        self.assertEqual(inspected["items"][0]["id"], "1027180290032660")
+        inspect_list_url = req_inspect.call_args_list[1].args[0]
+        self.assertTrue(inspect_list_url.startswith("https://www.1024tera.com/share/list?"))
+        self.assertIn(f"jsToken={token}", inspect_list_url)
+
+        with patch.object(
+            client,
+            "_request",
+            side_effect=[
+                (page, "https://www.1024tera.com/sharing/link?surl=EH00si-gz1IIQVxT7FQw4A"),
+                (listing_body, "https://www.1024tera.com/share/list"),
+            ],
+        ) as req_resolve:
+            direct = client.resolve_download_link(
+                share_id="EH00si-gz1IIQVxT7FQw4A",
+                share_url="https://www.1024tera.com/sharing/link?surl=EH00si-gz1IIQVxT7FQw4A",
+                parent_id="",
+                pass_code="",
+                cookie="private-cookie-value",
+                file_id="1027180290032660",
+            )
+        self.assertEqual(direct, "https://d.1024tera.com/file?sign=private-sign")
+        resolve_list_url = req_resolve.call_args_list[1].args[0]
+        self.assertTrue(resolve_list_url.startswith("https://www.1024tera.com/share/list?"))
+        self.assertIn(f"jsToken={token}", resolve_list_url)
+
+    def test_prepare_manifest_and_resolve_link_use_surl_url_when_share_id_has_no_leading_one(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SqliteTeraBoxSessionStore(Path(temp_dir) / "storage.db", Path(temp_dir) / "terabox.key")
+            store.save("ndus=valid-session-value")
+            api = FakeTeraBoxApi()
+            api.responses = {
+                "": {
+                    "items": [
+                        {
+                            "id": "1027180290032660",
+                            "kind": "drive#file",
+                            "name": "sample.zip",
+                            "size": 222735625,
+                            "path": "/sample.zip",
+                        }
+                    ]
+                }
+            }
+            service = TeraBoxShareService(store, api)
+            prepared = service.prepare_download_manifest(
+                "EH00si-gz1IIQVxT7FQw4A",
+                selections=[
+                    {"id": "1027180290032660", "kind": "drive#file", "path": "/sample.zip"}
+                ],
+            )
+            self.assertEqual(
+                api.calls[0]["share_url"],
+                "https://www.terabox.com/sharing/link?surl=EH00si-gz1IIQVxT7FQw4A",
+            )
+            batch_id = "b" * 32
+            store.save_download_context(batch_id, prepared["context"])
+            service.resolve_download_link(batch_id, "1027180290032660")
+            self.assertEqual(
+                api.resolve_calls[0]["share_url"],
+                "https://www.terabox.com/sharing/link?surl=EH00si-gz1IIQVxT7FQw4A",
+            )
+
+    def test_fetch_share_page_falls_back_to_surl_only_on_404_and_preserves_host(self) -> None:
+        import urllib.error
+
+        client = TeraBoxClient()
+        not_found = urllib.error.HTTPError(
+            "https://www.1024tera.com/s/1SurlId", 404, "Not Found", {}, None
+        )
+        with patch.object(
+            client,
+            "_request",
+            side_effect=[
+                not_found,
+                (b"<html>ok</html>", "https://www.1024tera.com/sharing/link?surl=1SurlId"),
+            ],
+        ) as req:
+            body, final_url = client._fetch_share_page(
+                "https://www.1024tera.com/s/1SurlId", "1SurlId", "cookie-val"
+            )
+        self.assertEqual(body, b"<html>ok</html>")
+        self.assertEqual(final_url, "https://www.1024tera.com/sharing/link?surl=1SurlId")
+        self.assertEqual(
+            req.call_args_list[1].args[0],
+            "https://www.1024tera.com/sharing/link?surl=1SurlId",
+        )
+
+        forbidden = urllib.error.HTTPError(
+            "https://www.1024tera.com/s/1SurlId", 403, "Forbidden", {}, None
+        )
+        with patch.object(client, "_request", side_effect=forbidden) as req_403:
+            with self.assertRaises(urllib.error.HTTPError):
+                client._fetch_share_page(
+                    "https://www.1024tera.com/s/1SurlId", "1SurlId", "cookie-val"
+                )
+        self.assertEqual(req_403.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
