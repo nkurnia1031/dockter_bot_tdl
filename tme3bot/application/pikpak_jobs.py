@@ -652,7 +652,7 @@ def submit_pikpak_share_import_download_job(
         enqueued = False
         try:
             if _is_cancelled():
-                if clean_pass_code and hasattr(service, "store") and hasattr(service.store, "delete_download_context"):
+                if retry_context and hasattr(service, "store") and hasattr(service.store, "delete_download_context"):
                     service.store.delete_download_context(job_id)
                 return
             if store is not None:
@@ -851,9 +851,14 @@ def submit_terabox_share_download_job(
     job_id = uuid.uuid4().hex
     store = _job_store(context)
     clean_pass_code = str(pass_code or "").strip()
-    if clean_pass_code and hasattr(service, "store") and hasattr(service.store, "save_download_context"):
+    retry_context: dict[str, Any] = {}
+    if clean_pass_code:
+        retry_context["pass_code"] = clean_pass_code
+    if clean_share_url:
+        retry_context["share_url"] = clean_share_url
+    if retry_context and hasattr(service, "store") and hasattr(service.store, "save_download_context"):
         try:
-            service.store.save_download_context(job_id, {"pass_code": clean_pass_code})
+            service.store.save_download_context(job_id, retry_context)
         except Exception:
             pass
     initial_progress = {
@@ -895,7 +900,6 @@ def submit_terabox_share_download_job(
             "account_label": "TeraBox",
             "directory": clean_dir,
             "share_id": clean_share_id,
-            "share_url": clean_share_url,
             "selected_count": len(selections),
             "selected_names": clean_names[:500],
             "selections": sanitized_selections[:500],
@@ -925,7 +929,7 @@ def submit_terabox_share_download_job(
         dispatch_rejected = False
         try:
             if _is_cancelled():
-                if clean_pass_code and hasattr(service, "store") and hasattr(service.store, "delete_download_context"):
+                if retry_context and hasattr(service, "store") and hasattr(service.store, "delete_download_context"):
                     service.store.delete_download_context(job_id)
                 return
             if store is not None:
@@ -947,7 +951,7 @@ def submit_terabox_share_download_job(
             context_saved = True
             if _is_cancelled():
                 service.store.delete_download_context(batch_id)
-                if clean_pass_code and hasattr(service, "store") and hasattr(service.store, "delete_download_context"):
+                if retry_context and hasattr(service, "store") and hasattr(service.store, "delete_download_context"):
                     service.store.delete_download_context(job_id)
                 return
             dispatch_attempted = True
@@ -990,7 +994,7 @@ def submit_terabox_share_download_job(
             current_job = store.get(job_id) if store is not None else None
             if current_job is not None and current_job.status.terminal:
                 service.store.delete_download_context(batch_id)
-            if clean_pass_code and hasattr(service, "store") and hasattr(service.store, "delete_download_context"):
+            if retry_context and hasattr(service, "store") and hasattr(service.store, "delete_download_context"):
                 service.store.delete_download_context(job_id)
         except Exception as exc:
             if context_saved and (not dispatch_attempted or dispatch_rejected):
@@ -1062,15 +1066,19 @@ def retry_pikpak_download_job(
             status_code=409,
         )
     pass_code = ""
+    saved_share_url = ""
+    has_saved_retry_ctx = False
     if terabox_service is not None and hasattr(terabox_service, "store") and hasattr(terabox_service.store, "get_download_context"):
         saved = terabox_service.store.get_download_context(job.id)
         if isinstance(saved, dict):
+            has_saved_retry_ctx = True
             pass_code = str(saved.get("pass_code") or "")
+            saved_share_url = str(saved.get("share_url") or "")
     result = submit_terabox_share_download_job(
         context,
         actor=actor,
         share_id=share_id,
-        share_url=share_url,
+        share_url=saved_share_url or share_url,
         pass_code=pass_code,
         selections=selections,
         worker_name=worker_name,
@@ -1080,7 +1088,7 @@ def retry_pikpak_download_job(
         run_inline=run_inline,
         retried_from_job_id=job.id,
     )
-    if pass_code and hasattr(terabox_service, "store") and hasattr(terabox_service.store, "delete_download_context"):
+    if has_saved_retry_ctx and hasattr(terabox_service, "store") and hasattr(terabox_service.store, "delete_download_context"):
         terabox_service.store.delete_download_context(job.id)
     return result
 

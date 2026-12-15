@@ -546,11 +546,8 @@ class TeraBoxClientTests(unittest.TestCase):
                 run_inline=True,
             )
             saved_job = job_store.get(first["job_id"])
-            self.assertNotIn("9999", str((saved_job.payload or {}).get("share_url") or ""))
-            self.assertEqual(
-                (saved_job.payload or {}).get("share_url"),
-                "https://www.1024tera.com/sharing/link?surl=EH00si-gz1IIQVxT7FQw4A",
-            )
+            self.assertNotIn("share_url", saved_job.payload or {})
+            self.assertNotIn("9999", repr(saved_job.payload or {}))
             batches_before = sync_pikpak_worker_batches(ctx, "bot.utama.naufix.space", [], service=None)
             self.assertEqual(len(batches_before), 1)
             self.assertEqual(batches_before[0]["sample_names"], ["devi_@coszip.zip"])
