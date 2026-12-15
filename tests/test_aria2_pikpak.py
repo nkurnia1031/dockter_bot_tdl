@@ -243,7 +243,7 @@ class Aria2PikpakSingleFileTests(unittest.TestCase):
             {
                 "account_id": "acc-1",
                 "directory": str(self.target),
-                "items": [{"file_id": "f1", "file_name": "Already.mkv", "relative_dir": "", "size": 1024}],
+                "items": [{"file_id": "f1", "file_name": "Already.mkv", "relative_dir": "", "size": len(b"keep-me")}],
             }
         )
         self.assertEqual(result["items"][0]["status"], "skipped")
@@ -251,6 +251,29 @@ class Aria2PikpakSingleFileTests(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), b"keep-me")
         self.assertEqual(self.rpc.calls, [])
         self.assertEqual(self.links.calls, [])
+
+    def test_existing_file_with_different_size_downloads_with_suffix(self):
+        existing = self.target / "Already.mkv"
+        existing.write_bytes(b"keep-me")
+        existing_one = self.target / "Already (1).mkv"
+        existing_one.write_bytes(b"also-keep")
+
+        result = self.manager.enqueue(
+            {
+                "account_id": "acc-1",
+                "directory": str(self.target),
+                "items": [{"file_id": "f1", "file_name": "Already.mkv", "relative_dir": "", "size": 2048}],
+            }
+        )
+        task = result["items"][0]
+        self.assertEqual(task["status"], "active")
+        self.assertEqual(task["file_name"], "Already (2).mkv")
+        self.assertEqual(Path(task["destination"]).name, "Already (2).mkv")
+        self.assertEqual(existing.read_bytes(), b"keep-me")
+        self.assertEqual(existing_one.read_bytes(), b"also-keep")
+        add_calls = [c for c in self.rpc.calls if c[0] == "addUri"]
+        self.assertEqual(len(add_calls), 1)
+        self.assertIn("Already (2).mkv", repr(add_calls[0]))
 
     def test_zero_byte_file_is_created_directly_without_aria2(self):
         result = self.manager.enqueue(
@@ -674,7 +697,7 @@ class Aria2PikpakAutoTrashTests(unittest.TestCase):
                 "account_id": "acc-1",
                 "directory": str(self.target),
                 "items": [
-                    {"file_id": "f-skip", "file_name": "Already.mkv", "relative_dir": "", "size": 100},
+                    {"file_id": "f-skip", "file_name": "Already.mkv", "relative_dir": "", "size": len(b"keep-me")},
                     {"file_id": "f-zero", "file_name": "zero.txt", "relative_dir": "", "size": 0},
                     {"file_id": "f-retry", "file_name": "retry.mkv", "relative_dir": "", "size": 1024},
                     {"file_id": "f-err", "file_name": "fail.mkv", "relative_dir": "", "size": 1024},

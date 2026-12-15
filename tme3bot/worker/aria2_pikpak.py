@@ -659,6 +659,35 @@ class Aria2PikpakDownloads:
             download_speed=0,
         )
 
+    def _resolve_destination_for_enqueue(
+        self, target_dir: Path, file_name: str, size: int
+    ) -> tuple[Path, str, bool]:
+        destination = target_dir / file_name
+        if destination.parent.resolve(strict=True) != target_dir.resolve(strict=True):
+            raise PikpakDownloadError("Nama file tujuan tidak valid.")
+        has_active = self.store.has_active_destination(str(destination))
+        if not has_active and not destination.is_symlink() and destination.is_file():
+            try:
+                if destination.stat().st_size == size:
+                    return destination, file_name, True
+            except OSError:
+                pass
+        if not destination.exists() and not destination.is_symlink() and not has_active:
+            return destination, file_name, False
+        stem = Path(file_name).stem
+        suffix = Path(file_name).suffix
+        counter = 1
+        while True:
+            candidate_name = f"{stem} ({counter}){suffix}"
+            candidate = target_dir / candidate_name
+            if (
+                not candidate.exists()
+                and not candidate.is_symlink()
+                and not self.store.has_active_destination(str(candidate))
+            ):
+                return candidate, candidate_name, False
+            counter += 1
+
     def enqueue(self, payload: object) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise PikpakDownloadError("Format permintaan Unduhan PikPak tidak valid.")
@@ -728,11 +757,10 @@ class Aria2PikpakDownloads:
                 size = _as_nonnegative_int(raw_item.get("size"))
 
                 target_dir, clean_rel = self._resolve_target_subdir(base_dir, rel_raw)
-                destination = target_dir / file_name
-                if destination.parent.resolve(strict=True) != target_dir.resolve(strict=True):
-                    raise PikpakDownloadError("Nama file tujuan tidak valid.")
-
-                if destination.exists() or destination.is_symlink() or self.store.has_active_destination(str(destination)):
+                destination, file_name, should_skip = self._resolve_destination_for_enqueue(
+                    target_dir, file_name, size
+                )
+                if should_skip:
                     skipped = self._insert_skipped(
                         batch_id=batch_id,
                         account_id=account_id,
