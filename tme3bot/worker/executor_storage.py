@@ -2033,7 +2033,8 @@ class StorageExecutorMixin:
                             failures.append(record["item"])
                             completed_count += 1
 
-                    if runner._remote_backend_type(destination, config_path) == "terabox":
+                    backend_type_fn = getattr(runner, "_remote_backend_type", None)
+                    if callable(backend_type_fn) and backend_type_fn(destination, config_path) == "terabox":
                         empty_records = [
                             record for record in transfer_candidates
                             if record.get("size") is not None and int(record["size"]) == 0
