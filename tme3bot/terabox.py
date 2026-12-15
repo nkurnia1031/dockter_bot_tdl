@@ -34,6 +34,10 @@ TERABOX_SHARE_HOSTS = frozenset(
         "www.freeterabox.com",
         "teraboxapp.com",
         "www.teraboxapp.com",
+        "dm.terabox.com",
+        "dm.1024tera.com",
+        "nephobox.com",
+        "www.nephobox.com",
     }
 )
 TERABOX_WEB_BASE_URL = "https://www.terabox.com"
@@ -140,7 +144,8 @@ class TeraBoxClient:
                 params["root"] = "1"
             if pass_code:
                 params["pwd"] = pass_code
-            api_url = f"{TERABOX_WEB_BASE_URL}/share/list?{urllib.parse.urlencode(params)}"
+            api_base = f"https://{final.hostname}" if final.hostname else TERABOX_WEB_BASE_URL
+            api_url = f"{api_base}/share/list?{urllib.parse.urlencode(params)}"
             raw, _ = self._request(api_url, cookie)
             payload = json.loads(raw.decode("utf-8"))
         except TeraBoxUpstreamError:
@@ -376,12 +381,14 @@ def parse_terabox_share_url(raw_url: str) -> TeraBoxShareLink:
 
     segments = [segment for segment in parsed.path.split("/") if segment]
     share_id = ""
+    from_surl_query = False
     if len(segments) == 2 and segments[0].lower() == "s":
         share_id = segments[1]
     elif len(segments) == 2 and segments[0].lower() == "sharing" and segments[1].lower() == "link":
         values = urllib.parse.parse_qs(parsed.query, keep_blank_values=True).get("surl", [])
         if len(values) == 1:
             share_id = values[0]
+            from_surl_query = True
     if not _SHARE_ID_RE.fullmatch(share_id):
         raise DomainError(
             "TERABOX_SHARE_URL_INVALID",
@@ -404,9 +411,15 @@ def parse_terabox_share_url(raw_url: str) -> TeraBoxShareLink:
             "Parameter kode ekstraksi pada link share tidak valid.",
             status_code=422,
         )
+    canonical_host = (parsed.hostname or "www.terabox.com").lower()
+    canonical_url = (
+        f"https://{canonical_host}/sharing/link?surl={share_id}"
+        if from_surl_query
+        else f"https://{canonical_host}/s/{share_id}"
+    )
     return TeraBoxShareLink(
         share_id=share_id,
-        canonical_url=f"https://www.terabox.com/s/{share_id}",
+        canonical_url=canonical_url,
         pass_code=pass_code,
     )
 
