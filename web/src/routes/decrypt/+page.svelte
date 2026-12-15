@@ -1,8 +1,9 @@
 <script lang="ts">
   import CryptoJS from 'crypto-js';
   import { onMount } from 'svelte';
-  import { Check, ChevronLeft, ChevronRight, Clipboard, KeyRound, RotateCcw, ShieldCheck, Trash2, Link, RefreshCw, XCircle } from '@lucide/svelte';
+  import { Check, ChevronLeft, ChevronRight, Clipboard, Download, KeyRound, RotateCcw, ShieldCheck, Trash2, Link, RefreshCw, XCircle } from '@lucide/svelte';
   import { api } from '$lib/api';
+  import TeraBoxQuickDownloadModal, { type TeraBoxQueuedResult } from '$lib/components/TeraBoxQuickDownloadModal.svelte';
 
   const PASSPHRASE = 'root';
   const EXAMPLE = 'a77894319ebfd94509a5db3c280d9aee30d8f20e48773993e3a07eda5632fcf4050a8da670fb4831a28b1f68f6cef20af063b32024485302';
@@ -70,6 +71,28 @@
   let getlinkCopiedJobId = $state('');
   let getlinkPollTimer: ReturnType<typeof setTimeout> | null = null;
   let unmounted = false;
+  let teraboxModalOpen = $state(false);
+  let teraboxModalUrl = $state('');
+  let teraboxQueuedNotice = $state<TeraBoxQueuedResult | null>(null);
+
+  const TERABOX_SHARE_HOSTS = new Set([
+    'terabox.com',
+    'www.terabox.com',
+    'terabox.app',
+    'www.terabox.app',
+    '1024terabox.com',
+    'www.1024terabox.com',
+    '1024tera.com',
+    'www.1024tera.com',
+    'freeterabox.com',
+    'www.freeterabox.com',
+    'teraboxapp.com',
+    'www.teraboxapp.com',
+    'dm.terabox.com',
+    'dm.1024tera.com',
+    'nephobox.com',
+    'www.nephobox.com',
+  ]);
 
   const plaintextLink = $derived(httpLink(plaintext));
   const decryptHistoryPageCount = $derived(
@@ -86,7 +109,10 @@
   );
 
   function httpLink(value: string): string {
-    const candidate = value.trim();
+    const candidate = value
+      .trim()
+      .replace(/[\u2026]+$/g, '')
+      .replace(/(?:%e2%80%a6)+$/i, '');
     if (!candidate) return '';
     try {
       const url = new URL(candidate);
@@ -95,6 +121,37 @@
     } catch {
       return '';
     }
+  }
+
+  function isTeraBoxShareUrl(value: string | null | undefined): boolean {
+    const clean = httpLink(String(value || ''));
+    if (!clean) return false;
+    try {
+      const parsed = new URL(clean);
+      if (!TERABOX_SHARE_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (segments.length === 2 && segments[0].toLowerCase() === 's' && Boolean(segments[1])) {
+        return true;
+      }
+      if (
+        segments.length === 2 &&
+        segments[0].toLowerCase() === 'sharing' &&
+        segments[1].toLowerCase() === 'link' &&
+        Boolean(parsed.searchParams.get('surl'))
+      ) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function openTeraBoxDownload(url: string) {
+    const clean = httpLink(url);
+    if (!clean) return;
+    teraboxModalUrl = clean;
+    teraboxModalOpen = true;
   }
 
   function readEncryptedValue(input: string): { value: string; fromParameter: boolean } {
@@ -634,6 +691,18 @@
 
   {#if getlinkError}<p class="mt-4 rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-200" role="alert">{getlinkError}</p>{/if}
   {#if getlinkNotice}<p class="mt-4 flex items-center gap-2 text-sm text-emerald-700 dark:text-emerald-300" role="status"><Check size={16}/>{getlinkNotice}</p>{/if}
+  {#if teraboxQueuedNotice}
+    <div
+      role="status"
+      class="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-200"
+    >
+      <span>
+        Antrean unduhan TeraBox <b>{teraboxQueuedNotice.count} item</b> dikirim ke worker
+        <b>{teraboxQueuedNotice.worker}</b> → <code class="font-mono">{teraboxQueuedNotice.directory}</code>.
+      </span>
+      <a href="/pikpak/" class="button secondary shrink-0 !px-2.5 !py-1 text-xs">Lihat Unduhan Worker</a>
+    </div>
+  {/if}
 
   <div class="mt-6 border-t border-[var(--line)] pt-5">
     <div class="flex flex-wrap items-center justify-between gap-2">
@@ -687,11 +756,20 @@
                 <span class="muted text-xs">{formatHistoryDate(item.finished_at || item.updated_at)}</span>
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
+                {#if item.status === 'succeeded' && item.final_url && isTeraBoxShareUrl(item.final_url)}
+                  <button
+                    class="button !px-2.5 !py-1 text-xs"
+                    type="button"
+                    onclick={() => openTeraBoxDownload(item.final_url || '')}
+                  >
+                    <Download size={13}/>Download
+                  </button>
+                {/if}
                 {#if item.status === 'succeeded' && item.final_url}
                   <button
                     class="button secondary !px-2.5 !py-1 text-xs"
                     type="button"
-                    onclick={() => void copyGetlinkFinalUrl(item.id, item.final_url || '')}
+                    onclick={() => void copyGetlinkFinalUrl(item.id, httpLink(item.final_url || '') || item.final_url || '')}
                   >
                     <Clipboard size={13}/>{getlinkCopiedJobId === item.id ? 'Tersalin' : 'Salin URL'}
                   </button>
@@ -715,7 +793,7 @@
                 href={httpLink(item.final_url)}
                 target="_blank"
                 rel="noopener noreferrer"
-              >{item.final_url}</a>
+              >{httpLink(item.final_url)}</a>
             {:else if item.error_message}
               <p class="mt-2 rounded-lg border border-rose-300/80 bg-rose-50/70 p-2 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">{item.error_message}</p>
             {/if}
@@ -759,3 +837,10 @@
     {/if}
   </div>
 </section>
+
+<TeraBoxQuickDownloadModal
+  open={teraboxModalOpen}
+  shareUrl={teraboxModalUrl}
+  onclose={() => { teraboxModalOpen = false; }}
+  onqueued={(result) => { teraboxQueuedNotice = result; }}
+/>

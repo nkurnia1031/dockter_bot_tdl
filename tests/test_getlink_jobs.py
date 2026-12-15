@@ -247,6 +247,18 @@ class GetlinkJobStoreAndRunnerTests(unittest.TestCase):
         cleaned = sanitize_getlink_chunk("<script>bad()</script><p>Line 1<br>https://a.example/x.</p>")
         self.assertNotIn("bad()", cleaned)
         self.assertEqual(extract_last_http_url(cleaned), "https://a.example/x")
+        self.assertEqual(
+            extract_last_http_url(
+                "Ditemukan! Mengalihkan ke https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A…"
+            ),
+            "https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A",
+        )
+        self.assertEqual(
+            extract_last_http_url(
+                "Final: https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A%E2%80%A6"
+            ),
+            "https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A",
+        )
 
 
 if __name__ == "__main__":

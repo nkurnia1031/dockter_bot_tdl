@@ -242,4 +242,150 @@ describe('DecryptPage', () => {
       expect(requests.some((r) => r.url === '/api/v1/decrypt/getlink/jobs/gl-fail-1/retry' && r.method === 'POST')).toBe(true)
     );
   });
+
+  it('shows Download button only for TeraBox Getlink results, strips trailing ellipsis, and queues download via unified modal', async () => {
+    const requests: { url: string; method: string; body?: string }[] = [];
+    document.cookie = 'tme3_csrf=test-csrf; Path=/';
+
+    const historyJobs = [
+      {
+        id: 'gl-tb-1',
+        status: 'succeeded',
+        target_url: 'https://pndk.to/tb',
+        final_url: 'https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A%E2%80%A6',
+        last_log_line: null,
+        error_message: null,
+        error_log: null,
+        created_at: '2026-12-15T10:05:00Z',
+        updated_at: '2026-12-15T10:05:10Z',
+        finished_at: '2026-12-15T10:05:10Z',
+      },
+      {
+        id: 'gl-other-1',
+        status: 'succeeded',
+        target_url: 'https://pndk.to/other',
+        final_url: 'https://cdn.example.com/file.mp4',
+        last_log_line: null,
+        error_message: null,
+        error_log: null,
+        created_at: '2026-12-15T10:00:00Z',
+        updated_at: '2026-12-15T10:00:10Z',
+        finished_at: '2026-12-15T10:00:10Z',
+      },
+    ];
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      requests.push({
+        url,
+        method,
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+      if (url.startsWith('/api/v1/decrypt/history?')) {
+        return new Response(JSON.stringify({ items: [], total: 0, next_offset: null }), { status: 200 });
+      }
+      if (url.startsWith('/api/v1/decrypt/getlink/jobs?scope=active')) {
+        return new Response(JSON.stringify({ items: [], total: 0, active_count: 0, next_offset: null }), { status: 200 });
+      }
+      if (url.startsWith('/api/v1/decrypt/getlink/jobs?scope=history')) {
+        return new Response(JSON.stringify({ items: historyJobs, total: historyJobs.length, active_count: 0, next_offset: null }), { status: 200 });
+      }
+      if (url === '/api/v1/workers') {
+        return new Response(JSON.stringify({
+          items: [
+            { name: 'bot.worker1.naufix.space', enabled: true },
+            { name: 'bot.worker2.naufix.space', enabled: false },
+          ],
+        }), { status: 200 });
+      }
+      if (url.startsWith('/api/v1/utility/tree')) {
+        return new Response(JSON.stringify({
+          path: '/workspace',
+          items: [
+            { name: 'biasa', path: '/workspace/biasa', kind: 'directory', files: 0, directories: 0, has_children: false },
+          ],
+        }), { status: 200 });
+      }
+      if (url === '/api/v1/pikpak/shares/inspect' && method === 'POST') {
+        return new Response(JSON.stringify({
+          provider: 'terabox',
+          share_id: '1EH00si-gz1IIQVxT7FQw4A',
+          title: 'Koleksi Video',
+          needs_pass_code: false,
+          items: [
+            { id: 'fs-1', kind: 'drive#file', name: 'Episode 01.mp4', path: '/Episode 01.mp4', size: 1048576 },
+            { id: 'fs-2', kind: 'drive#file', name: 'Episode 02.mp4', path: '/Episode 02.mp4', size: 2097152 },
+          ],
+        }), { status: 200 });
+      }
+      if (url === '/api/v1/pikpak/shares/terabox/downloads' && method === 'POST') {
+        return new Response(JSON.stringify({
+          accepted: true,
+          job_id: 'tb-job-99',
+          batch_id: 'tb-batch-99',
+          worker: 'bot.worker1.naufix.space',
+          directory: '/workspace/TeraBox',
+          count: 1,
+        }), { status: 202 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    render(DecryptPage);
+
+    // Legacy %E2%80%A6 is cleaned in the rendered link
+    expect(await screen.findByRole('link', { name: 'https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A' })).toBeTruthy();
+    // Only the TeraBox result gets a Download button (not cdn.example.com)
+    const downloadButtons = screen.getAllByRole('button', { name: 'Download' });
+    expect(downloadButtons).toHaveLength(1);
+
+    await fireEvent.click(downloadButtons[0]);
+
+    // Modal opens and loads files via cleaned URL (without %E2%80%A6)
+    expect(await screen.findByRole('dialog', { name: 'Unduh TeraBox ke Worker' })).toBeTruthy();
+    expect(await screen.findByText('Episode 01.mp4')).toBeTruthy();
+    const inspectReq = requests.find((r) => r.url === '/api/v1/pikpak/shares/inspect' && r.method === 'POST');
+    expect(inspectReq).toBeTruthy();
+    expect(JSON.parse(inspectReq?.body || '{}')).toEqual({
+      url: 'https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A',
+      pass_code: '',
+      parent_id: '',
+    });
+
+    // Select first file and enter optional subfolder
+    await fireEvent.click(screen.getByLabelText('Pilih Episode 01.mp4'));
+    await fireEvent.input(screen.getByPlaceholderText('mis. Anime/Season 1'), {
+      target: { value: 'TeraBox' },
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Unduh ke Worker' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Unduh TeraBox ke Worker' })).toBeNull();
+    });
+
+    const dlReq = requests.find((r) => r.url === '/api/v1/pikpak/shares/terabox/downloads' && r.method === 'POST');
+    expect(dlReq).toBeTruthy();
+    expect(JSON.parse(dlReq?.body || '{}')).toEqual({
+      share_id: '1EH00si-gz1IIQVxT7FQw4A',
+      pass_code: '',
+      selections: [
+        {
+          id: 'fs-1',
+          kind: 'drive#file',
+          name: 'Episode 01.mp4',
+          size: 1048576,
+          path: '/Episode 01.mp4',
+        },
+      ],
+      worker: 'bot.worker1.naufix.space',
+      directory: '/workspace/TeraBox',
+    });
+
+    // Stays on /decrypt and shows success notice with link to /pikpak/
+    const link = await screen.findByRole('link', { name: 'Lihat Unduhan Worker' });
+    expect(link.getAttribute('href')).toBe('/pikpak/');
+    expect(screen.getByText(/bot\.worker1\.naufix\.space/)).toBeTruthy();
+  });
 });

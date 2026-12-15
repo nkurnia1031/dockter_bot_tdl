@@ -26,7 +26,8 @@ _LOG_LINE_THROTTLE_SECONDS = 0.25
 _HTML_BREAK_RE = re.compile(r"<(?:br\s*/?|/p|/div|/li|/tr)>", re.IGNORECASE)
 _HTML_BLOCK_STRIP_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_URL_CANDIDATE_RE = re.compile(r"https?://[^\s<>\"'`)\]]+", re.IGNORECASE)
+_URL_CANDIDATE_RE = re.compile(r"https?://[^\s<>\"'`)\]\u2026]+", re.IGNORECASE)
+_TRAILING_ENCODED_ELLIPSIS_RE = re.compile(r"(?:%e2%80%a6)+$", re.IGNORECASE)
 
 
 def sanitize_getlink_chunk(text: str) -> str:
@@ -57,7 +58,9 @@ def validate_http_url(raw_url: str) -> str | None:
 def extract_last_http_url(text: str) -> str | None:
     matches = _URL_CANDIDATE_RE.findall(text or "")
     for raw in reversed(matches):
-        candidate = validate_http_url(raw.rstrip(".,;:!?"))
+        trimmed = raw.rstrip(".,;:!?\u2026")
+        trimmed = _TRAILING_ENCODED_ELLIPSIS_RE.sub("", trimmed)
+        candidate = validate_http_url(trimmed)
         if candidate:
             return candidate
     return None
