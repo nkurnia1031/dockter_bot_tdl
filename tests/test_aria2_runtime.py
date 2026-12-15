@@ -751,6 +751,22 @@ class Aria2RuntimeTests(unittest.TestCase):
         self.assertNotIn("proxy-secret", captured.getvalue())
         self.assertIn("[query disembunyikan]", captured.getvalue())
 
+    def test_managed_rpc_cleans_terabox_cookie_jar_on_remove_and_refresh(self) -> None:
+        self.runtime.ensure()
+        cookie_bytes = b"# Netscape HTTP Cookie File\n.terabox.com\tTRUE\t/\tTRUE\t0\tndus\tsecret-ndus\n"
+        task = self.runtime.cookie_task_store.create_pending(
+            ["https://d.terabox.com/file?sign=secret"], cookie_bytes, "non"
+        )
+        self.runtime.cookie_task_store.set_gid(task["token"], "gid-tb-cancel")
+        jar_path = Path(task["cookie_path"])
+        self.assertTrue(jar_path.is_file())
+
+        with patch.object(self.runtime, "_internal_rpc", return_value="OK"):
+            self.runtime._managed_rpc("forceRemove", "gid-tb-cancel")
+
+        self.assertEqual(self.runtime.cookie_task_store.tasks(), [])
+        self.assertFalse(jar_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

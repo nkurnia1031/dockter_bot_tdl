@@ -556,4 +556,39 @@ describe('PikpakShareImportPanel split-screen UX', () => {
     expect(screen.queryByText('Partial')).toBeNull();
     expect(screen.queryByText('Sudah di-import')).toBeNull();
   });
+
+  it('shows TeraBox queued banner without mentioning PikPak staging Trash', async () => {
+    postMock.mockImplementation(async (path: string) => {
+      if (path === '/pikpak/shares/inspect') {
+        return {
+          provider: 'terabox',
+          share_id: '1TeraShare',
+          title: 'Tera Share',
+          items: [{ id: '99', name: 'movie.mkv', kind: 'drive#file', path: '/movie.mkv', size: 1024 }],
+        };
+      }
+      if (path === '/pikpak/terabox/downloads') {
+        return {
+          job_id: 'tb-job-1',
+          batch_id: 'tb-batch-1',
+          worker: 'bot.worker1.naufix.space',
+          directory: '/workspace/biasa',
+          count: 1,
+        };
+      }
+      return {};
+    });
+
+    render(PikpakShareImportPanel, { props: { workers } });
+    await fireEvent.input(screen.getByPlaceholderText(/https:\/\/mypikpak\.com\/s\//i), {
+      target: { value: 'https://www.terabox.com/s/1TeraShare' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/i }));
+    await screen.findByText('movie.mkv');
+    await fireEvent.click(screen.getByRole('button', { name: 'Unduh movie.mkv dari TeraBox' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Import & Unduh ke Worker' }));
+
+    await screen.findByText(/Antrean unduhan TeraBox/i);
+    expect(screen.queryByText(/folder staging PikPak/i)).toBeNull();
+  });
 });

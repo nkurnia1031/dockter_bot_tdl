@@ -947,7 +947,11 @@ def submit_terabox_share_download_job(
         except Exception as exc:
             if context_saved and (not dispatch_attempted or dispatch_rejected):
                 service.store.delete_download_context(batch_id)
-            LOGGER.warning("Async TeraBox share download failed (job=%s): %s", job_id, exc)
+            LOGGER.warning(
+                "Async TeraBox share download failed (job=%s, error=%s)",
+                job_id,
+                getattr(exc, "code", type(exc).__name__),
+            )
             _mark_prepare_failed(
                 store=store,
                 job_id=job_id,

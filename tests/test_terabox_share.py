@@ -273,6 +273,38 @@ class TeraBoxClientTests(unittest.TestCase):
                     parent_id="", pass_code="", cookie="private-cookie-value", file_id="42",
                 )
 
+    def test_prepare_download_manifest_preserves_nested_folder_path(self) -> None:
+        from unittest.mock import MagicMock
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SqliteTeraBoxSessionStore(Path(temp_dir) / "storage.db", Path(temp_dir) / "terabox.key")
+            store.save("ndus=valid-session-value")
+            fake_client = MagicMock()
+            fake_client.inspect_share.side_effect = lambda **kwargs: {
+                "share_id": "1ShareKey",
+                "items": {
+                    "/A/B": [
+                        {"id": "10", "kind": "drive#file", "name": "sibling.bin", "path": "/A/B/sibling.bin", "size": 100},
+                        {"id": "11", "kind": "drive#folder", "name": "Sub", "path": "/A/B/Sub", "size": 0},
+                    ],
+                    "/A/B/Sub": [
+                        {"id": "12", "kind": "drive#file", "name": "child.bin", "path": "/A/B/Sub/child.bin", "size": 200},
+                    ],
+                }[kwargs["parent_id"]],
+            }
+            service = TeraBoxShareService(store, fake_client)
+            manifest = service.prepare_download_manifest(
+                share_id="1ShareKey",
+                pass_code="",
+                selections=[
+                    {"id": "10", "kind": "drive#file", "path": "/A/B/sibling.bin"},
+                    {"id": "11", "kind": "drive#folder", "path": "/A/B/Sub"},
+                ],
+            )
+            by_name = {item["file_name"]: item for item in manifest["items"]}
+            self.assertEqual(by_name["sibling.bin"]["relative_dir"], "A/B")
+            self.assertEqual(by_name["child.bin"]["relative_dir"], "A/B/Sub")
+
 
 if __name__ == "__main__":
     unittest.main()

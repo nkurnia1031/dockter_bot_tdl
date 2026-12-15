@@ -664,8 +664,8 @@ class TeraBoxShareService:
             if selected_kind == "drive#file":
                 add_file(actual, parent_path.strip("/"), parent_path)
             else:
-                name = str(actual.get("name") or "").strip()
-                walk_folder(actual, name)
+                folder_rel = selected_path.strip("/") or str(actual.get("name") or "").strip()
+                walk_folder(actual, folder_rel)
         if not manifest and not empty_dirs:
             raise DomainError("TERABOX_SELECTION_EMPTY", "Pilihan tidak berisi file atau folder yang dapat diunduh.", status_code=422)
         return {

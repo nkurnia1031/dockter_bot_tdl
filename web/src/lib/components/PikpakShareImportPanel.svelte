@@ -40,6 +40,7 @@
   };
 
   type QueuedShareImport = {
+    provider?: 'pikpak' | 'terabox';
     job_id?: string;
     batch_id?: string;
     worker: string;
@@ -513,6 +514,7 @@
             }
           );
       const queuedInfo: QueuedShareImport = {
+        provider: shareProvider,
         job_id: res.job_id,
         batch_id: res.batch_id,
         worker: res.worker || target.worker,
@@ -649,9 +651,14 @@
       class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 p-2.5 text-sm text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-200"
     >
       <span>
-        Antrean impor &amp; unduhan <b>{lastQueuedImport.count} item</b> dikirim ke worker
-        <b>{lastQueuedImport.worker}</b> → <code class="font-mono">{lastQueuedImport.directory}</code>.
-        Setelah unduhan selesai, file di folder staging PikPak otomatis dipindahkan ke Trash.
+        {#if lastQueuedImport.provider === 'terabox'}
+          Antrean unduhan TeraBox <b>{lastQueuedImport.count} item</b> dikirim ke worker
+          <b>{lastQueuedImport.worker}</b> → <code class="font-mono">{lastQueuedImport.directory}</code>.
+        {:else}
+          Antrean impor &amp; unduhan <b>{lastQueuedImport.count} item</b> dikirim ke worker
+          <b>{lastQueuedImport.worker}</b> → <code class="font-mono">{lastQueuedImport.directory}</code>.
+          Setelah unduhan selesai, file di folder staging PikPak otomatis dipindahkan ke Trash.
+        {/if}
       </span>
       {#if onviewdownloads}
         <button
@@ -926,7 +933,7 @@
 {#if (activeAccount && shareProvider === 'pikpak') || shareProvider === 'terabox'}
   <PikpakWorkerDownloadModal
     open={importDialogOpen}
-    title="Import & Unduh ke Worker"
+    title={shareProvider === 'terabox' ? 'Unduh TeraBox ke Worker' : 'Import & Unduh ke Worker'}
     confirmLabel="Import & Unduh ke Worker"
     summaryText={importSubtitle}
     provider={shareProvider}

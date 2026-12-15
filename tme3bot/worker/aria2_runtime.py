@@ -643,7 +643,15 @@ class Aria2Runtime:
         secret = self.secret_file.read_text(encoding="utf-8").strip()
         if not secret:
             raise RuntimeError("Aria2 RPC is not configured.")
-        return self._internal_rpc(secret, method, *params)
+        result = self._internal_rpc(secret, method, *params)
+        clean_method = method.removeprefix("aria2.")
+        if clean_method in {"remove", "forceRemove", "removeDownloadResult"}:
+            if params and isinstance(params[0], str):
+                self.cookie_task_store.remove_gid(params[0])
+        elif clean_method == "purgeDownloadResult":
+            for task in self.cookie_task_store.tasks():
+                self.cookie_task_store.remove_token(str(task["token"]))
+        return result
 
     def _is_managed_gid(self, gid: str) -> bool:
         return self.bunkr_links.store.contains(gid) or self.pikpak_downloads.is_pikpak_task(gid)
