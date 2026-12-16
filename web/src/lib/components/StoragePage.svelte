@@ -10,6 +10,7 @@
   import WorkspaceExplorer from './WorkspaceExplorer.svelte';
   import TargetPicker from './TargetPicker.svelte';
   import RcloneConfigManager from './RcloneConfigManager.svelte';
+  import StorageTransferPanel from './StorageTransferPanel.svelte';
   import JobTable from './JobTable.svelte';
   import {
     ArchiveRestore, ArrowUp, ChevronDown, ChevronRight, CirclePlus, Cloud, CloudUpload, Download,
@@ -43,7 +44,7 @@
   type StorageScanOperation = {operation_id:string; status:string; phase:string; progress?:Record<string, any>; job_id?:string|null; error?:{code?:string;message?:string}|null};
   type StorageScanProfile = {profile:string; ready:boolean; error_code?:string; checked_at?:string};
 
-  let provider = $state<'telegram'|'rclone'|'rclone-config'>('telegram');
+  let provider = $state<'telegram'|'rclone'|'transfer'|'rclone-config'>('telegram');
   let folderId = $state<number|null>(null);
   let scope = $state<'current'|'global'|'recent'|'trash'>('current');
   let query = $state('');
@@ -696,7 +697,7 @@
       if (request===remoteSummaryGeneration) remoteSummaryLoading=false;
     }
   }
-  function setProvider(next:'telegram'|'rclone'|'rclone-config') {
+  function setProvider(next:'telegram'|'rclone'|'transfer'|'rclone-config') {
     provider=next;
     rcloneRemotesGeneration++;
     rcloneRemotes=[];
@@ -829,7 +830,7 @@
   <div class="page-icon shrink-0"><HardDrive size={21}/></div>
 </header>
 
-{#if provider !== 'rclone-config'}
+{#if provider !== 'rclone-config' && provider !== 'transfer'}
 <div class="mt-4"><TargetPicker purpose="storage" requireProfile={false} requiresVerification={false} readinessRuntime={provider==='telegram'?'storage':'rclone_storage'} allowDisabledWorkerSelection bind:worker onWorkerChange={handleWorkerChange} /></div>
 {/if}
 
@@ -837,6 +838,7 @@
   <div class="inline-flex flex-wrap rounded-xl border border-[var(--line)] bg-[var(--panel)] p-1" role="tablist" aria-label="Sumber Storage">
     <button role="tab" aria-selected={provider==='telegram'} class={`rounded-lg px-3.5 py-1.5 text-sm font-bold transition-colors ${provider==='telegram'?'bg-[var(--brand-soft)] text-[var(--brand)]':'muted hover:text-[var(--ink)]'}`} onclick={() => setProvider('telegram')}>Telegram</button>
     <button role="tab" aria-selected={provider==='rclone'} class={`rounded-lg px-3.5 py-1.5 text-sm font-bold transition-colors ${provider==='rclone'?'bg-[var(--brand-soft)] text-[var(--brand)]':'muted hover:text-[var(--ink)]'}`} onclick={() => setProvider('rclone')}>Rclone</button>
+    <button role="tab" aria-selected={provider==='transfer'} class={`rounded-lg px-3.5 py-1.5 text-sm font-bold transition-colors ${provider==='transfer'?'bg-[var(--brand-soft)] text-[var(--brand)]':'muted hover:text-[var(--ink)]'}`} onclick={() => setProvider('transfer')}>Transfer</button>
     <button role="tab" aria-selected={provider==='rclone-config'} class={`rounded-lg px-3.5 py-1.5 text-sm font-bold transition-colors ${provider==='rclone-config'?'bg-[var(--brand-soft)] text-[var(--brand)]':'muted hover:text-[var(--ink)]'}`} onclick={() => setProvider('rclone-config')}>Konfigurasi Rclone</button>
   </div>
   {#if provider==='rclone' && selectedRcloneRemote}
@@ -1091,6 +1093,8 @@
   </div>
   <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm"><span class="muted">{remoteData.total} entri{rcloneView==='active'?` · tujuan: ${remoteTargetSelected?(`${selectedRcloneRemote?`${selectedRcloneRemote}:`:''}${remoteTarget||'root'}`):'belum dipilih'}`:''}</span><div class="flex items-center gap-1.5 sm:gap-2"><button class="button secondary !px-3 !py-1.5 text-xs" disabled={remoteOffset<=0||remoteLoading} onclick={()=>{remoteOffset=Math.max(0,remoteOffset-100);loadRclone()}}>Sebelumnya</button><span class="muted self-center">Hal {Math.floor(remoteOffset/100)+1}</span><button class="button secondary !px-3 !py-1.5 text-xs" disabled={remoteOffset+remoteData.limit>=remoteData.total||remoteLoading} onclick={()=>{remoteOffset+=100;loadRclone()}}>Berikutnya</button></div></div>
 </section>
+{:else if provider==='transfer'}
+<div class="mt-4"><StorageTransferPanel /></div>
 {:else if provider==='rclone-config'}
 <RcloneConfigManager {worker} />
 {:else if provider==='telegram'}
@@ -1190,6 +1194,7 @@
 <JobTable kind="storage_upload" title="Transfer upload" retryable={true}/>
 {#if provider==='telegram'}<JobTable kind="storage_sync" title="Sinkronisasi katalog Telegram"/>{/if}
 {#if provider==='rclone'}<JobTable kind="storage_rclone_manage" title="Pengelolaan remote rclone"/>{/if}
+{#if provider==='transfer'}<JobTable kind="storage_transfer" title="Transfer antar endpoint Storage" retryable={true}/>{/if}
 
 <Modal class="themed-modal" transition={modalMotion} transitionParams={{ y: 10, duration: 220 }} open={downloadOpen} onclose={() => downloadOpen=false} title="Download ke worker" size="lg">
   <p class="muted mb-4 text-sm">{activeSelectionCount} pilihan dari {provider==='telegram'?'Telegram Storage':`rclone${selectedRcloneRemote?` (${selectedRcloneRemote})`:''}`} akan diunduh rekursif ke worker {worker}. File yang sudah ada tidak ditimpa.</p>

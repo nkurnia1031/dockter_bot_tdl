@@ -1,0 +1,908 @@
+"""Worker-side execution engine for cross-endpoint Storage Transfers (Copy & Move).
+
+Supports all combinations of:
+- Cloud remotes (via rclone/bclone adapter)
+- Worker Workspace filesystem (pinned to owning worker)
+- Telegram Storage catalog (via TDL adapter + private per-job staging)
+
+All external I/O (rclone, TDL/Telegram catalog, disk usage) goes through small
+adapter protocols so the engine can be thoroughly tested without live
+credentials or production services.
+"""
+
+from __future__ import annotations
+
+import posixpath
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+from tme3bot.application.storage_transfer import (
+    TRANSFER_STAGING_DIRNAME,
+    collision_free_filename,
+    normalize_relative_path,
+)
+from tme3bot.utility import is_protected_workspace_path
+
+
+DEFAULT_MIN_FREE_BYTES = 64 * 1024 * 1024  # 64 MiB safety margin
+
+
+class RcloneTransferAdapter(Protocol):
+    """Minimal rclone/bclone adapter for cross-endpoint Storage Transfer."""
+
+    def list_files(self, remote: str, path: str, *, recursive: bool = True) -> list[dict[str, Any]]:
+        """List files under remote:path. Each entry has {path, name, size, is_dir}."""
+
+    def stat_file(self, remote: str, path: str) -> dict[str, Any] | None:
+        """Return {path, name, size} if file exists, None if confirmed absent.
+        Raise an exception if existence cannot be proven (ambiguous)."""
+
+    def copy_server_side(
+        self,
+        src_remote: str,
+        src_path: str,
+        dst_remote: str,
+        dst_path: str,
+        *,
+        across_configs: bool = False,
+    ) -> None:
+        """Attempt provider-side copy (never move) between rclone remotes."""
+
+    def copy_relay(
+        self,
+        src_remote: str,
+        src_path: str,
+        dst_remote: str,
+        dst_path: str,
+    ) -> None:
+        """Copy between rclone remotes by streaming through this worker."""
+
+    def download_to_local(self, remote: str, remote_path: str, local_path: Path) -> None:
+        """Download a single remote file to local_path."""
+
+    def upload_from_local(self, local_path: Path, remote: str, remote_path: str) -> None:
+        """Upload a single local file to remote:remote_path."""
+
+    def delete_file(self, remote: str, remote_path: str) -> None:
+        """Delete a single file on the remote."""
+
+
+class TelegramTransferAdapter(Protocol):
+    """Minimal TDL + Storage catalog adapter for Telegram Storage transfers."""
+
+    def list_folder_items(
+        self,
+        *,
+        folder_id: int | None = None,
+        folder_path: str = "",
+        recursive: bool = True,
+    ) -> list[dict[str, Any]]:
+        """List Telegram Storage catalog items in a folder."""
+
+    def find_existing_item(self, *, folder_path: str, display_name: str) -> dict[str, Any] | None:
+        """Return existing catalog item {item_id, display_name, size, folder_path} or None."""
+
+    def download_item(self, item: dict[str, Any], local_path: Path) -> None:
+        """Download Telegram Storage item via TDL to local_path."""
+
+    def upload_item(
+        self,
+        local_path: Path,
+        *,
+        folder_id: int | None,
+        folder_path: str,
+        display_name: str,
+        keywords: str = "",
+    ) -> dict[str, Any]:
+        """Upload local_path to Telegram Storage via TDL and register in catalog."""
+
+    def delete_item(self, item: dict[str, Any]) -> None:
+        """Delete Telegram Storage message & catalog entry."""
+
+
+@dataclass
+class _ExpandedFile:
+    source_key: str
+    source_kind: str
+    source_path: str  # remote relative path, workspace abs path, or telegram rel path
+    relative_path: str  # relative path within selected root to preserve folder structure
+    name: str
+    size: int
+    metadata: dict[str, Any]
+    workspace_identity: dict[str, int] | None = None
+
+
+def _join_rel(base: str, rel: str) -> str:
+    clean_base = normalize_relative_path(base)
+    clean_rel = normalize_relative_path(rel)
+    if clean_base and clean_rel:
+        return f"{clean_base}/{clean_rel}"
+    return clean_base or clean_rel
+
+
+def _split_dir_name(rel_path: str) -> tuple[str, str]:
+    clean = normalize_relative_path(rel_path)
+    if "/" not in clean:
+        return "", clean
+    parent, name = clean.rsplit("/", 1)
+    return parent, name
+
+
+def _safe_workspace_resolve(workspace_root: Path, raw_path: str) -> Path:
+    root = workspace_root.resolve()
+    text = str(raw_path or "").strip()
+    if text == "/workspace":
+        candidate = root
+    elif text.startswith("/workspace/"):
+        candidate = root / text[len("/workspace/"):]
+    else:
+        p = Path(text)
+        candidate = p if p.is_absolute() else (root / p)
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Path di luar Workspace: {raw_path}") from exc
+    if is_protected_workspace_path(resolved, root):
+        raise ValueError(f"Path sistem Workspace tidak dapat diakses: {raw_path}")
+    return resolved
+
+
+class StorageTransferExecutor:
+    """Executes one ``storage_transfer`` job across cloud, Workspace, and Telegram endpoints."""
+
+    def __init__(
+        self,
+        *,
+        workspace_root: Path,
+        rclone: RcloneTransferAdapter | None = None,
+        telegram: TelegramTransferAdapter | None = None,
+        disk_usage_fn: Callable[[Path], Any] | None = None,
+        min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
+        emit_progress: Callable[[dict[str, Any]], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        self.workspace_root = Path(workspace_root).resolve()
+        self.rclone = rclone
+        self.telegram = telegram
+        self.disk_usage_fn = disk_usage_fn or shutil.disk_usage
+        self.min_free_bytes = max(0, int(min_free_bytes))
+        self.emit_progress = emit_progress
+        self.is_cancelled = is_cancelled or (lambda: False)
+
+    def _staging_dir(self, job_id: str) -> Path:
+        safe_id = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in str(job_id or "job"))
+        return self.workspace_root / TRANSFER_STAGING_DIRNAME / safe_id
+
+    def _check_disk_space(self, required_bytes: int) -> None:
+        usage = self.disk_usage_fn(self.workspace_root)
+        free = int(getattr(usage, "free", 0))
+        needed = max(0, int(required_bytes)) + self.min_free_bytes
+        if free < needed:
+            raise RuntimeError(
+                f"INSUFFICIENT_WORKER_DISK: ruang disk Workspace tidak cukup "
+                f"(tersedia {free} byte, butuh minimal {needed} byte)."
+            )
+
+    def _expand_sources(self, payload: dict[str, Any]) -> list[_ExpandedFile]:
+        source = payload["source"]
+        items = payload["items"]
+        kind = source["kind"]
+        completed_cleanups = set(payload.get("completed_cleanup_keys") or [])
+        expected_ws_identities = payload.get("expected_workspace_identities") or {}
+        expanded: list[_ExpandedFile] = []
+
+        if kind == "rclone":
+            if self.rclone is None:
+                raise RuntimeError("Adapter rclone tidak tersedia pada worker.")
+            remote = source["remote"]
+            for item in items:
+                src_path = normalize_relative_path(item["path"])
+                if item.get("is_dir"):
+                    base_name = item.get("name") or posixpath.basename(src_path)
+                    listed = self.rclone.list_files(remote, src_path, recursive=True)
+                    for entry in listed:
+                        if entry.get("is_dir"):
+                            continue
+                        raw_entry_path = normalize_relative_path(entry["path"])
+                        if raw_entry_path == src_path or raw_entry_path.startswith(src_path + "/"):
+                            full_remote_path = raw_entry_path
+                            sub = raw_entry_path[len(src_path) + 1:] if raw_entry_path.startswith(src_path + "/") else posixpath.basename(raw_entry_path)
+                        else:
+                            full_remote_path = _join_rel(src_path, raw_entry_path)
+                            sub = raw_entry_path
+                        rel = f"{base_name}/{sub}" if sub else base_name
+                        src_key = f"rclone:{remote}:{full_remote_path}"
+                        if src_key in completed_cleanups:
+                            continue
+                        expanded.append(
+                            _ExpandedFile(
+                                source_key=src_key,
+                                source_kind="rclone",
+                                source_path=full_remote_path,
+                                relative_path=normalize_relative_path(rel),
+                                name=posixpath.basename(rel),
+                                size=int(entry.get("size") or 0),
+                                metadata={"remote": remote},
+                            )
+                        )
+                else:
+                    src_key = f"rclone:{remote}:{src_path}"
+                    if src_key in completed_cleanups:
+                        continue
+                    name = item.get("name") or posixpath.basename(src_path)
+                    stat = None
+                    try:
+                        stat = self.rclone.stat_file(remote, src_path)
+                    except Exception:
+                        stat = None
+                    size = int((stat or {}).get("size") if stat and stat.get("size") is not None else item.get("size") or 0)
+                    expanded.append(
+                        _ExpandedFile(
+                            source_key=src_key,
+                            source_kind="rclone",
+                            source_path=src_path,
+                            relative_path=normalize_relative_path(name),
+                            name=name,
+                            size=size,
+                            metadata={"remote": remote},
+                        )
+                    )
+            return expanded
+
+        if kind == "workspace":
+            for item in items:
+                resolved = _safe_workspace_resolve(self.workspace_root, item["path"])
+                rel_key_prefix = f"workspace:{resolved.relative_to(self.workspace_root).as_posix()}"
+                if not resolved.exists():
+                    if rel_key_prefix in completed_cleanups:
+                        continue
+                    raise FileNotFoundError(f"Sumber Workspace tidak ditemukan: {item['path']}")
+                if resolved.is_dir():
+                    base_name = resolved.name
+                    for child in sorted(resolved.rglob("*")):
+                        if child.is_symlink() or not child.is_file():
+                            continue
+                        src_key = f"workspace:{child.relative_to(self.workspace_root).as_posix()}"
+                        if src_key in completed_cleanups:
+                            continue
+                        rel_inside = child.relative_to(resolved).as_posix()
+                        rel = normalize_relative_path(f"{base_name}/{rel_inside}")
+                        st = child.stat()
+                        identity = expected_ws_identities.get(src_key) or {
+                            "size": int(st.st_size),
+                            "mtime_ns": int(st.st_mtime_ns),
+                            "ino": int(st.st_ino),
+                        }
+                        expanded.append(
+                            _ExpandedFile(
+                                source_key=src_key,
+                                source_kind="workspace",
+                                source_path=str(child),
+                                relative_path=rel,
+                                name=child.name,
+                                size=int(st.st_size),
+                                metadata={"workspace_path": item["path"]},
+                                workspace_identity=identity,
+                            )
+                        )
+                else:
+                    if rel_key_prefix in completed_cleanups:
+                        continue
+                    st = resolved.stat()
+                    identity = expected_ws_identities.get(rel_key_prefix) or {
+                        "size": int(st.st_size),
+                        "mtime_ns": int(st.st_mtime_ns),
+                        "ino": int(st.st_ino),
+                    }
+                    expanded.append(
+                        _ExpandedFile(
+                            source_key=rel_key_prefix,
+                            source_kind="workspace",
+                            source_path=str(resolved),
+                            relative_path=normalize_relative_path(resolved.name),
+                            name=resolved.name,
+                            size=int(st.st_size),
+                            metadata={"workspace_path": item["path"]},
+                            workspace_identity=identity,
+                        )
+                    )
+            return expanded
+
+        if kind == "telegram":
+            if self.telegram is None:
+                raise RuntimeError("Adapter Telegram Storage (TDL) tidak tersedia pada worker.")
+            for item in items:
+                if item.get("is_dir"):
+                    base_folder_path = normalize_relative_path(item.get("folder_path"))
+                    base_name = item.get("name") or posixpath.basename(base_folder_path) or "telegram"
+                    listed = self.telegram.list_folder_items(
+                        folder_id=item.get("folder_id"),
+                        folder_path=base_folder_path,
+                        recursive=True,
+                    )
+                    for entry in listed:
+                        entry_folder = normalize_relative_path(entry.get("folder_path"))
+                        display_name = str(entry.get("display_name") or entry.get("name") or f"item-{entry.get('item_id')}").strip()
+                        if base_folder_path and entry_folder.startswith(base_folder_path + "/"):
+                            sub_folder = entry_folder[len(base_folder_path) + 1:]
+                            rel = f"{base_name}/{sub_folder}/{display_name}"
+                        elif base_folder_path and entry_folder == base_folder_path:
+                            rel = f"{base_name}/{display_name}"
+                        elif entry_folder:
+                            rel = f"{entry_folder}/{display_name}"
+                        else:
+                            rel = f"{base_name}/{display_name}"
+                        expanded.append(
+                            _ExpandedFile(
+                                source_key=f"telegram:{entry.get('item_id')}",
+                                source_kind="telegram",
+                                source_path=normalize_relative_path(rel),
+                                relative_path=normalize_relative_path(rel),
+                                name=display_name,
+                                size=int(entry.get("size") or entry.get("file_size") or 0),
+                                metadata={
+                                    "item_id": entry.get("item_id"),
+                                    "message_id": entry.get("message_id"),
+                                    "chat_id": entry.get("chat_id"),
+                                    "folder_id": entry.get("folder_id"),
+                                    "folder_path": entry_folder,
+                                    "display_name": display_name,
+                                    "keywords": str(entry.get("keywords") or "").strip(),
+                                },
+                            )
+                        )
+                else:
+                    display_name = str(item.get("display_name") or item.get("name") or f"item-{item.get('item_id')}").strip()
+                    folder_path = normalize_relative_path(item.get("folder_path"))
+                    expanded.append(
+                        _ExpandedFile(
+                            source_key=f"telegram:{item.get('item_id')}",
+                            source_kind="telegram",
+                            source_path=normalize_relative_path(f"{folder_path}/{display_name}" if folder_path else display_name),
+                            relative_path=normalize_relative_path(display_name),
+                            name=display_name,
+                            size=int(item.get("size") or 0),
+                            metadata={
+                                "item_id": item.get("item_id"),
+                                "message_id": item.get("message_id"),
+                                "chat_id": item.get("chat_id"),
+                                "folder_id": item.get("folder_id"),
+                                "folder_path": folder_path,
+                                "display_name": display_name,
+                                "keywords": str(item.get("keywords") or "").strip(),
+                            },
+                        )
+                    )
+            return expanded
+
+        raise ValueError(f"Jenis endpoint sumber tidak didukung: {kind}")
+
+    def _resolve_rclone_collision(
+        self,
+        remote: str,
+        target_path: str,
+        src_size: int,
+    ) -> tuple[str, str]:
+        """Return (action, resolved_path) where action is 'copy' | 'skip_duplicate' | 'suffixed'."""
+        assert self.rclone is not None
+        existing = self.rclone.stat_file(remote, target_path)
+        if existing is None:
+            return "copy", target_path
+        existing_size = int(existing.get("size") or 0)
+        if existing_size == src_size:
+            return "skip_duplicate", target_path
+        parent, name = _split_dir_name(target_path)
+        siblings = self.rclone.list_files(remote, parent, recursive=False)
+        existing_names = {
+            str(entry.get("name") or posixpath.basename(str(entry.get("path") or "")))
+            for entry in siblings
+            if not entry.get("is_dir")
+        }
+        existing_names.add(name)
+        new_name = collision_free_filename(name, existing_names)
+        return "suffixed", _join_rel(parent, new_name)
+
+    def _resolve_workspace_collision(
+        self,
+        target_path: Path,
+        src_size: int,
+    ) -> tuple[str, Path]:
+        if not target_path.exists():
+            return "copy", target_path
+        if target_path.is_file() and target_path.stat().st_size == src_size:
+            return "skip_duplicate", target_path
+        parent = target_path.parent
+        existing_names = {entry.name for entry in parent.iterdir()} if parent.exists() else set()
+        existing_names.add(target_path.name)
+        new_name = collision_free_filename(target_path.name, existing_names)
+        return "suffixed", parent / new_name
+
+    def _resolve_telegram_collision(
+        self,
+        folder_path: str,
+        display_name: str,
+        src_size: int,
+    ) -> tuple[str, str]:
+        assert self.telegram is not None
+        existing = self.telegram.find_existing_item(folder_path=folder_path, display_name=display_name)
+        if existing is None:
+            return "copy", display_name
+        existing_size = int(existing.get("size") or existing.get("file_size") or 0)
+        if existing_size == src_size:
+            return "skip_duplicate", display_name
+        siblings = self.telegram.list_folder_items(folder_path=folder_path, recursive=False)
+        existing_names = {
+            str(entry.get("display_name") or entry.get("name") or "")
+            for entry in siblings
+        }
+        existing_names.add(display_name)
+        return "suffixed", collision_free_filename(display_name, existing_names)
+
+    def _ensure_staged_local(
+        self,
+        file: _ExpandedFile,
+        staging_dir: Path,
+        staged_cache: dict[str, Path],
+    ) -> Path:
+        if file.source_kind == "workspace":
+            return Path(file.source_path)
+        if file.source_key in staged_cache and staged_cache[file.source_key].exists():
+            return staged_cache[file.source_key]
+        self._check_disk_space(file.size)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        local_target = staging_dir / file.relative_path
+        local_target.parent.mkdir(parents=True, exist_ok=True)
+        if file.source_kind == "rclone":
+            assert self.rclone is not None
+            self.rclone.download_to_local(file.metadata["remote"], file.source_path, local_target)
+        elif file.source_kind == "telegram":
+            assert self.telegram is not None
+            self.telegram.download_item(file.metadata, local_target)
+        else:
+            raise ValueError(f"Sumber tidak dapat di-stage: {file.source_kind}")
+        staged_cache[file.source_key] = local_target
+        return local_target
+
+    def _execute_leg(
+        self,
+        file: _ExpandedFile,
+        route: dict[str, Any],
+        staging_dir: Path,
+        staged_cache: dict[str, Path],
+    ) -> dict[str, Any]:
+        dest = route["destination"]
+        dest_id = route["destination_id"]
+        dest_kind = dest["kind"]
+        method = route["method"]
+        leg_key = f"{file.source_key}::{dest_id}"
+
+        base_leg: dict[str, Any] = {
+            "leg_key": leg_key,
+            "source_key": file.source_key,
+            "source_name": file.name,
+            "relative_path": file.relative_path,
+            "size": file.size,
+            "destination_id": dest_id,
+            "destination_label": dest["label"],
+            "method": method,
+            "fallback_used": False,
+            "collision": "none",
+            "resolved_path": "",
+            "status": "pending",
+            "error": None,
+        }
+
+        try:
+            if dest_kind == "rclone":
+                if self.rclone is None:
+                    raise RuntimeError("Adapter rclone tidak tersedia pada worker.")
+                dst_remote = dest["remote"]
+                target_rel = _join_rel(dest["path"], file.relative_path)
+                action, resolved_rel = self._resolve_rclone_collision(dst_remote, target_rel, file.size)
+                base_leg["resolved_path"] = f"{dst_remote}:/{resolved_rel}"
+                if action == "skip_duplicate":
+                    base_leg["collision"] = "skipped_duplicate"
+                    base_leg["status"] = "skipped_duplicate"
+                    return base_leg
+                if action == "suffixed":
+                    base_leg["collision"] = "suffixed"
+
+                if file.source_kind == "rclone":
+                    src_remote = file.metadata["remote"]
+                    if method == "provider_side":
+                        try:
+                            self.rclone.copy_server_side(
+                                src_remote,
+                                file.source_path,
+                                dst_remote,
+                                resolved_rel,
+                                across_configs=bool(route.get("server_side_across_configs")),
+                            )
+                            base_leg["status"] = "succeeded"
+                            return base_leg
+                        except Exception as direct_exc:
+                            # Fallback to relay ONLY if we prove the destination did NOT receive the file.
+                            try:
+                                probe = self.rclone.stat_file(dst_remote, resolved_rel)
+                            except Exception as probe_exc:
+                                base_leg["status"] = "ambiguous"
+                                base_leg["error"] = (
+                                    f"Salin langsung gagal ({direct_exc}) dan verifikasi tujuan tidak dapat dipastikan ({probe_exc})."
+                                )
+                                return base_leg
+                            if probe is not None:
+                                base_leg["status"] = "ambiguous"
+                                base_leg["error"] = (
+                                    f"Salin langsung gagal ({direct_exc}), namun file terdeteksi di tujuan; perlu rekonsiliasi."
+                                )
+                                return base_leg
+                            # Proven absent -> safe relay fallback
+                            base_leg["fallback_used"] = True
+                            base_leg["method"] = "worker_relay"
+                            self.rclone.copy_relay(src_remote, file.source_path, dst_remote, resolved_rel)
+                            base_leg["status"] = "succeeded"
+                            return base_leg
+                    else:
+                        self.rclone.copy_relay(src_remote, file.source_path, dst_remote, resolved_rel)
+                        base_leg["status"] = "succeeded"
+                        return base_leg
+
+                # Source is Workspace or Telegram -> upload local/staged file to rclone
+                local_file = self._ensure_staged_local(file, staging_dir, staged_cache)
+                self.rclone.upload_from_local(local_file, dst_remote, resolved_rel)
+                base_leg["status"] = "succeeded"
+                return base_leg
+
+            if dest_kind == "workspace":
+                dst_dir = _safe_workspace_resolve(self.workspace_root, dest["path"])
+                raw_target = _safe_workspace_resolve(self.workspace_root, str(dst_dir / file.relative_path))
+                action, final_target = self._resolve_workspace_collision(raw_target, file.size)
+                final_target = _safe_workspace_resolve(self.workspace_root, str(final_target))
+                rel_display = final_target.relative_to(self.workspace_root).as_posix()
+                base_leg["resolved_path"] = f"/workspace/{rel_display}"
+                if action == "skip_duplicate":
+                    base_leg["collision"] = "skipped_duplicate"
+                    base_leg["status"] = "skipped_duplicate"
+                    return base_leg
+                if action == "suffixed":
+                    base_leg["collision"] = "suffixed"
+
+                self._check_disk_space(file.size)
+                final_target.parent.mkdir(parents=True, exist_ok=True)
+                if file.source_kind == "workspace":
+                    shutil.copy2(Path(file.source_path), final_target)
+                elif file.source_kind == "rclone":
+                    assert self.rclone is not None
+                    self.rclone.download_to_local(file.metadata["remote"], file.source_path, final_target)
+                elif file.source_kind == "telegram":
+                    assert self.telegram is not None
+                    self.telegram.download_item(file.metadata, final_target)
+                base_leg["status"] = "succeeded"
+                return base_leg
+
+            if dest_kind == "telegram":
+                if self.telegram is None:
+                    raise RuntimeError("Adapter Telegram Storage (TDL) tidak tersedia pada worker.")
+                rel_parent, rel_name = _split_dir_name(file.relative_path)
+                dst_folder_path = _join_rel(dest["folder_path"], rel_parent)
+                if file.source_kind == "telegram":
+                    display_name = str(file.metadata.get("display_name") or rel_name)
+                    keywords = str(file.metadata.get("keywords") or "")
+                else:
+                    display_name = rel_name
+                    keywords = ""
+
+                action, resolved_name = self._resolve_telegram_collision(
+                    dst_folder_path, display_name, file.size
+                )
+                base_leg["resolved_path"] = (
+                    f"Telegram:/{dst_folder_path}/{resolved_name}"
+                    if dst_folder_path
+                    else f"Telegram:/{resolved_name}"
+                )
+                if action == "skip_duplicate":
+                    base_leg["collision"] = "skipped_duplicate"
+                    base_leg["status"] = "skipped_duplicate"
+                    return base_leg
+                if action == "suffixed":
+                    base_leg["collision"] = "suffixed"
+
+                local_file = self._ensure_staged_local(file, staging_dir, staged_cache)
+                uploaded = self.telegram.upload_item(
+                    local_file,
+                    folder_id=dest.get("folder_id") if not rel_parent else None,
+                    folder_path=dst_folder_path,
+                    display_name=resolved_name,
+                    keywords=keywords,
+                )
+                base_leg["catalog_item_id"] = uploaded.get("item_id")
+                base_leg["metadata"] = {
+                    "folder_path": dst_folder_path,
+                    "display_name": resolved_name,
+                    "keywords": keywords,
+                }
+                base_leg["status"] = "succeeded"
+                return base_leg
+
+            raise ValueError(f"Jenis endpoint tujuan tidak didukung: {dest_kind}")
+        except Exception as exc:
+            base_leg["status"] = "failed"
+            base_leg["error"] = str(exc)
+            return base_leg
+
+    def _cleanup_source_file(self, file: _ExpandedFile) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "source_key": file.source_key,
+            "source_name": file.name,
+            "source_kind": file.source_kind,
+            "status": "pending",
+            "error": None,
+        }
+        if file.workspace_identity:
+            record["workspace_identity"] = dict(file.workspace_identity)
+        try:
+            if file.source_kind == "workspace":
+                target = _safe_workspace_resolve(self.workspace_root, file.source_path)
+                if not target.exists():
+                    record["status"] = "deleted"
+                    return record
+                st = target.stat()
+                expected = file.workspace_identity or {}
+                if expected and (
+                    int(st.st_size) != expected.get("size")
+                    or int(st.st_mtime_ns) != expected.get("mtime_ns")
+                    or int(st.st_ino) != expected.get("ino")
+                ):
+                    record["status"] = "failed"
+                    record["error"] = (
+                        "SOURCE_CHANGED: file sumber Workspace berubah sejak job dimulai; sumber dipertahankan."
+                    )
+                    return record
+                target.unlink()
+                record["status"] = "deleted"
+                return record
+
+            if file.source_kind == "rclone":
+                if self.rclone is None:
+                    raise RuntimeError("Adapter rclone tidak tersedia untuk menghapus sumber.")
+                self.rclone.delete_file(file.metadata["remote"], file.source_path)
+                record["status"] = "deleted"
+                return record
+
+            if file.source_kind == "telegram":
+                if self.telegram is None:
+                    raise RuntimeError("Adapter Telegram Storage tidak tersedia untuk menghapus sumber.")
+                self.telegram.delete_item(file.metadata)
+                record["status"] = "deleted"
+                return record
+
+            raise ValueError(f"Jenis sumber tidak didukung untuk cleanup: {file.source_kind}")
+        except Exception as exc:
+            record["status"] = "failed"
+            record["error"] = str(exc)
+            return record
+
+    def execute(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Run the full transfer plan and return the aggregate job result."""
+        mode = str(payload.get("mode") or "copy").lower()
+        routes = list(payload.get("routes") or [])
+        completed_leg_keys = set(payload.get("completed_leg_keys") or [])
+        completed_cleanups = set(payload.get("completed_cleanup_keys") or [])
+        staging_dir = self._staging_dir(job_id)
+        staged_cache: dict[str, Path] = {}
+
+        files = self._expand_sources(payload)
+        total_legs = len(files) * len(routes)
+        legs: list[dict[str, Any]] = []
+        source_cleanup: list[dict[str, Any]] = []
+        interrupted = False
+
+        try:
+            for file in files:
+                if self.is_cancelled():
+                    interrupted = True
+                    for route in routes:
+                        dest_id = route["destination_id"]
+                        leg_key = f"{file.source_key}::{dest_id}"
+                        if leg_key not in completed_leg_keys:
+                            legs.append(
+                                {
+                                    "leg_key": leg_key,
+                                    "source_key": file.source_key,
+                                    "source_name": file.name,
+                                    "relative_path": file.relative_path,
+                                    "size": file.size,
+                                    "destination_id": dest_id,
+                                    "destination_label": route["destination"]["label"],
+                                    "method": route["method"],
+                                    "fallback_used": False,
+                                    "collision": "none",
+                                    "resolved_path": "",
+                                    "status": "pending",
+                                    "error": "Dibatalkan sebelum selesai.",
+                                }
+                            )
+                    continue
+
+                file_legs: list[dict[str, Any]] = []
+                for route in routes:
+                    dest_id = route["destination_id"]
+                    leg_key = f"{file.source_key}::{dest_id}"
+                    if self.is_cancelled():
+                        interrupted = True
+                        if leg_key not in completed_leg_keys:
+                            leg = {
+                                "leg_key": leg_key,
+                                "source_key": file.source_key,
+                                "source_name": file.name,
+                                "relative_path": file.relative_path,
+                                "size": file.size,
+                                "destination_id": dest_id,
+                                "destination_label": route["destination"]["label"],
+                                "method": route["method"],
+                                "fallback_used": False,
+                                "collision": "none",
+                                "resolved_path": "",
+                                "status": "pending",
+                                "error": "Dibatalkan sebelum selesai.",
+                            }
+                            legs.append(leg)
+                            file_legs.append(leg)
+                        continue
+                    if leg_key in completed_leg_keys:
+                        leg = {
+                            "leg_key": leg_key,
+                            "source_key": file.source_key,
+                            "source_name": file.name,
+                            "relative_path": file.relative_path,
+                            "size": file.size,
+                            "destination_id": dest_id,
+                            "destination_label": route["destination"]["label"],
+                            "method": route["method"],
+                            "fallback_used": False,
+                            "collision": "none",
+                            "resolved_path": "",
+                            "status": "succeeded",
+                            "resumed_skipped": True,
+                            "error": None,
+                        }
+                    else:
+                        leg = self._execute_leg(file, route, staging_dir, staged_cache)
+                    legs.append(leg)
+                    file_legs.append(leg)
+                    self._emit(files, routes, legs, source_cleanup, phase="transferring")
+
+                # Clean up per-file staged copy immediately once all legs for this file ran
+                staged_file = staged_cache.pop(file.source_key, None)
+                if staged_file is not None and staged_file.exists():
+                    try:
+                        staged_file.unlink()
+                    except OSError:
+                        pass
+
+                if mode == "move" and not interrupted and file.source_key not in completed_cleanups:
+                    all_complete = len(file_legs) == len(routes) and all(
+                        leg["status"] in {"succeeded", "skipped_duplicate"} for leg in file_legs
+                    )
+                    if all_complete:
+                        cleanup_rec = self._cleanup_source_file(file)
+                    else:
+                        cleanup_rec = {
+                            "source_key": file.source_key,
+                            "source_name": file.name,
+                            "source_kind": file.source_kind,
+                            "status": "retained",
+                            "error": "Sumber dipertahankan karena sebagian tujuan gagal atau ambigu.",
+                        }
+                    source_cleanup.append(cleanup_rec)
+                    self._emit(files, routes, legs, source_cleanup, phase="cleanup")
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+        succeeded_legs = sum(1 for leg in legs if leg["status"] == "succeeded")
+        skipped_legs = sum(1 for leg in legs if leg["status"] == "skipped_duplicate")
+        failed_legs = sum(1 for leg in legs if leg["status"] == "failed")
+        pending_legs = sum(1 for leg in legs if leg["status"] == "pending")
+        ambiguous_legs = sum(1 for leg in legs if leg["status"] == "ambiguous")
+        cleanup_failed = sum(1 for item in source_cleanup if item["status"] == "failed")
+        retryable_cleanup_failed = sum(
+            1
+            for item in source_cleanup
+            if item["status"] == "failed" and "SOURCE_CHANGED" not in str(item.get("error") or "")
+        )
+        cleanup_deleted = sum(1 for item in source_cleanup if item["status"] == "deleted")
+        cleanup_retained = sum(1 for item in source_cleanup if item["status"] == "retained")
+
+        if interrupted:
+            outcome = "cancelled"
+        elif ambiguous_legs > 0:
+            outcome = "needs_reconciliation"
+        elif failed_legs > 0 or cleanup_failed > 0:
+            outcome = "partial_failure" if (succeeded_legs + skipped_legs) > 0 else "failed"
+        else:
+            outcome = "succeeded"
+
+        per_destination: list[dict[str, Any]] = []
+        for route in routes:
+            dest_id = route["destination_id"]
+            d_legs = [leg for leg in legs if leg["destination_id"] == dest_id]
+            per_destination.append(
+                {
+                    "destination_id": dest_id,
+                    "label": route["destination"]["label"],
+                    "kind": route["destination"]["kind"],
+                    "method": route["method"],
+                    "total": len(files),
+                    "succeeded": sum(1 for leg in d_legs if leg["status"] == "succeeded"),
+                    "skipped_duplicate": sum(1 for leg in d_legs if leg["status"] == "skipped_duplicate"),
+                    "failed": sum(1 for leg in d_legs if leg["status"] == "failed"),
+                    "ambiguous": sum(1 for leg in d_legs if leg["status"] == "ambiguous"),
+                }
+            )
+
+        result = {
+            "mode": mode,
+            "worker": payload.get("worker"),
+            "worker_pinned": bool(payload.get("worker_pinned")),
+            "outcome": outcome,
+            "total": total_legs,
+            "succeeded": succeeded_legs + skipped_legs,
+            "summary": {
+                "total_files": len(files),
+                "total_destinations": len(routes),
+                "total_legs": total_legs,
+                "succeeded_legs": succeeded_legs,
+                "skipped_duplicate_legs": skipped_legs,
+                "failed_legs": failed_legs,
+                "pending_legs": pending_legs,
+                "ambiguous_legs": ambiguous_legs,
+                "cleanup_deleted": cleanup_deleted,
+                "cleanup_retained": cleanup_retained,
+                "cleanup_failed": cleanup_failed,
+            },
+            "destinations": per_destination,
+            "legs": legs,
+            "source_cleanup": source_cleanup,
+            "staging_cleaned": not staging_dir.exists(),
+            "retryable": ambiguous_legs == 0 and (failed_legs > 0 or pending_legs > 0 or retryable_cleanup_failed > 0),
+        }
+        self._emit(files, routes, legs, source_cleanup, phase=outcome)
+        return result
+
+    def _emit(
+        self,
+        files: list[_ExpandedFile],
+        routes: list[dict[str, Any]],
+        legs: list[dict[str, Any]],
+        source_cleanup: list[dict[str, Any]],
+        *,
+        phase: str,
+    ) -> None:
+        if not callable(self.emit_progress):
+            return
+        total_legs = len(files) * len(routes)
+        done_legs = sum(1 for leg in legs if leg["status"] in {"succeeded", "skipped_duplicate"})
+        self.emit_progress(
+            {
+                "phase": phase,
+                "overall": {
+                    "current": done_legs,
+                    "total": total_legs,
+                    "unit": "legs",
+                },
+                "storage_transfer": {
+                    "total_files": len(files),
+                    "total_destinations": len(routes),
+                    "total_legs": total_legs,
+                    "completed_legs": done_legs,
+                    "failed_legs": sum(1 for leg in legs if leg["status"] == "failed"),
+                    "ambiguous_legs": sum(1 for leg in legs if leg["status"] == "ambiguous"),
+                    "cleanup_deleted": sum(1 for item in source_cleanup if item["status"] == "deleted"),
+                    "cleanup_failed": sum(1 for item in source_cleanup if item["status"] == "failed"),
+                },
+            }
+        )

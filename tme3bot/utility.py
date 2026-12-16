@@ -50,7 +50,7 @@ UTILITY_NAMES = (
     "video_convert", "image_compress", "media_pipeline",
 )
 DEFAULT_UTILITY_FOLDERS = ("/workspace/biasa", "/workspace/berlabel", "/workspace/aria2")
-PROTECTED_WORKSPACE_DIRS = frozenset({"tme3bot"})
+PROTECTED_WORKSPACE_DIRS = frozenset({"tme3bot", ".tme3bot_transfer_staging"})
 
 
 def is_protected_workspace_path(path: Path, workspace: Path) -> bool:

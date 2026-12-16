@@ -3,7 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 import re
 from dataclasses import asdict
-from fastapi import Depends, Query, Request
+from typing import Any
+from fastapi import Body, Depends, Query, Request
 from tme3bot.api.activity import track_activity_jobs
 from tme3bot.api.schemas import ItemListResponse, JobResponse, ObjectResponse, RcloneIniSaveRequest, RcloneProbeRequest, RcloneRemoteUpsertRequest, RcloneStorageActionRequest, RcloneStorageManageRequest, StorageBulkActionRequest, StorageDeliveryRequest, StorageDownloadRequest, StorageFolderRequest, StorageFolderUpdateRequest, StorageItemListResponse, StorageItemResponse, StoragePublicLinkRevokeRequest, StorageSettingsResponse, StorageSyncRequest, StorageUpdateRequest, StorageUploadRequest, TelegramStorageDeliveryRequest
 from tme3bot.domain.models import DomainError
@@ -971,3 +972,131 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
             ) from exc
         item = _active_storage_item(context, item_id)
         return _deliver_storage_telegram(context, item, body.telegram_user_id)
+
+    def _transfer_remote_types_and_workers() -> tuple[dict[str, str], list[str], str]:
+        remote_types: dict[str, str] = {}
+        try:
+            config_manager = _rclone_config_manager()
+            if hasattr(config_manager, "get_state"):
+                raw_remotes = (config_manager.get_state() or {}).get("remotes") or []
+            elif hasattr(config_manager, "list_remotes"):
+                raw_remotes = config_manager.list_remotes() or []
+            else:
+                raw_remotes = []
+            for entry in raw_remotes:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "").strip()
+                rtype = str(entry.get("type") or "").strip().lower()
+                if name:
+                    remote_types[name] = rtype
+        except Exception:
+            pass
+        registry = getattr(context, "worker_registry", None)
+        workers_list: list[str] = []
+        if registry is not None:
+            for name, record in sorted((registry.list() or {}).items()):
+                if isinstance(record, dict) and record.get("enabled", True) is False:
+                    continue
+                workers_list.append(str(name))
+        default_worker = ""
+        for candidate in ("bot.utama.naufix.space", "local"):
+            if candidate in workers_list:
+                default_worker = candidate
+                break
+        if not default_worker and workers_list:
+            default_worker = workers_list[0]
+        return remote_types, workers_list, default_worker
+
+    @app.get("/api/v1/storage/transfer/endpoints", response_model=ObjectResponse)
+    def list_storage_transfer_endpoints(actor=Depends(current_actor)):
+        remote_types, workers_list, default_worker = _transfer_remote_types_and_workers()
+        remotes = [
+            {"name": name, "type": provider}
+            for name, provider in sorted(remote_types.items())
+        ]
+        telegram_configured = bool(
+            getattr(context.config, "storage_channel_id", None)
+            or getattr(getattr(context, "storage_settings", None), "chat_id", None)
+        )
+        return {
+            "remotes": remotes,
+            "workers": workers_list,
+            "default_worker": default_worker,
+            "telegram": {
+                "configured": telegram_configured,
+                "label": "Telegram Storage",
+            },
+        }
+
+    @app.post("/api/v1/storage/transfer/preview", response_model=ObjectResponse)
+    def preview_storage_transfer(body: dict[str, Any] = Body(...), actor=Depends(current_actor)):
+        from tme3bot.application.storage_transfer import plan_storage_transfer
+
+        remote_types, workers_list, default_worker = _transfer_remote_types_and_workers()
+        return plan_storage_transfer(
+            body,
+            remote_types=remote_types,
+            available_workers=workers_list,
+            default_worker=default_worker,
+        )
+
+    @app.post("/api/v1/storage/transfer/jobs", response_model=JobResponse)
+    def submit_storage_transfer_job(
+        request: Request, body: dict[str, Any] = Body(...), actor=Depends(current_actor)
+    ):
+        from tme3bot.application.storage_transfer import plan_storage_transfer
+
+        remote_types, workers_list, default_worker = _transfer_remote_types_and_workers()
+        plan = plan_storage_transfer(
+            body,
+            remote_types=remote_types,
+            available_workers=workers_list,
+            default_worker=default_worker,
+        )
+        job = context.control_plane.submit_job(
+            actor,
+            "storage_transfer",
+            plan,
+            profile=actor.profile,
+            worker=plan["worker"],
+        )
+        track_activity_jobs(request, job)
+        return job_dict(job)
+
+    @app.post("/api/v1/storage/transfer/jobs/{job_id}/retry", response_model=JobResponse)
+    def retry_storage_transfer_job(
+        job_id: str, request: Request, actor=Depends(current_actor)
+    ):
+        from tme3bot.application.storage_transfer import build_storage_transfer_retry_payload
+
+        prior = context.control_plane.jobs.get(job_id)
+        if prior is None or prior.kind != "storage_transfer":
+            raise DomainError(
+                "STORAGE_TRANSFER_JOB_NOT_FOUND",
+                "Job transfer tidak ditemukan.",
+                status_code=404,
+            )
+        require_profile = getattr(context.control_plane, "require_profile", None)
+        if callable(require_profile):
+            require_profile(actor, prior.profile)
+        if prior.status.value in {"queued", "dispatched", "running", "paused"}:
+            raise DomainError(
+                "STORAGE_TRANSFER_JOB_ACTIVE",
+                "Job transfer masih berjalan; tunggu selesai sebelum Retry.",
+                status_code=409,
+            )
+        retry_payload = build_storage_transfer_retry_payload(
+            prior.id,
+            dict(prior.payload or {}),
+            prior.result,
+        )
+        job = context.control_plane.submit_job(
+            actor,
+            "storage_transfer",
+            retry_payload,
+            profile=prior.profile or actor.profile,
+            worker=prior.worker,
+        )
+        track_activity_jobs(request, job)
+        return job_dict(job)

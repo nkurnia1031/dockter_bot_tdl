@@ -612,18 +612,25 @@
     const quick = Boolean(job.payload?.quick_mode);
     const tts = job.kind === 'tts';
     const storage = job.kind === 'storage_upload';
+    const storageTransfer = job.kind === 'storage_transfer';
     const chatSend = job.kind === 'chat_send';
-    const confirmation = storage
+    const confirmation = storageTransfer
+      ? 'Retry hanya mengulang leg tujuan atau cleanup sumber yang belum selesai tanpa menyalin ulang tujuan yang sudah selesai. Lanjutkan?'
+      : storage
       ? 'Retry hanya mengirim file yang dipastikan belum diterima Telegram. File dengan hasil ambigu tidak ikut dikirim. Lanjutkan?'
       : chatSend ? 'Retry hanya mengirim file yang dipastikan gagal sebelum terkirim. File ambigu tidak akan diulang. Lanjutkan?'
       : tts ? 'Kirim ulang audio TTS ke chat tujuan?' : quick ? 'Jalankan ulang Quick Mode dari export awal?' : 'Jalankan ulang export dari awal?';
-    if ((storage || chatSend || job.status === 'succeeded') && !window.confirm(confirmation)) return;
+    if ((storage || storageTransfer || chatSend || job.status === 'succeeded') && !window.confirm(confirmation)) return;
     retrying = { ...retrying, [job.id]: true };
     try {
-      await post(chatSend
+      await post(storageTransfer
+        ? `/storage/transfer/jobs/${encodeURIComponent(job.id)}/retry`
+        : chatSend
         ? `/chat-send/jobs/${encodeURIComponent(job.id)}/retry`
         : tts ? `/tts/jobs/${encodeURIComponent(job.id)}/retry` : `/jobs/${encodeURIComponent(job.id)}/retry`);
-      toastMessage = job.status === 'succeeded'
+      toastMessage = storageTransfer
+        ? 'Retry transfer Storage masuk antrean.'
+        : job.status === 'succeeded'
         ? (storage ? 'Retry upload Storage masuk antrean.' : chatSend ? 'Retry file aman Kirim ke Chat masuk antrean.' : tts ? 'Kirim ulang TTS masuk antrean.' : quick ? 'Quick Mode baru masuk antrean.' : 'Export baru masuk antrean.')
         : (storage ? 'Retry upload Storage masuk antrean.' : chatSend ? 'Retry file aman Kirim ke Chat masuk antrean.' : tts ? 'Retry TTS masuk antrean.' : quick ? 'Retry Quick Mode masuk antrean.' : 'Retry export masuk antrean.');
       toastOpen = true;
@@ -947,6 +954,9 @@
           {#if retryable && job.kind === 'chat_send' && job.retryable && ['failed','cancelled'].includes(job.status)}
             <button class="button secondary" onclick={() => retry(job)} disabled={retrying[job.id]}><RefreshCw size={15} class={retrying[job.id] ? 'animate-spin' : ''}/>Retry file aman</button>
           {/if}
+          {#if retryable && job.kind === 'storage_transfer' && ['failed','cancelled'].includes(job.status) && (job.retryable ?? job.result?.value?.retryable ?? job.result?.retryable)}
+            <button class="button secondary" onclick={() => retry(job)} disabled={retrying[job.id]}><RefreshCw size={15} class={retrying[job.id] ? 'animate-spin' : ''}/>Retry leg belum selesai</button>
+          {/if}
         </div>
       </article>
     {/each}
@@ -995,6 +1005,55 @@
               {#if selected.error?.code}<span class="rounded bg-rose-100 px-2 py-0.5 font-mono text-xs font-semibold text-rose-800 dark:bg-rose-900 dark:text-rose-100">{selected.error.code}</span>{/if}
             </div>
             <p class="mt-1 break-words text-sm">{textValue(selected.error?.message || selected.error || (selected.status === 'cancelled' ? 'Operasi dibatalkan sebelum selesai.' : jobMessage(selected)))}</p>
+          </section>
+        {/if}
+        {#if selected.kind === 'storage_transfer'}
+          {@const xfer = utilityResult || {}}
+          {@const dests = Array.isArray(xfer.destinations) ? xfer.destinations : []}
+          {@const legs = Array.isArray(xfer.legs) ? xfer.legs : []}
+          {@const cleanups = Array.isArray(xfer.source_cleanup) ? xfer.source_cleanup : []}
+          <section class="record-card mb-4 space-y-3" aria-label="Ringkasan Transfer Storage">
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="font-bold">Transfer Storage ({String(xfer.mode || selected.payload?.mode || 'copy').toUpperCase()})</h3>
+              {#if xfer.worker_pinned}<span class="badge">Worker pinned</span>{/if}
+            </div>
+            {#if dests.length}
+              <div class="space-y-1.5">
+                <h4 class="muted text-xs font-bold uppercase tracking-wide">Per Tujuan</h4>
+                {#each dests as d (d.destination_id)}
+                  <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] px-2.5 py-1.5 text-xs">
+                    <span class="font-mono font-semibold">{d.label}</span>
+                    <span>{d.succeeded} berhasil · {d.skipped_duplicate || 0} duplikat · {d.failed || 0} gagal{d.ambiguous ? ` · ${d.ambiguous} ambigu` : ''}</span>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+            {#if legs.length}
+              <div class="space-y-1">
+                <h4 class="muted text-xs font-bold uppercase tracking-wide">Detail per File & Tujuan ({legs.length})</h4>
+                <div class="max-h-48 divide-y divide-[var(--line)] overflow-y-auto rounded-lg border border-[var(--line)] text-xs">
+                  {#each legs as leg (leg.leg_key)}
+                    <div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
+                      <span class="min-w-0 flex-1 truncate font-mono">{leg.relative_path || leg.source_name} → {leg.destination_label}</span>
+                      <span class={`badge ${leg.status === 'succeeded' || leg.status === 'skipped_duplicate' ? 'succeeded' : leg.status === 'ambiguous' ? 'paused' : 'failed'}`}>{leg.status}{leg.collision && leg.collision !== 'none' ? ` (${leg.collision})` : ''}{leg.fallback_used ? ' · fallback relay' : ''}</span>
+                      {#if leg.error}<p class="w-full text-rose-700 dark:text-rose-300">{leg.error}</p>{/if}
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+            {#if cleanups.length}
+              <div class="space-y-1">
+                <h4 class="muted text-xs font-bold uppercase tracking-wide">Pembersihan Sumber (Move)</h4>
+                {#each cleanups as item (item.source_key)}
+                  <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--line)] px-2.5 py-1.5 text-xs">
+                    <span class="font-mono">{item.source_name || item.source_key}</span>
+                    <span class={`badge ${item.status === 'deleted' ? 'succeeded' : item.status === 'retained' ? 'paused' : 'failed'}`}>{item.status}</span>
+                    {#if item.error}<p class="w-full text-rose-700 dark:text-rose-300">{item.error}</p>{/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
           </section>
         {/if}
         {#if selected.kind === 'utility'}

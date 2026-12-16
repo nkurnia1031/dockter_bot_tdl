@@ -4971,3 +4971,132 @@ class StorageExecutorMixin:
             "telegram_verification": TELEGRAM_UPLOAD_VERIFICATION_METHOD,
             "uploaded_items": uploaded_items,
         }
+
+    def _storage_transfer(self, command: dict[str, Any]) -> dict[str, Any]:
+        """Execute a cross-endpoint Storage Transfer job via StorageTransferExecutor."""
+        import json as _json
+        from tme3bot.worker.storage_transfer_executor import StorageTransferExecutor
+
+        job_id = str(command.get("job_id") or "")
+        payload = dict(command.get("payload") or {})
+        workspace_root = Path(self.config.utility_workspace_root).resolve()
+        config_path = Path(
+            getattr(self.config, "rclone_config_path", "/data/.config/rclone.conf")
+        ).resolve()
+
+        runner = RcloneRunner(
+            log_callback=self._append_job_log,
+            command_callback=self._command_callback(runtime="rclone_storage"),
+            stall_timeout_seconds=getattr(self.config, "job_stall_timeout_seconds", 600),
+            cancel_check=lambda: self._storage_download_cancelled(job_id),
+        )
+        with self._lock:
+            self._rclone_runners[job_id] = runner
+
+        class _LiveRcloneAdapter:
+            def _run(self, subargs: list[str]) -> str:
+                cmd = ["rclone", *subargs, "--config", str(config_path)]
+                res = runner._run_storage_command(cmd, log_prefix="rclone-transfer")
+                return str(getattr(res, "stdout", "") or "")
+
+            def list_files(self, remote: str, path: str, *, recursive: bool = True) -> list[dict[str, Any]]:
+                target = f"{remote}:{path}" if path else f"{remote}:"
+                args = ["lsjson", target]
+                if recursive:
+                    args.append("-R")
+                else:
+                    args.extend(["--max-depth", "1"])
+                stdout = self._run(args)
+                raw = _json.loads(stdout) if stdout.strip() else []
+                return [
+                    {
+                        "path": str(item.get("Path") or item.get("Name") or ""),
+                        "name": str(item.get("Name") or ""),
+                        "size": int(item.get("Size") or 0),
+                        "is_dir": bool(item.get("IsDir")),
+                    }
+                    for item in raw
+                    if isinstance(item, dict)
+                ]
+
+            def stat_file(self, remote: str, path: str) -> dict[str, Any] | None:
+                target = f"{remote}:{path}"
+                try:
+                    stdout = self._run(["lsjson", "--stat", target])
+                except RcloneError as exc:
+                    if "not found" in str(exc).lower() or "directory not found" in str(exc).lower():
+                        return None
+                    raise
+                if not stdout.strip():
+                    return None
+                entry = _json.loads(stdout)
+                if not isinstance(entry, dict):
+                    return None
+                return {
+                    "path": path,
+                    "name": str(entry.get("Name") or Path(path).name),
+                    "size": int(entry.get("Size") or 0),
+                }
+
+            def copy_server_side(
+                self,
+                src_remote: str,
+                src_path: str,
+                dst_remote: str,
+                dst_path: str,
+                *,
+                across_configs: bool = False,
+            ) -> None:
+                args = ["copyto", f"{src_remote}:{src_path}", f"{dst_remote}:{dst_path}"]
+                if across_configs:
+                    args.append("--server-side-across-configs")
+                self._run(args)
+
+            def copy_relay(
+                self,
+                src_remote: str,
+                src_path: str,
+                dst_remote: str,
+                dst_path: str,
+            ) -> None:
+                self._run(
+                    [
+                        "copyto",
+                        "--disable",
+                        "Copy",
+                        f"{src_remote}:{src_path}",
+                        f"{dst_remote}:{dst_path}",
+                    ]
+                )
+
+            def download_to_local(self, remote: str, remote_path: str, local_path: Path) -> None:
+                local_path.parent.mkdir(parents=True, exist_ok=True)
+                self._run(["copyto", f"{remote}:{remote_path}", str(local_path)])
+
+            def upload_from_local(self, local_path: Path, remote: str, remote_path: str) -> None:
+                self._run(["copyto", str(local_path), f"{remote}:{remote_path}"])
+
+            def delete_file(self, remote: str, remote_path: str) -> None:
+                self._run(["deletefile", f"{remote}:{remote_path}"])
+
+        def _emit_progress(progress: dict[str, Any]) -> None:
+            self.publisher.emit(
+                job_id,
+                "running",
+                "storage.transfer_progress",
+                progress=progress,
+            )
+
+        try:
+            executor = StorageTransferExecutor(
+                workspace_root=workspace_root,
+                rclone=_LiveRcloneAdapter(),
+                telegram=getattr(self, "_storage_transfer_telegram_adapter", None),
+                emit_progress=_emit_progress,
+                is_cancelled=lambda: self._storage_download_cancelled(job_id),
+            )
+            return executor.execute(job_id, payload)
+        finally:
+            with self._lock:
+                if self._rclone_runners.get(job_id) is runner:
+                    self._rclone_runners.pop(job_id, None)

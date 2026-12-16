@@ -1,0 +1,816 @@
+from __future__ import annotations
+
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+
+from tme3bot.api.routes.storage import register_storage
+from tme3bot.application.storage_transfer import (
+    TRANSFER_STAGING_DIRNAME,
+    build_storage_transfer_retry_payload,
+    plan_storage_transfer,
+)
+from tme3bot.domain.models import DomainError, Job, JobStatus
+from tme3bot.utility import PROTECTED_WORKSPACE_DIRS, is_protected_workspace_path
+from tme3bot.worker.storage_transfer_executor import StorageTransferExecutor
+
+
+class _FakeRcloneAdapter:
+    def __init__(self) -> None:
+        # remote -> {rel_path: bytes}
+        self.files: dict[str, dict[str, bytes]] = {}
+        self.server_side_calls: list[tuple[str, str, str, str, bool]] = []
+        self.relay_calls: list[tuple[str, str, str, str]] = []
+        self.delete_calls: list[tuple[str, str]] = []
+        self.fail_server_side_for: dict[tuple[str, str], str] = {}
+        self.fail_stat_after_direct_fail: set[tuple[str, str]] = set()
+        self._direct_failed: set[tuple[str, str]] = set()
+        self.leave_partial_on_server_side_fail: set[tuple[str, str]] = set()
+        self.fail_relay_for: set[tuple[str, str]] = set()
+        self.fail_delete_for: set[tuple[str, str]] = set()
+
+    def put_bytes(self, remote: str, rel_path: str, content: bytes) -> None:
+        self.files.setdefault(remote, {})[rel_path] = content
+
+    def list_files(self, remote: str, path: str, *, recursive: bool = True) -> list[dict]:
+        bucket = self.files.get(remote, {})
+        prefix = f"{path}/" if path else ""
+        out = []
+        for rel, data in sorted(bucket.items()):
+            if path and rel != path and not rel.startswith(prefix):
+                continue
+            if not recursive:
+                sub = rel[len(prefix):] if prefix else rel
+                if "/" in sub:
+                    continue
+            out.append(
+                {
+                    "path": rel,
+                    "name": rel.rsplit("/", 1)[-1],
+                    "size": len(data),
+                    "is_dir": False,
+                }
+            )
+        return out
+
+    def stat_file(self, remote: str, path: str) -> dict | None:
+        if (remote, path) in self.fail_stat_after_direct_fail and (remote, path) in self._direct_failed:
+            raise RuntimeError("transient stat timeout")
+        data = self.files.get(remote, {}).get(path)
+        if data is None:
+            return None
+        return {"path": path, "name": path.rsplit("/", 1)[-1], "size": len(data)}
+
+    def copy_server_side(
+        self,
+        src_remote: str,
+        src_path: str,
+        dst_remote: str,
+        dst_path: str,
+        *,
+        across_configs: bool = False,
+    ) -> None:
+        self.server_side_calls.append((src_remote, src_path, dst_remote, dst_path, across_configs))
+        if (dst_remote, dst_path) in self.fail_server_side_for:
+            self._direct_failed.add((dst_remote, dst_path))
+            if (dst_remote, dst_path) in self.leave_partial_on_server_side_fail:
+                self.files.setdefault(dst_remote, {})[dst_path] = b"partial"
+            raise RuntimeError(self.fail_server_side_for[(dst_remote, dst_path)])
+        data = self.files[src_remote][src_path]
+        self.files.setdefault(dst_remote, {})[dst_path] = data
+
+    def copy_relay(self, src_remote: str, src_path: str, dst_remote: str, dst_path: str) -> None:
+        self.relay_calls.append((src_remote, src_path, dst_remote, dst_path))
+        if (dst_remote, dst_path) in self.fail_relay_for:
+            raise RuntimeError("relay network failure")
+        data = self.files[src_remote][src_path]
+        self.files.setdefault(dst_remote, {})[dst_path] = data
+
+    def download_to_local(self, remote: str, remote_path: str, local_path: Path) -> None:
+        data = self.files[remote][remote_path]
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_bytes(data)
+
+    def upload_from_local(self, local_path: Path, remote: str, remote_path: str) -> None:
+        if (remote, remote_path) in self.fail_relay_for:
+            raise RuntimeError("upload failure")
+        self.files.setdefault(remote, {})[remote_path] = local_path.read_bytes()
+
+    def delete_file(self, remote: str, remote_path: str) -> None:
+        self.delete_calls.append((remote, remote_path))
+        if (remote, remote_path) in self.fail_delete_for:
+            raise RuntimeError("remote delete permission denied")
+        self.files.get(remote, {}).pop(remote_path, None)
+
+
+class _FakeTelegramAdapter:
+    def __init__(self) -> None:
+        self.items: dict[int, dict] = {}
+        self.blobs: dict[int, bytes] = {}
+        self.next_id = 100
+        self.uploaded_records: list[dict] = []
+        self.deleted_ids: list[int] = []
+
+    def add_item(
+        self,
+        *,
+        item_id: int,
+        display_name: str,
+        folder_path: str,
+        content: bytes,
+        keywords: str = "",
+        folder_id: int | None = None,
+    ) -> dict:
+        entry = {
+            "item_id": item_id,
+            "display_name": display_name,
+            "folder_path": folder_path,
+            "folder_id": folder_id,
+            "size": len(content),
+            "keywords": keywords,
+            "message_id": item_id + 1000,
+            "chat_id": "-100999",
+        }
+        self.items[item_id] = entry
+        self.blobs[item_id] = content
+        return entry
+
+    def list_folder_items(
+        self, *, folder_id: int | None = None, folder_path: str = "", recursive: bool = True
+    ) -> list[dict]:
+        out = []
+        for entry in self.items.values():
+            fp = entry.get("folder_path") or ""
+            if folder_path:
+                if recursive:
+                    if fp != folder_path and not fp.startswith(folder_path + "/"):
+                        continue
+                else:
+                    if fp != folder_path:
+                        continue
+            elif not recursive and fp != "":
+                continue
+            out.append(dict(entry))
+        return out
+
+    def find_existing_item(self, *, folder_path: str, display_name: str) -> dict | None:
+        for entry in self.items.values():
+            if (entry.get("folder_path") or "") == folder_path and entry.get("display_name") == display_name:
+                return dict(entry)
+        return None
+
+    def download_item(self, item: dict, local_path: Path) -> None:
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_bytes(self.blobs[int(item["item_id"])])
+
+    def upload_item(
+        self,
+        local_path: Path,
+        *,
+        folder_id: int | None,
+        folder_path: str,
+        display_name: str,
+        keywords: str = "",
+    ) -> dict:
+        item_id = self.next_id
+        self.next_id += 1
+        data = local_path.read_bytes()
+        entry = self.add_item(
+            item_id=item_id,
+            display_name=display_name,
+            folder_path=folder_path,
+            content=data,
+            keywords=keywords,
+            folder_id=folder_id,
+        )
+        self.uploaded_records.append(dict(entry))
+        return entry
+
+    def delete_item(self, item: dict) -> None:
+        item_id = int(item["item_id"])
+        self.deleted_ids.append(item_id)
+        self.items.pop(item_id, None)
+        self.blobs.pop(item_id, None)
+
+
+class StorageTransferTests(unittest.TestCase):
+    REMOTES = {
+        "gdrive1": "drive",
+        "gdrive2": "drive",
+        "terabox": "terabox",
+        "terabox2": "terabox",
+        "pikpak": "pikpak",
+    }
+    WORKERS = ["bot.utama.naufix.space", "bot.worker1.naufix.space"]
+
+    # --- Issue #197: Cloud-to-cloud Copy ---
+    def test_197_cloud_route_preview_fallback_ambiguous_and_collisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "workspace"
+            ws.mkdir()
+
+            # Same-backend Drive across configs -> provider_side (across_configs=True)
+            # TeraBox across different remotes -> worker_relay (bclone same-remote only)
+            plan = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": "src"},
+                    "items": [{"path": "src/movie.mp4", "name": "movie.mp4", "is_dir": False, "size": 5}],
+                    "destinations": [
+                        {"kind": "rclone", "remote": "gdrive2", "path": "dst"},
+                        {"kind": "rclone", "remote": "terabox", "path": "backup"},
+                    ],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            self.assertEqual(plan["worker"], "bot.utama.naufix.space")
+            self.assertFalse(plan["worker_pinned"])
+            self.assertEqual(plan["routes"][0]["method"], "provider_side")
+            self.assertTrue(plan["routes"][0]["server_side_across_configs"])
+            self.assertEqual(plan["routes"][1]["method"], "worker_relay")
+
+            # TeraBox to different TeraBox remote must be worker_relay
+            tb_plan = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "rclone", "remote": "terabox", "path": "a"},
+                    "items": [{"path": "a/clip.mp4", "name": "clip.mp4", "is_dir": False, "size": 4}],
+                    "destinations": [{"kind": "rclone", "remote": "terabox2", "path": "b"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            self.assertEqual(tb_plan["routes"][0]["method"], "worker_relay")
+
+            # Provider-side failure with proven absence -> safe fallback to relay
+            rc = _FakeRcloneAdapter()
+            rc.put_bytes("gdrive1", "src/movie.mp4", b"12345")
+            rc.fail_server_side_for[("gdrive2", "dst/movie.mp4")] = "cross-account forbidden"
+            # Pre-seed terabox with different-size file -> unique suffix preserving extension
+            rc.put_bytes("terabox", "backup/movie.mp4", b"old-different-size")
+
+            executor = StorageTransferExecutor(workspace_root=ws, rclone=rc)
+            result = executor.execute("job-197", plan)
+            self.assertEqual(result["outcome"], "succeeded")
+            self.assertEqual(result["legs"][0]["fallback_used"], True)
+            self.assertEqual(result["legs"][0]["method"], "worker_relay")
+            self.assertEqual(rc.files["gdrive2"]["dst/movie.mp4"], b"12345")
+            self.assertEqual(result["legs"][1]["collision"], "suffixed")
+            self.assertEqual(rc.files["terabox"]["backup/movie (1).mp4"], b"12345")
+            # Original intact (Copy)
+            self.assertIn("src/movie.mp4", rc.files["gdrive1"])
+
+            # Ambiguous outcome (provider-side failed & stat raises) -> NOT auto-resent
+            rc2 = _FakeRcloneAdapter()
+            rc2.put_bytes("gdrive1", "src/movie.mp4", b"12345")
+            rc2.fail_server_side_for[("gdrive2", "dst/movie.mp4")] = "500 timeout"
+            rc2.fail_stat_after_direct_fail.add(("gdrive2", "dst/movie.mp4"))
+            plan_ambig = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": "src"},
+                    "items": [{"path": "src/movie.mp4", "name": "movie.mp4", "is_dir": False, "size": 5}],
+                    "destinations": [{"kind": "rclone", "remote": "gdrive2", "path": "dst"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            res_ambig = StorageTransferExecutor(workspace_root=ws, rclone=rc2).execute("job-ambig", plan_ambig)
+            self.assertEqual(res_ambig["outcome"], "needs_reconciliation")
+            self.assertEqual(res_ambig["legs"][0]["status"], "ambiguous")
+            self.assertEqual(rc2.relay_calls, [])
+            self.assertFalse(res_ambig["retryable"])
+
+            # Same-path, same-size duplicate -> skipped without overwrite
+            rc3 = _FakeRcloneAdapter()
+            rc3.put_bytes("gdrive1", "src/movie.mp4", b"12345")
+            rc3.put_bytes("gdrive2", "dst/movie.mp4", b"abcde")  # same size 5
+            res_dup = StorageTransferExecutor(workspace_root=ws, rclone=rc3).execute("job-dup", plan_ambig)
+            self.assertEqual(res_dup["outcome"], "succeeded")
+            self.assertEqual(res_dup["legs"][0]["status"], "skipped_duplicate")
+            self.assertEqual(rc3.files["gdrive2"]["dst/movie.mp4"], b"abcde")
+
+    # --- Issue #198: Workspace <-> Cloud Copy ---
+    def test_198_workspace_cloud_copy_worker_pinning_and_overlap_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "workspace"
+            (ws / "album").mkdir(parents=True)
+            (ws / "album" / "a.jpg").write_bytes(b"img-a")
+            (ws / "album" / "sub").mkdir()
+            (ws / "album" / "sub" / "b.jpg").write_bytes(b"img-b")
+
+            # Reject overriding pinned Workspace worker
+            with self.assertRaises(DomainError) as ctx:
+                plan_storage_transfer(
+                    {
+                        "mode": "copy",
+                        "worker": "bot.utama.naufix.space",
+                        "source": {"kind": "workspace", "worker": "bot.worker1.naufix.space", "path": "/workspace"},
+                        "items": [{"path": "/workspace/album", "name": "album", "is_dir": True}],
+                        "destinations": [{"kind": "rclone", "remote": "gdrive1", "path": "photos"}],
+                    },
+                    remote_types=self.REMOTES,
+                    available_workers=self.WORKERS,
+                    default_worker="bot.utama.naufix.space",
+                )
+            self.assertEqual(ctx.exception.code, "STORAGE_TRANSFER_WORKER_PINNED")
+
+            # Reject overlapping source & dest on same Workspace
+            with self.assertRaises(DomainError) as ctx2:
+                plan_storage_transfer(
+                    {
+                        "mode": "copy",
+                        "source": {"kind": "workspace", "worker": "bot.worker1.naufix.space", "path": "/workspace"},
+                        "items": [{"path": "/workspace/album", "name": "album", "is_dir": True}],
+                        "destinations": [{"kind": "workspace", "worker": "bot.worker1.naufix.space", "path": "/workspace/album/sub"}],
+                    },
+                    remote_types=self.REMOTES,
+                    available_workers=self.WORKERS,
+                    default_worker="bot.utama.naufix.space",
+                )
+            self.assertEqual(ctx2.exception.code, "STORAGE_TRANSFER_OVERLAP")
+
+            # Workspace -> Cloud preserves relative folder hierarchy
+            plan = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "workspace", "worker": "bot.worker1.naufix.space", "path": "/workspace"},
+                    "items": [{"path": "/workspace/album", "name": "album", "is_dir": True}],
+                    "destinations": [{"kind": "rclone", "remote": "gdrive1", "path": "photos"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            self.assertTrue(plan["worker_pinned"])
+            self.assertEqual(plan["worker"], "bot.worker1.naufix.space")
+            rc = _FakeRcloneAdapter()
+            res = StorageTransferExecutor(workspace_root=ws, rclone=rc).execute("job-198-up", plan)
+            self.assertEqual(res["outcome"], "succeeded")
+            self.assertEqual(rc.files["gdrive1"]["photos/album/a.jpg"], b"img-a")
+            self.assertEqual(rc.files["gdrive1"]["photos/album/sub/b.jpg"], b"img-b")
+
+            # Cloud -> Workspace with collision suffix
+            (ws / "incoming").mkdir()
+            (ws / "incoming" / "a.jpg").write_bytes(b"different-size-existing")
+            plan_down = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": "photos/album"},
+                    "items": [{"path": "photos/album/a.jpg", "name": "a.jpg", "is_dir": False, "size": 5}],
+                    "destinations": [{"kind": "workspace", "worker": "bot.worker1.naufix.space", "path": "/workspace/incoming"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            res_down = StorageTransferExecutor(workspace_root=ws, rclone=rc).execute("job-198-down", plan_down)
+            self.assertEqual(res_down["outcome"], "succeeded")
+            self.assertEqual((ws / "incoming" / "a (1).jpg").read_bytes(), b"img-a")
+
+    # --- Issue #199 & #200: Telegram Storage <-> Cloud and Workspace <-> Telegram ---
+    def test_199_200_telegram_cloud_and_workspace_staging_disk_check_and_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "workspace"
+            ws.mkdir()
+            # Staging dir is protected from normal Workspace browsing
+            self.assertIn(TRANSFER_STAGING_DIRNAME, PROTECTED_WORKSPACE_DIRS)
+            self.assertTrue(is_protected_workspace_path(ws / TRANSFER_STAGING_DIRNAME / "job-1", ws))
+
+            rc = _FakeRcloneAdapter()
+            tg = _FakeTelegramAdapter()
+            tg.add_item(
+                item_id=10,
+                display_name="Episode 01.mp4",
+                folder_path="Anime/S1",
+                content=b"video-bytes-01",
+                keywords="sub-indo",
+                folder_id=7,
+            )
+
+            # Insufficient disk space check fails early before staging
+            plan_tg_to_cloud = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "telegram", "folder_id": 7, "folder_path": "Anime/S1"},
+                    "items": [
+                        {
+                            "item_id": 10,
+                            "display_name": "Episode 01.mp4",
+                            "folder_path": "Anime/S1",
+                            "folder_id": 7,
+                            "is_dir": False,
+                            "size": 14,
+                            "keywords": "sub-indo",
+                        }
+                    ],
+                    "destinations": [{"kind": "rclone", "remote": "gdrive1", "path": "archive"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            low_disk_exec = StorageTransferExecutor(
+                workspace_root=ws,
+                rclone=rc,
+                telegram=tg,
+                disk_usage_fn=lambda _: SimpleNamespace(free=10),
+                min_free_bytes=100,
+            )
+            res_low = low_disk_exec.execute("job-199-low", plan_tg_to_cloud)
+            self.assertEqual(res_low["outcome"], "failed")
+            self.assertIn("INSUFFICIENT_WORKER_DISK", res_low["legs"][0]["error"])
+            self.assertTrue(res_low["staging_cleaned"])
+
+            # Normal Telegram -> Cloud succeeds and cleans staging
+            ok_exec = StorageTransferExecutor(
+                workspace_root=ws,
+                rclone=rc,
+                telegram=tg,
+                min_free_bytes=0,
+            )
+            res_ok = ok_exec.execute("job-199-ok", plan_tg_to_cloud)
+            self.assertEqual(res_ok["outcome"], "succeeded")
+            self.assertEqual(rc.files["gdrive1"]["archive/Episode 01.mp4"], b"video-bytes-01")
+            self.assertTrue(res_ok["staging_cleaned"])
+            self.assertFalse((ws / TRANSFER_STAGING_DIRNAME / "job-199-ok").exists())
+
+            # Cloud -> Telegram defaults folder_path and display_name cleanly
+            rc.put_bytes("gdrive1", "docs/notes.pdf", b"pdf-content")
+            plan_cloud_to_tg = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": "docs"},
+                    "items": [{"path": "docs/notes.pdf", "name": "notes.pdf", "is_dir": False, "size": 11}],
+                    "destinations": [{"kind": "telegram", "folder_id": 22, "folder_path": "Docs"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            res_c2t = ok_exec.execute("job-199-c2t", plan_cloud_to_tg)
+            self.assertEqual(res_c2t["outcome"], "succeeded")
+            self.assertEqual(tg.uploaded_records[-1]["folder_path"], "Docs")
+            self.assertEqual(tg.uploaded_records[-1]["display_name"], "notes.pdf")
+
+            # #200: Workspace <-> Telegram Storage (both directions)
+            (ws / "local_vid.mkv").write_bytes(b"local-mkv")
+            plan_ws_to_tg = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "workspace", "worker": "bot.worker1.naufix.space", "path": "/workspace"},
+                    "items": [{"path": "/workspace/local_vid.mkv", "name": "local_vid.mkv", "is_dir": False, "size": 9}],
+                    "destinations": [{"kind": "telegram", "folder_id": 7, "folder_path": "Anime/S1"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            self.assertTrue(plan_ws_to_tg["worker_pinned"])
+            res_w2t = ok_exec.execute("job-200-w2t", plan_ws_to_tg)
+            self.assertEqual(res_w2t["outcome"], "succeeded")
+            self.assertEqual(tg.uploaded_records[-1]["display_name"], "local_vid.mkv")
+
+            plan_tg_to_ws = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "telegram", "folder_id": 7, "folder_path": "Anime/S1"},
+                    "items": [
+                        {
+                            "item_id": 10,
+                            "display_name": "Episode 01.mp4",
+                            "folder_path": "Anime/S1",
+                            "folder_id": 7,
+                            "is_dir": False,
+                            "size": 14,
+                        }
+                    ],
+                    "destinations": [{"kind": "workspace", "worker": "bot.worker1.naufix.space", "path": "/workspace/out"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            res_t2w = ok_exec.execute("job-200-t2w", plan_tg_to_ws)
+            self.assertEqual(res_t2w["outcome"], "succeeded")
+            self.assertEqual((ws / "out" / "Episode 01.mp4").read_bytes(), b"video-bytes-01")
+
+    # --- Issue #201 & #202: Fan-out, Retry Idempotency, and Safe Move Semantics ---
+    def test_201_202_fanout_partial_failure_retry_and_move_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "workspace"
+            ws.mkdir()
+            rc = _FakeRcloneAdapter()
+            rc.put_bytes("gdrive1", "src/a.bin", b"aaaa")
+            rc.put_bytes("gdrive1", "src/b.bin", b"bbbb")
+            # Fail only terabox for a.bin on first run
+            rc.fail_relay_for.add(("terabox", "bak/a.bin"))
+
+            plan = plan_storage_transfer(
+                {
+                    "mode": "move",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": "src"},
+                    "items": [
+                        {"path": "src/a.bin", "name": "a.bin", "is_dir": False, "size": 4},
+                        {"path": "src/b.bin", "name": "b.bin", "is_dir": False, "size": 4},
+                    ],
+                    "destinations": [
+                        {"kind": "rclone", "remote": "gdrive2", "path": "dst"},
+                        {"kind": "rclone", "remote": "terabox", "path": "bak"},
+                    ],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            exec1 = StorageTransferExecutor(workspace_root=ws, rclone=rc)
+            res1 = exec1.execute("job-202-run1", plan)
+            self.assertEqual(res1["outcome"], "partial_failure")
+            self.assertTrue(res1["retryable"])
+            # b.bin succeeded on BOTH destinations -> source b.bin deleted!
+            self.assertNotIn("src/b.bin", rc.files["gdrive1"])
+            # a.bin failed on terabox -> source a.bin RETAINED!
+            self.assertIn("src/a.bin", rc.files["gdrive1"])
+            # gdrive2 copy of a.bin still intact
+            self.assertEqual(rc.files["gdrive2"]["dst/a.bin"], b"aaaa")
+
+            # Retry skips completed legs and copies ONLY unfinished leg (a.bin -> terabox)
+            rc.fail_relay_for.clear()
+            rc.server_side_calls.clear()
+            rc.relay_calls.clear()
+            retry_payload = build_storage_transfer_retry_payload("job-202-run1", plan, res1)
+            # Limit items to remaining or full plan with completed_leg_keys; b.bin already deleted so remove b.bin or keep a.bin
+            retry_payload["items"] = [{"path": "src/a.bin", "name": "a.bin", "is_dir": False, "size": 4}]
+            res2 = StorageTransferExecutor(workspace_root=ws, rclone=rc).execute("job-202-run2", retry_payload)
+            self.assertEqual(res2["outcome"], "succeeded")
+            # gdrive2 leg for a.bin was skipped (resumed_skipped), NOT re-copied
+            self.assertEqual(rc.server_side_calls, [])
+            self.assertEqual(rc.relay_calls, [("gdrive1", "src/a.bin", "terabox", "bak/a.bin")])
+            # Now a.bin is deleted from source!
+            self.assertNotIn("src/a.bin", rc.files["gdrive1"])
+
+    def test_202_workspace_move_refuses_delete_if_source_changed_and_separate_cleanup_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "workspace"
+            ws.mkdir()
+            src_file = ws / "report.txt"
+            src_file.write_bytes(b"v1-original")
+
+            class _MutatingRclone(_FakeRcloneAdapter):
+                def upload_from_local(self, local_path: Path, remote: str, remote_path: str) -> None:
+                    super().upload_from_local(local_path, remote, remote_path)
+                    # Simulate external modification of source file mid-transfer
+                    local_path.write_bytes(b"v2-modified-after-start!")
+
+            rc = _MutatingRclone()
+            plan = plan_storage_transfer(
+                {
+                    "mode": "move",
+                    "source": {"kind": "workspace", "worker": "bot.worker1.naufix.space", "path": "/workspace"},
+                    "items": [{"path": "/workspace/report.txt", "name": "report.txt", "is_dir": False, "size": 11}],
+                    "destinations": [{"kind": "rclone", "remote": "gdrive1", "path": "out"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            res = StorageTransferExecutor(workspace_root=ws, rclone=rc).execute("job-202-changed", plan)
+            self.assertEqual(res["outcome"], "partial_failure")
+            self.assertEqual(res["legs"][0]["status"], "succeeded")
+            self.assertEqual(res["source_cleanup"][0]["status"], "failed")
+            self.assertIn("SOURCE_CHANGED", res["source_cleanup"][0]["error"])
+            # Source file must still exist!
+            self.assertTrue(src_file.exists())
+
+    def test_storage_transfer_api_routes(self) -> None:
+        app = FastAPI()
+
+        @app.exception_handler(DomainError)
+        def _handle_domain(_req, exc: DomainError):
+            return JSONResponse(status_code=exc.status_code, content={"error": {"code": exc.code, "message": exc.message}})
+
+        submitted: dict[str, Job] = {}
+
+        class _FakeJobs:
+            def get(self, job_id: str):
+                return submitted.get(job_id)
+
+        class _FakeControlPlane:
+            jobs = _FakeJobs()
+
+            def submit_job(self, actor, kind, payload, *, profile, worker):
+                job = Job(
+                    id=f"job-{len(submitted) + 1}",
+                    kind=kind,
+                    status=JobStatus.QUEUED,
+                    profile=profile,
+                    worker=worker,
+                    payload=payload,
+                    actor_user_id=actor.telegram_user_id,
+                )
+                submitted[job.id] = job
+                return job
+
+        context = SimpleNamespace(
+            config=SimpleNamespace(auth_jwt_secret="secret"),
+            control_plane=_FakeControlPlane(),
+            worker_registry=SimpleNamespace(
+                list=lambda: {
+                    "bot.utama.naufix.space": {"enabled": True},
+                    "bot.worker1.naufix.space": {"enabled": True},
+                    "bot.disabled.naufix.space": {"enabled": False},
+                }
+            ),
+            rclone_config_manager=SimpleNamespace(
+                list_remotes=lambda: [
+                    {"name": "gdrive1", "type": "drive", "secret_token": "MUST_NOT_LEAK"},
+                    {"name": "terabox", "type": "terabox", "cookie": "ndus=SECRET"},
+                ]
+            ),
+            storage_settings=SimpleNamespace(chat_id="-100123"),
+        )
+        register_storage(
+            app,
+            context,
+            _active_storage_item=lambda *_: None,
+            _deliver_storage_telegram=lambda *_: {},
+            _model_dict=lambda x: x,
+            _require_storage_folders_idle=lambda *_: None,
+            _storage_item=lambda *_: None,
+            current_actor=lambda: SimpleNamespace(telegram_user_id=101, profile="default"),
+            job_dict=lambda job: {
+                "id": job.id,
+                "kind": job.kind,
+                "status": job.status.value,
+                "profile": job.profile,
+                "worker": job.worker,
+                "actor_user_id": job.actor_user_id,
+                "payload": job.payload,
+                "created_at": job.created_at.isoformat(),
+                "updated_at": job.updated_at.isoformat(),
+            },
+            require_service=lambda: None,
+        )
+        client = TestClient(app)
+
+        # GET /endpoints never leaks secrets and excludes disabled workers
+        ep = client.get("/api/v1/storage/transfer/endpoints")
+        self.assertEqual(ep.status_code, 200)
+        ep_data = ep.json()
+        self.assertNotIn("MUST_NOT_LEAK", ep.text)
+        self.assertNotIn("ndus=SECRET", ep.text)
+        self.assertEqual(ep_data["remotes"], [{"name": "gdrive1", "type": "drive"}, {"name": "terabox", "type": "terabox"}])
+        self.assertNotIn("bot.disabled.naufix.space", ep_data["workers"])
+        self.assertEqual(ep_data["default_worker"], "bot.utama.naufix.space")
+
+        # POST /preview
+        req_body = {
+            "mode": "copy",
+            "source": {"kind": "rclone", "remote": "gdrive1", "path": "src"},
+            "items": [{"path": "src/file.zip", "name": "file.zip", "is_dir": False, "size": 100}],
+            "destinations": [{"kind": "rclone", "remote": "terabox", "path": "dst"}],
+        }
+        prev = client.post("/api/v1/storage/transfer/preview", json=req_body)
+        self.assertEqual(prev.status_code, 200)
+        self.assertEqual(prev.json()["routes"][0]["method"], "worker_relay")
+
+        # POST /jobs
+        sub = client.post("/api/v1/storage/transfer/jobs", json=req_body)
+        self.assertEqual(sub.status_code, 200)
+        job_id = sub.json()["id"]
+        self.assertEqual(sub.json()["kind"], "storage_transfer")
+
+        # Mark failed with one failed leg -> POST /retry succeeds
+        from dataclasses import replace
+
+        submitted[job_id] = replace(
+            submitted[job_id],
+            status=JobStatus.FAILED,
+            result={
+                "value": {
+                    "legs": [{"leg_key": "rclone:gdrive1:src/file.zip::dest-1", "status": "failed"}],
+                    "source_cleanup": [],
+                }
+            },
+        )
+        retried = client.post(f"/api/v1/storage/transfer/jobs/{job_id}/retry")
+        self.assertEqual(retried.status_code, 200)
+        self.assertEqual(retried.json()["payload"]["retry_of_job_id"], job_id)
+
+    def test_202_cleanup_retry_duplicate_move_telegram_move_cancel_resume_and_protected_dest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "workspace"
+            ws.mkdir()
+
+            # 1. Protected Workspace destination (e.g. cloud source folder named 'tme3bot') must fail safely
+            rc = _FakeRcloneAdapter()
+            rc.put_bytes("gdrive1", "tme3bot/secret.txt", b"nope")
+            plan_prot = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": ""},
+                    "items": [{"path": "tme3bot", "name": "tme3bot", "is_dir": True}],
+                    "destinations": [{"kind": "workspace", "worker": "bot.worker1.naufix.space", "path": "/workspace"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            res_prot = StorageTransferExecutor(workspace_root=ws, rclone=rc).execute("job-prot", plan_prot)
+            self.assertEqual(res_prot["outcome"], "failed")
+            self.assertFalse((ws / "tme3bot" / "secret.txt").exists())
+
+            # 2. Failed source cleanup can be retried WITHOUT re-copying completed destination legs
+            rc2 = _FakeRcloneAdapter()
+            rc2.put_bytes("gdrive1", "src/clean.bin", b"hello")
+            rc2.fail_delete_for.add(("gdrive1", "src/clean.bin"))
+            plan_clean = plan_storage_transfer(
+                {
+                    "mode": "move",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": "src"},
+                    "items": [{"path": "src/clean.bin", "name": "clean.bin", "is_dir": False, "size": 5}],
+                    "destinations": [{"kind": "rclone", "remote": "terabox", "path": "dst"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            res_c1 = StorageTransferExecutor(workspace_root=ws, rclone=rc2).execute("job-c1", plan_clean)
+            self.assertEqual(res_c1["outcome"], "partial_failure")
+            self.assertEqual(res_c1["legs"][0]["status"], "succeeded")
+            self.assertEqual(res_c1["source_cleanup"][0]["status"], "failed")
+            self.assertTrue(res_c1["retryable"])
+
+            rc2.fail_delete_for.clear()
+            rc2.relay_calls.clear()
+            retry_c = build_storage_transfer_retry_payload("job-c1", plan_clean, res_c1)
+            res_c2 = StorageTransferExecutor(workspace_root=ws, rclone=rc2).execute("job-c2", retry_c)
+            self.assertEqual(res_c2["outcome"], "succeeded")
+            self.assertEqual(rc2.relay_calls, [])  # Destination NOT re-copied
+            self.assertNotIn("src/clean.bin", rc2.files["gdrive1"])
+
+            # 3. Telegram source Move deletes Telegram item only after duplicate/copied dests complete
+            tg = _FakeTelegramAdapter()
+            tg.add_item(item_id=55, display_name="dup.mp4", folder_path="Movies", content=b"123456")
+            rc3 = _FakeRcloneAdapter()
+            rc3.put_bytes("terabox", "bak/dup.mp4", b"abcdef")  # same size 6 -> accepted duplicate leg
+            plan_tg_move = plan_storage_transfer(
+                {
+                    "mode": "move",
+                    "source": {"kind": "telegram", "folder_id": 1, "folder_path": "Movies"},
+                    "items": [{"item_id": 55, "display_name": "dup.mp4", "folder_path": "Movies", "is_dir": False, "size": 6}],
+                    "destinations": [{"kind": "rclone", "remote": "terabox", "path": "bak"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            res_tg = StorageTransferExecutor(workspace_root=ws, rclone=rc3, telegram=tg, min_free_bytes=0).execute("job-tg-mv", plan_tg_move)
+            self.assertEqual(res_tg["outcome"], "succeeded")
+            self.assertEqual(res_tg["legs"][0]["status"], "skipped_duplicate")
+            self.assertEqual(tg.deleted_ids, [55])
+
+            # 4. Cancelled job marks remaining legs pending, cleans staging, and is retryable
+            rc4 = _FakeRcloneAdapter()
+            rc4.put_bytes("gdrive1", "src/f1.bin", b"111")
+            rc4.put_bytes("gdrive1", "src/f2.bin", b"222")
+            plan_cancel = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": "src"},
+                    "items": [
+                        {"path": "src/f1.bin", "name": "f1.bin", "is_dir": False, "size": 3},
+                        {"path": "src/f2.bin", "name": "f2.bin", "is_dir": False, "size": 3},
+                    ],
+                    "destinations": [{"kind": "rclone", "remote": "terabox", "path": "dst"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            calls = {"n": 0}
+            def _cancel_after_first() -> bool:
+                calls["n"] += 1
+                return calls["n"] > 2
+            res_cancel = StorageTransferExecutor(workspace_root=ws, rclone=rc4, is_cancelled=_cancel_after_first).execute("job-cancel", plan_cancel)
+            self.assertEqual(res_cancel["outcome"], "cancelled")
+            self.assertTrue(res_cancel["retryable"])
+            self.assertTrue(res_cancel["staging_cleaned"])
+            retry_cancel = build_storage_transfer_retry_payload("job-cancel", plan_cancel, res_cancel)
+            res_resume = StorageTransferExecutor(workspace_root=ws, rclone=rc4).execute("job-resume", retry_cancel)
+            self.assertEqual(res_resume["outcome"], "succeeded")
+            self.assertEqual(rc4.files["terabox"]["dst/f2.bin"], b"222")
+
+
+if __name__ == "__main__":
+    unittest.main()

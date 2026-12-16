@@ -157,6 +157,7 @@ WORKER_JOB_HANDLER_METHODS = {
     "chat_send": "_chat_send",
     "storage_download": "_storage_download",
     "storage_rclone_manage": "_storage_rclone_manage",
+    "storage_transfer": "_storage_transfer",
     "storage_reconcile": "_storage_reconcile",
     "storage_sync": "_storage_sync",
     "backup_node": "_backup",
@@ -3010,6 +3011,22 @@ class WorkerJobExecutor(
                 f"worker:{worker}:kind:storage_rclone_manage",
                 f"worker:{worker}:rclone:storage",
             }
+        elif kind == "storage_transfer":
+            payload = command.get("payload") or {}
+            keys = {f"worker:{worker}:kind:storage_transfer"}
+            endpoints = [payload.get("source") or {}] + list(payload.get("destinations") or [])
+            if any(ep.get("kind") == "rclone" for ep in endpoints if isinstance(ep, dict)):
+                keys.add(f"worker:{worker}:rclone:storage")
+            if any(ep.get("kind") == "telegram" for ep in endpoints if isinstance(ep, dict)):
+                keys.add(f"profile:{profile}:worker:{worker}:tdl:download")
+                keys.add(f"profile:{profile}:worker:{worker}:tdl:upload")
+            ws_paths = [
+                ep.get("path")
+                for ep in endpoints
+                if isinstance(ep, dict) and ep.get("kind") == "workspace" and ep.get("path")
+            ]
+            if ws_paths:
+                keys.update(self._workspace_resource_keys(worker, ws_paths))
         elif kind in {"download", "download_clear_failed"}:
             keys.add(f"profile:{profile}:worker:{worker}:tdl:download")
             payload = command.get("payload") or {}
@@ -3210,7 +3227,7 @@ class WorkerJobExecutor(
                         {"result": {"value": json_value(result)}}
                         if kind in {
                             "storage_upload", "storage_reconcile", "storage_download",
-                            "storage_rclone_manage", "artifact_inventory", "artifact_delete",
+                            "storage_rclone_manage", "storage_transfer", "artifact_inventory", "artifact_delete",
                             "chat_send",
                         } and isinstance(result, dict)
                         else {}
@@ -3226,7 +3243,7 @@ class WorkerJobExecutor(
                 )
                 storage_outcome = (
                     str(result.get("outcome") or "")
-                    if kind in {"storage_upload", "storage_reconcile", "storage_download", "storage_rclone_manage", "chat_send"} and isinstance(result, dict)
+                    if kind in {"storage_upload", "storage_reconcile", "storage_download", "storage_rclone_manage", "storage_transfer", "chat_send"} and isinstance(result, dict)
                     else ""
                 )
                 utility_outcome = (
@@ -3293,6 +3310,23 @@ class WorkerJobExecutor(
                         )
                         event_type = "storage.rclone_manage_completed"
                         unit = "items"
+                    elif kind == "storage_transfer":
+                        error_code = (
+                            "STORAGE_TRANSFER_AMBIGUOUS"
+                            if storage_outcome == "needs_reconciliation"
+                            else "STORAGE_TRANSFER_PARTIAL"
+                            if storage_outcome == "partial_failure"
+                            else "STORAGE_TRANSFER_FAILED"
+                        )
+                        error_message = (
+                            "Sebagian tujuan transfer berstatus ambigu dan memerlukan rekonsiliasi."
+                            if storage_outcome == "needs_reconciliation"
+                            else "Sebagian leg transfer gagal. Gunakan Retry untuk mengulang leg yang belum selesai."
+                            if storage_outcome == "partial_failure"
+                            else "Transfer gagal. Periksa ringkasan per tujuan dan per file."
+                        )
+                        event_type = "storage.transfer_completed"
+                        unit = "legs"
                     elif kind == "chat_send":
                         error_code = (
                             "CHAT_SEND_PARTIAL"

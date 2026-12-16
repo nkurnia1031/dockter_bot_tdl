@@ -85,6 +85,12 @@ WORKER_JOB_LIFECYCLE: dict[str, JobLifecyclePolicy] = {
         ("remote_rclone_mutation",), "report_reconciliation",
         ("succeeded", "failed", "cancelled"),
     ),
+    "storage_transfer": JobLifecyclePolicy(
+        True, ("rclone_runner", "download_tdl_client", "active_sender_upload_tdl_clients"),
+        "between_file_destination_legs",
+        ("rclone_or_telegram_or_workspace_transfer", "move_source_cleanup", "storage_catalog"),
+        "report_reconciliation", ("succeeded", "failed", "cancelled"),
+    ),
     "storage_reconcile": JobLifecyclePolicy(
         True, ("active_sender_upload_tdl_clients",), "between_sender_profiles_and_items",
         ("telegram_history_read", "source_cleanup_after_proof"),

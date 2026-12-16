@@ -51,7 +51,7 @@ from tme3bot.safelink import normalize_shortlink_url
 from tme3bot.worker_registry import worker_local_urls, worker_names_for_mode
 
 _DURABLE_JOB_KINDS = frozenset({
-    "export", "leave", "download", "utility", "storage_upload", "storage_download", "tts",
+    "export", "leave", "download", "utility", "storage_upload", "storage_download", "storage_transfer", "tts",
     "safelink_resolve", "tdl_access_verify", "backup_verify", "chat_send",
 })
 _STORAGE_DURABLE_DISPATCH_KEY = "_storage_durable_dispatch"
@@ -1112,7 +1112,7 @@ class ControlPlane:
     ) -> None:
         if kind not in {
             "export", "leave", "download", "download_clear_failed",
-            "storage_upload", "storage_download", "storage_reconcile", "storage_sync", "tts",
+            "storage_upload", "storage_download", "storage_transfer", "storage_reconcile", "storage_sync", "tts",
             "tdl_access_verify", "backup_verify", "artifact_inventory",
             "artifact_delete", "backup_node", "chat_send",
         }:
