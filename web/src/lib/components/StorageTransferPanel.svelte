@@ -178,8 +178,8 @@
       const params = new URLSearchParams({ remote, path, limit: '100', offset: '0' });
       if (workerName || defaultWorker) params.set('worker', workerName || defaultWorker);
       const res = await api<{ items?: Record<string, any>[] }>(`/storage/rclone/browser?${params.toString()}`);
-      return (res.items || []).map((entry) => ({
-        key: `rc:${entry.path}`,
+      return (res.items || []).map((entry, idx) => ({
+        key: `rc:${entry.path}:${entry.id || ''}:${idx}`,
         name: String(entry.name || entry.path || ''),
         path: String(entry.path || ''),
         is_dir: Boolean(entry.is_dir),
@@ -191,8 +191,8 @@
       const targetPath = path || '/workspace';
       const params = new URLSearchParams({ worker: workerName, path: targetPath });
       const res = await api<{ items?: Record<string, any>[] }>(`/utility/tree?${params.toString()}`);
-      return (res.items || []).map((entry) => ({
-        key: `ws:${entry.path}`,
+      return (res.items || []).map((entry, idx) => ({
+        key: `ws:${entry.path}:${idx}`,
         name: String(entry.name || ''),
         path: String(entry.path || ''),
         is_dir: entry.kind === 'directory' || Boolean(entry.is_dir),
@@ -203,8 +203,8 @@
     const params = new URLSearchParams({ scope: 'current' });
     if (tgFolderId !== null) params.set('folder_id', String(tgFolderId));
     const res = await api<{ folders?: Record<string, any>[]; items?: Record<string, any>[] }>(`/storage/browser?${params.toString()}`);
-    const folderItems: BrowserItem[] = (res.folders || []).map((f) => ({
-      key: `tg:dir:${f.id}`,
+    const folderItems: BrowserItem[] = (res.folders || []).map((f, idx) => ({
+      key: `tg:dir:${f.id}:${idx}`,
       name: String(f.name || ''),
       path: String(f.path || f.name || ''),
       is_dir: true,
@@ -212,8 +212,8 @@
       folder_id: Number(f.id),
       folder_path: String(f.path || f.name || ''),
     }));
-    const fileItems: BrowserItem[] = (res.items || []).map((it) => ({
-      key: `tg:file:${it.id}`,
+    const fileItems: BrowserItem[] = (res.items || []).map((it, idx) => ({
+      key: `tg:file:${it.id}:${idx}`,
       name: String(it.display_name || it.original_name || `item-${it.id}`),
       path: tgFolderPath ? `${tgFolderPath}/${it.display_name || it.original_name}` : String(it.display_name || it.original_name || ''),
       is_dir: false,
@@ -226,30 +226,41 @@
     return [...folderItems, ...fileItems];
   }
 
+  let srcLoadGeneration = 0;
+  let dstLoadGeneration = 0;
+
   async function loadSourcePane() {
+    const reqId = ++srcLoadGeneration;
     srcLoading = true;
     srcError = '';
     selectedSourceKeys = [];
     try {
-      srcItems = await fetchPaneItems(srcKind, srcRemote, srcWorker, srcPath, srcTelegramFolderId, srcTelegramFolderPath);
+      const next = await fetchPaneItems(srcKind, srcRemote, srcWorker, srcPath, srcTelegramFolderId, srcTelegramFolderPath);
+      if (reqId !== srcLoadGeneration) return;
+      srcItems = next;
     } catch (cause) {
+      if (reqId !== srcLoadGeneration) return;
       srcItems = [];
       srcError = cause instanceof Error ? cause.message : 'Gagal memuat daftar sumber.';
     } finally {
-      srcLoading = false;
+      if (reqId === srcLoadGeneration) srcLoading = false;
     }
   }
 
   async function loadDestPane() {
+    const reqId = ++dstLoadGeneration;
     dstLoading = true;
     dstError = '';
     try {
-      dstItems = await fetchPaneItems(dstKind, dstRemote, dstWorker, dstPath, dstTelegramFolderId, dstTelegramFolderPath);
+      const next = await fetchPaneItems(dstKind, dstRemote, dstWorker, dstPath, dstTelegramFolderId, dstTelegramFolderPath);
+      if (reqId !== dstLoadGeneration) return;
+      dstItems = next;
     } catch (cause) {
+      if (reqId !== dstLoadGeneration) return;
       dstItems = [];
       dstError = cause instanceof Error ? cause.message : 'Gagal memuat daftar tujuan.';
     } finally {
-      dstLoading = false;
+      if (reqId === dstLoadGeneration) dstLoading = false;
     }
   }
 

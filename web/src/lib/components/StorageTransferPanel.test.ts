@@ -183,4 +183,33 @@ describe('StorageTransferPanel', () => {
     expect(payload.mode).toBe('sync');
     expect(payload.sync_confirmed).toBe(true);
   });
+
+  it('renders Google Drive duplicate filenames in Source pane without crashing', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/storage/transfer/endpoints') {
+        return new Response(JSON.stringify({
+          remotes: [{ name: 'googledrive', type: 'drive' }],
+          workers: ['bot.utama.naufix.space'],
+          default_worker: 'bot.utama.naufix.space',
+          telegram: { configured: false, label: 'Telegram Storage' },
+        }), { status: 200 });
+      }
+      if (url.startsWith('/api/v1/storage/rclone/browser?')) {
+        return new Response(JSON.stringify({
+          items: [
+            { name: 'backup', path: 'backup', is_dir: true, size: 0 },
+            { name: 'WhatsApp.zip', path: 'WhatsApp.zip', is_dir: false, size: 100 },
+            { name: 'WhatsApp.zip', path: 'WhatsApp.zip', is_dir: false, size: 200 },
+          ],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    render(StorageTransferPanel);
+    const matches = await screen.findAllByLabelText('Pilih sumber WhatsApp.zip');
+    expect(matches).toHaveLength(2);
+    expect(screen.queryByText('Memuat sumber…')).toBeNull();
+  });
 });
