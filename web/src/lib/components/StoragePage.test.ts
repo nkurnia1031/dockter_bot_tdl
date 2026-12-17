@@ -536,7 +536,7 @@ describe('Storage file manager', () => {
         return new Response(JSON.stringify({id:syncJob.id}),{status:200});
       }
       if (url.pathname.endsWith('/jobs/metrics')) return new Response(JSON.stringify({}),{status:200});
-      if (url.pathname.endsWith('/jobs') && url.searchParams.get('kind')==='storage_sync') {
+      if (url.pathname.endsWith('/jobs') && (url.searchParams.get('kind')||'').split(',').includes('storage_sync')) {
         return new Response(JSON.stringify({items:submitted?[syncJob]:[]}),{status:200});
       }
       if (url.pathname.endsWith('/jobs/sync-job-1/events')) return new Response(JSON.stringify({items:[{sequence:3,event_type:'completed',status:'succeeded',result:{value:{catalog:{recovered:1,updated:2,restored:3,deleted:0,deletion_held:4}}}}]}),{status:200});
@@ -821,5 +821,62 @@ describe('Storage file manager', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Batal' }));
     await fireEvent.click(screen.getByRole('tab', { name: 'Konfigurasi Rclone' }));
     expect(await screen.findByText('Manajer Konfigurasi Rclone')).toBeTruthy();
+    expect(screen.queryByText('Aktivitas Storage Telegram')).toBeNull();
+    expect(screen.queryByText('Aktivitas Storage Rclone')).toBeNull();
+    expect(screen.queryByText('Transfer antar endpoint Storage')).toBeNull();
+  }, 15000);
+
+  it('shows a single Job Monitor per active Storage tab and omits it on Konfigurasi Rclone', async () => {
+    const jobKindRequests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = new URL(String(input), 'https://ui.test');
+      if (url.pathname.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true,
+        profiles: ['default'],
+        actor: { telegram_user_id: 1, profile: 'default', worker_route: 'local' },
+      }), { status: 200 });
+      if (url.pathname.endsWith('/workers')) return new Response(JSON.stringify({ items: [{ name: 'local', url: 'http://worker', enabled: true }] }), { status: 200 });
+      if (url.pathname.endsWith('/profiles/local')) return new Response(JSON.stringify({
+        profiles: [{ name: 'default', workers: ['local'] }],
+        runtime_readiness: { checked_at: 'now', workers: [], cells: [] },
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/browser')) return new Response(JSON.stringify({ current_folder: null, breadcrumbs: [], folders: [], items: [], total_folders: 0, total_items: 0 }), { status: 200 });
+      if (url.pathname.endsWith('/storage/folders/tree')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      if (url.pathname.endsWith('/utility/tree')) return new Response(JSON.stringify({ path: '/workspace', items: [] }), { status: 200 });
+      if (url.pathname.endsWith('/storage/rclone/remotes')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      if (url.pathname.endsWith('/storage/transfer/endpoints')) return new Response(JSON.stringify({ remotes: [], workers: ['local'], default_worker: 'local', telegram: { configured: false, label: 'Telegram Storage' } }), { status: 200 });
+      if (url.pathname.endsWith('/storage/rclone/config')) return new Response(JSON.stringify({ remotes: [], masked_ini: '', sha256: 'abc', managed_terabox_remote: 'terabox', secret_sentinel: '***', terabox_session: { configured: false, needs_replacement: false } }), { status: 200 });
+      if (url.pathname.endsWith('/jobs/metrics')) return new Response(JSON.stringify({}), { status: 200 });
+      if (url.pathname.endsWith('/jobs')) {
+        const k = url.searchParams.get('kind') || '';
+        if (k) jobKindRequests.push(k);
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    await restoreFullSession();
+    render(StoragePage);
+
+    expect(await screen.findByText('Aktivitas Storage Telegram')).toBeTruthy();
+    expect(screen.queryByText('Aktivitas Storage Rclone')).toBeNull();
+    expect(screen.queryByText('Transfer antar endpoint Storage')).toBeNull();
+    await waitFor(() => expect(jobKindRequests).toContain('storage_download,storage_upload,storage_sync'));
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Rclone' }));
+    expect(await screen.findByText('Aktivitas Storage Rclone')).toBeTruthy();
+    expect(screen.queryByText('Aktivitas Storage Telegram')).toBeNull();
+    await waitFor(() => expect(jobKindRequests).toContain('storage_download,storage_upload,storage_rclone_manage'));
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Transfer' }));
+    expect(await screen.findByText('Transfer antar endpoint Storage')).toBeTruthy();
+    expect(screen.queryByText('Aktivitas Storage Rclone')).toBeNull();
+    await waitFor(() => expect(jobKindRequests).toContain('storage_transfer'));
+
+    await fireEvent.click(screen.getByRole('tab', { name: 'Konfigurasi Rclone' }));
+    expect(await screen.findByText('Manajer Konfigurasi Rclone')).toBeTruthy();
+    expect(screen.queryByText('Aktivitas Storage Telegram')).toBeNull();
+    expect(screen.queryByText('Aktivitas Storage Rclone')).toBeNull();
+    expect(screen.queryByText('Transfer antar endpoint Storage')).toBeNull();
   }, 15000);
 });

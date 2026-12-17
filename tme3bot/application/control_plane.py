@@ -5473,17 +5473,31 @@ class ControlPlane:
             JobStatus.PAUSED.value,
         )
         selected_profile = None if profile in {None, "", "global"} else self.require_profile(actor, profile)
+        kind_values = tuple(
+            dict.fromkeys(
+                value.strip()
+                for value in str(kind or "").split(",")
+                if value.strip()
+            )
+        )
+        list_kind_kwargs: dict[str, Any] = {}
+        if len(kind_values) == 1:
+            list_kind_kwargs["kind"] = kind_values[0]
+        elif len(kind_values) > 1:
+            list_kind_kwargs["kinds"] = kind_values
+        else:
+            list_kind_kwargs["kind"] = None
         active: list[Job] = []
         for status in active_statuses:
             active.extend(
                 self.jobs.list(
                     profile=selected_profile,
-                    kind=kind,
                     quick_mode=quick_mode,
                     status=status,
                     archived=False,
                     offset=0,
                     limit=200,
+                    **list_kind_kwargs,
                 )
             )
         accepted = not_confirmed = cancelled_queued = 0

@@ -32,7 +32,7 @@
     note: string;
   };
   type PreviewResponse = {
-    mode: 'copy' | 'move';
+    mode: 'copy' | 'move' | 'sync';
     worker: string;
     worker_pinned: boolean;
     routes: RoutePreviewItem[];
@@ -69,7 +69,8 @@
   let destinations = $state<EndpointDescriptor[]>([]);
 
   // Transfer Options & Route Preview state
-  let mode = $state<'copy' | 'move'>('copy');
+  let mode = $state<'copy' | 'move' | 'sync'>('copy');
+  let syncConfirmed = $state(false);
   let relayWorker = $state('');
   let preview = $state<PreviewResponse | null>(null);
   let previewLoading = $state(false);
@@ -399,13 +400,19 @@
   async function submitTransfer() {
     const body = buildRequestBody();
     if (!body) return;
+    if (mode === 'sync' && !syncConfirmed) {
+      submitError = 'Centang konfirmasi Sync terlebih dahulu sebelum menjalankan sinkronisasi.';
+      return;
+    }
     submitting = true;
     submitError = '';
     submitNotice = '';
     try {
-      const job = await post<{ id: string; worker: string }>('/storage/transfer/jobs', body);
+      const payload = mode === 'sync' ? { ...body, sync_confirmed: true } : body;
+      const job = await post<{ id: string; worker: string }>('/storage/transfer/jobs', payload);
       submitNotice = `Job transfer #${String(job.id).slice(0, 8)} dikirim ke ${job.worker}.`;
       selectedSourceKeys = [];
+      syncConfirmed = false;
       preview = null;
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('tme3:jobs-changed'));
@@ -568,8 +575,9 @@
       <div class="space-y-1">
         <span class="block text-xs font-bold">Mode transfer</span>
         <div class="inline-flex rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] p-0.5 text-xs">
-          <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'copy' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => { mode = 'copy'; preview = null; }}>Copy</button>
-          <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'move' ? 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'muted'}`} onclick={() => { mode = 'move'; preview = null; }}>Move</button>
+          <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'copy' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => { mode = 'copy'; syncConfirmed = false; preview = null; }}>Copy</button>
+          <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'move' ? 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'muted'}`} onclick={() => { mode = 'move'; syncConfirmed = false; preview = null; }}>Move</button>
+          <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'sync' ? 'bg-rose-100 text-rose-900 dark:bg-rose-950 dark:text-rose-200' : 'muted'}`} onclick={() => { mode = 'sync'; syncConfirmed = false; preview = null; }}>Sync</button>
         </div>
       </div>
 
@@ -600,10 +608,10 @@
         <button
           type="button"
           class="button primary text-xs"
-          disabled={submitting || !selectedSourceItems.length || !destinations.length}
+          disabled={submitting || !selectedSourceItems.length || !destinations.length || (mode === 'sync' && !syncConfirmed)}
           onclick={() => void submitTransfer()}
         >
-          <Send size={14}/>{submitting ? 'Mengirim…' : mode === 'move' ? 'Mulai Move' : 'Mulai Copy'}
+          <Send size={14}/>{submitting ? 'Mengirim…' : mode === 'move' ? 'Mulai Move' : mode === 'sync' ? 'Mulai Sync' : 'Mulai Copy'}
         </button>
       </div>
     </div>
@@ -612,6 +620,16 @@
       <p class="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
         Mode Move menyalin ke semua tujuan terlebih dahulu, lalu menghapus sumber per file hanya setelah semua tujuan selesai (atau cocok duplikat ukuran sama).
       </p>
+    {:else if mode === 'sync'}
+      <div class="space-y-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2.5 text-xs text-rose-900 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-200">
+        <p>
+          Mode Sync menyalin file baru, menimpa file yang ukurannya berbeda, dan <b>menghapus file ekstra</b> di dalam folder tujuan rclone/Workspace yang tidak ada di sumber hanya setelah seluruh salinan ke tujuan tersebut sukses. Untuk tujuan Telegram, hanya menyalin file yang belum ada tanpa menghapus pesan Telegram.
+        </p>
+        <label class="flex cursor-pointer items-center gap-2 font-semibold">
+          <input type="checkbox" bind:checked={syncConfirmed} />
+          <span>Saya paham Sync dapat menimpa file beda ukuran dan menghapus file ekstra di folder tujuan.</span>
+        </label>
+      </div>
     {/if}
 
     {#if previewError}<p role="alert" class="rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{previewError}</p>{/if}

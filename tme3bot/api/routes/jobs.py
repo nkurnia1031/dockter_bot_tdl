@@ -788,6 +788,20 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
         actor=Depends(current_actor),
     ):
         selected_profile = None if scope == "global" else profile
+        kind_values = tuple(
+            dict.fromkeys(
+                value.strip()
+                for value in str(kind or "").split(",")
+                if value.strip()
+            )
+        )
+        list_kind_kwargs: dict[str, Any] = {}
+        if len(kind_values) == 1:
+            list_kind_kwargs["kind"] = kind_values[0]
+        elif len(kind_values) > 1:
+            list_kind_kwargs["kinds"] = kind_values
+        else:
+            list_kind_kwargs["kind"] = None
         active_jobs = []
         for status in (
             JobStatus.QUEUED.value,
@@ -797,12 +811,12 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
         ):
             active_jobs.extend(context.control_plane.jobs.list(
                 profile=selected_profile,
-                kind=kind,
                 quick_mode=quick_mode,
                 status=status,
                 archived=False,
                 offset=0,
                 limit=200,
+                **list_kind_kwargs,
             ))
         track_activity_jobs(request, active_jobs)
         return context.control_plane.terminate_active_jobs(

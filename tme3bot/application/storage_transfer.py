@@ -405,11 +405,12 @@ def _plan_destination_route(
         src_provider = source_endpoint.get("provider") or ""
         dst_provider = dest_endpoint.get("provider") or ""
         if src_remote == dst_remote and src_provider in SERVER_SIDE_COPY_BACKENDS:
-            note = (
-                "Salin langsung di server provider; untuk Move, sumber hanya dihapus setelah semua tujuan selesai."
-                if mode == "move"
-                else "Salin langsung di server provider tanpa melewati jaringan worker."
-            )
+            if mode == "move":
+                note = "Salin langsung di server provider; untuk Move, sumber hanya dihapus setelah semua tujuan selesai."
+            elif mode == "sync":
+                note = "Sinkronisasi langsung di server provider; file beda ukuran ditimpa dan file ekstra di folder tujuan dihapus hanya setelah seluruh salinan sukses."
+            else:
+                note = "Salin langsung di server provider tanpa melewati jaringan worker."
             return {
                 "method": "provider_side",
                 "server_side_across_configs": False,
@@ -479,10 +480,10 @@ def plan_storage_transfer(
             status_code=422,
         )
     mode = str(raw_request.get("mode") or "copy").strip().lower()
-    if mode not in {"copy", "move"}:
+    if mode not in {"copy", "move", "sync"}:
         raise DomainError(
             "STORAGE_TRANSFER_MODE_INVALID",
-            "Mode transfer harus 'copy' atau 'move'.",
+            "Mode transfer harus 'copy', 'move', atau 'sync'.",
             status_code=422,
         )
 
@@ -658,7 +659,13 @@ def build_storage_transfer_retry_payload(
         and str(item.get("source_key") or "")
         and isinstance(item.get("workspace_identity"), dict)
     }
-    if not unfinished_legs and not failed_cleanups:
+    sync_pruned = list(result.get("sync_pruned") or [])
+    failed_sync_prunes = [
+        item for item in sync_pruned
+        if isinstance(item, dict)
+        and str(item.get("status") or "").lower() == "failed"
+    ]
+    if not unfinished_legs and not failed_cleanups and not failed_sync_prunes:
         raise DomainError(
             "STORAGE_TRANSFER_NOTHING_TO_RETRY",
             "Semua leg tujuan dan pembersihan sumber sudah selesai atau memerlukan peninjauan manual.",

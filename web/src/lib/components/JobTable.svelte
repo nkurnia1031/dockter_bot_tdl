@@ -1012,6 +1012,7 @@
           {@const dests = Array.isArray(xfer.destinations) ? xfer.destinations : []}
           {@const legs = Array.isArray(xfer.legs) ? xfer.legs : []}
           {@const cleanups = Array.isArray(xfer.source_cleanup) ? xfer.source_cleanup : []}
+          {@const syncPruned = Array.isArray(xfer.sync_pruned) ? xfer.sync_pruned : []}
           <section class="record-card mb-4 space-y-3" aria-label="Ringkasan Transfer Storage">
             <div class="flex flex-wrap items-center gap-2">
               <h3 class="font-bold">Transfer Storage ({String(xfer.mode || selected.payload?.mode || 'copy').toUpperCase()})</h3>
@@ -1023,7 +1024,7 @@
                 {#each dests as d (d.destination_id)}
                   <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] px-2.5 py-1.5 text-xs">
                     <span class="font-mono font-semibold">{d.label}</span>
-                    <span>{d.succeeded} berhasil · {d.skipped_duplicate || 0} duplikat · {d.failed || 0} gagal{d.ambiguous ? ` · ${d.ambiguous} ambigu` : ''}</span>
+                    <span>{d.succeeded} berhasil · {d.skipped_duplicate || 0} duplikat · {d.failed || 0} gagal{d.ambiguous ? ` · ${d.ambiguous} ambigu` : ''}{d.sync_deleted ? ` · ${d.sync_deleted} ekstra dihapus` : ''}{d.sync_prune_failed ? ` · ${d.sync_prune_failed} gagal hapus` : ''}</span>
                   </div>
                 {/each}
               </div>
@@ -1052,6 +1053,20 @@
                     {#if item.error}<p class="w-full text-rose-700 dark:text-rose-300">{item.error}</p>{/if}
                   </div>
                 {/each}
+              </div>
+            {/if}
+            {#if syncPruned.length}
+              <div class="space-y-1">
+                <h4 class="muted text-xs font-bold uppercase tracking-wide">Pembersihan File Ekstra (Sync) ({syncPruned.length})</h4>
+                <div class="max-h-40 divide-y divide-[var(--line)] overflow-y-auto rounded-lg border border-[var(--line)] text-xs">
+                  {#each syncPruned as item, idx (`${item.destination_id}:${item.path}:${idx}`)}
+                    <div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
+                      <span class="min-w-0 flex-1 truncate font-mono">{item.path}</span>
+                      <span class={`badge ${item.status === 'deleted' ? 'succeeded' : 'failed'}`}>{item.status}</span>
+                      {#if item.error}<p class="w-full text-rose-700 dark:text-rose-300">{item.error}</p>{/if}
+                    </div>
+                  {/each}
+                </div>
               </div>
             {/if}
           </section>

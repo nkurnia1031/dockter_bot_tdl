@@ -707,6 +707,15 @@ class StorageTransferTests(unittest.TestCase):
         self.assertEqual(retried.status_code, 200)
         self.assertEqual(retried.json()["payload"]["retry_of_job_id"], job_id)
 
+        # POST /jobs with mode=sync requires sync_confirmed=True
+        sync_body = dict(req_body, mode="sync")
+        rejected_sync = client.post("/api/v1/storage/transfer/jobs", json=sync_body)
+        self.assertEqual(rejected_sync.status_code, 422)
+        self.assertEqual(rejected_sync.json()["error"]["code"], "STORAGE_SYNC_CONFIRMATION_REQUIRED")
+        accepted_sync = client.post("/api/v1/storage/transfer/jobs", json={**sync_body, "sync_confirmed": True})
+        self.assertEqual(accepted_sync.status_code, 200)
+        self.assertEqual(accepted_sync.json()["payload"]["mode"], "sync")
+
     def test_202_cleanup_retry_duplicate_move_telegram_move_cancel_resume_and_protected_dest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "workspace"
@@ -810,6 +819,241 @@ class StorageTransferTests(unittest.TestCase):
             res_resume = StorageTransferExecutor(workspace_root=ws, rclone=rc4).execute("job-resume", retry_cancel)
             self.assertEqual(res_resume["outcome"], "succeeded")
             self.assertEqual(rc4.files["terabox"]["dst/f2.bin"], b"222")
+
+    def test_sync_mode_overwrites_diff_size_prunes_extras_and_skips_prune_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            rc = _FakeRcloneAdapter()
+            rc.put_bytes("gdrive1", "backup/col/same.bin", b"1234")
+            rc.put_bytes("gdrive1", "backup/col/changed.bin", b"new-content-12345")
+            rc.put_bytes("gdrive1", "backup/col/added.bin", b"brand-new")
+            # Destination already has same.bin (same size), changed.bin (old size), extra.bin (to be pruned), and outside.bin (outside synced folder)
+            rc.put_bytes("terabox", "col/same.bin", b"1234")
+            rc.put_bytes("terabox", "col/changed.bin", b"old")
+            rc.put_bytes("terabox", "col/extra.bin", b"delete-me")
+            rc.put_bytes("terabox", "other/keep.bin", b"do-not-touch")
+
+            plan = plan_storage_transfer(
+                {
+                    "mode": "sync",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": "backup"},
+                    "items": [{"path": "backup/col", "name": "col", "is_dir": True, "size": 0}],
+                    "destinations": [{"kind": "rclone", "remote": "terabox", "path": ""}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            res = StorageTransferExecutor(workspace_root=ws, rclone=rc).execute("job-sync-1", plan)
+            self.assertEqual(res["outcome"], "succeeded")
+            self.assertEqual(res["summary"]["sync_deleted"], 1)
+            self.assertEqual(rc.files["terabox"]["col/changed.bin"], b"new-content-12345")
+            self.assertEqual(rc.files["terabox"]["col/added.bin"], b"brand-new")
+            self.assertNotIn("col/extra.bin", rc.files["terabox"])
+            self.assertIn("other/keep.bin", rc.files["terabox"])
+            by_name = {leg["source_name"]: leg for leg in res["legs"]}
+            self.assertEqual(by_name["same.bin"]["status"], "skipped_duplicate")
+            self.assertEqual(by_name["changed.bin"]["collision"], "overwrite")
+
+            # If any copy leg fails, sync MUST NOT prune extra files at that destination
+            rc_fail = _FakeRcloneAdapter()
+            rc_fail.put_bytes("gdrive1", "backup/col/ok.bin", b"ok")
+            rc_fail.put_bytes("gdrive1", "backup/col/fail.bin", b"fail")
+            rc_fail.put_bytes("terabox", "col/extra.bin", b"must-stay")
+            rc_fail.fail_relay_for.add(("terabox", "col/fail.bin"))
+            res_fail = StorageTransferExecutor(workspace_root=ws, rclone=rc_fail).execute("job-sync-fail", plan)
+            self.assertEqual(res_fail["outcome"], "partial_failure")
+            self.assertEqual(res_fail["summary"]["sync_deleted"], 0)
+            self.assertIn("col/extra.bin", rc_fail.files["terabox"])
+
+            # Workspace sync prunes extra files and removes empty subdirs
+            (ws / "src" / "dir1").mkdir(parents=True)
+            (ws / "src" / "dir1" / "keep.txt").write_bytes(b"hello-world")
+            (ws / "dst" / "dir1" / "stale_sub").mkdir(parents=True)
+            (ws / "dst" / "dir1" / "keep.txt").write_bytes(b"old")
+            (ws / "dst" / "dir1" / "stale_sub" / "extra.txt").write_bytes(b"stale")
+            plan_ws = plan_storage_transfer(
+                {
+                    "mode": "sync",
+                    "source": {"kind": "workspace", "worker": "bot.utama.naufix.space", "path": "/workspace/src"},
+                    "items": [{"path": "/workspace/src/dir1", "name": "dir1", "is_dir": True, "size": 0}],
+                    "destinations": [{"kind": "workspace", "worker": "bot.utama.naufix.space", "path": "/workspace/dst"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            res_ws = StorageTransferExecutor(workspace_root=ws, min_free_bytes=0).execute("job-sync-ws", plan_ws)
+            self.assertEqual(res_ws["outcome"], "succeeded")
+            self.assertEqual((ws / "dst" / "dir1" / "keep.txt").read_bytes(), b"hello-world")
+            self.assertFalse((ws / "dst" / "dir1" / "stale_sub" / "extra.txt").exists())
+            self.assertFalse((ws / "dst" / "dir1" / "stale_sub").exists())
+
+    def test_live_rclone_adapter_stat_file_treats_exit_code_3_directory_not_found_as_none(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from tme3bot.worker.executor_storage import StorageExecutorMixin
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            cfg = ws / "rclone.conf"
+            cfg.write_text("[gdrive1]\ntype = drive\n[terabox]\ntype = terabox\n", encoding="utf-8")
+
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(list(cmd))
+                if cmd[1:3] == ["lsjson", "--stat"]:
+                    return SimpleNamespace(
+                        returncode=3,
+                        stdout="",
+                        stderr="2026/12/17 03:02:05 NOTICE: Failed to lsjson: directory not found",
+                    )
+                if cmd[1] == "copyto":
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+            mixin = StorageExecutorMixin.__new__(StorageExecutorMixin)
+            mixin._lock = __import__("threading").RLock()
+            mixin._rclone_runners = {}
+            mixin.config = SimpleNamespace(utility_workspace_root=ws, rclone_config_path=cfg, job_stall_timeout_seconds=60)
+            mixin.publisher = MagicMock()
+            mixin._append_job_log = lambda *_a, **_kw: None
+            mixin._command_callback = lambda **_kw: None
+            mixin._storage_download_cancelled = lambda _jid: False
+
+            plan = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": "backup"},
+                    "items": [{"path": "backup/newfile.zip", "name": "newfile.zip", "is_dir": False, "size": 100}],
+                    "destinations": [{"kind": "rclone", "remote": "terabox", "path": "sub"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            with patch("tme3bot.worker.executor_storage.RcloneRunner") as runner_cls:
+                fake_runner = SimpleNamespace(
+                    runner=SimpleNamespace(run=fake_run),
+                    log_callback=None,
+                    stall_timeout_seconds=60,
+                    command_callback=None,
+                    _run_storage_command=lambda cmd, **_kw: fake_run(cmd),
+                    _upload_error_code=lambda _res, default="RCLONE_ACCESS_FAILED": default,
+                )
+                runner_cls.return_value = fake_runner
+                result = mixin._storage_transfer({"job_id": "job-stat3", "payload": plan})
+
+            self.assertEqual(result["outcome"], "succeeded")
+            self.assertEqual(result["legs"][0]["status"], "succeeded")
+            self.assertTrue(any(c[1] == "copyto" for c in calls))
+
+    def test_sync_edge_cases_telegram_single_file_prune_retry_and_adapter_errors(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from tme3bot.tdl import TDLCommandError
+        from tme3bot.worker.executor_storage import StorageExecutorMixin
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+
+            # 1. Sync to Telegram copies missing files and NEVER deletes Telegram messages
+            rc_src = _FakeRcloneAdapter()
+            rc_src.put_bytes("gdrive1", "col/new.bin", b"hello")
+            tg = _FakeTelegramAdapter()
+            tg.add_item(item_id=99, display_name="extra.bin", folder_path="col", content=b"keep-me")
+            plan_tg = plan_storage_transfer(
+                {
+                    "mode": "sync",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": ""},
+                    "items": [{"path": "col", "name": "col", "is_dir": True, "size": 0}],
+                    "destinations": [{"kind": "telegram", "folder_id": 1, "folder_path": ""}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            res_tg = StorageTransferExecutor(workspace_root=ws, rclone=rc_src, telegram=tg, min_free_bytes=0).execute("job-sync-tg", plan_tg)
+            self.assertEqual(res_tg["outcome"], "succeeded")
+            self.assertEqual(res_tg["summary"]["sync_deleted"], 0)
+            self.assertEqual(tg.deleted_ids, [])
+
+            # 2. Single-file sync does not prune sibling files in destination folder
+            rc_single = _FakeRcloneAdapter()
+            rc_single.put_bytes("gdrive1", "src/a.bin", b"new-a")
+            rc_single.put_bytes("terabox", "dst/a.bin", b"old")
+            rc_single.put_bytes("terabox", "dst/sibling.bin", b"stay")
+            plan_single = plan_storage_transfer(
+                {
+                    "mode": "sync",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": "src"},
+                    "items": [{"path": "src/a.bin", "name": "a.bin", "is_dir": False, "size": 5}],
+                    "destinations": [{"kind": "rclone", "remote": "terabox", "path": "dst"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            res_single = StorageTransferExecutor(workspace_root=ws, rclone=rc_single).execute("job-sync-single", plan_single)
+            self.assertEqual(res_single["outcome"], "succeeded")
+            self.assertEqual(rc_single.files["terabox"]["dst/a.bin"], b"new-a")
+            self.assertIn("dst/sibling.bin", rc_single.files["terabox"])
+
+            # 3. Retry of sync job with prune-only failure is accepted by build_storage_transfer_retry_payload
+            retry_sync = build_storage_transfer_retry_payload(
+                "job-sync-prune-fail",
+                plan_tg,
+                {
+                    "legs": [{"leg_key": "rclone:gdrive1:col/new.bin::dest-1", "status": "succeeded"}],
+                    "source_cleanup": [],
+                    "sync_pruned": [
+                        {"destination_id": "dest-1", "path": "terabox:/col/extra.bin", "status": "failed", "error": "timeout"}
+                    ],
+                },
+            )
+            self.assertEqual(retry_sync["retry_of_job_id"], "job-sync-prune-fail")
+
+            # 4. _LiveRcloneAdapter._run_allow_not_found wraps TDLCommandError cleanly & rejects exit 1 "command not found"
+            cfg = ws / "rclone.conf"
+            cfg.write_text("[gdrive1]\ntype = drive\n[terabox]\ntype = terabox\n", encoding="utf-8")
+            mixin = StorageExecutorMixin.__new__(StorageExecutorMixin)
+            mixin._lock = __import__("threading").RLock()
+            mixin._rclone_runners = {}
+            mixin.config = SimpleNamespace(utility_workspace_root=ws, rclone_config_path=cfg, job_stall_timeout_seconds=60)
+            mixin.publisher = MagicMock()
+            mixin._append_job_log = lambda *_a, **_kw: None
+            mixin._command_callback = lambda **_kw: None
+            mixin._storage_download_cancelled = lambda _jid: False
+
+            def fake_run_err(cmd, **_kwargs):
+                if cmd[1:3] == ["lsjson", "--stat"]:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="rclone: command not found")
+                raise TDLCommandError("boom")
+
+            plan_err = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": "backup"},
+                    "items": [{"path": "backup/f.zip", "name": "f.zip", "is_dir": False, "size": 10}],
+                    "destinations": [{"kind": "rclone", "remote": "terabox", "path": "sub"}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            with patch("tme3bot.worker.executor_storage.RcloneRunner") as runner_cls:
+                runner_cls.return_value = SimpleNamespace(
+                    runner=SimpleNamespace(run=fake_run_err),
+                    log_callback=None,
+                    stall_timeout_seconds=60,
+                    command_callback=None,
+                    _run_storage_command=lambda cmd, **_kw: fake_run_err(cmd),
+                    _upload_error_code=lambda _res, default="RCLONE_ACCESS_FAILED": default,
+                )
+                res_err = mixin._storage_transfer({"job_id": "job-err1", "payload": plan_err})
+            self.assertEqual(res_err["outcome"], "failed")
+            self.assertEqual(res_err["legs"][0]["status"], "failed")
 
 
 if __name__ == "__main__":

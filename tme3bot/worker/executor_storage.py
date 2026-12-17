@@ -20,6 +20,8 @@ from tme3bot.progress_reporter import (
 )
 from tme3bot.media import has_downloadable_media
 from tme3bot.tdl import (
+    TDLCommandError,
+    TDLStalledError,
     TDLTransferStalledError,
     tdl_session_denial_code,
     tdl_upload_no_progress_bytes,
@@ -4999,35 +5001,87 @@ class StorageExecutorMixin:
                 res = runner._run_storage_command(cmd, log_prefix="rclone-transfer")
                 return str(getattr(res, "stdout", "") or "")
 
-            def list_files(self, remote: str, path: str, *, recursive: bool = True) -> list[dict[str, Any]]:
+            def _run_allow_not_found(self, subargs: list[str]) -> str | None:
+                cmd = ["rclone", *subargs, "--config", str(config_path)]
+                try:
+                    res = runner.runner.run(
+                        cmd,
+                        log_prefix="rclone-transfer",
+                        output_callback=runner.log_callback,
+                        stall_timeout_seconds=runner.stall_timeout_seconds,
+                        command_callback=runner.command_callback,
+                    )
+                except TDLCommandError as exc:
+                    raise RcloneError(
+                        "Worker tidak dapat menjalankan operasi rclone.",
+                        code=runner._upload_error_code(exc, default="RCLONE_ACCESS_FAILED"),
+                    ) from exc
+                except (TDLStalledError, OSError) as exc:
+                    raise RcloneError(
+                        "Worker tidak dapat menjalankan operasi rclone.",
+                        code="RCLONE_ACCESS_FAILED",
+                    ) from exc
+                if res.returncode == 0:
+                    return str(getattr(res, "stdout", "") or "")
+                combined = (
+                    f"{getattr(res, 'stderr', '') or ''}\n{getattr(res, 'stdout', '') or ''}"
+                ).lower()
+                if res.returncode in {3, 4} or any(
+                    marker in combined
+                    for marker in ("directory not found", "object not found")
+                ):
+                    return None
+                raise RcloneError(
+                    "Worker tidak dapat menjalankan operasi rclone.",
+                    code=runner._upload_error_code(res, default="RCLONE_ACCESS_FAILED"),
+                )
+
+            def list_files(
+                self,
+                remote: str,
+                path: str,
+                *,
+                recursive: bool = True,
+                allow_missing: bool = False,
+            ) -> list[dict[str, Any]]:
                 target = f"{remote}:{path}" if path else f"{remote}:"
                 args = ["lsjson", target]
                 if recursive:
                     args.append("-R")
                 else:
                     args.extend(["--max-depth", "1"])
-                stdout = self._run(args)
+                if allow_missing:
+                    stdout = self._run_allow_not_found(args)
+                    if stdout is None:
+                        return []
+                else:
+                    stdout = self._run(args)
                 raw = _json.loads(stdout) if stdout.strip() else []
-                return [
-                    {
-                        "path": str(item.get("Path") or item.get("Name") or ""),
-                        "name": str(item.get("Name") or ""),
-                        "size": int(item.get("Size") or 0),
-                        "is_dir": bool(item.get("IsDir")),
-                    }
-                    for item in raw
-                    if isinstance(item, dict)
-                ]
+                norm_base = path.strip("/")
+                entries: list[dict[str, Any]] = []
+                for item in raw:
+                    if not isinstance(item, dict):
+                        continue
+                    rel_item_path = str(item.get("Path") or item.get("Name") or "").lstrip("/")
+                    full_path = (
+                        f"{norm_base}/{rel_item_path}"
+                        if (norm_base and rel_item_path)
+                        else (rel_item_path or norm_base)
+                    )
+                    entries.append(
+                        {
+                            "path": full_path,
+                            "name": str(item.get("Name") or ""),
+                            "size": int(item.get("Size") or 0),
+                            "is_dir": bool(item.get("IsDir")),
+                        }
+                    )
+                return entries
 
             def stat_file(self, remote: str, path: str) -> dict[str, Any] | None:
                 target = f"{remote}:{path}"
-                try:
-                    stdout = self._run(["lsjson", "--stat", target])
-                except RcloneError as exc:
-                    if "not found" in str(exc).lower() or "directory not found" in str(exc).lower():
-                        return None
-                    raise
-                if not stdout.strip():
+                stdout = self._run_allow_not_found(["lsjson", "--stat", target])
+                if not stdout or not stdout.strip():
                     return None
                 entry = _json.loads(stdout)
                 if not isinstance(entry, dict):

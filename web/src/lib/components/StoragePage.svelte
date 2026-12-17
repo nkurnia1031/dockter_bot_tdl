@@ -1190,11 +1190,13 @@
 </section>
 {/if}
 
-<JobTable kind="storage_download" title="Unduhan Storage"/>
-<JobTable kind="storage_upload" title="Transfer upload" retryable={true}/>
-{#if provider==='telegram'}<JobTable kind="storage_sync" title="Sinkronisasi katalog Telegram"/>{/if}
-{#if provider==='rclone'}<JobTable kind="storage_rclone_manage" title="Pengelolaan remote rclone"/>{/if}
-{#if provider==='transfer'}<JobTable kind="storage_transfer" title="Transfer antar endpoint Storage" retryable={true}/>{/if}
+{#if provider==='telegram'}
+  <JobTable kind="storage_download,storage_upload,storage_sync" title="Aktivitas Storage Telegram" retryable={true}/>
+{:else if provider==='rclone'}
+  <JobTable kind="storage_download,storage_upload,storage_rclone_manage" title="Aktivitas Storage Rclone" retryable={true}/>
+{:else if provider==='transfer'}
+  <JobTable kind="storage_transfer" title="Transfer antar endpoint Storage" retryable={true}/>
+{/if}
 
 <Modal class="themed-modal" transition={modalMotion} transitionParams={{ y: 10, duration: 220 }} open={downloadOpen} onclose={() => downloadOpen=false} title="Download ke worker" size="lg">
   <p class="muted mb-4 text-sm">{activeSelectionCount} pilihan dari {provider==='telegram'?'Telegram Storage':`rclone${selectedRcloneRemote?` (${selectedRcloneRemote})`:''}`} akan diunduh rekursif ke worker {worker}. File yang sudah ada tidak ditimpa.</p>

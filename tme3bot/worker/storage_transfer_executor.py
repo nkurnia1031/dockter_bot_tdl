@@ -32,7 +32,14 @@ DEFAULT_MIN_FREE_BYTES = 64 * 1024 * 1024  # 64 MiB safety margin
 class RcloneTransferAdapter(Protocol):
     """Minimal rclone/bclone adapter for cross-endpoint Storage Transfer."""
 
-    def list_files(self, remote: str, path: str, *, recursive: bool = True) -> list[dict[str, Any]]:
+    def list_files(
+        self,
+        remote: str,
+        path: str,
+        *,
+        recursive: bool = True,
+        allow_missing: bool = False,
+    ) -> list[dict[str, Any]]:
         """List files under remote:path. Each entry has {path, name, size, is_dir}."""
 
     def stat_file(self, remote: str, path: str) -> dict[str, Any] | None:
@@ -385,8 +392,10 @@ class StorageTransferExecutor:
         remote: str,
         target_path: str,
         src_size: int,
+        *,
+        overwrite_diff: bool = False,
     ) -> tuple[str, str]:
-        """Return (action, resolved_path) where action is 'copy' | 'skip_duplicate' | 'suffixed'."""
+        """Return (action, resolved_path) where action is 'copy' | 'skip_duplicate' | 'suffixed' | 'overwrite'."""
         assert self.rclone is not None
         existing = self.rclone.stat_file(remote, target_path)
         if existing is None:
@@ -394,6 +403,8 @@ class StorageTransferExecutor:
         existing_size = int(existing.get("size") or 0)
         if existing_size == src_size:
             return "skip_duplicate", target_path
+        if overwrite_diff:
+            return "overwrite", target_path
         parent, name = _split_dir_name(target_path)
         siblings = self.rclone.list_files(remote, parent, recursive=False)
         existing_names = {
@@ -409,11 +420,15 @@ class StorageTransferExecutor:
         self,
         target_path: Path,
         src_size: int,
+        *,
+        overwrite_diff: bool = False,
     ) -> tuple[str, Path]:
         if not target_path.exists():
             return "copy", target_path
         if target_path.is_file() and target_path.stat().st_size == src_size:
             return "skip_duplicate", target_path
+        if overwrite_diff and target_path.is_file():
+            return "overwrite", target_path
         parent = target_path.parent
         existing_names = {entry.name for entry in parent.iterdir()} if parent.exists() else set()
         existing_names.add(target_path.name)
@@ -472,6 +487,8 @@ class StorageTransferExecutor:
         route: dict[str, Any],
         staging_dir: Path,
         staged_cache: dict[str, Path],
+        *,
+        mode: str = "copy",
     ) -> dict[str, Any]:
         dest = route["destination"]
         dest_id = route["destination_id"]
@@ -501,14 +518,19 @@ class StorageTransferExecutor:
                     raise RuntimeError("Adapter rclone tidak tersedia pada worker.")
                 dst_remote = dest["remote"]
                 target_rel = _join_rel(dest["path"], file.relative_path)
-                action, resolved_rel = self._resolve_rclone_collision(dst_remote, target_rel, file.size)
+                action, resolved_rel = self._resolve_rclone_collision(
+                    dst_remote,
+                    target_rel,
+                    file.size,
+                    overwrite_diff=(mode == "sync"),
+                )
                 base_leg["resolved_path"] = f"{dst_remote}:/{resolved_rel}"
                 if action == "skip_duplicate":
                     base_leg["collision"] = "skipped_duplicate"
                     base_leg["status"] = "skipped_duplicate"
                     return base_leg
-                if action == "suffixed":
-                    base_leg["collision"] = "suffixed"
+                if action in {"suffixed", "overwrite"}:
+                    base_leg["collision"] = action
 
                 if file.source_kind == "rclone":
                     src_remote = file.metadata["remote"]
@@ -559,7 +581,11 @@ class StorageTransferExecutor:
             if dest_kind == "workspace":
                 dst_dir = _safe_workspace_resolve(self.workspace_root, dest["path"])
                 raw_target = _safe_workspace_resolve(self.workspace_root, str(dst_dir / file.relative_path))
-                action, final_target = self._resolve_workspace_collision(raw_target, file.size)
+                action, final_target = self._resolve_workspace_collision(
+                    raw_target,
+                    file.size,
+                    overwrite_diff=(mode == "sync"),
+                )
                 final_target = _safe_workspace_resolve(self.workspace_root, str(final_target))
                 rel_display = final_target.relative_to(self.workspace_root).as_posix()
                 base_leg["resolved_path"] = f"/workspace/{rel_display}"
@@ -567,8 +593,8 @@ class StorageTransferExecutor:
                     base_leg["collision"] = "skipped_duplicate"
                     base_leg["status"] = "skipped_duplicate"
                     return base_leg
-                if action == "suffixed":
-                    base_leg["collision"] = "suffixed"
+                if action in {"suffixed", "overwrite"}:
+                    base_leg["collision"] = action
 
                 self._check_disk_space(file.size)
                 final_target.parent.mkdir(parents=True, exist_ok=True)
@@ -770,7 +796,7 @@ class StorageTransferExecutor:
                             "error": None,
                         }
                     else:
-                        leg = self._execute_leg(file, route, staging_dir, staged_cache)
+                        leg = self._execute_leg(file, route, staging_dir, staged_cache, mode=mode)
                     legs.append(leg)
                     file_legs.append(leg)
                     self._emit(files, routes, legs, source_cleanup, phase="transferring")
@@ -803,12 +829,18 @@ class StorageTransferExecutor:
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
+        sync_pruned: list[dict[str, Any]] = []
+        if mode == "sync" and not interrupted:
+            sync_pruned = self._prune_sync_extras(payload, files, routes, legs)
+
         succeeded_legs = sum(1 for leg in legs if leg["status"] == "succeeded")
         skipped_legs = sum(1 for leg in legs if leg["status"] == "skipped_duplicate")
         failed_legs = sum(1 for leg in legs if leg["status"] == "failed")
         pending_legs = sum(1 for leg in legs if leg["status"] == "pending")
         ambiguous_legs = sum(1 for leg in legs if leg["status"] == "ambiguous")
         cleanup_failed = sum(1 for item in source_cleanup if item["status"] == "failed")
+        sync_deleted = sum(1 for item in sync_pruned if item["status"] == "deleted")
+        sync_prune_failed = sum(1 for item in sync_pruned if item["status"] == "failed")
         retryable_cleanup_failed = sum(
             1
             for item in source_cleanup
@@ -821,7 +853,7 @@ class StorageTransferExecutor:
             outcome = "cancelled"
         elif ambiguous_legs > 0:
             outcome = "needs_reconciliation"
-        elif failed_legs > 0 or cleanup_failed > 0:
+        elif failed_legs > 0 or cleanup_failed > 0 or sync_prune_failed > 0:
             outcome = "partial_failure" if (succeeded_legs + skipped_legs) > 0 else "failed"
         else:
             outcome = "succeeded"
@@ -830,6 +862,7 @@ class StorageTransferExecutor:
         for route in routes:
             dest_id = route["destination_id"]
             d_legs = [leg for leg in legs if leg["destination_id"] == dest_id]
+            d_pruned = [item for item in sync_pruned if item["destination_id"] == dest_id]
             per_destination.append(
                 {
                     "destination_id": dest_id,
@@ -841,6 +874,8 @@ class StorageTransferExecutor:
                     "skipped_duplicate": sum(1 for leg in d_legs if leg["status"] == "skipped_duplicate"),
                     "failed": sum(1 for leg in d_legs if leg["status"] == "failed"),
                     "ambiguous": sum(1 for leg in d_legs if leg["status"] == "ambiguous"),
+                    "sync_deleted": sum(1 for item in d_pruned if item["status"] == "deleted"),
+                    "sync_prune_failed": sum(1 for item in d_pruned if item["status"] == "failed"),
                 }
             )
 
@@ -863,15 +898,189 @@ class StorageTransferExecutor:
                 "cleanup_deleted": cleanup_deleted,
                 "cleanup_retained": cleanup_retained,
                 "cleanup_failed": cleanup_failed,
+                "sync_deleted": sync_deleted,
+                "sync_prune_failed": sync_prune_failed,
             },
             "destinations": per_destination,
             "legs": legs,
             "source_cleanup": source_cleanup,
+            "sync_pruned": sync_pruned,
             "staging_cleaned": not staging_dir.exists(),
-            "retryable": ambiguous_legs == 0 and (failed_legs > 0 or pending_legs > 0 or retryable_cleanup_failed > 0),
+            "retryable": ambiguous_legs == 0 and (failed_legs > 0 or pending_legs > 0 or retryable_cleanup_failed > 0 or sync_prune_failed > 0),
         }
         self._emit(files, routes, legs, source_cleanup, phase=outcome)
         return result
+
+    def _prune_sync_extras(
+        self,
+        payload: dict[str, Any],
+        files: list[_ExpandedFile],
+        routes: list[dict[str, Any]],
+        legs: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Delete extra destination files inside synced folders after all copies for that destination succeeded."""
+        dir_scopes: list[str] = []
+        seen_scopes: set[str] = set()
+        source_kind = str((payload.get("source") or {}).get("kind") or "")
+        for item in payload.get("items") or []:
+            if not isinstance(item, dict) or not item.get("is_dir"):
+                continue
+            raw_path = str(item.get("path") or "").rstrip("/")
+            if source_kind == "workspace":
+                base_name = posixpath.basename(raw_path)
+            else:
+                base_name = str(item.get("name") or "").strip() or posixpath.basename(raw_path)
+            norm_base = normalize_relative_path(base_name)
+            if norm_base and "/" not in norm_base and norm_base not in seen_scopes:
+                seen_scopes.add(norm_base)
+                dir_scopes.append(norm_base)
+        if not dir_scopes:
+            return []
+
+        expected_rel = {normalize_relative_path(file.relative_path) for file in files}
+        pruned: list[dict[str, Any]] = []
+
+        for route in routes:
+            dest = route["destination"]
+            dest_id = route["destination_id"]
+            dest_kind = dest["kind"]
+            if dest_kind == "telegram":
+                continue
+            d_legs = [leg for leg in legs if leg["destination_id"] == dest_id]
+            all_dest_ok = len(d_legs) == len(files) and all(
+                leg["status"] in {"succeeded", "skipped_duplicate"} for leg in d_legs
+            )
+            if not all_dest_ok:
+                continue
+
+            if dest_kind == "rclone" and self.rclone is not None:
+                dst_remote = dest["remote"]
+                dst_base = normalize_relative_path(dest.get("path") or "")
+                for scope_name in dir_scopes:
+                    folder_target = _join_rel(dst_base, scope_name)
+                    try:
+                        try:
+                            entries = self.rclone.list_files(
+                                dst_remote, folder_target, recursive=True, allow_missing=True
+                            )
+                        except TypeError:
+                            entries = self.rclone.list_files(dst_remote, folder_target, recursive=True)
+                    except Exception as exc:
+                        pruned.append(
+                            {
+                                "destination_id": dest_id,
+                                "destination_label": dest["label"],
+                                "path": f"{dst_remote}:/{folder_target}",
+                                "status": "failed",
+                                "error": str(exc),
+                            }
+                        )
+                        continue
+                    for entry in entries:
+                        if self.is_cancelled():
+                            return pruned
+                        if entry.get("is_dir"):
+                            continue
+                        raw_entry_path = normalize_relative_path(entry.get("path") or entry.get("name") or "")
+                        if not raw_entry_path:
+                            continue
+                        if folder_target:
+                            if not raw_entry_path.startswith(f"{folder_target}/"):
+                                continue
+                            full_remote_path = raw_entry_path
+                            sub = raw_entry_path[len(folder_target) + 1 :]
+                        else:
+                            full_remote_path = raw_entry_path
+                            sub = raw_entry_path
+                        if not sub:
+                            continue
+                        rel_from_dest = normalize_relative_path(f"{scope_name}/{sub}")
+                        if rel_from_dest in expected_rel:
+                            continue
+                        try:
+                            self.rclone.delete_file(dst_remote, full_remote_path)
+                            pruned.append(
+                                {
+                                    "destination_id": dest_id,
+                                    "destination_label": dest["label"],
+                                    "path": f"{dst_remote}:/{full_remote_path}",
+                                    "status": "deleted",
+                                    "error": None,
+                                }
+                            )
+                        except Exception as exc:
+                            pruned.append(
+                                {
+                                    "destination_id": dest_id,
+                                    "destination_label": dest["label"],
+                                    "path": f"{dst_remote}:/{full_remote_path}",
+                                    "status": "failed",
+                                    "error": str(exc),
+                                }
+                            )
+
+            elif dest_kind == "workspace":
+                try:
+                    dst_dir = _safe_workspace_resolve(self.workspace_root, dest["path"])
+                except ValueError:
+                    continue
+                for scope_name in dir_scopes:
+                    if self.is_cancelled():
+                        return pruned
+                    raw_folder = dst_dir / scope_name
+                    if raw_folder.is_symlink():
+                        continue
+                    try:
+                        folder_path = _safe_workspace_resolve(self.workspace_root, str(raw_folder))
+                    except ValueError:
+                        continue
+                    if not folder_path.is_relative_to(dst_dir):
+                        continue
+                    if not folder_path.exists() or not folder_path.is_dir():
+                        continue
+                    if is_protected_workspace_path(folder_path, self.workspace_root):
+                        continue
+                    for child in sorted(folder_path.rglob("*")):
+                        if self.is_cancelled():
+                            return pruned
+                        if child.is_symlink() or not child.is_file():
+                            continue
+                        rel_from_dest = normalize_relative_path(child.relative_to(dst_dir).as_posix())
+                        if rel_from_dest in expected_rel:
+                            continue
+                        try:
+                            child.unlink()
+                            pruned.append(
+                                {
+                                    "destination_id": dest_id,
+                                    "destination_label": dest["label"],
+                                    "path": f"/workspace/{child.relative_to(self.workspace_root).as_posix()}",
+                                    "status": "deleted",
+                                    "error": None,
+                                }
+                            )
+                        except OSError as exc:
+                            pruned.append(
+                                {
+                                    "destination_id": dest_id,
+                                    "destination_label": dest["label"],
+                                    "path": f"/workspace/{child.relative_to(self.workspace_root).as_posix()}",
+                                    "status": "failed",
+                                    "error": str(exc),
+                                }
+                            )
+                    # Clean up empty subdirectories inside synced workspace folder bottom-up
+                    for subdir in sorted(
+                        (p for p in folder_path.rglob("*") if p.is_dir() and not p.is_symlink()),
+                        key=lambda p: len(p.parts),
+                        reverse=True,
+                    ):
+                        try:
+                            if not any(subdir.iterdir()):
+                                subdir.rmdir()
+                        except OSError:
+                            pass
+        return pruned
 
     def _emit(
         self,

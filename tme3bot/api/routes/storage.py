@@ -1054,6 +1054,14 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
             available_workers=workers_list,
             default_worker=default_worker,
         )
+        if plan["mode"] == "sync" and body.get("sync_confirmed") is not True:
+            raise DomainError(
+                "STORAGE_SYNC_CONFIRMATION_REQUIRED",
+                "Mode Sync dapat menghapus file ekstra di folder tujuan dan memerlukan konfirmasi eksplisit.",
+                status_code=422,
+            )
+        if plan["mode"] == "sync":
+            plan["sync_confirmed"] = True
         job = context.control_plane.submit_job(
             actor,
             "storage_transfer",
