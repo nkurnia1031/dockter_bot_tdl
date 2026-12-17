@@ -1,0 +1,229 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+
+const mockGoto = vi.hoisted(() => vi.fn());
+const mockApi = vi.hoisted(() => vi.fn());
+const mockPost = vi.hoisted(() => vi.fn());
+
+vi.mock('$app/navigation', () => ({ goto: mockGoto }));
+vi.mock('$lib/api', () => ({ api: mockApi, post: mockPost }));
+vi.mock('./WorkspaceExplorer.svelte', () => ({ default: () => null }));
+
+import QuickDownloadWizard from './QuickDownloadWizard.svelte';
+import { detectQuickDownloadProvider, quickDownload } from '$lib/quick-download.svelte';
+
+describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
+  beforeEach(() => {
+    mockGoto.mockReset().mockResolvedValue(undefined);
+    mockApi.mockReset();
+    mockPost.mockReset();
+    quickDownload.close();
+  });
+
+  afterEach(() => {
+    cleanup();
+    quickDownload.close();
+  });
+
+  it('detects supported providers including GetLink intermediate subdomains', () => {
+    expect(detectQuickDownloadProvider('https://droplink.co/abc')).toBe('getlink');
+    expect(detectQuickDownloadProvider('https://sub.droplink.co/abc')).toBe('getlink');
+    expect(detectQuickDownloadProvider('https://vuotlink.im/xyz')).toBe('getlink');
+    expect(detectQuickDownloadProvider('https://ez4short.com/123')).toBe('getlink');
+    expect(detectQuickDownloadProvider('https://bunkr.cr/a/demo')).toBe('bunkr');
+    expect(detectQuickDownloadProvider('https://mypikpak.com/s/demo')).toBe('pikpak');
+    expect(detectQuickDownloadProvider('https://1024terabox.com/s/1demo')).toBe('terabox');
+    expect(detectQuickDownloadProvider('https://cdn.example.com/file.zip')).toBe('direct');
+    expect(detectQuickDownloadProvider('not-a-url')).toBeNull();
+  });
+
+  it('hands off recognized GetLink intermediate links to /decrypt/?url=... without enqueuing Aria2 (#209)', async () => {
+    mockApi.mockResolvedValue({ items: [{ name: 'bot.utama.naufix.space', enabled: true }] });
+    render(QuickDownloadWizard);
+    quickDownload.open();
+
+    const input = await screen.findByLabelText('URL sumber unduhan cepat');
+    await fireEvent.input(input, { target: { value: 'https://droplink.co/YjNyfbDs' } });
+    await fireEvent.click(await screen.findByRole('button', { name: /Buka di GetLink/ }));
+
+    expect(mockGoto).toHaveBeenCalledWith('/decrypt/?url=https%3A%2F%2Fdroplink.co%2FYjNyfbDs');
+    expect(mockApi).not.toHaveBeenCalledWith(expect.stringContaining('/aria2/links/enqueue'), expect.anything());
+  });
+
+  it('runs Direct URL preview on worker utama, allows unknown size, and enqueues to chosen worker (#209)', async () => {
+    mockApi.mockImplementation(async (path: string) => {
+      if (path === '/workers') {
+        return { items: [{ name: 'bot.utama.naufix.space', enabled: true }, { name: 'bot.worker1.naufix.space', enabled: true }] };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/preview') {
+        return {
+          items: [
+            { source_index: 0, kind: 'direct', title: 'archive.bin', files: [{ item_id: 'f1', file_name: 'archive.bin', size_bytes: null }] },
+          ],
+        };
+      }
+      if (path === '/workers/bot.worker1.naufix.space/aria2/links/enqueue') {
+        return { items: [{ status: 'queued', file_name: 'archive.bin' }] };
+      }
+      return { items: [] };
+    });
+
+    const onQueued = vi.fn();
+    render(QuickDownloadWizard);
+    quickDownload.open({ onQueued });
+
+    await fireEvent.input(await screen.findByLabelText('URL sumber unduhan cepat'), {
+      target: { value: 'https://files.example.org/archive.bin' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Periksa & Pilih/ }));
+
+    expect(await screen.findByText('archive.bin')).toBeTruthy();
+    expect(screen.getAllByText(/Ukuran tidak tersedia/).length).toBeGreaterThanOrEqual(1);
+
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+    const workerSelect = await screen.findByLabelText('Worker tujuan unduhan');
+    await fireEvent.change(workerSelect, { target: { value: 'bot.worker1.naufix.space' } });
+    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
+
+    await waitFor(() => expect(onQueued).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'direct',
+      worker: 'bot.worker1.naufix.space',
+      count: 1,
+    })));
+  });
+
+  it('supports Bunkr range selection, Back preserving selection, and Aria2 enqueue (#210)', async () => {
+    mockApi.mockImplementation(async (path: string) => {
+      if (path === '/workers') {
+        return { items: [{ name: 'bot.utama.naufix.space', enabled: true }, { name: 'bot.worker2.naufix.space', enabled: true }] };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/preview') {
+        return {
+          items: [
+            {
+              source_index: 0,
+              kind: 'album',
+              title: 'Album Demo',
+              files: [
+                { item_id: 'b1', file_name: 'part1.mp4', size_bytes: 1024 },
+                { item_id: 'b2', file_name: 'part2.mp4', size_bytes: null },
+                { item_id: 'b3', file_name: 'part3.mp4', size_bytes: 2048 },
+              ],
+            },
+          ],
+        };
+      }
+      if (path === '/workers/bot.worker2.naufix.space/aria2/links/enqueue') {
+        return { items: [{ status: 'queued' }, { status: 'queued' }] };
+      }
+      return { items: [] };
+    });
+
+    const onQueued = vi.fn();
+    render(QuickDownloadWizard);
+    quickDownload.open({ url: 'https://bunkr.cr/a/demo', autoInspect: true, onQueued });
+
+    expect(await screen.findByText('part1.mp4')).toBeTruthy();
+    // Deselect all, then select range 1..2
+    await fireEvent.click(screen.getByRole('button', { name: 'Batal semua' }));
+    await fireEvent.input(screen.getByLabelText('Rentang mulai'), { target: { value: '1' } });
+    await fireEvent.input(screen.getByLabelText('Rentang akhir'), { target: { value: '2' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Pilih rentang' }));
+    expect(screen.getByText(/2 file/)).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+    // Back preserves selection
+    await fireEvent.click(await screen.findByRole('button', { name: /Kembali/ }));
+    expect(screen.getByText(/2 file/)).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+    await fireEvent.change(await screen.findByLabelText('Worker tujuan unduhan'), { target: { value: 'bot.worker2.naufix.space' } });
+    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
+
+    await waitFor(() => expect(onQueued).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'bunkr',
+      worker: 'bot.worker2.naufix.space',
+      count: 2,
+    })));
+  });
+
+  it('runs PikPak 2-step wizard with search, required account, and Back preserving selection (#211)', async () => {
+    mockApi.mockImplementation(async (path: string) => {
+      if (path === '/workers') return { items: [{ name: 'bot.utama.naufix.space', enabled: true }] };
+      if (path === '/pikpak/accounts') return { items: [{ id: 'acc-1', email: 'user@example.com' }] };
+      return { items: [] };
+    });
+    mockPost.mockImplementation(async (path: string) => {
+      if (path === '/pikpak/shares/inspect') {
+        return {
+          provider: 'pikpak',
+          share_id: 'sp-1',
+          title: 'Share PikPak',
+          pass_code_token: 'tok-1',
+          items: [
+            { id: 'p1', kind: 'drive#file', name: 'alpha.mp4', size: 1000 },
+            { id: 'p2', kind: 'drive#file', name: 'beta.mp4', size: 2000 },
+          ],
+        };
+      }
+      if (path === '/pikpak/accounts/acc-1/shares/import') {
+        return { job_id: 'pp-job-1', worker: 'bot.utama.naufix.space', directory: '/workspace', count: 1 };
+      }
+      return {};
+    });
+
+    const onQueued = vi.fn();
+    render(QuickDownloadWizard);
+    quickDownload.open({ url: 'https://mypikpak.com/s/sp-1', autoInspect: true, onQueued });
+
+    expect(await screen.findByText('alpha.mp4')).toBeTruthy();
+    await fireEvent.input(screen.getByLabelText('Cari file share'), { target: { value: 'beta' } });
+    expect(screen.queryByText('alpha.mp4')).toBeNull();
+    await fireEvent.click(screen.getByLabelText('Pilih item beta.mp4'));
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+
+    expect(await screen.findByLabelText('Akun PikPak tujuan')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
+
+    await waitFor(() => expect(onQueued).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'pikpak',
+      job_id: 'pp-job-1',
+      count: 1,
+    })));
+  });
+
+  it('runs TeraBox 2-step wizard with prefilled URL and submits TeraBox download job (#212)', async () => {
+    mockApi.mockImplementation(async (path: string) => {
+      if (path === '/workers') return { items: [{ name: 'bot.utama.naufix.space', enabled: true }] };
+      return { items: [] };
+    });
+    mockPost.mockImplementation(async (path: string) => {
+      if (path === '/pikpak/shares/inspect') {
+        return {
+          provider: 'terabox',
+          share_id: '1tbshare',
+          title: 'Share TeraBox',
+          items: [{ id: '4601', kind: 'drive#file', name: 'movie.rar', path: '/movie.rar', size: 5000 }],
+        };
+      }
+      if (path === '/pikpak/shares/terabox/downloads') {
+        return { job_id: 'tb-job-1', worker: 'bot.utama.naufix.space', directory: '/workspace', count: 1 };
+      }
+      return {};
+    });
+
+    const onQueued = vi.fn();
+    render(QuickDownloadWizard);
+    quickDownload.open({ url: 'https://1024terabox.com/s/1tbshare', provider: 'terabox', autoInspect: true, onQueued });
+
+    await fireEvent.click(await screen.findByLabelText('Pilih item movie.rar'));
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+    await fireEvent.click(await screen.findByRole('button', { name: /Mulai Unduh/ }));
+
+    await waitFor(() => expect(onQueued).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'terabox',
+      job_id: 'tb-job-1',
+      count: 1,
+    })));
+  });
+});

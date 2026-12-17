@@ -332,7 +332,9 @@ describe('DecryptPage', () => {
       return new Response(JSON.stringify({ items: [] }), { status: 200 });
     }));
 
+    const { default: QuickDownloadWizard } = await import('$lib/components/QuickDownloadWizard.svelte');
     render(DecryptPage);
+    render(QuickDownloadWizard);
 
     // Legacy %E2%80%A6 is cleaned in the rendered link
     expect(await screen.findByRole('link', { name: 'https://1024terabox.com/s/1EH00si-gz1IIQVxT7FQw4A' })).toBeTruthy();
@@ -342,8 +344,8 @@ describe('DecryptPage', () => {
 
     await fireEvent.click(downloadButtons[0]);
 
-    // Modal opens and loads files via cleaned URL (without %E2%80%A6)
-    expect(await screen.findByRole('dialog', { name: 'Unduh TeraBox ke Worker' })).toBeTruthy();
+    // Shared two-step wizard opens and loads files via cleaned URL (without %E2%80%A6)
+    expect(await screen.findByRole('dialog', { name: 'Wizard unduhan cepat' })).toBeTruthy();
     expect(await screen.findByText('Episode 01.mp4')).toBeTruthy();
     const inspectReq = requests.find((r) => r.url === '/api/v1/pikpak/shares/inspect' && r.method === 'POST');
     expect(inspectReq).toBeTruthy();
@@ -353,16 +355,18 @@ describe('DecryptPage', () => {
       parent_id: '',
     });
 
-    // Select first file and enter optional subfolder
-    await fireEvent.click(screen.getByLabelText('Pilih Episode 01.mp4'));
-    await fireEvent.input(screen.getByPlaceholderText('mis. Anime/Season 1'), {
+    // Step 1: Select first file and click Lanjut
+    await fireEvent.click(screen.getByLabelText('Pilih item Episode 01.mp4'));
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+
+    // Step 2: Enter optional subfolder and click Mulai Unduh
+    await fireEvent.input(await screen.findByLabelText('Subfolder tujuan'), {
       target: { value: 'TeraBox' },
     });
-
-    await fireEvent.click(screen.getByRole('button', { name: 'Unduh ke Worker' }));
+    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
 
     await waitFor(() => {
-      expect(screen.queryByRole('dialog', { name: 'Unduh TeraBox ke Worker' })).toBeNull();
+      expect(screen.queryByRole('dialog', { name: 'Wizard unduhan cepat' })).toBeNull();
     });
 
     const dlReq = requests.find((r) => r.url === '/api/v1/pikpak/shares/terabox/downloads' && r.method === 'POST');

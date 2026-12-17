@@ -1196,21 +1196,47 @@ def share_import_status(context: Any, share_id: str) -> dict[str, Any]:
 def terabox_share_download_summaries(
     context: Any, share_ids: set[str] | list[str] | tuple[str, ...]
 ) -> dict[str, dict[str, Any]]:
-    """Return succeeded TeraBox download file summaries keyed by share_id."""
+    """Return latest TeraBox download status and succeeded file summaries keyed by share_id."""
     wanted = {str(item or "").strip() for item in share_ids if str(item or "").strip()}
     store = _job_store(context)
     if not wanted or store is None:
         return {}
 
+    status_labels = {
+        "processing": "Memproses",
+        "failed": "Gagal",
+        "cancelled": "Dibatalkan",
+        "succeeded": "Sudah diunduh",
+    }
+
+    def _map_status(raw_status: Any) -> str:
+        text = str(getattr(raw_status, "value", raw_status) or "").strip().lower()
+        if text in {"queued", "dispatched", "running", "paused"}:
+            return "processing"
+        if text == "failed":
+            return "failed"
+        if text == "cancelled":
+            return "cancelled"
+        if text == "succeeded":
+            return "succeeded"
+        return "processing"
+
+    def _sort_key(job: Any) -> tuple[str, str, str]:
+        created = getattr(job, "created_at", None)
+        updated = getattr(job, "updated_at", None)
+        c_str = created.isoformat() if hasattr(created, "isoformat") else str(created or "")
+        u_str = updated.isoformat() if hasattr(updated, "isoformat") else str(updated or "")
+        return (c_str, u_str, str(getattr(job, "id", "") or ""))
+
     names_by_share: dict[str, list[str]] = {}
     seen_by_share: dict[str, set[str]] = {}
+    latest_by_share: dict[str, tuple[tuple[str, str, str], str, str]] = {}
 
     page_size = 200
     offset = 0
     while offset < 1000:
         batch = store.list(
             kind="pikpak_download",
-            status="succeeded",
             limit=page_size,
             offset=offset,
         )
@@ -1227,28 +1253,45 @@ def terabox_share_download_summaries(
             share_id = str(payload.get("share_id") or "").strip()
             if not share_id or share_id not in wanted:
                 continue
-            bucket = names_by_share.setdefault(share_id, [])
-            seen = seen_by_share.setdefault(share_id, set())
-            raw_names = payload.get("selected_names") or []
-            if not raw_names and isinstance(payload.get("selections"), list):
-                raw_names = [
-                    str(sel.get("name") or "").strip()
-                    for sel in payload["selections"]
-                    if isinstance(sel, dict)
-                ]
-            _append_unique_strings(bucket, seen, raw_names)
+
+            mapped = _map_status(getattr(job, "status", ""))
+            key = _sort_key(job)
+            job_id = str(getattr(job, "id", "") or "")
+            existing_latest = latest_by_share.get(share_id)
+            if existing_latest is None or key > existing_latest[0]:
+                latest_by_share[share_id] = (key, mapped, job_id)
+
+            if mapped == "succeeded":
+                bucket = names_by_share.setdefault(share_id, [])
+                seen = seen_by_share.setdefault(share_id, set())
+                raw_names = payload.get("selected_names") or []
+                if not raw_names and isinstance(payload.get("selections"), list):
+                    raw_names = [
+                        str(sel.get("name") or "").strip()
+                        for sel in payload["selections"]
+                        if isinstance(sel, dict)
+                    ]
+                _append_unique_strings(bucket, seen, raw_names)
         if len(batch) < page_size:
             break
         offset += len(batch)
 
-    return {
-        share_id: {
-            "downloaded": True,
+    all_share_ids = set(latest_by_share.keys()) | set(names_by_share.keys())
+    out: dict[str, dict[str, Any]] = {}
+    for share_id in all_share_ids:
+        file_names = names_by_share.get(share_id, [])
+        latest = latest_by_share.get(share_id)
+        mapped_status = latest[1] if latest else "succeeded"
+        latest_job_id = latest[2] if latest else ""
+        out[share_id] = {
+            "downloaded": bool(file_names) or mapped_status == "succeeded",
+            "status": mapped_status,
+            "label": status_labels.get(mapped_status, "Memproses"),
+            "job_id": latest_job_id,
             "file_names": file_names,
             "total_files": len(file_names),
         }
-        for share_id, file_names in names_by_share.items()
-    }
+    return out
 
 
 def sync_pikpak_worker_batches(

@@ -17,12 +17,34 @@
 
   const TWO_GIB = 2 * 1024 ** 3;
 
-  let open = $state(false);
+  type Props = {
+    open?: boolean;
+    onOpenChange?: (next: boolean) => void;
+  };
+
+  let { open: controlledOpen = undefined, onOpenChange = undefined }: Props = $props();
+  let internalOpen = $state(false);
+  const isOpen = $derived(controlledOpen !== undefined ? controlledOpen : internalOpen);
   let loading = $state(false);
   let error = $state('');
   let items = $state<WorkerDiskItem[]>([]);
   let hasLoaded = $state(false);
   let requestSeq = 0;
+
+  function setOpen(next: boolean) {
+    if (onOpenChange) {
+      onOpenChange(next);
+    } else {
+      internalOpen = next;
+    }
+    if (next) void refresh();
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.key !== 'Escape' || !isOpen) return;
+    event.preventDefault();
+    setOpen(false);
+  }
 
   async function refresh() {
     const seq = ++requestSeq;
@@ -42,8 +64,7 @@
   }
 
   function toggle() {
-    open = !open;
-    if (open) void refresh();
+    setOpen(!isOpen);
   }
 
   const SEVERITY_STYLES = {
@@ -81,10 +102,12 @@
   );
 </script>
 
+<svelte:window onkeydown={handleWindowKeydown} />
+
 <div class="workspace-disk-widget">
-  {#if open}
+  {#if isOpen}
     <div
-      class="fixed bottom-16 right-4 z-[85] w-[min(92vw,24rem)] space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 shadow-2xl"
+      class="fixed bottom-[7.5rem] right-4 z-[85] w-[min(92vw,24rem)] space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 shadow-2xl"
       role="dialog"
       aria-label="Panel ruang disk Workspace"
     >
@@ -109,7 +132,7 @@
             class="icon-button !h-8 !w-8"
             aria-label="Tutup panel ruang disk"
             title="Tutup"
-            onclick={() => { open = false; }}
+            onclick={() => setOpen(false)}
           >
             <X size={14} />
           </button>
@@ -180,7 +203,7 @@
     type="button"
     class="fixed bottom-4 right-4 z-[85] flex h-11 w-11 items-center justify-center rounded-full border border-[var(--line)] bg-[var(--panel-strong)] text-[var(--ink)] shadow-lg transition hover:scale-105 hover:border-sky-500/60"
     aria-label="Ruang disk Workspace"
-    aria-expanded={open}
+    aria-expanded={isOpen}
     title="Ruang disk Workspace"
     onclick={toggle}
   >

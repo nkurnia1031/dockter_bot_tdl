@@ -920,6 +920,7 @@ class Aria2BunkrLinks:
                 "total_bytes": _as_nonnegative_int(status.get("totalLength")),
                 "speed_bytes_per_second": _as_nonnegative_int(status.get("downloadSpeed")),
                 "error_code": str(status.get("errorCode") or ""),
+                "path": str(row.get("destination") or ""),
                 "reason_code": (
                     "BUNKR_URL_REFRESH_PENDING"
                     if refresh_pending and stored_status not in {"held", "refreshing"}

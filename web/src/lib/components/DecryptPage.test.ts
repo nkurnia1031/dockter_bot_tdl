@@ -152,4 +152,57 @@ describe('Decrypt page shortlink resolver', () => {
     expect(await screen.findByText('Job Getlink ditambahkan ke antrean latar belakang.')).toBeTruthy();
     expect(open).not.toHaveBeenCalled();
   });
+
+  it('shows live TeraBox download status badges, refreshes without reload, and routes Download to shared quickDownload wizard (#212, #213)', async () => {
+    const { quickDownload } = await import('$lib/quick-download.svelte');
+    quickDownload.close();
+    let statusPhase: 'processing' | 'succeeded' = 'processing';
+    const tbUrl = 'https://1024terabox.com/s/1demoShare';
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = new URL(String(input), 'https://ui.test');
+      const path = `${url.pathname}${url.search}`;
+      if (path.includes('/decrypt/history') || path.includes('/decrypt/getlink/jobs?scope=active')) {
+        return new Response(JSON.stringify({ items: [], total: 0, active_count: 0, next_offset: null }), { status: 200 });
+      }
+      if (path.includes('/decrypt/getlink/jobs?scope=history')) {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'gl-tb-1',
+              status: 'succeeded',
+              target_url: 'https://droplink.co/demo',
+              final_url: tbUrl,
+              created_at: '2026-12-17T10:00:00Z',
+              updated_at: '2026-12-17T10:00:05Z',
+              finished_at: '2026-12-17T10:00:05Z',
+              terabox_download: statusPhase === 'processing'
+                ? { downloaded: false, status: 'processing', label: 'Memproses', file_names: [], total_files: 0 }
+                : { downloaded: true, status: 'succeeded', label: 'Sudah diunduh', file_names: ['pack.rar'], total_files: 1 },
+            },
+          ],
+          total: 1,
+          active_count: 0,
+          next_offset: null,
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    render(DecryptPage);
+    expect(await screen.findByText('Memproses')).toBeTruthy();
+
+    // Clicking Download opens shared quickDownload wizard with URL prefilled
+    await fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+    expect(quickDownload.isOpen).toBe(true);
+    expect(quickDownload.initialUrl).toBe(tbUrl);
+    expect(quickDownload.initialProvider).toBe('terabox');
+    quickDownload.close();
+
+    // Live refresh updates badge to Sudah diunduh without page reload
+    statusPhase = 'succeeded';
+    window.dispatchEvent(new CustomEvent('tme3:job-finished'));
+    expect(await screen.findByText('Sudah diunduh')).toBeTruthy();
+    expect(await screen.findByText(/File diunduh: pack\.rar/)).toBeTruthy();
+  });
 });

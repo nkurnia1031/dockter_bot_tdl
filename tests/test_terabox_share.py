@@ -628,6 +628,67 @@ class TeraBoxClientTests(unittest.TestCase):
             self.assertEqual(manifest["items"][0]["file_id"], "460188394598178")
             self.assertEqual(manifest["context"]["files"]["460188394598178"]["parent_id"], "")
 
+    def test_terabox_share_download_summaries_returns_latest_live_status_and_preserves_succeeded_files(self) -> None:
+        from types import SimpleNamespace
+        from tme3bot.application.pikpak_jobs import terabox_share_download_summaries
+
+        jobs = [
+            SimpleNamespace(
+                id="j-old-ok",
+                status="succeeded",
+                created_at="2026-12-17T10:00:00+00:00",
+                updated_at="2026-12-17T10:01:00+00:00",
+                payload={"source": "share_import", "provider": "terabox", "share_id": "s-proc", "selected_names": ["old.rar"]},
+            ),
+            SimpleNamespace(
+                id="j-new-run",
+                status="running",
+                created_at="2026-12-17T10:05:00+00:00",
+                updated_at="2026-12-17T10:05:10+00:00",
+                payload={"source": "share_import", "provider": "terabox", "share_id": "s-proc", "selected_names": ["new.rar"]},
+            ),
+            SimpleNamespace(
+                id="j-fail",
+                status="failed",
+                created_at="2026-12-17T10:02:00+00:00",
+                updated_at="2026-12-17T10:02:10+00:00",
+                payload={"source": "share_import", "provider": "terabox", "share_id": "s-fail", "selected_names": ["bad.rar"]},
+            ),
+            SimpleNamespace(
+                id="j-cancel",
+                status="cancelled",
+                created_at="2026-12-17T10:03:00+00:00",
+                updated_at="2026-12-17T10:03:10+00:00",
+                payload={"source": "share_import", "provider": "terabox", "share_id": "s-cancel", "selected_names": ["stop.rar"]},
+            ),
+            SimpleNamespace(
+                id="j-done",
+                status="succeeded",
+                created_at="2026-12-17T10:04:00+00:00",
+                updated_at="2026-12-17T10:04:10+00:00",
+                payload={"source": "share_import", "provider": "terabox", "share_id": "s-done", "selected_names": ["done.rar"]},
+            ),
+        ]
+
+        class _FakeJobStore:
+            def list(self, *, kind=None, limit=200, offset=0, **_kw):
+                return jobs[offset:offset + limit]
+
+        ctx = SimpleNamespace(control_plane=SimpleNamespace(jobs=_FakeJobStore()))
+        summaries = terabox_share_download_summaries(ctx, {"s-proc", "s-fail", "s-cancel", "s-done"})
+
+        self.assertEqual(summaries["s-proc"]["status"], "processing")
+        self.assertEqual(summaries["s-proc"]["label"], "Memproses")
+        self.assertEqual(summaries["s-proc"]["job_id"], "j-new-run")
+        self.assertEqual(summaries["s-proc"]["file_names"], ["old.rar"])
+        self.assertEqual(summaries["s-fail"]["status"], "failed")
+        self.assertEqual(summaries["s-fail"]["label"], "Gagal")
+        self.assertEqual(summaries["s-cancel"]["status"], "cancelled")
+        self.assertEqual(summaries["s-cancel"]["label"], "Dibatalkan")
+        self.assertEqual(summaries["s-done"]["status"], "succeeded")
+        self.assertEqual(summaries["s-done"]["label"], "Sudah diunduh")
+        self.assertTrue(summaries["s-done"]["downloaded"])
+
 
 if __name__ == "__main__":
     unittest.main()

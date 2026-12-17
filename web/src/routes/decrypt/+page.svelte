@@ -1,9 +1,10 @@
 <script lang="ts">
   import CryptoJS from 'crypto-js';
   import { onMount } from 'svelte';
+  import { page } from '$app/state';
   import { Check, ChevronLeft, ChevronRight, Clipboard, Download, KeyRound, RotateCcw, ShieldCheck, Trash2, Link, RefreshCw, XCircle } from '@lucide/svelte';
   import { api } from '$lib/api';
-  import TeraBoxQuickDownloadModal, { type TeraBoxQueuedResult } from '$lib/components/TeraBoxQuickDownloadModal.svelte';
+  import { quickDownload, type QuickDownloadResult } from '$lib/quick-download.svelte';
 
   const PASSPHRASE = 'root';
   const EXAMPLE = 'a77894319ebfd94509a5db3c280d9aee30d8f20e48773993e3a07eda5632fcf4050a8da670fb4831a28b1f68f6cef20af063b32024485302';
@@ -28,6 +29,9 @@
     finished_at?: string | null;
     terabox_download?: {
       downloaded: boolean;
+      status?: 'processing' | 'failed' | 'cancelled' | 'succeeded';
+      label?: string;
+      job_id?: string;
       file_names: string[];
       total_files: number;
     } | null;
@@ -75,10 +79,20 @@
   let getlinkBusyJobIds = $state<string[]>([]);
   let getlinkCopiedJobId = $state('');
   let getlinkPollTimer: ReturnType<typeof setTimeout> | null = null;
+  let teraboxStatusTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingHistoryRefresh = false;
+  let lastPrefillParam = '';
   let unmounted = false;
-  let teraboxModalOpen = $state(false);
-  let teraboxModalUrl = $state('');
-  let teraboxQueuedNotice = $state<TeraBoxQueuedResult | null>(null);
+  let teraboxQueuedNotice = $state<QuickDownloadResult | null>(null);
+
+  $effect(() => {
+    const rawParam = page.url?.searchParams?.get('url')?.trim() || '';
+    if (!rawParam || rawParam === lastPrefillParam) return;
+    const clean = httpLink(rawParam);
+    if (!clean) return;
+    lastPrefillParam = rawParam;
+    getlinkUrl = clean;
+  });
 
   const TERABOX_SHARE_HOSTS = new Set([
     'terabox.com',
@@ -155,8 +169,64 @@
   function openTeraBoxDownload(url: string) {
     const clean = httpLink(url);
     if (!clean) return;
-    teraboxModalUrl = clean;
-    teraboxModalOpen = true;
+    quickDownload.open({
+      url: clean,
+      provider: 'terabox',
+      autoInspect: true,
+      onQueued: (result) => {
+        teraboxQueuedNotice = result;
+        void loadGetlinkHistory(getlinkHistoryPage);
+      },
+    });
+  }
+
+  function teraboxStatusInfo(info: GetlinkJobItem['terabox_download']): { label: string; className: string } | null {
+    if (!info) return null;
+    const st = info.status || (info.downloaded ? 'succeeded' : undefined);
+    if (st === 'processing') {
+      return {
+        label: info.label || 'Memproses',
+        className: 'rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-semibold text-sky-800 dark:bg-sky-950 dark:text-sky-200',
+      };
+    }
+    if (st === 'failed') {
+      return {
+        label: info.label || 'Gagal',
+        className: 'rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-800 dark:bg-rose-950 dark:text-rose-200',
+      };
+    }
+    if (st === 'cancelled') {
+      return {
+        label: info.label || 'Dibatalkan',
+        className: 'rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200',
+      };
+    }
+    if (st === 'succeeded' || info.downloaded) {
+      return {
+        label: info.label || 'Sudah diunduh',
+        className: 'rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200',
+      };
+    }
+    return null;
+  }
+
+  function clearTeraboxStatusPoll() {
+    if (teraboxStatusTimer !== null) {
+      clearTimeout(teraboxStatusTimer);
+      teraboxStatusTimer = null;
+    }
+  }
+
+  function scheduleTeraboxStatusPoll() {
+    clearTeraboxStatusPoll();
+    if (unmounted) return;
+    const hasProcessing = getlinkHistory.some((item) => item.terabox_download?.status === 'processing');
+    if (!hasProcessing) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    teraboxStatusTimer = setTimeout(() => {
+      teraboxStatusTimer = null;
+      void loadGetlinkHistory(getlinkHistoryPage);
+    }, 3000);
   }
 
   function readEncryptedValue(input: string): { value: string; fromParameter: boolean } {
@@ -378,16 +448,21 @@
   }
 
   async function loadGetlinkHistory(page = getlinkHistoryPage): Promise<void> {
-    if (getlinkHistoryLoading) return;
+    if (getlinkHistoryLoading) {
+      pendingHistoryRefresh = true;
+      return;
+    }
     const targetPage = Math.max(1, Math.floor(page));
     const offset = (targetPage - 1) * GETLINK_HISTORY_PAGE_SIZE;
     getlinkHistoryLoading = true;
+    pendingHistoryRefresh = false;
     try {
       const result = await api<{
         items?: GetlinkJobItem[];
         total?: number;
         active_count?: number;
       }>(`/decrypt/getlink/jobs?scope=history&limit=${GETLINK_HISTORY_PAGE_SIZE}&offset=${offset}`);
+      if (unmounted) return;
       getlinkHistory = result.items || [];
       getlinkHistoryTotal = Number(result.total || 0);
       getlinkHistoryPage = Math.min(
@@ -399,9 +474,17 @@
         void loadGetlinkActiveJobs();
       }
     } catch (cause) {
+      if (unmounted) return;
       getlinkHistoryError = cause instanceof Error ? cause.message : 'Riwayat Getlink tidak dapat dimuat.';
     } finally {
       getlinkHistoryLoading = false;
+      if (!unmounted) {
+        scheduleTeraboxStatusPoll();
+        if (pendingHistoryRefresh) {
+          pendingHistoryRefresh = false;
+          void loadGetlinkHistory(getlinkHistoryPage);
+        }
+      }
     }
   }
 
@@ -501,14 +584,23 @@
       void loadGetlinkActiveJobs();
       void loadGetlinkHistory();
     };
+    const refreshTeraboxHistory = () => {
+      void loadGetlinkHistory(getlinkHistoryPage);
+    };
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && getlinkActiveJobs.length > 0) {
-        void loadGetlinkActiveJobs();
+      if (document.visibilityState === 'visible') {
+        if (getlinkActiveJobs.length > 0) void loadGetlinkActiveJobs();
+        if (getlinkHistory.some((item) => item.terabox_download?.status === 'processing')) {
+          void loadGetlinkHistory(getlinkHistoryPage);
+        }
       } else if (document.visibilityState === 'hidden') {
         clearGetlinkPoll();
+        clearTeraboxStatusPoll();
       }
     };
     window.addEventListener('tme3:data-mutated', refresh);
+    window.addEventListener('tme3:jobs-changed', refreshTeraboxHistory);
+    window.addEventListener('tme3:job-finished', refreshTeraboxHistory);
     document.addEventListener('visibilitychange', onVisibilityChange);
     void loadDecryptHistory();
     void loadGetlinkActiveJobs();
@@ -516,7 +608,10 @@
     return () => {
       unmounted = true;
       clearGetlinkPoll();
+      clearTeraboxStatusPoll();
       window.removeEventListener('tme3:data-mutated', refresh);
+      window.removeEventListener('tme3:jobs-changed', refreshTeraboxHistory);
+      window.removeEventListener('tme3:job-finished', refreshTeraboxHistory);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   });
@@ -754,12 +849,13 @@
     {#if getlinkHistory.length}
       <div class="mt-3 space-y-2.5">
         {#each getlinkHistory as item (item.id)}
+          {@const tbBadge = teraboxStatusInfo(item.terabox_download)}
           <article class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                 <span class={getlinkStatusBadgeClass(item.status)}>{getlinkStatusLabel(item.status)}</span>
-                {#if item.terabox_download?.downloaded}
-                  <span class="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">Sudah diunduh</span>
+                {#if tbBadge}
+                  <span class={tbBadge.className}>{tbBadge.label}</span>
                 {/if}
                 <span class="muted text-xs">{formatHistoryDate(item.finished_at || item.updated_at)}</span>
               </div>
@@ -856,10 +952,3 @@
     {/if}
   </div>
 </section>
-
-<TeraBoxQuickDownloadModal
-  open={teraboxModalOpen}
-  shareUrl={teraboxModalUrl}
-  onclose={() => { teraboxModalOpen = false; }}
-  onqueued={(result) => { teraboxQueuedNotice = result; }}
-/>

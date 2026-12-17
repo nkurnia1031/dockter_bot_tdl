@@ -10,10 +10,13 @@
   import RequestIndicator from './RequestIndicator.svelte';
   import ExportNoticeViewport from './ExportNoticeViewport.svelte';
   import WorkspaceDiskWidget from './WorkspaceDiskWidget.svelte';
+  import ActiveJobMiniTray from './ActiveJobMiniTray.svelte';
+  import QuickDownloadWizard from './QuickDownloadWizard.svelte';
+  import { quickDownload } from '$lib/quick-download.svelte';
   import {
     Activity, Archive, Boxes, ChevronLeft, ChevronRight, Code2, Download, FileDown,
     HardDrive, KeyRound, LayoutDashboard, LogOut, Menu, MessageCircle, Moon,
-    Cloud, Monitor, RefreshCw, Server, Settings, Sun, UserRoundPlus, Users, Volume2, Wrench, X, Zap
+    Cloud, Monitor, Plus, RefreshCw, Server, Settings, Sun, UserRoundPlus, Users, Volume2, Wrench, X, Zap
   } from '@lucide/svelte';
 
   let { children } = $props();
@@ -49,6 +52,7 @@
   ];
 
   let mobileOpen = $state(false);
+  let activeTrayPanel = $state<'none' | 'disk' | 'jobs'>('none');
   let collapsed = $state(false);
   let theme = $state<Theme>('dark');
   let themeMenuOpen = $state(false);
@@ -312,7 +316,26 @@
   </div>
 
   <ExportNoticeViewport />
-  <WorkspaceDiskWidget />
+  {#if $gatewayMode === 'full'}
+    <button
+      type="button"
+      class="fixed bottom-4 right-[4.25rem] z-[85] flex h-11 w-11 items-center justify-center rounded-full border border-[var(--line)] bg-sky-500 text-white shadow-lg transition hover:scale-105 hover:bg-sky-600"
+      aria-label="Tambah unduhan cepat"
+      title="Tambah unduhan cepat"
+      onclick={() => { activeTrayPanel = 'none'; quickDownload.open(); }}
+    >
+      <Plus size={19} />
+    </button>
+    <QuickDownloadWizard />
+  {/if}
+  <ActiveJobMiniTray
+    open={activeTrayPanel === 'jobs'}
+    onOpenChange={(next) => { activeTrayPanel = next ? 'jobs' : 'none'; }}
+  />
+  <WorkspaceDiskWidget
+    open={activeTrayPanel === 'disk'}
+    onOpenChange={(next) => { activeTrayPanel = next ? 'disk' : 'none'; }}
+  />
 
   {#if mobileOpen}
     <div class="mobile-overlay" role="presentation" onclick={(event) => { if (event.target === event.currentTarget) void closeMobileNav(); }} transition:fade={{ duration: motionDuration }}>

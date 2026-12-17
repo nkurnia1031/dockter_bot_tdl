@@ -1,0 +1,112 @@
+export type QuickDownloadProvider = 'auto' | 'direct' | 'bunkr' | 'pikpak' | 'terabox' | 'getlink';
+export type ResolvedProvider = Exclude<QuickDownloadProvider, 'auto'>;
+
+export type QuickDownloadResult = {
+  provider: ResolvedProvider;
+  job_id?: string;
+  batch_id?: string;
+  worker: string;
+  directory: string;
+  count: number;
+};
+
+export type QuickDownloadOpenOptions = {
+  url?: string;
+  provider?: QuickDownloadProvider;
+  autoInspect?: boolean;
+  onQueued?: (result: QuickDownloadResult) => void;
+};
+
+const GETLINK_INTERMEDIATE_ROOTS = ['droplink.co', 'vuotlink.im', 'ez4short.com'] as const;
+
+const TERABOX_HOSTS = new Set([
+  'terabox.com',
+  'www.terabox.com',
+  'terabox.app',
+  'www.terabox.app',
+  '1024terabox.com',
+  'www.1024terabox.com',
+  '1024tera.com',
+  'www.1024tera.com',
+  'freeterabox.com',
+  'www.freeterabox.com',
+  'teraboxapp.com',
+  'www.teraboxapp.com',
+  'dm.terabox.com',
+  'teraboxlink.com',
+  'www.teraboxlink.com',
+  'terasharelink.com',
+  'www.terasharelink.com',
+]);
+
+const PIKPAK_HOSTS = new Set(['mypikpak.com', 'www.mypikpak.com']);
+const BUNKR_HOST_RE = /(?:^|\.)(?:bunkr|bunkrr|bunkr-albums)\.[a-z0-9-]+$/i;
+
+export function isGetlinkIntermediateHost(host: string): boolean {
+  const clean = host.trim().toLowerCase();
+  return GETLINK_INTERMEDIATE_ROOTS.some(
+    (root) => clean === root || clean.endsWith(`.${root}`)
+  );
+}
+
+export function detectQuickDownloadProvider(rawUrl: string): ResolvedProvider | null {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  const host = (parsed.hostname || '').toLowerCase();
+  if (!host) return null;
+  if (isGetlinkIntermediateHost(host)) return 'getlink';
+  if (PIKPAK_HOSTS.has(host)) return 'pikpak';
+  if (TERABOX_HOSTS.has(host)) return 'terabox';
+  if (BUNKR_HOST_RE.test(host)) return 'bunkr';
+  return 'direct';
+}
+
+export function providerDisplayLabel(provider: ResolvedProvider): string {
+  switch (provider) {
+    case 'getlink':
+      return 'GetLink (tautan perantara)';
+    case 'bunkr':
+      return 'Bunkr (Aria2 Links)';
+    case 'pikpak':
+      return 'PikPak Share';
+    case 'terabox':
+      return 'TeraBox Share';
+    case 'direct':
+      return 'Direct URL (Aria2 Links)';
+  }
+}
+
+class QuickDownloadStore {
+  isOpen = $state(false);
+  initialUrl = $state('');
+  initialProvider = $state<QuickDownloadProvider>('auto');
+  autoInspect = $state(false);
+  requestSeq = $state(0);
+  onQueued: ((result: QuickDownloadResult) => void) | undefined = undefined;
+
+  open(options: QuickDownloadOpenOptions = {}) {
+    this.initialUrl = String(options.url || '').trim();
+    this.initialProvider = options.provider || 'auto';
+    this.autoInspect = Boolean(options.autoInspect);
+    this.onQueued = options.onQueued;
+    this.requestSeq += 1;
+    this.isOpen = true;
+  }
+
+  close() {
+    this.isOpen = false;
+    this.autoInspect = false;
+    this.onQueued = undefined;
+  }
+}
+
+export const quickDownload = new QuickDownloadStore();
