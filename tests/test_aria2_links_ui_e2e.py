@@ -173,10 +173,10 @@ class Aria2LinksBrowserE2ETests(unittest.TestCase):
                     f"API calls: {calls[-20:]}; alerts: {page.locator('[role=alert]').all_inner_texts()}; "
                     f"browser errors: {page_errors}"
                 )
-            self.assertEqual(
+            self.assertLessEqual(
                 sum(call["path"].endswith("/aria2/links/tasks") for call in calls),
-                1,
-                "An idle Bunkr panel must fetch its task list once and must not start polling.",
+                2,
+                "An idle Bunkr panel (+ global active-job mini tray) must fetch tasks once each and must not start rapid polling.",
             )
             textarea = page.get_by_label("Link Bunkr atau URL langsung")
             textarea.fill("https://cdn.example.test/direct.bin\nhttps://bunkr.cr/a/album-demo")

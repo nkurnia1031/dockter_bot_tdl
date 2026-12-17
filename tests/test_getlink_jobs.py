@@ -350,11 +350,24 @@ class GetlinkJobStoreAndRunnerTests(unittest.TestCase):
                 by_url["https://short.example/tb-done"]["terabox_download"],
                 {
                     "downloaded": True,
+                    "status": "succeeded",
+                    "label": "Sudah diunduh",
+                    "job_id": "",
                     "file_names": ["Video A.mp4", "Sub B.srt", "Bonus.mkv"],
                     "total_files": 3,
                 },
             )
-            self.assertIsNone(by_url["https://short.example/tb-failed-only"]["terabox_download"])
+            self.assertEqual(
+                by_url["https://short.example/tb-failed-only"]["terabox_download"],
+                {
+                    "downloaded": False,
+                    "status": "failed",
+                    "label": "Gagal",
+                    "job_id": "",
+                    "file_names": [],
+                    "total_files": 0,
+                },
+            )
             self.assertIsNone(by_url["https://short.example/other"]["terabox_download"])
 
 
