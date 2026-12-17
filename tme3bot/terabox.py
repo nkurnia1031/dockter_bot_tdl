@@ -806,11 +806,21 @@ class TeraBoxShareService:
             parent_path = posixpath.dirname(selected_path)
             if parent_path == "/":
                 parent_path = ""
-            actual = next((item for item in listing(parent_path) if str(item.get("id") or "") == selected_id), None)
+            resolved_parent_id = parent_path
+            actual = None
+            if parent_path:
+                try:
+                    actual = next((item for item in listing(parent_path) if str(item.get("id") or "") == selected_id), None)
+                except DomainError as exc:
+                    if exc.code not in {"TERABOX_UPSTREAM_UNAVAILABLE", "TERABOX_SHARE_UNAVAILABLE"}:
+                        raise
+            if actual is None:
+                resolved_parent_id = ""
+                actual = next((item for item in listing("") if str(item.get("id") or "") == selected_id), None)
             if actual is None or str(actual.get("kind") or "") != selected_kind or clean_path(actual.get("path")) != selected_path:
                 raise DomainError("TERABOX_SELECTION_STALE", "Isi share berubah. Muat ulang folder lalu pilih kembali item.", status_code=409)
             if selected_kind == "drive#file":
-                add_file(actual, parent_path.strip("/"), parent_path)
+                add_file(actual, parent_path.strip("/"), resolved_parent_id)
             else:
                 folder_rel = selected_path.strip("/") or str(actual.get("name") or "").strip()
                 walk_folder(actual, folder_rel)

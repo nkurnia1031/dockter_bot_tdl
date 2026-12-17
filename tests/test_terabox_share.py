@@ -590,6 +590,44 @@ class TeraBoxClientTests(unittest.TestCase):
             batches_after = sync_pikpak_worker_batches(ctx, "bot.utama.naufix.space", [], service=None)
             self.assertEqual([b["job_id"] for b in batches_after if b["error"]], [])
 
+    def test_prepare_download_manifest_falls_back_to_root_for_single_file_share_with_sharer_subdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SqliteTeraBoxSessionStore(Path(tmp) / "storage.db", key_path=Path(tmp) / "terabox.key")
+
+            class _SingleFileShareClient:
+                def inspect_share(self, *, share_url: str, share_id: str, pass_code: str, cookie: str, parent_id: str = "") -> dict[str, object]:
+                    if parent_id:
+                        raise TeraBoxUpstreamError("unavailable")
+                    return {
+                        "items": [
+                            {
+                                "id": "460188394598178",
+                                "kind": "drive#file",
+                                "name": "Ssnappy - Silver Wolf.rar",
+                                "size": 63742302,
+                                "path": "/Dari berbagi/Ssnappy - Silver Wolf.rar",
+                            }
+                        ]
+                    }
+
+            service = TeraBoxShareService(store, _SingleFileShareClient())
+            service.save_session("DUMMY_NDUS_TOKEN_123456")
+            manifest = service.prepare_download_manifest(
+                "1ygk2u4zyQIDhTIiKylSb3w",
+                selections=[
+                    {
+                        "id": "460188394598178",
+                        "kind": "drive#file",
+                        "name": "Ssnappy - Silver Wolf.rar",
+                        "size": 63742302,
+                        "path": "/Dari berbagi/Ssnappy - Silver Wolf.rar",
+                    }
+                ],
+            )
+            self.assertEqual(len(manifest["items"]), 1)
+            self.assertEqual(manifest["items"][0]["file_id"], "460188394598178")
+            self.assertEqual(manifest["context"]["files"]["460188394598178"]["parent_id"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
