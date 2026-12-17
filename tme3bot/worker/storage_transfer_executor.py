@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import posixpath
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -157,6 +158,15 @@ def _safe_workspace_resolve(workspace_root: Path, raw_path: str) -> Path:
     return resolved
 
 
+def _fmt_bytes(size: int) -> str:
+    value = float(max(0, int(size)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0 or unit == "TB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{int(size)} B"
+
+
 class StorageTransferExecutor:
     """Executes one ``storage_transfer`` job across cloud, Workspace, and Telegram endpoints."""
 
@@ -170,6 +180,7 @@ class StorageTransferExecutor:
         min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
         emit_progress: Callable[[dict[str, Any]], None] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
+        log_fn: Callable[[str], None] | None = None,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.rclone = rclone
@@ -178,6 +189,14 @@ class StorageTransferExecutor:
         self.min_free_bytes = max(0, int(min_free_bytes))
         self.emit_progress = emit_progress
         self.is_cancelled = is_cancelled or (lambda: False)
+        self.log_fn = log_fn
+
+    def _log(self, message: str) -> None:
+        if callable(self.log_fn):
+            try:
+                self.log_fn(message)
+            except Exception:
+                pass
 
     def _staging_dir(self, job_id: str) -> Path:
         safe_id = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in str(job_id or "job"))
@@ -719,13 +738,45 @@ class StorageTransferExecutor:
         completed_cleanups = set(payload.get("completed_cleanup_keys") or [])
         staging_dir = self._staging_dir(job_id)
         staged_cache: dict[str, Path] = {}
+        mode_tag = mode.upper()
+        source_label = str((payload.get("source") or {}).get("label") or (payload.get("source") or {}).get("kind") or "sumber")
+        dest_labels = ", ".join(str(r["destination"]["label"]) for r in routes)
+
+        self._log(f"[TRANSFER] Mode: {mode_tag} | Memindai sumber {source_label}...")
+        self._emit(
+            [],
+            routes,
+            [],
+            [],
+            phase="scanning",
+            message=f"[{mode_tag}] Memindai sumber {source_label}…",
+        )
 
         files = self._expand_sources(payload)
         total_legs = len(files) * len(routes)
+        total_bytes = sum(max(0, int(f.size)) for f in files) * len(routes)
+        completed_bytes = 0
         legs: list[dict[str, Any]] = []
         source_cleanup: list[dict[str, Any]] = []
         interrupted = False
+        set_rclone_cb = getattr(self.rclone, "set_progress_callback", None)
 
+        self._log(
+            f"[TRANSFER] Mode: {mode_tag} | Sumber: {source_label} | Tujuan: {dest_labels} "
+            f"| Total: {len(files)} file × {len(routes)} tujuan = {total_legs} leg ({_fmt_bytes(total_bytes)})"
+        )
+        self._emit(
+            files,
+            routes,
+            legs,
+            source_cleanup,
+            phase="transferring",
+            message=f"[{mode_tag}] Siap memproses {total_legs} leg ({_fmt_bytes(total_bytes)}) → {dest_labels}",
+            total_bytes=total_bytes,
+            completed_bytes=completed_bytes,
+        )
+
+        leg_index = 0
         try:
             for file in files:
                 if self.is_cancelled():
@@ -755,7 +806,9 @@ class StorageTransferExecutor:
 
                 file_legs: list[dict[str, Any]] = []
                 for route in routes:
+                    leg_index += 1
                     dest_id = route["destination_id"]
+                    dest_label = str(route["destination"]["label"])
                     leg_key = f"{file.source_key}::{dest_id}"
                     if self.is_cancelled():
                         interrupted = True
@@ -767,7 +820,7 @@ class StorageTransferExecutor:
                                 "relative_path": file.relative_path,
                                 "size": file.size,
                                 "destination_id": dest_id,
-                                "destination_label": route["destination"]["label"],
+                                "destination_label": dest_label,
                                 "method": route["method"],
                                 "fallback_used": False,
                                 "collision": "none",
@@ -786,7 +839,7 @@ class StorageTransferExecutor:
                             "relative_path": file.relative_path,
                             "size": file.size,
                             "destination_id": dest_id,
-                            "destination_label": route["destination"]["label"],
+                            "destination_label": dest_label,
                             "method": route["method"],
                             "fallback_used": False,
                             "collision": "none",
@@ -795,11 +848,137 @@ class StorageTransferExecutor:
                             "resumed_skipped": True,
                             "error": None,
                         }
+                        self._log(f"[{leg_index}/{total_legs}] LEWATI (sudah selesai di job sebelumnya): {file.relative_path} -> {dest_label}")
                     else:
-                        leg = self._execute_leg(file, route, staging_dir, staged_cache, mode=mode)
+                        method_label = "langsung" if route["method"] == "provider_side" else "relay"
+                        item_display = f"{file.name} → {dest_label}"
+                        self._log(
+                            f"[{leg_index}/{total_legs}] MULAI ({method_label}) "
+                            f"{file.relative_path} ({_fmt_bytes(file.size)}) -> {dest_label}"
+                        )
+                        self._emit(
+                            files,
+                            routes,
+                            legs,
+                            source_cleanup,
+                            phase="transferring",
+                            message=f"[{mode_tag}] {leg_index}/{total_legs} · {item_display}",
+                            current_item={
+                                "name": item_display,
+                                "index": leg_index,
+                                "total": total_legs,
+                                "bytes_current": 0,
+                                "bytes_total": max(0, int(file.size)),
+                                "percent": 0.0,
+                            },
+                            total_bytes=total_bytes,
+                            completed_bytes=completed_bytes,
+                        )
+                        last_emit = [0.0]
+
+                        def _on_live_stats(
+                            stats: dict[str, Any],
+                            *,
+                            _idx: int = leg_index,
+                            _display: str = item_display,
+                            _fsize: int = max(0, int(file.size)),
+                            _done_bytes: int = completed_bytes,
+                        ) -> None:
+                            now = time.monotonic()
+                            if now - last_emit[0] < 1.0:
+                                return
+                            last_emit[0] = now
+                            cur_b = max(0, int(stats.get("bytes_current") or 0))
+                            tot_b = int(stats.get("bytes_total") or _fsize or 0)
+                            pct = stats.get("percent")
+                            if pct is None and tot_b > 0:
+                                pct = min(100.0, max(0.0, cur_b * 100.0 / tot_b))
+                            spd = stats.get("speed_bps") or stats.get("batch_speed_bps")
+                            eta = stats.get("eta_seconds")
+                            if eta is None:
+                                eta = stats.get("batch_eta_seconds")
+                            self._emit(
+                                files,
+                                routes,
+                                legs,
+                                source_cleanup,
+                                phase="transferring",
+                                message=f"[{mode_tag}] {_idx}/{total_legs} · {_display}",
+                                current_item={
+                                    "name": _display,
+                                    "index": _idx,
+                                    "total": total_legs,
+                                    "bytes_current": cur_b,
+                                    "bytes_total": tot_b,
+                                    "percent": round(float(pct), 1) if pct is not None else None,
+                                },
+                                transfer={
+                                    "speed_bps": int(spd) if spd else None,
+                                    "eta_seconds": int(eta) if eta is not None else None,
+                                    "bytes_current": _done_bytes + cur_b,
+                                    "bytes_total": total_bytes,
+                                },
+                                total_bytes=total_bytes,
+                                completed_bytes=_done_bytes + cur_b,
+                            )
+
+                        leg_started = time.monotonic()
+                        if callable(set_rclone_cb):
+                            set_rclone_cb(_on_live_stats)
+                        try:
+                            leg = self._execute_leg(file, route, staging_dir, staged_cache, mode=mode)
+                        finally:
+                            if callable(set_rclone_cb):
+                                set_rclone_cb(None)
+                        elapsed = time.monotonic() - leg_started
+                        st = leg["status"]
+                        if st == "skipped_duplicate":
+                            self._log(
+                                f"[{leg_index}/{total_legs}] LEWATI duplikat ({_fmt_bytes(file.size)}): "
+                                f"{file.relative_path} -> {dest_label}"
+                            )
+                        elif st == "succeeded":
+                            extra = []
+                            if leg.get("collision") and leg["collision"] != "none":
+                                extra.append(str(leg["collision"]))
+                            if leg.get("fallback_used"):
+                                extra.append("fallback relay")
+                            tag = f" ({', '.join(extra)})" if extra else ""
+                            self._log(
+                                f"[{leg_index}/{total_legs}] SELESAI{tag} ({elapsed:.1f} dtk): "
+                                f"{file.relative_path} ({_fmt_bytes(file.size)}) -> {dest_label}"
+                            )
+                        elif st == "ambiguous":
+                            self._log(
+                                f"[{leg_index}/{total_legs}] AMBIGU: {file.relative_path} -> {dest_label}: "
+                                f"{leg.get('error') or 'hasil tidak pasti'}"
+                            )
+                        else:
+                            self._log(
+                                f"[{leg_index}/{total_legs}] GAGAL: {file.relative_path} -> {dest_label}: "
+                                f"{leg.get('error') or 'transfer gagal'}"
+                            )
+                    completed_bytes += max(0, int(file.size))
                     legs.append(leg)
                     file_legs.append(leg)
-                    self._emit(files, routes, legs, source_cleanup, phase="transferring")
+                    self._emit(
+                        files,
+                        routes,
+                        legs,
+                        source_cleanup,
+                        phase="transferring",
+                        message=f"[{mode_tag}] {len(legs)}/{total_legs} selesai · {file.name} ({leg['status']})",
+                        current_item={
+                            "name": f"{file.name} → {dest_label}",
+                            "index": leg_index,
+                            "total": total_legs,
+                            "bytes_current": max(0, int(file.size)),
+                            "bytes_total": max(0, int(file.size)),
+                            "percent": 100.0 if leg["status"] in {"succeeded", "skipped_duplicate"} else None,
+                        },
+                        total_bytes=total_bytes,
+                        completed_bytes=completed_bytes,
+                    )
 
                 # Clean up per-file staged copy immediately once all legs for this file ran
                 staged_file = staged_cache.pop(file.source_key, None)
@@ -815,6 +994,10 @@ class StorageTransferExecutor:
                     )
                     if all_complete:
                         cleanup_rec = self._cleanup_source_file(file)
+                        if cleanup_rec["status"] == "deleted":
+                            self._log(f"[MOVE] Hapus sumber berhasil: {file.relative_path}")
+                        else:
+                            self._log(f"[MOVE] Gagal hapus sumber {file.relative_path}: {cleanup_rec.get('error')}")
                     else:
                         cleanup_rec = {
                             "source_key": file.source_key,
@@ -823,15 +1006,43 @@ class StorageTransferExecutor:
                             "status": "retained",
                             "error": "Sumber dipertahankan karena sebagian tujuan gagal atau ambigu.",
                         }
+                        self._log(f"[MOVE] Sumber dipertahankan: {file.relative_path} (sebagian tujuan gagal)")
                     source_cleanup.append(cleanup_rec)
-                    self._emit(files, routes, legs, source_cleanup, phase="cleanup")
+                    self._emit(
+                        files,
+                        routes,
+                        legs,
+                        source_cleanup,
+                        phase="cleanup",
+                        message=f"[MOVE] Membersihkan sumber {file.name} ({cleanup_rec['status']})",
+                        total_bytes=total_bytes,
+                        completed_bytes=completed_bytes,
+                    )
         finally:
+            if callable(set_rclone_cb):
+                set_rclone_cb(None)
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
         sync_pruned: list[dict[str, Any]] = []
         if mode == "sync" and not interrupted:
+            self._log("[SYNC] Memeriksa file ekstra di folder tujuan...")
+            self._emit(
+                files,
+                routes,
+                legs,
+                source_cleanup,
+                phase="sync_pruning",
+                message="[SYNC] Memeriksa & membersihkan file ekstra di tujuan…",
+                total_bytes=total_bytes,
+                completed_bytes=completed_bytes,
+            )
             sync_pruned = self._prune_sync_extras(payload, files, routes, legs)
+            for item in sync_pruned:
+                if item["status"] == "deleted":
+                    self._log(f"[SYNC] Hapus file ekstra: {item['path']}")
+                else:
+                    self._log(f"[SYNC] Gagal hapus file ekstra {item['path']}: {item.get('error')}")
 
         succeeded_legs = sum(1 for leg in legs if leg["status"] == "succeeded")
         skipped_legs = sum(1 for leg in legs if leg["status"] == "skipped_duplicate")
@@ -879,8 +1090,23 @@ class StorageTransferExecutor:
                 }
             )
 
+        summary_parts = [f"{succeeded_legs} berhasil"]
+        if skipped_legs:
+            summary_parts.append(f"{skipped_legs} duplikat")
+        if failed_legs:
+            summary_parts.append(f"{failed_legs} gagal")
+        if ambiguous_legs:
+            summary_parts.append(f"{ambiguous_legs} ambigu")
+        if sync_deleted:
+            summary_parts.append(f"{sync_deleted} ekstra dihapus")
+        if sync_prune_failed:
+            summary_parts.append(f"{sync_prune_failed} gagal hapus ekstra")
+        final_message = f"[{mode_tag}] {source_label} → {dest_labels}: {', '.join(summary_parts)}"
+        self._log(f"[TRANSFER] Selesai ({outcome}): {final_message}")
+
         result = {
             "mode": mode,
+            "message": final_message,
             "worker": payload.get("worker"),
             "worker_pinned": bool(payload.get("worker_pinned")),
             "outcome": outcome,
@@ -908,7 +1134,16 @@ class StorageTransferExecutor:
             "staging_cleaned": not staging_dir.exists(),
             "retryable": ambiguous_legs == 0 and (failed_legs > 0 or pending_legs > 0 or retryable_cleanup_failed > 0 or sync_prune_failed > 0),
         }
-        self._emit(files, routes, legs, source_cleanup, phase=outcome)
+        self._emit(
+            files,
+            routes,
+            legs,
+            source_cleanup,
+            phase=outcome,
+            message=final_message,
+            total_bytes=total_bytes,
+            completed_bytes=total_bytes if not interrupted else completed_bytes,
+        )
         return result
 
     def _prune_sync_extras(
@@ -1090,28 +1325,59 @@ class StorageTransferExecutor:
         source_cleanup: list[dict[str, Any]],
         *,
         phase: str,
+        message: str = "",
+        current_item: dict[str, Any] | None = None,
+        transfer: dict[str, Any] | None = None,
+        total_bytes: int = 0,
+        completed_bytes: int = 0,
     ) -> None:
         if not callable(self.emit_progress):
             return
         total_legs = len(files) * len(routes)
-        done_legs = sum(1 for leg in legs if leg["status"] in {"succeeded", "skipped_duplicate"})
-        self.emit_progress(
-            {
-                "phase": phase,
-                "overall": {
-                    "current": done_legs,
-                    "total": total_legs,
-                    "unit": "legs",
-                },
-                "storage_transfer": {
-                    "total_files": len(files),
-                    "total_destinations": len(routes),
-                    "total_legs": total_legs,
-                    "completed_legs": done_legs,
-                    "failed_legs": sum(1 for leg in legs if leg["status"] == "failed"),
-                    "ambiguous_legs": sum(1 for leg in legs if leg["status"] == "ambiguous"),
-                    "cleanup_deleted": sum(1 for item in source_cleanup if item["status"] == "deleted"),
-                    "cleanup_failed": sum(1 for item in source_cleanup if item["status"] == "failed"),
-                },
-            }
-        )
+        succeeded_legs = sum(1 for leg in legs if leg["status"] == "succeeded")
+        skipped_legs = sum(1 for leg in legs if leg["status"] == "skipped_duplicate")
+        failed_legs = sum(1 for leg in legs if leg["status"] == "failed")
+        ambiguous_legs = sum(1 for leg in legs if leg["status"] == "ambiguous")
+        done_legs = succeeded_legs + skipped_legs
+        processed_legs = done_legs + failed_legs + ambiguous_legs
+        if total_bytes > 0:
+            overall_percent = min(100.0, max(0.0, round(completed_bytes * 100.0 / total_bytes, 1)))
+        elif total_legs > 0:
+            overall_percent = min(100.0, max(0.0, round(processed_legs * 100.0 / total_legs, 1)))
+        else:
+            overall_percent = None
+        payload: dict[str, Any] = {
+            "phase": phase,
+            "message": message or f"Transfer Storage ({phase})",
+            "overall": {
+                "current": processed_legs,
+                "total": total_legs,
+                "percent": overall_percent,
+                "unit": "file",
+            },
+            "counters": {
+                "succeeded": succeeded_legs,
+                "failed": failed_legs,
+                "skipped": skipped_legs,
+                "ambiguous": ambiguous_legs,
+            },
+            "transfer": transfer
+            or {
+                "bytes_current": completed_bytes,
+                "bytes_total": total_bytes,
+            },
+            "indeterminate": overall_percent is None,
+            "storage_transfer": {
+                "total_files": len(files),
+                "total_destinations": len(routes),
+                "total_legs": total_legs,
+                "completed_legs": done_legs,
+                "failed_legs": failed_legs,
+                "ambiguous_legs": ambiguous_legs,
+                "cleanup_deleted": sum(1 for item in source_cleanup if item["status"] == "deleted"),
+                "cleanup_failed": sum(1 for item in source_cleanup if item["status"] == "failed"),
+            },
+        }
+        if current_item:
+            payload["item"] = current_item
+        self.emit_progress(payload)

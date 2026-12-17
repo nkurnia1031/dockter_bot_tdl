@@ -4996,9 +4996,58 @@ class StorageExecutorMixin:
             self._rclone_runners[job_id] = runner
 
         class _LiveRcloneAdapter:
+            def __init__(self) -> None:
+                self._progress_callback: Callable[[dict[str, Any]], None] | None = None
+
+            def set_progress_callback(self, cb: Callable[[dict[str, Any]], None] | None) -> None:
+                self._progress_callback = cb
+
             def _run(self, subargs: list[str]) -> str:
                 cmd = ["rclone", *subargs, "--config", str(config_path)]
                 res = runner._run_storage_command(cmd, log_prefix="rclone-transfer")
+                return str(getattr(res, "stdout", "") or "")
+
+            def _run_transfer(self, subargs: list[str], *, file_name: str, file_size: int | None = None) -> str:
+                cmd = [
+                    "rclone",
+                    *subargs,
+                    "--stats",
+                    "2s",
+                    "--stats-log-level",
+                    "NOTICE",
+                    "--use-json-log",
+                    "--config",
+                    str(config_path),
+                ]
+                on_line = RcloneRunner._transfer_log_callback(
+                    self._progress_callback,
+                    file_name=file_name,
+                    file_size=file_size,
+                    log_callback=runner.log_callback,
+                )
+                try:
+                    res = runner.runner.run(
+                        cmd,
+                        log_prefix="rclone-transfer",
+                        output_callback=on_line,
+                        stall_timeout_seconds=runner.stall_timeout_seconds,
+                        command_callback=runner.command_callback,
+                    )
+                except TDLCommandError as exc:
+                    raise RcloneError(
+                        "Worker tidak dapat menjalankan operasi rclone.",
+                        code=runner._upload_error_code(exc, default="RCLONE_ACCESS_FAILED"),
+                    ) from exc
+                except (TDLStalledError, OSError) as exc:
+                    raise RcloneError(
+                        "Worker tidak dapat menjalankan operasi rclone.",
+                        code="RCLONE_ACCESS_FAILED",
+                    ) from exc
+                if res.returncode != 0:
+                    raise RcloneError(
+                        "Worker tidak dapat menjalankan operasi rclone.",
+                        code=runner._upload_error_code(res, default="RCLONE_ACCESS_FAILED"),
+                    )
                 return str(getattr(res, "stdout", "") or "")
 
             def _run_allow_not_found(self, subargs: list[str]) -> str | None:
@@ -5104,7 +5153,7 @@ class StorageExecutorMixin:
                 args = ["copyto", f"{src_remote}:{src_path}", f"{dst_remote}:{dst_path}"]
                 if across_configs:
                     args.append("--server-side-across-configs")
-                self._run(args)
+                self._run_transfer(args, file_name=Path(src_path).name)
 
             def copy_relay(
                 self,
@@ -5113,22 +5162,24 @@ class StorageExecutorMixin:
                 dst_remote: str,
                 dst_path: str,
             ) -> None:
-                self._run(
+                self._run_transfer(
                     [
                         "copyto",
                         "--disable",
                         "Copy",
                         f"{src_remote}:{src_path}",
                         f"{dst_remote}:{dst_path}",
-                    ]
+                    ],
+                    file_name=Path(src_path).name,
                 )
 
             def download_to_local(self, remote: str, remote_path: str, local_path: Path) -> None:
                 local_path.parent.mkdir(parents=True, exist_ok=True)
-                self._run(["copyto", f"{remote}:{remote_path}", str(local_path)])
+                self._run_transfer(["copyto", f"{remote}:{remote_path}", str(local_path)], file_name=Path(remote_path).name)
 
             def upload_from_local(self, local_path: Path, remote: str, remote_path: str) -> None:
-                self._run(["copyto", str(local_path), f"{remote}:{remote_path}"])
+                size = local_path.stat().st_size if local_path.exists() else None
+                self._run_transfer(["copyto", str(local_path), f"{remote}:{remote_path}"], file_name=local_path.name, file_size=size)
 
             def delete_file(self, remote: str, remote_path: str) -> None:
                 self._run(["deletefile", f"{remote}:{remote_path}"])
@@ -5148,6 +5199,7 @@ class StorageExecutorMixin:
                 telegram=getattr(self, "_storage_transfer_telegram_adapter", None),
                 emit_progress=_emit_progress,
                 is_cancelled=lambda: self._storage_download_cancelled(job_id),
+                log_fn=lambda msg: self._append_job_log(job_id, msg),
             )
             return executor.execute(job_id, payload)
         finally:

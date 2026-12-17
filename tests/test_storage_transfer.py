@@ -847,6 +847,22 @@ class StorageTransferTests(unittest.TestCase):
             res = StorageTransferExecutor(workspace_root=ws, rclone=rc).execute("job-sync-1", plan)
             self.assertEqual(res["outcome"], "succeeded")
             self.assertEqual(res["summary"]["sync_deleted"], 1)
+            self.assertIn("[SYNC]", res["message"])
+
+            # Verify rich progress events and structured logs
+            events: list[dict[str, Any]] = []
+            logs: list[str] = []
+            StorageTransferExecutor(
+                workspace_root=ws,
+                rclone=rc,
+                emit_progress=events.append,
+                log_fn=logs.append,
+            ).execute("job-sync-telemetry", plan)
+            self.assertTrue(any(e.get("overall", {}).get("percent") is not None for e in events))
+            self.assertTrue(any((e.get("counters") or {}).get("skipped", 0) >= 1 for e in events))
+            self.assertTrue(any(e.get("item", {}).get("name") for e in events))
+            self.assertTrue(any("[TRANSFER] Mode: SYNC" in line for line in logs))
+            self.assertTrue(any("LEWATI duplikat" in line for line in logs))
             self.assertEqual(rc.files["terabox"]["col/changed.bin"], b"new-content-12345")
             self.assertEqual(rc.files["terabox"]["col/added.bin"], b"brand-new")
             self.assertNotIn("col/extra.bin", rc.files["terabox"])
