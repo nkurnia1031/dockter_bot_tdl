@@ -549,7 +549,9 @@ class RcloneConfigManager:
     def sync_managed_terabox(self, cookie: str | None) -> dict[str, Any]:
         """Upsert or delete [terabox] automatically in sync with Sesi TeraBox."""
         clean_cookie = str(cookie or "").strip()
-        if clean_cookie.lower().startswith("ndus="):
+        if clean_cookie.lower().startswith("cookie:"):
+            clean_cookie = clean_cookie[7:].strip()
+        if ";" not in clean_cookie and clean_cookie.lower().startswith("ndus="):
             clean_cookie = clean_cookie[5:].strip()
         if any(ch in clean_cookie for ch in ("\r", "\n", "\0")):
             raise DomainError(

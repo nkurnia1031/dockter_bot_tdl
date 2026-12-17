@@ -4995,17 +4995,216 @@ class StorageExecutorMixin:
         with self._lock:
             self._rclone_runners[job_id] = runner
 
+        cancel_fn = lambda: self._storage_download_cancelled(job_id)
+        append_log_fn = self._append_job_log
+
         class _LiveRcloneAdapter:
             def __init__(self) -> None:
                 self._progress_callback: Callable[[dict[str, Any]], None] | None = None
+                self._storage_download_cancelled_fn = cancel_fn
+                self._append_log_fn = append_log_fn
 
             def set_progress_callback(self, cb: Callable[[dict[str, Any]], None] | None) -> None:
                 self._progress_callback = cb
 
+            @staticmethod
+            def _extract_error_detail(res_or_exc: Any, secrets: tuple[str, ...] = ()) -> str:
+                from tme3bot.command_audit import sanitize_text
+
+                raw_stdout = str(getattr(res_or_exc, "stdout", "") or "")
+                raw_stderr = str(getattr(res_or_exc, "stderr", "") or "")
+                detail = ""
+                for line in reversed((raw_stdout + "\n" + raw_stderr).splitlines()):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = _json.loads(line)
+                    except (TypeError, ValueError):
+                        obj = None
+                    if isinstance(obj, dict):
+                        stats = obj.get("stats")
+                        if isinstance(stats, dict) and stats.get("lastError"):
+                            detail = str(stats["lastError"]).strip()
+                            break
+                        if str(obj.get("level") or "").lower() == "error" and obj.get("msg"):
+                            detail = str(obj["msg"]).strip()
+                            break
+                        msg = str(obj.get("msg") or "").strip()
+                        if msg.lower().startswith("failed to "):
+                            detail = msg
+                            break
+                if not detail:
+                    for line in reversed(raw_stderr.splitlines()):
+                        cleaned = line.strip()
+                        if cleaned:
+                            detail = cleaned
+                            break
+                if detail:
+                    detail = sanitize_text(detail, secrets)[:280]
+                return detail
+
+            @staticmethod
+            def _format_transfer_error(detail: str) -> str:
+                if not detail:
+                    return "Worker tidak dapat menjalankan operasi rclone."
+                if "jstoken not found" in detail.lower():
+                    return (
+                        "TeraBox gagal mengambil jsToken (perbarui full cookie TeraBox "
+                        f"atau coba worker lain): {detail}"
+                    )
+                return f"Transfer rclone gagal: {detail}"
+
+            @staticmethod
+            def _is_tor_fallback_eligible(detail: str, code: str) -> bool:
+                import re as _re
+
+                if code == RCLONE_RATE_LIMITED_CODE:
+                    return True
+                lowered = detail.lower()
+                if _re.search(r"\b(?:http\s+429|429\s+too\s+many|unexpected\s+eof|\beof)\b", lowered):
+                    return True
+                markers = (
+                    "jstoken not found",
+                    "too many requests",
+                    "rate limit",
+                    "ratelimit",
+                    "userratelimitexceeded",
+                    "connection reset",
+                    "broken pipe",
+                    "timeout",
+                    "timed out",
+                    "temporary failure",
+                    "tls handshake",
+                )
+                return any(m in lowered for m in markers)
+
+            def _run_with_tor_fallback(
+                self,
+                cmd: list[str],
+                *,
+                label: str,
+                allow_not_found: bool = False,
+                with_transfer_progress: bool = False,
+                file_name: str = "",
+                file_size: int | None = None,
+            ) -> str | None:
+                from urllib.parse import quote
+                from tme3bot.command_audit import sanitize_text
+
+                def _exec_once(
+                    *,
+                    log_prefix: str,
+                    env: dict[str, str] | None = None,
+                    secrets: tuple[str, ...] = (),
+                ) -> tuple[str | None, bool, str, str, BaseException | None]:
+                    base_log = runner.log_callback
+                    if base_log is not None:
+                        def _scrubbed(line: str, _cb=base_log, _sec=secrets) -> None:
+                            _cb(sanitize_text(line, _sec))
+                        effective_log: Callable[[str], None] | None = _scrubbed
+                    else:
+                        effective_log = None
+                    if with_transfer_progress:
+                        output_cb = RcloneRunner._transfer_log_callback(
+                            self._progress_callback,
+                            file_name=file_name,
+                            file_size=file_size,
+                            log_callback=effective_log,
+                        )
+                    else:
+                        output_cb = effective_log
+                    run_kwargs: dict[str, Any] = {
+                        "log_prefix": log_prefix,
+                        "output_callback": output_cb,
+                        "stall_timeout_seconds": runner.stall_timeout_seconds,
+                        "command_callback": runner.command_callback,
+                    }
+                    if env is not None:
+                        run_kwargs["env"] = env
+                    try:
+                        res = runner.runner.run(cmd, **run_kwargs)
+                    except TDLCommandError as exc:
+                        err_code = runner._upload_error_code(exc, default="RCLONE_ACCESS_FAILED")
+                        return None, False, self._extract_error_detail(exc, secrets), err_code, exc
+                    except (TDLStalledError, OSError) as exc:
+                        fallback_detail = self._extract_error_detail(exc, secrets) or sanitize_text(str(exc), secrets)[:200]
+                        return None, False, fallback_detail, "RCLONE_ACCESS_FAILED", exc
+                    if res.returncode == 0:
+                        return str(getattr(res, "stdout", "") or ""), False, "", "", None
+                    if allow_not_found:
+                        combined = (
+                            f"{getattr(res, 'stderr', '') or ''}\n{getattr(res, 'stdout', '') or ''}"
+                        ).lower()
+                        if res.returncode in {3, 4} or any(
+                            marker in combined
+                            for marker in ("directory not found", "object not found")
+                        ):
+                            return None, True, "", "", None
+                    err_code = runner._upload_error_code(res, default="RCLONE_ACCESS_FAILED")
+                    return None, False, self._extract_error_detail(res, secrets), err_code, None
+
+                stdout, confirmed_absent, detail, err_code, cause = _exec_once(log_prefix="rclone-transfer")
+                if confirmed_absent:
+                    return None
+                if stdout is not None:
+                    return stdout
+
+                if self._is_tor_fallback_eligible(detail, err_code) and not self._storage_download_cancelled_fn():
+                    ready_fn = getattr(RcloneRunner, "_ready_tor_proxy_targets", None)
+                    build_env_fn = getattr(RcloneRunner, "_build_tor_proxy_env", None)
+                    newnym_fn = getattr(RcloneRunner, "_request_tor_newnym", None)
+                    targets, all_hosts = (
+                        ready_fn(cancel_check=self._storage_download_cancelled_fn)
+                        if callable(ready_fn)
+                        else ([], [])
+                    )
+                    if targets and callable(build_env_fn):
+                        total_targets = len(targets)
+                        used_hosts: set[str] = set()
+                        for idx, target in enumerate(targets, start=1):
+                            if self._storage_download_cancelled_fn():
+                                break
+                            if target.host in used_hosts and callable(newnym_fn):
+                                try:
+                                    newnym_fn(target.host, target.readyz_port)
+                                except Exception:
+                                    pass
+                            used_hosts.add(target.host)
+                            self._append_log_fn(
+                                f"[TRANSFER] Direct gagal ({detail or err_code}); mencoba fallback via Tor "
+                                f"{target.host}:{target.proxy_port} (percobaan {idx}/{total_targets}) untuk {label}"
+                            )
+                            raw_token = str(getattr(target, "token", "") or "")
+                            proxy_env = build_env_fn(target.host, target.proxy_port, raw_token, all_hosts)
+                            secrets = (raw_token, quote(raw_token, safe="")) if raw_token else ()
+                            tor_stdout, tor_absent, tor_detail, tor_code, tor_cause = _exec_once(
+                                log_prefix="rclone-transfer-tor",
+                                env=proxy_env,
+                                secrets=secrets,
+                            )
+                            if tor_absent:
+                                return None
+                            if tor_stdout is not None:
+                                self._append_log_fn(
+                                    f"[TRANSFER] Fallback via Tor {target.host}:{target.proxy_port} berhasil untuk {label}."
+                                )
+                                return tor_stdout
+                            detail = tor_detail or detail
+                            err_code = tor_code or err_code
+                            cause = tor_cause
+                            if not self._is_tor_fallback_eligible(detail, err_code):
+                                break
+
+                raise RcloneError(
+                    self._format_transfer_error(detail),
+                    code=err_code or "RCLONE_ACCESS_FAILED",
+                ) from cause
+
             def _run(self, subargs: list[str]) -> str:
                 cmd = ["rclone", *subargs, "--config", str(config_path)]
-                res = runner._run_storage_command(cmd, log_prefix="rclone-transfer")
-                return str(getattr(res, "stdout", "") or "")
+                out = self._run_with_tor_fallback(cmd, label=subargs[0] if subargs else "rclone")
+                return out or ""
 
             def _run_transfer(self, subargs: list[str], *, file_name: str, file_size: int | None = None) -> str:
                 cmd = [
@@ -5019,70 +5218,21 @@ class StorageExecutorMixin:
                     "--config",
                     str(config_path),
                 ]
-                on_line = RcloneRunner._transfer_log_callback(
-                    self._progress_callback,
+                out = self._run_with_tor_fallback(
+                    cmd,
+                    label=file_name or "transfer",
+                    with_transfer_progress=True,
                     file_name=file_name,
                     file_size=file_size,
-                    log_callback=runner.log_callback,
                 )
-                try:
-                    res = runner.runner.run(
-                        cmd,
-                        log_prefix="rclone-transfer",
-                        output_callback=on_line,
-                        stall_timeout_seconds=runner.stall_timeout_seconds,
-                        command_callback=runner.command_callback,
-                    )
-                except TDLCommandError as exc:
-                    raise RcloneError(
-                        "Worker tidak dapat menjalankan operasi rclone.",
-                        code=runner._upload_error_code(exc, default="RCLONE_ACCESS_FAILED"),
-                    ) from exc
-                except (TDLStalledError, OSError) as exc:
-                    raise RcloneError(
-                        "Worker tidak dapat menjalankan operasi rclone.",
-                        code="RCLONE_ACCESS_FAILED",
-                    ) from exc
-                if res.returncode != 0:
-                    raise RcloneError(
-                        "Worker tidak dapat menjalankan operasi rclone.",
-                        code=runner._upload_error_code(res, default="RCLONE_ACCESS_FAILED"),
-                    )
-                return str(getattr(res, "stdout", "") or "")
+                return out or ""
 
             def _run_allow_not_found(self, subargs: list[str]) -> str | None:
                 cmd = ["rclone", *subargs, "--config", str(config_path)]
-                try:
-                    res = runner.runner.run(
-                        cmd,
-                        log_prefix="rclone-transfer",
-                        output_callback=runner.log_callback,
-                        stall_timeout_seconds=runner.stall_timeout_seconds,
-                        command_callback=runner.command_callback,
-                    )
-                except TDLCommandError as exc:
-                    raise RcloneError(
-                        "Worker tidak dapat menjalankan operasi rclone.",
-                        code=runner._upload_error_code(exc, default="RCLONE_ACCESS_FAILED"),
-                    ) from exc
-                except (TDLStalledError, OSError) as exc:
-                    raise RcloneError(
-                        "Worker tidak dapat menjalankan operasi rclone.",
-                        code="RCLONE_ACCESS_FAILED",
-                    ) from exc
-                if res.returncode == 0:
-                    return str(getattr(res, "stdout", "") or "")
-                combined = (
-                    f"{getattr(res, 'stderr', '') or ''}\n{getattr(res, 'stdout', '') or ''}"
-                ).lower()
-                if res.returncode in {3, 4} or any(
-                    marker in combined
-                    for marker in ("directory not found", "object not found")
-                ):
-                    return None
-                raise RcloneError(
-                    "Worker tidak dapat menjalankan operasi rclone.",
-                    code=runner._upload_error_code(res, default="RCLONE_ACCESS_FAILED"),
+                return self._run_with_tor_fallback(
+                    cmd,
+                    label=subargs[-1] if subargs else "stat",
+                    allow_not_found=True,
                 )
 
             def list_files(
@@ -5198,8 +5348,8 @@ class StorageExecutorMixin:
                 rclone=_LiveRcloneAdapter(),
                 telegram=getattr(self, "_storage_transfer_telegram_adapter", None),
                 emit_progress=_emit_progress,
-                is_cancelled=lambda: self._storage_download_cancelled(job_id),
-                log_fn=lambda msg: self._append_job_log(job_id, msg),
+                is_cancelled=cancel_fn,
+                log_fn=self._append_job_log,
             )
             return executor.execute(job_id, payload)
         finally:

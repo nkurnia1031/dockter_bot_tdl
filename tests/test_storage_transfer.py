@@ -1071,6 +1071,178 @@ class StorageTransferTests(unittest.TestCase):
             self.assertEqual(res_err["outcome"], "failed")
             self.assertEqual(res_err["legs"][0]["status"], "failed")
 
+    def test_full_terabox_cookie_header_and_transfer_tor_fallback(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from tme3bot.rclone_config_manager import RcloneConfigManager
+        from tme3bot.terabox import TeraBoxShareService
+        from tme3bot.worker.executor_storage import StorageExecutorMixin
+
+        # 1. Full browser Cookie header with JSON g_state & trailing semicolon is accepted & preserved
+        full_cookie = (
+            'browserid=dummyBrowserId123=; lang=en; ndus=DUMMY_NDUS_TOKEN_123456; '
+            'csrfToken=abc123; g_state={"i_l":0,"i_e":{"enable_itp_optimization":24}}; '
+            'ndut_fmv=deadbeef;'
+        )
+        parsed = TeraBoxShareService._parse_cookie(f"Cookie: {full_cookie}")
+        self.assertIn("browserid=dummyBrowserId123=", parsed)
+        self.assertIn('g_state={"i_l":0,"i_e":{"enable_itp_optimization":24}}', parsed)
+        self.assertEqual(TeraBoxShareService._extract_ndus(parsed), "DUMMY_NDUS_TOKEN_123456")
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            cfg = ws / "rclone.conf"
+            mgr = RcloneConfigManager(cfg)
+            mgr.sync_managed_terabox(parsed)
+            # Re-read raw INI to verify full cookie is preserved verbatim
+            raw_ini = cfg.read_text(encoding="utf-8")
+            self.assertIn("browserid=dummyBrowserId123=", raw_ini)
+            self.assertIn("ndus=DUMMY_NDUS_TOKEN_123456", raw_ini)
+            self.assertIn('g_state={"i_l":0', raw_ini)
+
+            # 2. _LiveRcloneAdapter retries via Tor on jsToken not found and succeeds
+            cfg.write_text("[gdrive1]\ntype = drive\n[terabox]\ntype = terabox\n", encoding="utf-8")
+            seen_envs: list[dict[str, str] | None] = []
+            logged_lines: list[str] = []
+
+            def fake_run_tor(cmd, **kwargs):
+                if cmd[1:3] == ["lsjson", "--stat"]:
+                    return SimpleNamespace(returncode=3, stdout="", stderr="directory not found")
+                if cmd[1] == "copyto":
+                    env = kwargs.get("env")
+                    seen_envs.append(env)
+                    if env is None:
+                        return SimpleNamespace(
+                            returncode=1,
+                            stdout='{"level":"notice","stats":{"lastError":"jsToken not found"}}',
+                            stderr="",
+                        )
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+            mixin = StorageExecutorMixin.__new__(StorageExecutorMixin)
+            mixin._lock = __import__("threading").RLock()
+            mixin._rclone_runners = {}
+            mixin.config = SimpleNamespace(utility_workspace_root=ws, rclone_config_path=cfg, job_stall_timeout_seconds=60)
+            mixin.publisher = MagicMock()
+            # Strictly 1-arg signature matching WorkerExecutor._append_job_log(self, line: str)
+            mixin._append_job_log = lambda line: logged_lines.append(line)
+            mixin._command_callback = lambda **_kw: None
+            mixin._storage_download_cancelled = lambda _jid: False
+
+            plan = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {"kind": "rclone", "remote": "gdrive1", "path": "backup"},
+                    "items": [{"path": "backup/group 1.7z.001", "name": "group 1.7z.001", "is_dir": False, "size": 100}],
+                    "destinations": [{"kind": "rclone", "remote": "terabox", "path": ""}],
+                },
+                remote_types=self.REMOTES,
+                available_workers=self.WORKERS,
+                default_worker="bot.utama.naufix.space",
+            )
+            fake_target = SimpleNamespace(host="tts-1", proxy_port=8118, readyz_port=8119, token="tok123")
+            with patch("tme3bot.worker.executor_storage.RcloneRunner") as runner_cls:
+                runner_cls._ready_tor_proxy_targets.return_value = ([fake_target], ["tts-1"])
+                runner_cls._build_tor_proxy_env.return_value = {"HTTPS_PROXY": "http://aria2:tok123@tts-1:8118"}
+                runner_cls._transfer_log_callback.return_value = None
+                runner_cls.return_value = SimpleNamespace(
+                    runner=SimpleNamespace(run=fake_run_tor),
+                    log_callback=None,
+                    stall_timeout_seconds=60,
+                    command_callback=None,
+                    _run_storage_command=lambda cmd, **_kw: fake_run_tor(cmd),
+                    _upload_error_code=lambda _res, default="RCLONE_ACCESS_FAILED": default,
+                )
+                result = mixin._storage_transfer({"job_id": "job-tor-ok", "payload": plan})
+
+            self.assertEqual(result["outcome"], "succeeded")
+            self.assertEqual(len(seen_envs), 2)
+            self.assertIsNone(seen_envs[0])
+            self.assertIn("HTTPS_PROXY", seen_envs[1] or {})
+            self.assertTrue(any("Fallback via Tor" in line for line in logged_lines))
+
+            # 3. When Tor is unavailable, real jsToken error message is surfaced to the leg
+            def fake_run_always_jstoken(cmd, **_kwargs):
+                if cmd[1:3] == ["lsjson", "--stat"]:
+                    return SimpleNamespace(returncode=3, stdout="", stderr="directory not found")
+                if cmd[1] == "copyto":
+                    return SimpleNamespace(
+                        returncode=1,
+                        stdout='{"level":"notice","stats":{"lastError":"jsToken not found"}}',
+                        stderr="",
+                    )
+                return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+            with patch("tme3bot.worker.executor_storage.RcloneRunner") as runner_cls:
+                runner_cls._ready_tor_proxy_targets.return_value = ([], [])
+                runner_cls._transfer_log_callback.return_value = None
+                runner_cls.return_value = SimpleNamespace(
+                    runner=SimpleNamespace(run=fake_run_always_jstoken),
+                    log_callback=None,
+                    stall_timeout_seconds=60,
+                    command_callback=None,
+                    _run_storage_command=lambda cmd, **_kw: fake_run_always_jstoken(cmd),
+                    _upload_error_code=lambda _res, default="RCLONE_ACCESS_FAILED": default,
+                )
+                result_fail = mixin._storage_transfer({"job_id": "job-jstoken-fail", "payload": plan})
+
+            self.assertEqual(result_fail["outcome"], "failed")
+            self.assertIn("jsToken not found", result_fail["legs"][0]["error"])
+            self.assertIn("TeraBox gagal mengambil jsToken", result_fail["legs"][0]["error"])
+
+            # 4. Invalid cookie headers (non-ASCII, bad key, missing ndus) are rejected with 422
+            for bad in (
+                'browserid=abc; ndus=DUMMY_NDUS_123456; note=\u201csmart\u201d',
+                'bad key=1; ndus=DUMMY_NDUS_123456',
+                'browserid=abc; lang=en;',
+            ):
+                with self.assertRaises(DomainError):
+                    TeraBoxShareService._parse_cookie(bad)
+
+            # 5. Pre-transfer lsjson --stat also falls back to Tor on jsToken not found, and secrets are redacted
+            stat_envs: list[dict[str, str] | None] = []
+
+            def fake_run_stat_tor(cmd, **kwargs):
+                env = kwargs.get("env")
+                if cmd[1:3] == ["lsjson", "--stat"]:
+                    stat_envs.append(env)
+                    if env is None:
+                        return SimpleNamespace(
+                            returncode=1,
+                            stdout='{"level":"error","msg":"Failed to lsjson: jsToken not found"}',
+                            stderr="",
+                        )
+                    return SimpleNamespace(returncode=3, stdout="", stderr="directory not found")
+                if cmd[1] == "copyto":
+                    return SimpleNamespace(
+                        returncode=1,
+                        stdout="",
+                        stderr="fatal proxy error http://aria2:SECRET_TOK_999@tts-1:8118 permission denied for clip_429.mp4",
+                    )
+                return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+            with patch("tme3bot.worker.executor_storage.RcloneRunner") as runner_cls:
+                runner_cls._ready_tor_proxy_targets.return_value = ([fake_target], ["tts-1"])
+                runner_cls._build_tor_proxy_env.return_value = {"HTTPS_PROXY": "http://aria2:SECRET_TOK_999@tts-1:8118"}
+                runner_cls._transfer_log_callback.return_value = None
+                runner_cls.return_value = SimpleNamespace(
+                    runner=SimpleNamespace(run=fake_run_stat_tor),
+                    log_callback=None,
+                    stall_timeout_seconds=60,
+                    command_callback=None,
+                    _run_storage_command=lambda cmd, **_kw: fake_run_stat_tor(cmd),
+                    _upload_error_code=lambda _res, default="RCLONE_ACCESS_FAILED": default,
+                )
+                res_redact = mixin._storage_transfer({"job_id": "job-redact", "payload": plan})
+
+            self.assertGreaterEqual(len(stat_envs), 2)
+            self.assertIsNone(stat_envs[0])
+            self.assertIsNotNone(stat_envs[1])
+            self.assertEqual(res_redact["outcome"], "failed")
+            self.assertNotIn("SECRET_TOK_999", res_redact["legs"][0]["error"])
+            self.assertIn("permission denied", res_redact["legs"][0]["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

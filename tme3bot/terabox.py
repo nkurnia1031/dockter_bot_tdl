@@ -325,10 +325,24 @@ class TeraBoxClient:
             or parsed.port is not None
         ):
             raise TeraBoxUpstreamError("unavailable")
-        cookie_parts = [f"ndus={cookie}"]
+        cookie_parts: list[str] = []
+        seen_names: set[str] = set()
+        if "=" in cookie:
+            for part in cookie.split(";"):
+                cleaned = part.strip()
+                if not cleaned or "=" not in cleaned:
+                    continue
+                k, _ = cleaned.split("=", 1)
+                name = k.strip()
+                if name:
+                    seen_names.add(name)
+                    cookie_parts.append(cleaned)
+        else:
+            cookie_parts.append(f"ndus={cookie}")
+            seen_names.add("ndus")
         if jar is not None:
             for item in jar:
-                if item.name and item.name != "ndus" and item.value is not None:
+                if item.name and item.name not in seen_names and item.value is not None:
                     cookie_parts.append(f"{item.name}={item.value}")
         request = urllib.request.Request(
             url,
@@ -497,17 +511,83 @@ class TeraBoxShareService:
         self.client = client
 
     @staticmethod
+    def _extract_ndus(raw_cookie: str) -> str | None:
+        value = str(raw_cookie or "").strip()
+        if value.lower().startswith("cookie:"):
+            value = value[7:].strip()
+        if ";" not in value:
+            if value.lower().startswith("ndus="):
+                value = value[5:].strip()
+            return value if _COOKIE_VALUE_RE.fullmatch(value) else None
+        for segment in value.split(";"):
+            part = segment.strip()
+            if not part or "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            if k.strip().lower() == "ndus":
+                candidate = v.strip()
+                return candidate if _COOKIE_VALUE_RE.fullmatch(candidate) else None
+        return None
+
+    @staticmethod
     def _parse_cookie(raw_cookie: str) -> str:
         value = str(raw_cookie or "").strip()
-        if value.lower().startswith("ndus="):
-            value = value[5:].strip()
-        if not _COOKIE_VALUE_RE.fullmatch(value):
+        if value.lower().startswith("cookie:"):
+            value = value[7:].strip()
+        if not value or len(value) > 8192 or any(ord(ch) < 32 or ord(ch) > 126 for ch in value):
             raise DomainError(
                 "TERABOX_SESSION_INVALID",
-                "Cookie TeraBox tidak valid. Tempel nilai cookie ndus saja.",
+                "Cookie TeraBox tidak valid. Tempel nilai ndus atau header Cookie browser yang berisi ndus.",
                 status_code=422,
             )
-        return value
+        if ";" not in value:
+            if value.lower().startswith("ndus="):
+                value = value[5:].strip()
+            if not _COOKIE_VALUE_RE.fullmatch(value):
+                raise DomainError(
+                    "TERABOX_SESSION_INVALID",
+                    "Cookie TeraBox tidak valid. Tempel nilai ndus atau header Cookie browser yang berisi ndus.",
+                    status_code=422,
+                )
+            return value
+        cookie_name_re = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+        pairs: list[str] = []
+        ndus_found: str | None = None
+        for segment in value.split(";"):
+            part = segment.strip()
+            if not part:
+                continue
+            if "=" not in part:
+                raise DomainError(
+                    "TERABOX_SESSION_INVALID",
+                    "Format header Cookie TeraBox tidak valid.",
+                    status_code=422,
+                )
+            k, v = part.split("=", 1)
+            key = k.strip()
+            val = v.strip()
+            if not key or not cookie_name_re.fullmatch(key):
+                raise DomainError(
+                    "TERABOX_SESSION_INVALID",
+                    "Format header Cookie TeraBox tidak valid.",
+                    status_code=422,
+                )
+            if key.lower() == "ndus":
+                if not _COOKIE_VALUE_RE.fullmatch(val):
+                    raise DomainError(
+                        "TERABOX_SESSION_INVALID",
+                        "Nilai ndus di dalam header Cookie TeraBox tidak valid.",
+                        status_code=422,
+                    )
+                ndus_found = val
+            pairs.append(f"{key}={val}")
+        if not ndus_found:
+            raise DomainError(
+                "TERABOX_SESSION_INVALID",
+                "Header Cookie TeraBox harus memuat pasangan ndus=<nilai>.",
+                status_code=422,
+            )
+        return "; ".join(pairs)
 
     def session_status(self) -> dict[str, bool]:
         return self.store.status()
@@ -787,9 +867,10 @@ class TeraBoxShareService:
             raise DomainError(code, message, status_code=http_status) from None
         except Exception:
             raise DomainError("TERABOX_UPSTREAM_UNAVAILABLE", "TeraBox sementara tidak dapat dihubungi.", status_code=502) from None
+        ndus_cookie = self._extract_ndus(cookie) or cookie
         return {
             "url": url,
-            "cookie": cookie,
+            "cookie": ndus_cookie,
             "user_agent": _TERABOX_WEB_UA,
             "headers": {"Referer": "https://www.terabox.com/"},
         }
