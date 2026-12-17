@@ -358,5 +358,108 @@ class GetlinkJobStoreAndRunnerTests(unittest.TestCase):
             self.assertIsNone(by_url["https://short.example/other"]["terabox_download"])
 
 
+    def test_getlink_retries_intermediate_hosts_and_succeeds_on_final_url(self) -> None:
+        import io
+        import tempfile
+        import time
+        from tme3bot.application.getlink_runner import GetlinkBackgroundRunner
+        from tme3bot.infrastructure.getlink_job_store import SqliteGetlinkJobStore
+
+        responses = [
+            b"step 1\nhttps://sub.droplink.co/abc\n",
+            b"step 2\nhttps://vuotlink.im/xyz\n",
+            b"done\nhttps://cdn.example.com/final.zip\n",
+        ]
+        calls: list[str] = []
+
+        def fake_opener(upstream_url: str, timeout: int):
+            calls.append(upstream_url)
+            payload = responses[len(calls) - 1]
+            return io.BytesIO(payload)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / "getlink.key"; key_path.write_bytes(b"0" * 32); store = SqliteGetlinkJobStore(Path(tmp) / "getlink.db", key_path)
+            runner = GetlinkBackgroundRunner(store, upstream_opener=fake_opener, max_concurrency=1)
+            try:
+                job = runner.submit_batch(101, ["https://ouo.io/start"])[0]
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur = store.get(job["id"])
+                    if cur and cur["status"] in {"succeeded", "failed", "cancelled"}:
+                        break
+                    time.sleep(0.02)
+                cur = store.get(job["id"])
+                assert cur is not None
+                self.assertEqual(cur["status"], "succeeded")
+                self.assertEqual(cur["final_url"], "https://cdn.example.com/final.zip")
+                self.assertEqual(len(calls), 3)
+            finally:
+                runner.shutdown(wait=True)
+
+    def test_getlink_fails_after_two_retries_when_still_intermediate_and_retains_last_url(self) -> None:
+        import io
+        import tempfile
+        import time
+        from tme3bot.application.getlink_runner import GetlinkBackgroundRunner
+        from tme3bot.infrastructure.getlink_job_store import SqliteGetlinkJobStore
+
+        calls: list[str] = []
+
+        def fake_opener(upstream_url: str, timeout: int):
+            calls.append(upstream_url)
+            return io.BytesIO(f"attempt {len(calls)}\nhttps://go.ez4short.com/step{len(calls)}\n".encode())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / "getlink.key"; key_path.write_bytes(b"0" * 32); store = SqliteGetlinkJobStore(Path(tmp) / "getlink.db", key_path)
+            runner = GetlinkBackgroundRunner(store, upstream_opener=fake_opener, max_concurrency=1)
+            try:
+                job = runner.submit_batch(101, ["https://ouo.io/stuck"])[0]
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur = store.get(job["id"])
+                    if cur and cur["status"] in {"succeeded", "failed", "cancelled"}:
+                        break
+                    time.sleep(0.02)
+                cur = store.get(job["id"])
+                assert cur is not None
+                self.assertEqual(cur["status"], "failed")
+                self.assertEqual(len(calls), 3)
+                self.assertIn("https://go.ez4short.com/step3", str(cur.get("error_message") or "") + str(cur.get("error_log") or ""))
+            finally:
+                runner.shutdown(wait=True)
+
+    def test_getlink_does_not_retry_unrelated_hostnames_with_similar_suffix(self) -> None:
+        import io
+        import tempfile
+        import time
+        from tme3bot.application.getlink_runner import GetlinkBackgroundRunner
+        from tme3bot.infrastructure.getlink_job_store import SqliteGetlinkJobStore
+
+        calls: list[str] = []
+
+        def fake_opener(upstream_url: str, timeout: int):
+            calls.append(upstream_url)
+            return io.BytesIO(b"https://notdroplink.co/file\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / "getlink.key"; key_path.write_bytes(b"0" * 32); store = SqliteGetlinkJobStore(Path(tmp) / "getlink.db", key_path)
+            runner = GetlinkBackgroundRunner(store, upstream_opener=fake_opener, max_concurrency=1)
+            try:
+                job = runner.submit_batch(101, ["https://ouo.io/other"])[0]
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    cur = store.get(job["id"])
+                    if cur and cur["status"] in {"succeeded", "failed", "cancelled"}:
+                        break
+                    time.sleep(0.02)
+                cur = store.get(job["id"])
+                assert cur is not None
+                self.assertEqual(cur["status"], "succeeded")
+                self.assertEqual(cur["final_url"], "https://notdroplink.co/file")
+                self.assertEqual(len(calls), 1)
+            finally:
+                runner.shutdown(wait=True)
+
+
 if __name__ == "__main__":
     unittest.main()

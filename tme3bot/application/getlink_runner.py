@@ -37,6 +37,28 @@ def sanitize_getlink_chunk(text: str) -> str:
     return html.unescape(cleaned)
 
 
+GETLINK_INTERMEDIATE_MAX_RETRIES = 2
+
+
+def is_getlink_intermediate_url(raw_url: str | None) -> bool:
+    candidate = str(raw_url or "").strip()
+    if not candidate:
+        return False
+    try:
+        host = (urlparse(candidate).hostname or "").strip().rstrip(".").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    return (
+        host == "droplink.co"
+        or host.endswith(".droplink.co")
+        or host == "vuotlink.im"
+        or host == "ez4short.com"
+        or host.endswith(".ez4short.com")
+    )
+
+
 def validate_http_url(raw_url: str) -> str | None:
     candidate = str(raw_url or "").strip()
     if not candidate or len(candidate) > 4096:
@@ -226,76 +248,92 @@ class GetlinkBackgroundRunner:
                 return
             target_url = str(job.get("target_url") or "")
             upstream_url = f"{self._base_url().rstrip('/')}/?url={quote(target_url, safe='')}"
-            try:
-                upstream = self._upstream_opener(upstream_url, self._upstream_timeout)
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                if handle.cancelled.is_set():
+            max_attempts = 1 + GETLINK_INTERMEDIATE_MAX_RETRIES
+            for attempt in range(max_attempts):
+                last_url = None
+                try:
+                    upstream = self._upstream_opener(upstream_url, self._upstream_timeout)
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    if handle.cancelled.is_set():
+                        self.store.mark_cancelled(job_id, error_log=_bounded_tail_text(tail_lines))
+                        return
+                    self.store.mark_failed(
+                        job_id,
+                        f"Gagal menghubungi layanan Getlink: {exc}",
+                        error_log=_bounded_tail_text(tail_lines),
+                    )
+                    return
+
+                if not handle.attach(upstream):
+                    try:
+                        upstream.close()
+                    except Exception:
+                        pass
                     self.store.mark_cancelled(job_id, error_log=_bounded_tail_text(tail_lines))
                     return
-                self.store.mark_failed(
-                    job_id,
-                    f"Gagal menghubungi layanan Getlink: {exc}",
-                    error_log=_bounded_tail_text(tail_lines),
-                )
-                return
 
-            if not handle.attach(upstream):
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                read_fn = getattr(upstream, "readline", None) or upstream.read
+                total = 0
+                line_buffer = ""
                 try:
-                    upstream.close()
-                except Exception:
-                    pass
-                self.store.mark_cancelled(job_id, error_log=_bounded_tail_text(tail_lines))
-                return
-
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-            read_fn = getattr(upstream, "readline", None) or upstream.read
-            total = 0
-            line_buffer = ""
-            try:
-                while not handle.cancelled.is_set():
-                    chunk = read_fn(4096)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    text = decoder.decode(chunk, final=False)
-                    sanitized = sanitize_getlink_chunk(text)
-                    if sanitized:
-                        line_buffer += sanitized
-                        parts = line_buffer.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-                        line_buffer = parts.pop()
-                        for part in parts:
+                    while not handle.cancelled.is_set():
+                        chunk = read_fn(4096)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        text = decoder.decode(chunk, final=False)
+                        sanitized = sanitize_getlink_chunk(text)
+                        if sanitized:
+                            line_buffer += sanitized
+                            parts = line_buffer.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+                            line_buffer = parts.pop()
+                            for part in parts:
+                                record_line(part)
+                        if total >= GETLINK_MAX_UPSTREAM_BYTES:
+                            record_line("[Log dipotong: melebihi batas 1 MiB]")
+                            break
+                    tail = decoder.decode(b"", final=True)
+                    if tail:
+                        line_buffer += sanitize_getlink_chunk(tail)
+                    if line_buffer:
+                        for part in line_buffer.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
                             record_line(part)
-                    if total >= GETLINK_MAX_UPSTREAM_BYTES:
-                        record_line("[Log dipotong: melebihi batas 1 MiB]")
-                        break
-                tail = decoder.decode(b"", final=True)
-                if tail:
-                    line_buffer += sanitize_getlink_chunk(tail)
-                if line_buffer:
-                    for part in line_buffer.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-                        record_line(part)
-                if pending_line and not handle.cancelled.is_set():
-                    self.store.update_last_log_line(job_id, pending_line)
-            except (TimeoutError, OSError) as exc:
+                    if pending_line and not handle.cancelled.is_set():
+                        self.store.update_last_log_line(job_id, pending_line)
+                except (TimeoutError, OSError) as exc:
+                    if handle.cancelled.is_set():
+                        self.store.mark_cancelled(job_id, error_log=_bounded_tail_text(tail_lines))
+                        return
+                    record_line(f"[Koneksi Getlink terputus: {exc}]")
+                    self.store.mark_failed(
+                        job_id,
+                        f"Koneksi layanan Getlink terputus: {exc}",
+                        error_log=_bounded_tail_text(tail_lines),
+                    )
+                    return
+                finally:
+                    try:
+                        upstream.close()
+                    except Exception:
+                        pass
+
                 if handle.cancelled.is_set():
                     self.store.mark_cancelled(job_id, error_log=_bounded_tail_text(tail_lines))
                     return
-                record_line(f"[Koneksi Getlink terputus: {exc}]")
-                self.store.mark_failed(
-                    job_id,
-                    f"Koneksi layanan Getlink terputus: {exc}",
-                    error_log=_bounded_tail_text(tail_lines),
-                )
-                return
-            finally:
-                try:
-                    upstream.close()
-                except Exception:
-                    pass
 
-            if handle.cancelled.is_set():
-                self.store.mark_cancelled(job_id, error_log=_bounded_tail_text(tail_lines))
-                return
+                if last_url and is_getlink_intermediate_url(last_url):
+                    if attempt + 1 < max_attempts:
+                        record_line(f"[Percobaan {attempt + 1}/{max_attempts} berhenti di URL perantara: {last_url}; mencoba ulang...]")
+                        continue
+                    record_line(f"[Percobaan {attempt + 1}/{max_attempts} masih di URL perantara: {last_url}]")
+                    self.store.mark_failed(
+                        job_id,
+                        f"GetLink masih berhenti di URL perantara setelah {max_attempts} percobaan: {last_url}",
+                        error_log=_bounded_tail_text(tail_lines),
+                    )
+                    return
+                break
 
             if last_url:
                 self.store.mark_succeeded(job_id, last_url)
