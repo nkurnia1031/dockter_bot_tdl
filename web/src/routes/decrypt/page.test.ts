@@ -386,6 +386,7 @@ describe('DecryptPage', () => {
       ],
       worker: 'bot.worker1.naufix.space',
       directory: '/workspace/TeraBox',
+      include_share_root: false,
     });
 
     // Stays on /decrypt and shows success notice with link to /pikpak/

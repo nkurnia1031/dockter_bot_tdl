@@ -2,7 +2,16 @@
   import { untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { api, post } from '$lib/api';
-  import { formatBytes } from '$lib/presentation';
+  import ExplorerPagination from '$lib/components/ExplorerPagination.svelte';
+  import ExplorerSelectionBar from '$lib/components/ExplorerSelectionBar.svelte';
+  import ExplorerSelectionToolbar from '$lib/components/ExplorerSelectionToolbar.svelte';
+  import {
+    formatExplorerBytes,
+    type ExplorerEntry,
+    type ExplorerSizeFilter,
+    type ExplorerSortMode,
+  } from '$lib/explorer-selection';
+  import { createExplorerSelection } from '$lib/explorer-selection.svelte';
   import {
     resolvePikpakWorkspaceTarget,
   } from '$lib/pikpak-explorer-utils';
@@ -46,6 +55,14 @@
     files: AriaPreviewFile[];
     error?: string;
   };
+  type FlatAriaFile = {
+    key: string;
+    sourceIndex: number;
+    kind: string;
+    itemId: string;
+    fileName: string;
+    size: number | null;
+  };
   type ShareEntry = {
     id: string;
     kind: 'drive#folder' | 'drive#file';
@@ -85,10 +102,6 @@
 
   // Direct / Bunkr preview state
   let ariaPreviewItems = $state<AriaPreviewItem[]>([]);
-  let selectedAriaKeys = $state<string[]>([]);
-  let lastAriaAnchorIdx = $state<number | null>(null);
-  let rangeStart = $state('');
-  let rangeEnd = $state('');
 
   // PikPak / TeraBox share state
   let shareId = $state('');
@@ -99,11 +112,7 @@
   let passCodeHint = $state('');
   let breadcrumbs = $state<Crumb[]>([{ id: '', name: 'Root Share' }]);
   let shareEntries = $state<ShareEntry[]>([]);
-  let selectedShareIds = $state<string[]>([]);
-  let lastShareAnchorIdx = $state<number | null>(null);
-  let shareSearch = $state('');
-  let shareSort = $state<'name_asc' | 'name_desc' | 'size_desc' | 'size_asc'>('name_asc');
-  let sharePage = $state(1);
+  let includeShareRoot = $state(false);
 
   let lastOpenedSeq = 0;
   let inspectSeq = 0;
@@ -121,14 +130,7 @@
 
   // Flattened Aria2 preview files (for Direct / Bunkr)
   const flatAriaFiles = $derived.by(() => {
-    const list: Array<{
-      key: string;
-      sourceIndex: number;
-      kind: string;
-      itemId: string;
-      fileName: string;
-      size: number | null;
-    }> = [];
+    const list: FlatAriaFile[] = [];
     for (const src of ariaPreviewItems) {
       for (const f of src.files || []) {
         const rawSize = f.size_bytes ?? f.size;
@@ -146,53 +148,63 @@
     return list;
   });
 
-  const selectedAriaFiles = $derived(
-    flatAriaFiles.filter((f) => selectedAriaKeys.includes(f.key))
+  const ariaExplorerEntries = $derived<ExplorerEntry<FlatAriaFile>[]>(
+    flatAriaFiles.map((f) => ({
+      id: f.key,
+      name: f.fileName,
+      kind: 'file',
+      size: f.size,
+      sizeKnown: f.size !== null,
+      raw: f,
+    }))
   );
-  const selectedAriaKnownSize = $derived(
-    selectedAriaFiles.reduce((sum, f) => sum + (f.size ?? 0), 0)
-  );
-  const selectedAriaHasKnownSize = $derived(
-    selectedAriaFiles.some((f) => f.size !== null)
-  );
-
-  // Filtered, sorted, paginated share entries (PikPak / TeraBox)
-  const filteredShareEntries = $derived.by(() => {
-    const q = shareSearch.trim().toLowerCase();
-    const list = q
-      ? shareEntries.filter((e) => e.name.toLowerCase().includes(q))
-      : [...shareEntries];
-    list.sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === 'drive#folder' ? -1 : 1;
-      if (shareSort === 'name_desc') return b.name.localeCompare(a.name);
-      if (shareSort === 'size_desc') return (b.size || 0) - (a.size || 0);
-      if (shareSort === 'size_asc') return (a.size || 0) - (b.size || 0);
-      return a.name.localeCompare(b.name);
-    });
-    return list;
+  const ariaSelection = createExplorerSelection<FlatAriaFile>(() => ariaExplorerEntries, {
+    initialPageSize: PAGE_SIZE,
+    initialSortMode: 'name_asc',
+    foldersFirst: false,
   });
+  const isSingleDirectFile = $derived(
+    activeProvider === 'direct' && flatAriaFiles.length === 1
+  );
+  const ariaHasKnownSizes = $derived(flatAriaFiles.some((f) => f.size !== null));
+  const selectedAriaFiles = $derived(ariaSelection.selectedEntries.map((e) => e.raw!));
 
-  const sharePageCount = $derived(Math.max(1, Math.ceil(filteredShareEntries.length / PAGE_SIZE)));
-  const visibleShareEntries = $derived(
-    filteredShareEntries.slice((sharePage - 1) * PAGE_SIZE, sharePage * PAGE_SIZE)
+  const shareExplorerEntries = $derived<ExplorerEntry<ShareEntry>[]>(
+    shareEntries.map((entry) => {
+      const sizeNum = Number.isFinite(Number(entry.size)) ? Number(entry.size) : null;
+      return {
+        id: entry.id,
+        name: entry.name,
+        kind: entry.kind === 'drive#folder' ? 'folder' : 'file',
+        size: sizeNum,
+        sizeKnown: entry.kind === 'drive#folder' ? sizeNum !== null && sizeNum > 0 : sizeNum !== null && sizeNum >= 0,
+        raw: entry,
+      };
+    })
   );
-  const selectedShareEntries = $derived(
-    shareEntries.filter((e) => selectedShareIds.includes(e.id))
-  );
-  const selectedShareTotalSize = $derived(
-    selectedShareEntries.reduce((sum, e) => sum + Math.max(0, Number(e.size || 0)), 0)
-  );
+  const shareSelection = createExplorerSelection<ShareEntry>(() => shareExplorerEntries, {
+    initialPageSize: PAGE_SIZE,
+    initialSortMode: 'name_asc',
+    foldersFirst: true,
+  });
+  const selectedShareEntries = $derived(shareSelection.selectedEntries.map((e) => e.raw!));
 
-  const selectedCount = $derived(
+  const activeSelectionSummary = $derived(
     activeProvider === 'direct' || activeProvider === 'bunkr'
-      ? selectedAriaFiles.length
-      : selectedShareEntries.length
+      ? ariaSelection.selectionSummary
+      : shareSelection.selectionSummary
   );
+  const selectedCount = $derived(activeSelectionSummary.count);
 
   const workspaceTarget = $derived.by(() => {
     const base = selectedFolders[0] || browsedFolder || '/workspace';
     return resolvePikpakWorkspaceTarget(base, subfolder);
   });
+
+  function stopAllDragSelect() {
+    ariaSelection.stopDragSelect();
+    shareSelection.stopDragSelect();
+  }
 
   function pickUtamaWorker(list: WorkerOption[]): string {
     const enabled = list.filter((w) => w.enabled !== false);
@@ -241,10 +253,9 @@
     inspectError = '';
     submitError = '';
     ariaPreviewItems = [];
-    selectedAriaKeys = [];
-    lastAriaAnchorIdx = null;
-    rangeStart = '';
-    rangeEnd = '';
+    ariaSelection.resetForFolderChange({ clearQuery: true });
+    ariaSelection.setSizeFilter('all');
+    ariaSelection.setSortMode('name_asc');
     shareId = '';
     shareTitle = '';
     passCode = '';
@@ -253,11 +264,10 @@
     passCodeHint = '';
     breadcrumbs = [{ id: '', name: 'Root Share' }];
     shareEntries = [];
-    selectedShareIds = [];
-    lastShareAnchorIdx = null;
-    shareSearch = '';
-    shareSort = 'name_asc';
-    sharePage = 1;
+    includeShareRoot = false;
+    shareSelection.resetForFolderChange({ clearQuery: true });
+    shareSelection.setSizeFilter('all');
+    shareSelection.setSortMode('name_asc');
     selectedFolders = [];
     browsedFolder = '/workspace';
     initialFolder = '/workspace';
@@ -351,7 +361,10 @@
         inspectError = firstErr || 'Tidak ada file yang ditemukan dari URL tersebut.';
         return;
       }
-      selectedAriaKeys = provider === 'direct' ? allKeys : [...allKeys];
+      ariaSelection.resetForFolderChange({ clearQuery: true });
+      ariaSelection.setSizeFilter('all');
+      ariaSelection.setSortMode('name_asc');
+      ariaSelection.setSelectedIds(allKeys);
       step = 'select';
     } catch (cause) {
       if (!quickDownload.isOpen || quickDownload.requestSeq !== openedSeq || seq !== inspectSeq) return;
@@ -370,9 +383,7 @@
     const seq = ++inspectSeq;
     inspecting = true;
     inspectError = '';
-    selectedShareIds = [];
-    lastShareAnchorIdx = null;
-    sharePage = 1;
+    shareSelection.resetForFolderChange({ clearQuery: options?.resetBreadcrumbs });
     try {
       const body: Record<string, string> = {
         url: cleanUrl,
@@ -408,6 +419,9 @@
         breadcrumbs = [{ id: '', name: shareTitle || 'Root Share' }];
       }
       shareEntries = Array.isArray(res.items) ? res.items : [];
+      if (activeProvider === 'terabox' && shareEntries.length === 1 && shareEntries[0].kind !== 'drive#folder') {
+        shareSelection.setSelectedIds([shareEntries[0].id]);
+      }
       step = 'select';
     } catch (cause) {
       if (!quickDownload.isOpen || quickDownload.requestSeq !== openedSeq || seq !== inspectSeq) return;
@@ -417,54 +431,11 @@
     }
   }
 
-  function toggleAriaFile(key: string, idx: number, shiftKey: boolean) {
-    if (shiftKey && lastAriaAnchorIdx !== null) {
-      const start = Math.min(lastAriaAnchorIdx, idx);
-      const end = Math.max(lastAriaAnchorIdx, idx);
-      const rangeKeys = flatAriaFiles.slice(start, end + 1).map((f) => f.key);
-      selectedAriaKeys = [...new Set([...selectedAriaKeys, ...rangeKeys])];
-    } else if (selectedAriaKeys.includes(key)) {
-      selectedAriaKeys = selectedAriaKeys.filter((k) => k !== key);
-    } else {
-      selectedAriaKeys = [...selectedAriaKeys, key];
-    }
-    lastAriaAnchorIdx = idx;
-  }
-
-  function applyAriaRangeSelection() {
-    const s = Math.max(1, Number(rangeStart) || 1);
-    const e = Math.min(flatAriaFiles.length, Number(rangeEnd) || flatAriaFiles.length);
-    if (s > e) return;
-    const keys = flatAriaFiles.slice(s - 1, e).map((f) => f.key);
-    selectedAriaKeys = [...new Set([...selectedAriaKeys, ...keys])];
-  }
-
-  function toggleShareEntry(id: string, idx: number, shiftKey: boolean) {
-    if (shiftKey && lastShareAnchorIdx !== null) {
-      const start = Math.min(lastShareAnchorIdx, idx);
-      const end = Math.max(lastShareAnchorIdx, idx);
-      const rangeIds = visibleShareEntries.slice(start, end + 1).map((e) => e.id);
-      selectedShareIds = [...new Set([...selectedShareIds, ...rangeIds])];
-    } else if (selectedShareIds.includes(id)) {
-      selectedShareIds = selectedShareIds.filter((x) => x !== id);
-    } else {
-      selectedShareIds = [...selectedShareIds, id];
-    }
-    lastShareAnchorIdx = idx;
-  }
-
-  function applyShareRangeSelection() {
-    const s = Math.max(1, Number(rangeStart) || 1);
-    const e = Math.min(filteredShareEntries.length, Number(rangeEnd) || filteredShareEntries.length);
-    if (s > e) return;
-    const ids = filteredShareEntries.slice(s - 1, e).map((item) => item.id);
-    selectedShareIds = [...new Set([...selectedShareIds, ...ids])];
-  }
-
   function openShareFolder(entry: ShareEntry) {
     if (entry.kind !== 'drive#folder') return;
     const nextParentId = activeProvider === 'terabox' ? (entry.path || entry.id) : entry.id;
     breadcrumbs = [...breadcrumbs, { id: nextParentId, name: entry.name }];
+    shareSelection.resetForFolderChange({ clearQuery: true });
     void inspectCloudShare(urlInput.trim(), nextParentId);
   }
 
@@ -472,6 +443,7 @@
     const target = breadcrumbs[index];
     if (!target) return;
     breadcrumbs = breadcrumbs.slice(0, index + 1);
+    shareSelection.resetForFolderChange({ clearQuery: true });
     void inspectCloudShare(urlInput.trim(), target.id);
   }
 
@@ -565,6 +537,7 @@
             })),
             worker: destWorker,
             directory: workspaceTarget.path,
+            include_share_root: includeShareRoot,
           }
         );
         result = {
@@ -599,7 +572,12 @@
   }
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window
+  onkeydown={handleWindowKeydown}
+  onpointerup={stopAllDragSelect}
+  onpointercancel={stopAllDragSelect}
+  onblur={stopAllDragSelect}
+/>
 
 {#if quickDownload.isOpen}
   <div
@@ -685,56 +663,129 @@
           {#if inspecting}
             <p class="muted flex items-center gap-2 py-6 text-xs"><RefreshCw size={14} class="animate-spin" />Memeriksa isi tautan…</p>
           {:else if activeProvider === 'direct' || activeProvider === 'bunkr'}
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <span class="font-bold">{flatAriaFiles.length} file ditemukan</span>
-                <span class="muted ml-2">(pratinjau via {utamaWorker})</span>
-              </div>
-              {#if activeProvider === 'bunkr' && flatAriaFiles.length > 1}
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    class="button secondary !px-2 !py-1 text-[11px]"
-                    onclick={() => {
-                      selectedAriaKeys = selectedAriaKeys.length === flatAriaFiles.length ? [] : flatAriaFiles.map((f) => f.key);
-                    }}
-                  >
-                    {selectedAriaKeys.length === flatAriaFiles.length ? 'Batal semua' : 'Pilih semua'}
-                  </button>
-                  <input type="number" min="1" max={flatAriaFiles.length} placeholder="Dari" aria-label="Rentang mulai" class="field !w-16 !py-1 text-[11px]" bind:value={rangeStart} />
-                  <input type="number" min="1" max={flatAriaFiles.length} placeholder="Sampai" aria-label="Rentang akhir" class="field !w-16 !py-1 text-[11px]" bind:value={rangeEnd} />
-                  <button type="button" class="button secondary !px-2 !py-1 text-[11px]" onclick={applyAriaRangeSelection}>Pilih rentang</button>
+            {#if isSingleDirectFile && flatAriaFiles[0]}
+              {@const single = flatAriaFiles[0]}
+              <div class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/40 p-3 space-y-1.5">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex min-w-0 items-center gap-2">
+                    <FileText size={15} class="shrink-0 text-sky-500" />
+                    <span class="truncate font-bold">{single.fileName}</span>
+                  </div>
+                  <span class="badge queued shrink-0">{single.kind}</span>
                 </div>
-              {/if}
-            </div>
-
-            <div class="max-h-64 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)]">
-              {#each flatAriaFiles as f, idx (f.key)}
-                <label class="flex cursor-pointer items-center gap-2.5 px-3 py-2 hover:bg-[var(--surface-soft)]/50">
-                  <input
-                    type="checkbox"
-                    aria-label={`Pilih file ${f.fileName}`}
-                    checked={selectedAriaKeys.includes(f.key)}
-                    onclick={(ev) => toggleAriaFile(f.key, idx, ev.shiftKey)}
-                  />
-                  <FileText size={14} class="shrink-0 text-sky-500" />
-                  <span class="min-w-0 flex-1 truncate font-semibold">{f.fileName}</span>
-                  <span class="badge queued shrink-0">{f.kind}</span>
-                  <span class="muted shrink-0 font-mono text-[11px]">
-                    {f.size !== null ? formatBytes(f.size) : 'Ukuran tidak tersedia'}
+                <div class="muted flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span>Pratinjau via {utamaWorker}</span>
+                  <span class="font-mono">
+                    {single.size !== null ? formatExplorerBytes(single.size) : 'Ukuran tidak tersedia (tetap dapat dilanjutkan)'}
                   </span>
-                </label>
-              {/each}
-            </div>
+                </div>
+              </div>
+            {:else}
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span class="font-bold">{flatAriaFiles.length} file ditemukan</span>
+                  <span class="muted ml-2">(pratinjau via {utamaWorker})</span>
+                </div>
+              </div>
 
-            <p class="muted text-[11px]">
-              Dipilih: <b>{selectedAriaFiles.length} file</b>
-              {#if selectedAriaHasKnownSize}
-                · Total ukuran: <b>{formatBytes(selectedAriaKnownSize)}</b>
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="relative flex-1 min-w-[10rem]">
+                  <Search size={13} class="muted pointer-events-none absolute left-2.5 top-2.5" />
+                  <input
+                    type="search"
+                    class="field w-full !pl-8 text-xs"
+                    placeholder="Cari file…"
+                    aria-label="Cari file pratinjau"
+                    value={ariaSelection.query}
+                    oninput={(event) => ariaSelection.setQuery(event.currentTarget.value)}
+                  />
+                </div>
+                {#if ariaHasKnownSizes}
+                  <select
+                    class="field !w-36 text-xs"
+                    aria-label="Filter ukuran pratinjau"
+                    value={ariaSelection.sizeFilter}
+                    onchange={(event) => ariaSelection.setSizeFilter(event.currentTarget.value as ExplorerSizeFilter)}
+                  >
+                    <option value="all">Semua ukuran</option>
+                    <option value="small">&lt; 100 MiB</option>
+                    <option value="medium">100 MiB – 1 GiB</option>
+                    <option value="large">&gt; 1 GiB</option>
+                  </select>
+                {/if}
+                <select
+                  class="field !w-40 text-xs"
+                  aria-label="Urutkan pratinjau"
+                  value={ariaSelection.sortMode}
+                  onchange={(event) => ariaSelection.setSortMode(event.currentTarget.value as ExplorerSortMode)}
+                >
+                  <option value="name_asc">Nama A–Z</option>
+                  <option value="name_desc">Nama Z–A</option>
+                  <option value="size_desc">Ukuran terbesar</option>
+                  <option value="size_asc">Ukuran terkecil</option>
+                </select>
+              </div>
+
+              {#if !ariaSelection.visibleEntries.length}
+                <p class="muted p-4 text-center">Tidak ada file yang cocok.</p>
               {:else}
-                · Ukuran tidak tersedia (tetap dapat dilanjutkan)
+                <ExplorerPagination
+                  pagination={ariaSelection.pagination}
+                  showJumpToPage
+                  testId="quick-aria-pagination"
+                  onpagechange={ariaSelection.setPage}
+                />
+
+                <ExplorerSelectionToolbar
+                  pageSelectableCount={ariaSelection.pageSelectableEntries.length}
+                  allMatchingCount={ariaSelection.selectableEntries.length}
+                  allPageSelected={ariaSelection.allPageSelected}
+                  allMatchingSelected={ariaSelection.allVisibleSelected}
+                  ontogglepage={ariaSelection.toggleSelectCurrentPage}
+                  ontoggleall={ariaSelection.toggleSelectAllMatching}
+                />
+
+                <ul
+                  class="max-h-64 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)]"
+                  class:select-none={ariaSelection.dragging}
+                >
+                  {#each ariaSelection.pageEntries as entry (entry.id)}
+                    {@const f = entry.raw!}
+                    {@const isSelected = ariaSelection.isSelected(entry.id)}
+                    <li
+                      data-testid="quick-aria-row"
+                      data-selected={isSelected ? 'true' : 'false'}
+                      class="flex cursor-pointer items-center gap-2.5 px-3 py-2 transition-colors {isSelected
+                        ? 'bg-sky-50/75 dark:bg-sky-950/35'
+                        : 'hover:bg-[var(--surface-soft)]/50'}"
+                      onpointerdown={(event) => ariaSelection.handleRowPointerDown(entry.id, event)}
+                      onpointerenter={() => ariaSelection.handleRowPointerEnter(entry.id)}
+                    >
+                      <input
+                        type="checkbox"
+                        aria-label={`Pilih file ${f.fileName}`}
+                        checked={isSelected}
+                        onclick={(ev) => ariaSelection.handleCheckboxClick(entry.id, ev)}
+                      />
+                      <FileText size={14} class="shrink-0 text-sky-500" />
+                      <span class="min-w-0 flex-1 truncate font-semibold">{f.fileName}</span>
+                      <span class="badge queued shrink-0">{f.kind}</span>
+                      <span class="muted shrink-0 font-mono text-[11px]">
+                        {f.size !== null ? formatExplorerBytes(f.size) : 'Ukuran tidak tersedia'}
+                      </span>
+                    </li>
+                  {/each}
+                </ul>
               {/if}
-            </p>
+
+              <ExplorerSelectionBar
+                summary={ariaSelection.selectionSummary}
+                itemLabel="file"
+                testId="quick-aria-selection-bar"
+                sticky={false}
+                onclear={ariaSelection.clearSelection}
+              />
+            {/if}
           {:else}
             <!-- PikPak / TeraBox share selection -->
             {#if needsPassCode}
@@ -753,54 +804,82 @@
                 {/each}
               </div>
 
-              {#if activeProvider === 'pikpak'}
-                <div class="flex flex-wrap items-center gap-2">
-                  <div class="relative flex-1 min-w-[10rem]">
-                    <Search size={13} class="muted pointer-events-none absolute left-2.5 top-2.5" />
-                    <input type="search" class="field w-full !pl-8 text-xs" placeholder="Cari file di share…" aria-label="Cari file share" bind:value={shareSearch} oninput={() => { sharePage = 1; }} />
-                  </div>
-                  <select class="field text-xs" aria-label="Urutkan file share" bind:value={shareSort}>
-                    <option value="name_asc">Nama A-Z</option>
-                    <option value="name_desc">Nama Z-A</option>
-                    <option value="size_desc">Ukuran terbesar</option>
-                    <option value="size_asc">Ukuran terkecil</option>
-                  </select>
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="relative flex-1 min-w-[10rem]">
+                  <Search size={13} class="muted pointer-events-none absolute left-2.5 top-2.5" />
+                  <input
+                    type="search"
+                    class="field w-full !pl-8 text-xs"
+                    placeholder="Cari file di share…"
+                    aria-label="Cari file share"
+                    value={shareSelection.query}
+                    oninput={(event) => shareSelection.setQuery(event.currentTarget.value)}
+                  />
                 </div>
-              {/if}
-
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="font-bold">{filteredShareEntries.length} item</span>
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    class="button secondary !px-2 !py-1 text-[11px]"
-                    onclick={() => {
-                      const pageIds = visibleShareEntries.map((e) => e.id);
-                      const allSelected = pageIds.every((id) => selectedShareIds.includes(id));
-                      selectedShareIds = allSelected
-                        ? selectedShareIds.filter((id) => !pageIds.includes(id))
-                        : [...new Set([...selectedShareIds, ...pageIds])];
-                    }}
-                  >
-                    Pilih halaman ini
-                  </button>
-                  <input type="number" min="1" max={filteredShareEntries.length} placeholder="Dari" aria-label="Rentang mulai share" class="field !w-16 !py-1 text-[11px]" bind:value={rangeStart} />
-                  <input type="number" min="1" max={filteredShareEntries.length} placeholder="Sampai" aria-label="Rentang akhir share" class="field !w-16 !py-1 text-[11px]" bind:value={rangeEnd} />
-                  <button type="button" class="button secondary !px-2 !py-1 text-[11px]" onclick={applyShareRangeSelection}>Pilih rentang</button>
-                </div>
+                <select
+                  class="field !w-36 text-xs"
+                  aria-label="Filter ukuran share"
+                  value={shareSelection.sizeFilter}
+                  onchange={(event) => shareSelection.setSizeFilter(event.currentTarget.value as ExplorerSizeFilter)}
+                >
+                  <option value="all">Semua ukuran</option>
+                  <option value="small">&lt; 100 MiB</option>
+                  <option value="medium">100 MiB – 1 GiB</option>
+                  <option value="large">&gt; 1 GiB</option>
+                </select>
+                <select
+                  class="field !w-40 text-xs"
+                  aria-label="Urutkan file share"
+                  value={shareSelection.sortMode}
+                  onchange={(event) => shareSelection.setSortMode(event.currentTarget.value as ExplorerSortMode)}
+                >
+                  <option value="name_asc">Nama A–Z</option>
+                  <option value="name_desc">Nama Z–A</option>
+                  <option value="size_desc">Ukuran terbesar</option>
+                  <option value="size_asc">Ukuran terkecil</option>
+                </select>
               </div>
 
-              <div class="max-h-60 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)]">
-                {#if !visibleShareEntries.length}
-                  <p class="muted p-4 text-center">Tidak ada item yang cocok.</p>
-                {:else}
-                  {#each visibleShareEntries as entry, idx (entry.id)}
-                    <div class="flex items-center gap-2 px-3 py-2 hover:bg-[var(--surface-soft)]/50">
+              {#if !shareSelection.visibleEntries.length}
+                <p class="muted p-4 text-center">Tidak ada item yang cocok.</p>
+              {:else}
+                <ExplorerPagination
+                  pagination={shareSelection.pagination}
+                  showJumpToPage
+                  testId="quick-share-pagination"
+                  onpagechange={shareSelection.setPage}
+                />
+
+                <ExplorerSelectionToolbar
+                  pageSelectableCount={shareSelection.pageSelectableEntries.length}
+                  allMatchingCount={shareSelection.selectableEntries.length}
+                  allPageSelected={shareSelection.allPageSelected}
+                  allMatchingSelected={shareSelection.allVisibleSelected}
+                  ontogglepage={shareSelection.toggleSelectCurrentPage}
+                  ontoggleall={shareSelection.toggleSelectAllMatching}
+                />
+
+                <ul
+                  class="max-h-60 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)]"
+                  class:select-none={shareSelection.dragging}
+                >
+                  {#each shareSelection.pageEntries as item (item.id)}
+                    {@const entry = item.raw!}
+                    {@const isSelected = shareSelection.isSelected(item.id)}
+                    <li
+                      data-testid="quick-share-row"
+                      data-selected={isSelected ? 'true' : 'false'}
+                      class="flex cursor-pointer items-center gap-2 px-3 py-2 transition-colors {isSelected
+                        ? 'bg-sky-50/75 dark:bg-sky-950/35'
+                        : 'hover:bg-[var(--surface-soft)]/50'}"
+                      onpointerdown={(event) => shareSelection.handleRowPointerDown(item.id, event)}
+                      onpointerenter={() => shareSelection.handleRowPointerEnter(item.id)}
+                    >
                       <input
                         type="checkbox"
                         aria-label={`Pilih item ${entry.name}`}
-                        checked={selectedShareIds.includes(entry.id)}
-                        onclick={(ev) => toggleShareEntry(entry.id, idx, ev.shiftKey)}
+                        checked={isSelected}
+                        onclick={(ev) => shareSelection.handleCheckboxClick(item.id, ev)}
                       />
                       {#if entry.kind === 'drive#folder'}
                         <Folder size={14} class="shrink-0 text-amber-500" />
@@ -810,27 +889,20 @@
                         <span class="min-w-0 flex-1 truncate font-semibold">{entry.name}</span>
                       {/if}
                       <span class="muted shrink-0 font-mono text-[11px]">
-                        {entry.size > 0 ? formatBytes(entry.size) : 'Ukuran tidak tersedia'}
+                        {entry.size > 0 ? formatExplorerBytes(entry.size) : 'Ukuran tidak tersedia'}
                       </span>
-                    </div>
+                    </li>
                   {/each}
-                {/if}
-              </div>
-
-              {#if sharePageCount > 1}
-                <div class="flex items-center justify-between text-[11px]">
-                  <button type="button" class="button secondary !px-2 !py-1" disabled={sharePage <= 1} onclick={() => { sharePage -= 1; }}>Sebelumnya</button>
-                  <span class="muted">Halaman {sharePage} / {sharePageCount}</span>
-                  <button type="button" class="button secondary !px-2 !py-1" disabled={sharePage >= sharePageCount} onclick={() => { sharePage += 1; }}>Berikutnya</button>
-                </div>
+                </ul>
               {/if}
 
-              <p class="muted text-[11px]">
-                Dipilih: <b>{selectedShareEntries.length} item</b>
-                {#if selectedShareTotalSize > 0}
-                  · Total ukuran: <b>{formatBytes(selectedShareTotalSize)}</b>
-                {/if}
-              </p>
+              <ExplorerSelectionBar
+                summary={shareSelection.selectionSummary}
+                itemLabel="item"
+                testId="quick-share-selection-bar"
+                sticky={false}
+                onclear={shareSelection.clearSelection}
+              />
             {/if}
           {/if}
 
@@ -841,10 +913,8 @@
           <!-- Step 2: Destination selection -->
           <div class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/50 p-2.5 text-[11px]">
             <b>{selectedCount} item</b> siap diunduh ({activeProvider ? providerDisplayLabel(activeProvider) : ''})
-            {#if (activeProvider === 'direct' || activeProvider === 'bunkr') && selectedAriaHasKnownSize}
-              · Total {formatBytes(selectedAriaKnownSize)}
-            {:else if (activeProvider === 'pikpak' || activeProvider === 'terabox') && selectedShareTotalSize > 0}
-              · Total {formatBytes(selectedShareTotalSize)}
+            {#if activeSelectionSummary.sizeLabel}
+              · Total {activeSelectionSummary.sizeLabel}
             {/if}
           </div>
 
@@ -909,6 +979,22 @@
               <p class="muted font-mono text-[11px]">
                 Path akhir: <b>{workspaceTarget.error ? workspaceTarget.error : workspaceTarget.path}</b>
               </p>
+              {#if activeProvider === 'terabox'}
+                <label class="flex items-start gap-2 rounded-xl border border-[var(--line)] bg-[var(--panel)] p-2.5 text-xs">
+                  <input
+                    type="checkbox"
+                    class="mt-0.5"
+                    bind:checked={includeShareRoot}
+                    disabled={submitting}
+                  />
+                  <span>
+                    <span class="block font-bold">Sertakan folder root share TeraBox</span>
+                    <span class="muted block text-[11px]">
+                      Default: folder root share dihilangkan dan subfolder di bawahnya tetap dipertahankan.
+                    </span>
+                  </span>
+                </label>
+              {/if}
             </div>
           {/if}
 

@@ -812,6 +812,7 @@ def submit_terabox_share_download_job(
     selections: list[dict[str, Any]],
     worker_name: str,
     directory: str,
+    include_share_root: bool = False,
     dispatch_fn: Callable[..., dict[str, Any]],
     service: Any,
     run_inline: bool = False,
@@ -903,6 +904,7 @@ def submit_terabox_share_download_job(
             "selected_count": len(selections),
             "selected_names": clean_names[:500],
             "selections": sanitized_selections[:500],
+            "include_share_root": bool(include_share_root),
         }
         if retried_from_job_id:
             job_payload["retried_from_job_id"] = str(retried_from_job_id).strip()
@@ -939,6 +941,7 @@ def submit_terabox_share_download_job(
                 share_url=clean_share_url,
                 pass_code=clean_pass_code,
                 selections=selections,
+                include_share_root=bool(include_share_root),
             )
             manifest = {
                 "account_id": "terabox",
@@ -1083,6 +1086,7 @@ def retry_pikpak_download_job(
         selections=selections,
         worker_name=worker_name,
         directory=directory,
+        include_share_root=bool(payload.get("include_share_root", False)),
         dispatch_fn=dispatch_fn,
         service=terabox_service,
         run_inline=run_inline,

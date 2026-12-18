@@ -2,9 +2,26 @@
   import { onDestroy, untrack } from 'svelte';
   import { CircleAlert, Download, Link2, Pause, Play, RefreshCw } from '@lucide/svelte';
   import { api } from '$lib/api';
+  import ExplorerPagination from '$lib/components/ExplorerPagination.svelte';
+  import ExplorerSelectionBar from '$lib/components/ExplorerSelectionBar.svelte';
+  import ExplorerSelectionToolbar from '$lib/components/ExplorerSelectionToolbar.svelte';
+  import {
+    formatExplorerBytes,
+    type ExplorerEntry,
+    type ExplorerSizeFilter,
+    type ExplorerSortMode,
+  } from '$lib/explorer-selection';
+  import { createExplorerSelection } from '$lib/explorer-selection.svelte';
 
   type Props = { worker: string; directory: string; active: boolean; route?: 'non' | 'tor' };
-  type PreviewFile = { item_id: string; source_url?: string; file_name: string; thumbnail_url: string };
+  type PreviewFile = {
+    item_id: string;
+    source_url?: string;
+    file_name: string;
+    thumbnail_url: string;
+    size_bytes?: number | null;
+    size?: number | null;
+  };
   type PreviewItem = {
     source_index: number;
     kind: string;
@@ -13,6 +30,12 @@
     error: string;
   };
   type Preview = { items: PreviewItem[] };
+  type PreviewEntryRaw = {
+    source: PreviewItem;
+    file: PreviewFile;
+    key: string;
+    size: number | null;
+  };
   type LinkTask = {
     gid: string;
     kind: string;
@@ -37,8 +60,6 @@
   let sources = $state('');
   let preview = $state<Preview | null>(null);
   let previewSources = $state<string[]>([]);
-  let selectedFiles = $state<Record<string, boolean>>({});
-  let pageBySource = $state<Record<number, number>>({});
   let thumbnailAttempts = $state<Record<string, boolean>>({});
   let thumbnailLoading = $state<Record<string, boolean>>({});
   let previewGeneration = 0;
@@ -52,12 +73,58 @@
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let lastWorker = '';
 
-  function linksPath(name = worker) {
-    return `/workers/${encodeURIComponent(name)}/aria2/links`;
-  }
-
   function fileKey(sourceIndex: number, itemId: string) {
     return `${sourceIndex}:${itemId}`;
+  }
+
+  function parseFileSize(file: PreviewFile): number | null {
+    const raw = file.size_bytes ?? file.size;
+    if (raw === undefined || raw === null) return null;
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  }
+
+  let previewErrors = $derived((preview?.items || []).filter((source) => Boolean(source.error)));
+  let previewEntries = $derived.by(() => {
+    const list: ExplorerEntry<PreviewEntryRaw>[] = [];
+    for (const source of preview?.items || []) {
+      if (source.error) continue;
+      for (const file of source.files || []) {
+        const key = fileKey(source.source_index, file.item_id);
+        const sizeNum = parseFileSize(file);
+        list.push({
+          id: key,
+          name: file.file_name || file.item_id,
+          kind: 'file',
+          size: sizeNum,
+          sizeKnown: sizeNum !== null,
+          searchText: source.title || '',
+          raw: { source, file, key, size: sizeNum },
+        });
+      }
+    }
+    return list;
+  });
+
+  const selection = createExplorerSelection<PreviewEntryRaw>(() => previewEntries, {
+    initialPageSize: FILES_PER_PAGE,
+    initialSortMode: 'name_asc',
+    foldersFirst: false,
+  });
+
+  let isSingleDirectFile = $derived(
+    Boolean(
+      preview &&
+        previewErrors.length === 0 &&
+        previewEntries.length === 1 &&
+        previewEntries[0].raw?.source.kind === 'direct'
+    )
+  );
+  let hasKnownSizes = $derived(previewEntries.some((entry) => entry.sizeKnown));
+  let pageEntryKeys = $derived(selection.pageEntries.map((entry) => entry.id).join('|'));
+
+  function linksPath(name = worker) {
+    return `/workers/${encodeURIComponent(name)}/aria2/links`;
   }
 
   function activeTasks(items = tasks) {
@@ -96,18 +163,23 @@
     }
   }
 
+  function resetPreviewState() {
+    preview = null;
+    previewSources = [];
+    thumbnailAttempts = {};
+    thumbnailLoading = {};
+    selection.resetForFolderChange({ clearQuery: true });
+    selection.setSizeFilter('all');
+    selection.setSortMode('name_asc');
+  }
+
   $effect(() => {
     const name = worker;
     const visible = active;
     if (lastWorker && lastWorker !== name) {
       previewGeneration += 1;
       tasks = [];
-      preview = null;
-      previewSources = [];
-      selectedFiles = {};
-      pageBySource = {};
-      thumbnailAttempts = {};
-      thumbnailLoading = {};
+      resetPreviewState();
       message = '';
       error = '';
     }
@@ -118,6 +190,13 @@
     }
     untrack(() => { void loadTasks(name); });
     return stopPolling;
+  });
+
+  $effect(() => {
+    const keysSig = pageEntryKeys;
+    const hasPreview = Boolean(preview);
+    if (!hasPreview || !keysSig) return;
+    untrack(() => { void loadVisibleThumbnails(); });
   });
 
   onDestroy(stopPolling);
@@ -131,66 +210,33 @@
     if (checking) previewGeneration += 1;
     if (preview && JSON.stringify(collectSources()) !== JSON.stringify(previewSources)) {
       previewGeneration += 1;
-      preview = null;
-      previewSources = [];
-      selectedFiles = {};
-      pageBySource = {};
-      thumbnailAttempts = {};
-      thumbnailLoading = {};
+      resetPreviewState();
       message = 'Link berubah; periksa ulang sebelum memasukkan file ke antrean.';
     }
   }
 
-  function currentPage(source: PreviewItem) {
-    const page = pageBySource[source.source_index] || 0;
-    return Math.min(page, Math.max(0, Math.ceil(source.files.length / FILES_PER_PAGE) - 1));
-  }
-
-  function pageCount(source: PreviewItem) {
-    return Math.max(1, Math.ceil(source.files.length / FILES_PER_PAGE));
-  }
-
-  function visibleFiles(source: PreviewItem) {
-    const start = currentPage(source) * FILES_PER_PAGE;
-    return (source.files || []).slice(start, start + FILES_PER_PAGE);
-  }
-
-  function allAlbumFilesSelected(current = preview) {
-    const albums = (current?.items || []).filter((source) => source.kind === 'album');
-    return albums.length > 0
-      && albums.every((source) => (source.files || []).every((file) =>
-        selectedFiles[fileKey(source.source_index, file.item_id)]
-      ));
-  }
-
-  function toggleSelectAll() {
-    if (!preview) return;
-    const select = !allAlbumFilesSelected(preview);
-    const next = { ...selectedFiles };
-    for (const source of preview.items || []) {
-      if (source.kind !== 'album') continue;
-      for (const file of source.files || []) next[fileKey(source.source_index, file.item_id)] = select;
+  async function loadVisibleThumbnails() {
+    if (!preview || !worker) return;
+    const missingBySource = new Map<number, PreviewFile[]>();
+    for (const entry of selection.pageEntries) {
+      const raw = entry.raw;
+      if (!raw || raw.source.kind !== 'album') continue;
+      if (!raw.file.source_url || raw.file.thumbnail_url || thumbnailAttempts[raw.key]) continue;
+      const list = missingBySource.get(raw.source.source_index) ?? [];
+      list.push(raw.file);
+      missingBySource.set(raw.source.source_index, list);
     }
-    selectedFiles = next;
+
+    for (const [sourceIndex, missing] of missingBySource.entries()) {
+      void loadSourceThumbnails(sourceIndex, missing);
+    }
   }
 
-  function changePage(source: PreviewItem, page: number) {
-    pageBySource = { ...pageBySource, [source.source_index]: page };
-    void loadPageThumbnails(source);
-  }
-
-  async function loadPageThumbnails(source: PreviewItem) {
-    if (source.kind !== 'album' || !worker) return;
-    const missing = visibleFiles(source).filter((file) =>
-      Boolean(file.source_url)
-      && !file.thumbnail_url
-      && !thumbnailAttempts[fileKey(source.source_index, file.item_id)]
-    );
-    if (!missing.length) return;
-
+  async function loadSourceThumbnails(sourceIndex: number, missing: PreviewFile[]) {
+    if (!missing.length || !worker) return;
     const generation = previewGeneration;
     const workerName = worker;
-    const keys = missing.map((file) => fileKey(source.source_index, file.item_id));
+    const keys = missing.map((file) => fileKey(sourceIndex, file.item_id));
     thumbnailAttempts = { ...thumbnailAttempts, ...Object.fromEntries(keys.map((key) => [key, true])) };
     thumbnailLoading = { ...thumbnailLoading, ...Object.fromEntries(keys.map((key) => [key, true])) };
     try {
@@ -202,12 +248,12 @@
       const thumbnails = new Map<string, string>();
       missing.forEach((file, index) => {
         const thumbnail = result.items?.[index]?.files?.[0]?.thumbnail_url;
-        if (thumbnail) thumbnails.set(fileKey(source.source_index, file.item_id), thumbnail);
+        if (thumbnail) thumbnails.set(fileKey(sourceIndex, file.item_id), thumbnail);
       });
       if (thumbnails.size) {
         preview = {
           ...preview,
-          items: preview.items.map((item) => item.source_index === source.source_index
+          items: preview.items.map((item) => item.source_index === sourceIndex
             ? {
                 ...item,
                 files: item.files.map((file) => {
@@ -219,8 +265,8 @@
         };
       }
       const failedKeys = missing
-        .filter((file) => !thumbnails.has(fileKey(source.source_index, file.item_id)))
-        .map((file) => fileKey(source.source_index, file.item_id));
+        .filter((file) => !thumbnails.has(fileKey(sourceIndex, file.item_id)))
+        .map((file) => fileKey(sourceIndex, file.item_id));
       if (failedKeys.length) {
         const next = { ...thumbnailAttempts };
         for (const key of failedKeys) delete next[key];
@@ -252,9 +298,7 @@
     const generation = ++previewGeneration;
     error = '';
     message = '';
-    preview = null;
-    previewSources = [];
-    selectedFiles = {};
+    resetPreviewState();
     try {
       const result = await api<Preview>(`${linksPath()}/preview`, {
         method: 'POST', body: JSON.stringify({ sources: values })
@@ -262,23 +306,24 @@
       if (generation !== previewGeneration) return;
       previewSources = values;
       preview = result;
-      pageBySource = {};
-      thumbnailAttempts = {};
-      thumbnailLoading = {};
-      const next: Record<string, boolean> = {};
+      const initialSelected: string[] = [];
+      let albumCount = 0;
       for (const source of result.items || []) {
-        for (const file of source.files || []) {
-          next[fileKey(source.source_index, file.item_id)] = source.kind !== 'album';
+        if (source.error) continue;
+        if (source.kind === 'album') {
+          albumCount += (source.files || []).length;
+        } else {
+          for (const file of source.files || []) {
+            initialSelected.push(fileKey(source.source_index, file.item_id));
+          }
         }
       }
-      selectedFiles = next;
-      const fileCount = Object.values(next).filter(Boolean).length;
-      const albumCount = (result.items || []).filter((source) => source.kind === 'album')
-        .reduce((count, source) => count + (source.files || []).length, 0);
-      for (const source of result.items || []) void loadPageThumbnails(source);
+      selection.setSelectedIds(initialSelected);
       message = albumCount
-        ? `${albumCount} file album ditemukan. Pilih file atau gunakan Pilih semua.`
-        : fileCount ? `${fileCount} file dapat dipilih.` : 'Tidak ada file yang dapat dimasukkan ke antrean.';
+        ? `${albumCount} file album ditemukan. Pilih file atau gunakan Pilih semua hasil.`
+        : initialSelected.length
+          ? `${initialSelected.length} file siap ditambahkan ke antrean.`
+          : 'Tidak ada file yang dapat dimasukkan ke antrean.';
     } catch (cause) {
       if (generation === previewGeneration) {
         error = cause instanceof Error ? cause.message : 'Preview link gagal dimuat.';
@@ -292,35 +337,20 @@
     const selections: Record<string, string[]> = {};
     for (const source of current.items || []) {
       selections[String(source.source_index)] = (source.files || [])
-        .filter((file) => source.kind === 'direct' || selectedFiles[fileKey(source.source_index, file.item_id)])
+        .filter((file) => selection.isSelected(fileKey(source.source_index, file.item_id)))
         .map((file) => file.item_id);
     }
     return selections;
   }
 
-  function selectedCount(current = preview) {
-    if (!current) return 0;
-    return current.items.reduce((count, source) => count + (source.files || []).filter((file) =>
-      source.kind === 'direct' || selectedFiles[fileKey(source.source_index, file.item_id)]
-    ).length, 0);
-  }
-
-  function sourceSelectedCount(source: PreviewItem) {
-    return (source.files || []).filter((file) =>
-      source.kind === 'direct' || selectedFiles[fileKey(source.source_index, file.item_id)]
-    ).length;
-  }
-
-  function previewFileCount(current = preview) {
-    return (current?.items || []).reduce((count, source) => count + (source.files || []).length, 0);
+  function previewFileCount() {
+    return previewEntries.length;
   }
 
   async function enqueueSelected() {
-    if (!preview || selectedCount() === 0) return;
+    if (!preview || selection.selectedCount === 0) return;
     if (JSON.stringify(collectSources()) !== JSON.stringify(previewSources)) {
-      preview = null;
-      previewSources = [];
-      selectedFiles = {};
+      resetPreviewState();
       error = 'Link berubah; periksa ulang sebelum memasukkan file ke antrean.';
       return;
     }
@@ -346,9 +376,7 @@
         message += ` ${failed.map((item) => `${item.file_name || 'Link'}: ${item.reason_code || 'gagal'}`).join('; ')}`;
       }
       sources = '';
-      preview = null;
-      previewSources = [];
-      selectedFiles = {};
+      resetPreviewState();
       await loadTasks();
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Pengiriman task ke Aria2 gagal.';
@@ -400,6 +428,12 @@
       : 0;
   }
 </script>
+
+<svelte:window
+  onpointerup={selection.stopDragSelect}
+  onpointercancel={selection.stopDragSelect}
+  onblur={selection.stopDragSelect}
+/>
 
 <section class="space-y-4 p-3 sm:p-5" hidden={!active} aria-label="Panel Bunkr">
   <div class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(18rem,.55fr)]">
@@ -453,97 +487,156 @@
           <span class="page-icon shrink-0"><Download size={18}/></span>
           <div class="min-w-0">
             <p class="eyebrow">PRATINJAU LINK · {previewFileCount()} FILE</p>
-            <h2 id="bunkr-preview-title" class="mt-1 text-lg font-extrabold">Pilih file untuk antrean</h2>
-            <p class="muted mt-1 text-sm">Periksa isi album, lalu pilih file yang akan ditambahkan.</p>
+            <h2 id="bunkr-preview-title" class="mt-1 text-lg font-extrabold">
+              {isSingleDirectFile ? 'Siap ditambahkan ke antrean' : 'Pilih file untuk antrean'}
+            </h2>
+            <p class="muted mt-1 text-sm">
+              {isSingleDirectFile
+                ? 'URL langsung tunggal siap diunduh ke folder tujuan aktif.'
+                : 'Periksa isi album atau daftar link, lalu pilih file yang akan ditambahkan.'}
+            </p>
           </div>
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          <span class="badge border border-[var(--line)] bg-[var(--panel)]">{selectedCount()} dipilih</span>
-          {#if (preview.items || []).some((source) => source.kind === 'album' && source.files.length > 0)}
-            <button class="button secondary" type="button" onclick={toggleSelectAll} aria-pressed={allAlbumFilesSelected()}>
-              {allAlbumFilesSelected() ? 'Batalkan semua pilihan' : 'Pilih semua'}
-            </button>
-          {/if}
-          <button class="button primary" type="button" onclick={enqueueSelected} disabled={enqueueing || selectedCount() === 0}>
+          <span class="badge border border-[var(--line)] bg-[var(--panel)]">{selection.selectedCount} dipilih</span>
+          <button class="button primary" type="button" onclick={enqueueSelected} disabled={enqueueing || selection.selectedCount === 0}>
             <Download size={15}/>{enqueueing ? 'Menambahkan…' : 'Masukkan pilihan ke Aria2'}
           </button>
         </div>
       </header>
+
       <div class="space-y-3 p-3 sm:p-4">
-        {#each preview.items || [] as source (source.source_index)}
-          {@const page = currentPage(source)}
-          {@const totalPages = pageCount(source)}
-          {@const pageFiles = visibleFiles(source)}
-          <article class="min-w-0 overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--panel)]">
-            <header class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] px-3 py-3 sm:px-4">
-              <div class="flex min-w-0 items-center gap-3">
-                <span class="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-[var(--line)] bg-[var(--panel-soft)] text-[var(--brand)]"><Link2 size={16}/></span>
-                <div class="min-w-0">
-                  <div class="mb-1 flex flex-wrap items-center gap-2">
-                    <span class="eyebrow">{source.kind === 'album' ? 'ALBUM' : 'LINK LANGSUNG'}</span>
-                    <span class="muted text-xs">{source.files.length} file · {sourceSelectedCount(source)} dipilih</span>
-                  </div>
-                  <h3 class="truncate font-bold" title={source.title || `Link ${source.source_index + 1}`}>{source.title || `Link ${source.source_index + 1}`}</h3>
-                </div>
-              </div>
-              {#if source.kind === 'album' && source.files.length > 0}
-                <span class="badge">Halaman {page + 1}/{totalPages}</span>
-              {/if}
-            </header>
-            {#if source.error}
-              <p class="m-3 flex items-start gap-2 rounded-lg border border-rose-500/25 bg-rose-500/10 p-3 text-sm text-rose-600 sm:m-4"><CircleAlert size={16} class="mt-0.5 shrink-0"/>{source.error}</p>
-            {:else}
-              <div class="grid grid-cols-1 gap-3 p-3 sm:grid-cols-2 sm:p-4 xl:grid-cols-3" aria-label={`Daftar file album ${source.title || source.source_index + 1}`}>
-                {#each pageFiles as file (file.item_id)}
-                  {@const key = fileKey(source.source_index, file.item_id)}
-                  {@const isSelected = source.kind === 'direct' || Boolean(selectedFiles[key])}
-                  <label class={`group min-w-0 overflow-hidden rounded-xl border bg-[var(--panel-soft)] transition duration-200 ${isSelected ? 'border-[var(--brand)] shadow-[0_0_0_1px_var(--brand-soft)]' : 'border-[var(--line)] hover:border-[var(--line-bright)]'}`}>
-                    <span class="relative block aspect-video overflow-hidden bg-[var(--surface)]">
-                      {#if file.thumbnail_url}
-                        <img class="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]" src={file.thumbnail_url} alt={file.file_name} loading="lazy" referrerpolicy="no-referrer" />
-                      {:else}
-                        <span class="grid h-full place-items-center bg-[radial-gradient(ellipse_at_top,var(--brand-soft),transparent_65%)]">
-                          {#if thumbnailLoading[key]}<span class="muted px-2 text-center text-xs">Memuat thumbnail…</span>
-                          {:else}<Download class="text-[var(--muted-dim)]" size={25}/>{/if}
-                        </span>
-                      {/if}
-                      <input
-                        type="checkbox"
-                        class="absolute left-2.5 top-2.5 z-10 h-5 w-5 cursor-pointer accent-[var(--brand)]"
-                        aria-label={`Pilih ${file.file_name}`}
-                        checked={isSelected}
-                        disabled={source.kind === 'direct'}
-                        onchange={(event) => {
-                          selectedFiles = { ...selectedFiles, [key]: (event.currentTarget as HTMLInputElement).checked };
-                        }}
-                      />
-                      {#if isSelected}<span class="absolute right-2 top-2 rounded-full border border-[var(--brand)] bg-[var(--canvas)]/90 px-2 py-1 text-[10px] font-bold text-[var(--brand)]">Dipilih</span>{/if}
-                    </span>
-                    <span class="flex min-h-[68px] items-center justify-between gap-3 p-3">
-                      <span class="min-w-0">
-                        <span class="block line-clamp-2 break-all text-sm font-semibold">{file.file_name}</span>
-                        <span class="muted mt-1 block text-[11px]">{source.kind === 'direct' ? 'URL langsung' : 'File album'}</span>
-                      </span>
-                      <span class={`grid h-7 w-7 shrink-0 place-items-center rounded-full border text-xs ${isSelected ? 'border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]' : 'border-[var(--line-bright)] text-[var(--muted)]'}`} aria-hidden="true">{isSelected ? '✓' : '+'}</span>
-                    </span>
-                  </label>
-                {/each}
-              </div>
-              {#if source.kind === 'album' && totalPages > 1}
-                <footer class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--panel-soft)] px-3 py-3 sm:px-4">
-                  <span class="muted text-xs tabular-nums" aria-live="polite">
-                    Menampilkan {page * FILES_PER_PAGE + 1}–{Math.min((page + 1) * FILES_PER_PAGE, source.files.length)} dari {source.files.length} file
-                  </span>
-                  <div class="flex items-center gap-2">
-                    <button class="button secondary !px-3 !py-1.5" type="button" aria-label={`Halaman sebelumnya ${source.title}`} disabled={page === 0} onclick={() => changePage(source, page - 1)}>Sebelumnya</button>
-                    <span class="muted min-w-24 text-center text-xs">Halaman {page + 1} dari {totalPages}</span>
-                    <button class="button secondary !px-3 !py-1.5" type="button" aria-label={`Halaman berikutnya ${source.title}`} disabled={page + 1 >= totalPages} onclick={() => changePage(source, page + 1)}>Berikutnya</button>
-                  </div>
-                </footer>
-              {/if}
-            {/if}
-          </article>
+        {#each previewErrors as source (source.source_index)}
+          <p class="flex items-start gap-2 rounded-lg border border-rose-500/25 bg-rose-500/10 p-3 text-sm text-rose-600">
+            <CircleAlert size={16} class="mt-0.5 shrink-0"/>
+            <span><b>{source.title || `Link ${source.source_index + 1}`}:</b> {source.error}</span>
+          </p>
         {/each}
+
+        {#if isSingleDirectFile && previewEntries[0]?.raw}
+          {@const single = previewEntries[0].raw}
+          <div class="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--panel-soft)] p-3.5">
+            <div class="min-w-0">
+              <span class="eyebrow">LINK LANGSUNG</span>
+              <p class="mt-1 break-all text-sm font-bold">{single.file.file_name}</p>
+            </div>
+            <span class="muted shrink-0 font-mono text-xs">
+              {single.size !== null ? formatExplorerBytes(single.size) : 'Ukuran tidak tersedia'}
+            </span>
+          </div>
+        {:else if previewEntries.length > 0}
+          <div class="flex flex-wrap items-center gap-2">
+            <input
+              class="field !w-auto min-w-[160px] flex-1 text-xs"
+              aria-label="Cari file pratinjau"
+              placeholder="Cari nama file atau album…"
+              value={selection.query}
+              oninput={(event) => selection.setQuery(event.currentTarget.value)}
+            />
+            {#if hasKnownSizes}
+              <select
+                class="field !w-36 text-xs"
+                aria-label="Filter ukuran pratinjau"
+                value={selection.sizeFilter}
+                onchange={(event) => selection.setSizeFilter(event.currentTarget.value as ExplorerSizeFilter)}
+              >
+                <option value="all">Semua ukuran</option>
+                <option value="small">&lt; 100 MiB</option>
+                <option value="medium">100 MiB – 1 GiB</option>
+                <option value="large">&gt; 1 GiB</option>
+              </select>
+            {/if}
+            <select
+              class="field !w-40 text-xs"
+              aria-label="Urutkan pratinjau"
+              value={selection.sortMode}
+              onchange={(event) => selection.setSortMode(event.currentTarget.value as ExplorerSortMode)}
+            >
+              <option value="name_asc">Nama A–Z</option>
+              <option value="name_desc">Nama Z–A</option>
+              <option value="size_desc">Ukuran terbesar</option>
+              <option value="size_asc">Ukuran terkecil</option>
+            </select>
+          </div>
+
+          {#if !selection.visibleEntries.length}
+            <p class="muted py-6 text-center text-sm">
+              Tidak ada file pratinjau yang cocok dengan pencarian/filter.
+            </p>
+          {:else}
+            <ExplorerPagination
+              pagination={selection.pagination}
+              showJumpToPage
+              testId="bunkr-preview-pagination"
+              onpagechange={selection.setPage}
+            />
+
+            <ExplorerSelectionToolbar
+              pageSelectableCount={selection.pageSelectableEntries.length}
+              allMatchingCount={selection.selectableEntries.length}
+              allPageSelected={selection.allPageSelected}
+              allMatchingSelected={selection.allVisibleSelected}
+              ontogglepage={selection.toggleSelectCurrentPage}
+              ontoggleall={selection.toggleSelectAllMatching}
+            />
+
+            <ul
+              class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3"
+              class:select-none={selection.dragging}
+              aria-label="Daftar file pratinjau"
+            >
+              {#each selection.pageEntries as entry (entry.id)}
+                {@const raw = entry.raw!}
+                {@const isSelected = selection.isSelected(entry.id)}
+                <li
+                  data-testid="bunkr-preview-card"
+                  data-selected={isSelected ? 'true' : 'false'}
+                  class={`group min-w-0 cursor-pointer overflow-hidden rounded-xl border bg-[var(--panel-soft)] transition duration-200 ${isSelected ? 'border-[var(--brand)] shadow-[0_0_0_1px_var(--brand-soft)]' : 'border-[var(--line)] hover:border-[var(--line-bright)]'}`}
+                  onpointerdown={(event) => selection.handleRowPointerDown(entry.id, event)}
+                  onpointerenter={() => selection.handleRowPointerEnter(entry.id)}
+                >
+                  <span class="relative block aspect-video overflow-hidden bg-[var(--surface)]">
+                    {#if raw.file.thumbnail_url}
+                      <img class="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]" src={raw.file.thumbnail_url} alt={raw.file.file_name} loading="lazy" referrerpolicy="no-referrer" />
+                    {:else}
+                      <span class="grid h-full place-items-center bg-[radial-gradient(ellipse_at_top,var(--brand-soft),transparent_65%)]">
+                        {#if thumbnailLoading[raw.key]}<span class="muted px-2 text-center text-xs">Memuat thumbnail…</span>
+                        {:else}<Download class="text-[var(--muted-dim)]" size={25}/>{/if}
+                      </span>
+                    {/if}
+                    <input
+                      type="checkbox"
+                      class="absolute left-2.5 top-2.5 z-10 h-5 w-5 cursor-pointer accent-[var(--brand)]"
+                      aria-label={`Pilih ${raw.file.file_name}`}
+                      checked={isSelected}
+                      onclick={(event) => selection.handleCheckboxClick(entry.id, event)}
+                    />
+                    {#if isSelected}<span class="absolute right-2 top-2 rounded-full border border-[var(--brand)] bg-[var(--canvas)]/90 px-2 py-1 text-[10px] font-bold text-[var(--brand)]">Dipilih</span>{/if}
+                  </span>
+                  <span class="flex min-h-[68px] items-center justify-between gap-3 p-3">
+                    <span class="min-w-0">
+                      <span class="block line-clamp-2 break-all text-sm font-semibold">{raw.file.file_name}</span>
+                      <span class="muted mt-1 block text-[11px]">
+                        {raw.source.kind === 'direct' ? 'URL langsung' : raw.source.title || 'File album'}
+                        {#if raw.size !== null}
+                          · {formatExplorerBytes(raw.size)}
+                        {/if}
+                      </span>
+                    </span>
+                    <span class={`grid h-7 w-7 shrink-0 place-items-center rounded-full border text-xs ${isSelected ? 'border-[var(--brand)] bg-[var(--brand-soft)] text-[var(--brand)]' : 'border-[var(--line-bright)] text-[var(--muted)]'}`} aria-hidden="true">{isSelected ? '✓' : '+'}</span>
+                  </span>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+
+          <ExplorerSelectionBar
+            summary={selection.selectionSummary}
+            itemLabel="file"
+            testId="bunkr-selection-bar"
+            onclear={selection.clearSelection}
+          />
+        {/if}
       </div>
     </section>
   {/if}

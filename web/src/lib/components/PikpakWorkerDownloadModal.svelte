@@ -33,7 +33,7 @@
     submitting?: boolean;
     error?: string;
     onclose: () => void;
-    onconfirm: (target: { worker: string; directory: string }) => void | Promise<void>;
+    onconfirm: (target: { worker: string; directory: string; includeShareRoot?: boolean }) => void | Promise<void>;
   } = $props();
 
   let selectedWorker = $state('');
@@ -42,6 +42,7 @@
   let initialFolder = $state('/workspace');
   let explorerLoading = $state(false);
   let subfolder = $state('');
+  let includeShareRoot = $state(false);
   let localError = $state('');
 
   function readStorage(key: string): string {
@@ -90,6 +91,7 @@
     browsedFolder = savedDir;
     initialFolder = savedDir;
     subfolder = '';
+    includeShareRoot = false;
     localError = '';
   }
 
@@ -152,7 +154,11 @@
     localError = '';
     writeStorage(WORKER_STORAGE_KEY, selectedWorker);
     writeStorage(`${FOLDER_STORAGE_PREFIX}${selectedWorker}`, target.path);
-    await onconfirm({ worker: selectedWorker, directory: target.path });
+    await onconfirm({
+      worker: selectedWorker,
+      directory: target.path,
+      includeShareRoot: provider === 'terabox' ? includeShareRoot : undefined,
+    });
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
@@ -263,6 +269,23 @@
           }}
         />
       </label>
+
+      {#if provider === 'terabox'}
+        <label class="flex items-start gap-2 rounded-xl border border-[var(--line)] bg-[var(--panel-strong)] p-3 text-xs">
+          <input
+            type="checkbox"
+            class="mt-0.5"
+            bind:checked={includeShareRoot}
+            disabled={submitting}
+          />
+          <span>
+            <span class="block font-bold">Sertakan folder root share TeraBox</span>
+            <span class="muted block text-[11px]">
+              Default: nama folder paling atas share dihilangkan dan subfolder di bawahnya tetap dipertahankan.
+            </span>
+          </span>
+        </label>
+      {/if}
 
       <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--panel-strong)] px-3 py-2 text-xs">
         <span class="muted flex items-center gap-1.5 font-semibold">

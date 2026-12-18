@@ -1,7 +1,5 @@
 <script lang="ts">
   import {
-    ChevronLeft,
-    ChevronRight,
     FileText,
     Folder,
     Import,
@@ -10,15 +8,17 @@
     RefreshCw,
   } from '@lucide/svelte';
   import { api, post } from '$lib/api';
+  import ExplorerPagination from '$lib/components/ExplorerPagination.svelte';
+  import ExplorerSelectionBar from '$lib/components/ExplorerSelectionBar.svelte';
+  import ExplorerSelectionToolbar from '$lib/components/ExplorerSelectionToolbar.svelte';
   import PikpakWorkerDownloadModal from '$lib/components/PikpakWorkerDownloadModal.svelte';
   import TeraBoxSessionManager from '$lib/components/TeraBoxSessionManager.svelte';
+  import { createExplorerSelection } from '$lib/explorer-selection.svelte';
   import {
-    applyPikpakRangeSelection,
     canPikpakManage,
-    filterAndSortPikpakEntries,
+    driveEntryToExplorerEntry,
     formatPikpakEntrySize,
     formatPikpakSelectionSize,
-    paginatePikpakEntries,
     type Crumb,
     type DriveEntry,
     type SizeFilter,
@@ -97,20 +97,7 @@
   let importedFileIds = $state<string[]>([]);
   let importedNames = $state<string[]>([]);
   let folderChildrenById = $state<Record<string, { id: string; name: string }[]>>({});
-  let selectedIds = $state<string[]>([]);
-  let lastAnchorId = $state<string | null>(null);
-  let filterText = $state('');
-  let sizeFilter = $state<SizeFilter>('all');
-  let sortMode = $state<SortMode>('name_asc');
-  let currentPage = $state(1);
-  let jumpPageInput = $state<string | number>(1);
   let reqSeq = 0;
-
-  // Pointer drag block-select state (non-rendered refs use plain let)
-  let dragging = $state(false);
-  let dragAnchorId: string | null = null;
-  let dragSelectState = true;
-  let dragBaseSelectedIds: string[] = [];
 
   // Import -> Worker download modal state
   let importDialogOpen = $state(false);
@@ -136,16 +123,13 @@
   let currentShareFolder = $derived(
     breadcrumbs[breadcrumbs.length - 1] ?? { id: '', name: 'Root Share' }
   );
-  let visibleEntries = $derived(
-    filterAndSortPikpakEntries(entries, filterText, sizeFilter, sortMode)
-  );
-  let visibleEntryIds = $derived(visibleEntries.map((item) => item.id));
-  let pagination = $derived(paginatePikpakEntries(visibleEntries, currentPage, PAGE_SIZE));
-  let pageEntries = $derived(pagination.items);
-
-  let selectedIdSet = $derived(new Set(selectedIds));
-  let selectedEntries = $derived(entries.filter((item) => selectedIdSet.has(item.id)));
-  let selectedSizeLabel = $derived(formatPikpakSelectionSize(selectedEntries));
+  let explorerEntries = $derived(entries.map(driveEntryToExplorerEntry));
+  const selection = createExplorerSelection<DriveEntry>(() => explorerEntries, {
+    initialPageSize: PAGE_SIZE,
+    initialSortMode: 'name_asc',
+  });
+  let pageEntries = $derived(selection.pageEntries.map((item) => item.raw!));
+  let selectedEntries = $derived(selection.selectedEntries.map((item) => item.raw!));
   let importSubtitle = $derived.by(() => {
     if (!importTargets.length) return '';
     const prefix =
@@ -156,112 +140,6 @@
     const suffix = shareProvider === 'terabox' ? ' · TeraBox' : ` · akun ${activeAccount?.label || ''}`;
     return `${prefix}${sizeLabel ? ` (${sizeLabel})` : ''}${suffix}`;
   });
-  let allPageSelected = $derived(
-    pageEntries.length > 0 && pageEntries.every((item) => selectedIdSet.has(item.id))
-  );
-  let allVisibleSelected = $derived(
-    visibleEntries.length > 0 && visibleEntries.every((item) => selectedIdSet.has(item.id))
-  );
-
-  function clearSelection() {
-    selectedIds = [];
-    lastAnchorId = null;
-  }
-
-  function handleCheckboxClick(id: string, event: MouseEvent) {
-    const nextSelected = !selectedIdSet.has(id);
-    if (event.shiftKey && lastAnchorId) {
-      selectedIds = applyPikpakRangeSelection(
-        selectedIds,
-        visibleEntryIds,
-        lastAnchorId,
-        id,
-        nextSelected
-      );
-    } else {
-      selectedIds = nextSelected
-        ? [...selectedIds, id]
-        : selectedIds.filter((item) => item !== id);
-    }
-    lastAnchorId = id;
-  }
-
-  function handleRowPointerDown(id: string, event: PointerEvent) {
-    if (event.pointerType === 'touch' || event.isPrimary === false) return;
-    if (typeof event.button === 'number' && event.button !== 0) return;
-    if (
-      event.target instanceof Element &&
-      event.target.closest('button, input, a, select, textarea')
-    ) {
-      return;
-    }
-
-    const nextSelected = !selectedIdSet.has(id);
-    if (event.shiftKey && lastAnchorId) {
-      event.preventDefault();
-      selectedIds = applyPikpakRangeSelection(
-        selectedIds,
-        visibleEntryIds,
-        lastAnchorId,
-        id,
-        nextSelected
-      );
-      lastAnchorId = id;
-      return;
-    }
-
-    event.preventDefault();
-    dragging = true;
-    dragAnchorId = id;
-    dragBaseSelectedIds = [...selectedIds];
-    dragSelectState = nextSelected;
-    selectedIds = applyPikpakRangeSelection(
-      dragBaseSelectedIds,
-      visibleEntryIds,
-      id,
-      id,
-      dragSelectState
-    );
-    lastAnchorId = id;
-  }
-
-  function handleRowPointerEnter(id: string) {
-    if (!dragging || !dragAnchorId) return;
-    selectedIds = applyPikpakRangeSelection(
-      dragBaseSelectedIds,
-      visibleEntryIds,
-      dragAnchorId,
-      id,
-      dragSelectState
-    );
-    lastAnchorId = id;
-  }
-
-  function stopDragSelect() {
-    if (!dragging) return;
-    dragging = false;
-    dragAnchorId = null;
-    dragBaseSelectedIds = [];
-  }
-
-  function toggleSelectCurrentPage() {
-    const pageIds = pageEntries.map((item) => item.id);
-    if (allPageSelected) {
-      const pageSet = new Set(pageIds);
-      selectedIds = selectedIds.filter((id) => !pageSet.has(id));
-      return;
-    }
-    selectedIds = [...new Set([...selectedIds, ...pageIds])];
-  }
-
-  function toggleSelectAllVisible() {
-    if (allVisibleSelected) {
-      const visibleSet = new Set(visibleEntryIds);
-      selectedIds = selectedIds.filter((id) => !visibleSet.has(id));
-      return;
-    }
-    selectedIds = [...new Set([...selectedIds, ...visibleEntryIds])];
-  }
 
   function normalizeStringList(values: unknown): string[] {
     return Array.isArray(values)
@@ -285,9 +163,7 @@
     const seq = ++reqSeq;
     loadingShare = true;
     shareError = '';
-    selectedIds = [];
-    lastAnchorId = null;
-    resetPage();
+    selection.resetForFolderChange();
     if (options?.resetBreadcrumbs) {
       resetShareBadgeState();
     }
@@ -326,6 +202,9 @@
         breadcrumbs = [{ id: '', name: res.title || 'Root Share' }];
       }
       entries = res.items || [];
+      if (shareProvider === 'terabox' && entries.length === 1 && entries[0].kind !== 'drive#folder') {
+        selection.setSelectedIds([entries[0].id]);
+      }
       const currentParentKey = parentId || '__root__';
       folderChildrenById = {
         ...folderChildrenById,
@@ -411,9 +290,9 @@
 
   async function submitShareInspect() {
     lastQueuedImport = null;
-    filterText = '';
-    sizeFilter = 'all';
-    resetPage();
+    selection.setQuery('');
+    selection.setSizeFilter('all');
+    selection.resetPage();
     passCodeToken = '';
     if (!passCodeInput.trim()) {
       try {
@@ -434,37 +313,16 @@
     if (!loadedUrl) return;
     const parentId = shareProvider === 'terabox' ? folder.path || folder.id : folder.id;
     breadcrumbs = [...breadcrumbs, { id: parentId, name: folder.name }];
-    filterText = '';
-    resetPage();
+    selection.resetForFolderChange({ clearQuery: true });
     await fetchShareFolder(loadedUrl, parentId);
   }
 
   async function jumpBreadcrumb(index: number) {
     if (!loadedUrl) return;
     breadcrumbs = breadcrumbs.slice(0, index + 1);
-    filterText = '';
-    resetPage();
+    selection.resetForFolderChange({ clearQuery: true });
     const target = breadcrumbs[breadcrumbs.length - 1];
     await fetchShareFolder(loadedUrl, target?.id ?? '');
-  }
-
-  function setPage(nextPage: number) {
-    const max = Math.max(1, pagination.totalPages);
-    const parsed = Number.isFinite(nextPage) ? Math.trunc(nextPage) : 1;
-    const clamped = Math.min(max, Math.max(1, parsed));
-    currentPage = clamped;
-    jumpPageInput = clamped;
-  }
-
-  function resetPage() {
-    currentPage = 1;
-    jumpPageInput = 1;
-  }
-
-  function handleJumpPageSubmit(event: SubmitEvent) {
-    event.preventDefault();
-    const parsed = Number.parseInt(String(jumpPageInput ?? '').trim(), 10);
-    setPage(Number.isNaN(parsed) ? 1 : parsed);
   }
 
   function openImportDialog(items: DriveEntry[]) {
@@ -481,7 +339,7 @@
     importError = '';
   }
 
-  async function confirmImport(target: { worker: string; directory: string }) {
+  async function confirmImport(target: { worker: string; directory: string; includeShareRoot?: boolean }) {
     if ((shareProvider === 'pikpak' && !activeAccount) || !shareId || !importTargets.length || importSubmitting) return;
     importSubmitting = true;
     importError = '';
@@ -502,6 +360,7 @@
             })),
             worker: target.worker,
             directory: target.directory,
+            include_share_root: Boolean(target.includeShareRoot),
           })
         : await post<QueuedShareImport>(
             `/pikpak/accounts/${encodeURIComponent(activeAccount!.id)}/shares/import`,
@@ -525,7 +384,7 @@
       lastQueuedImport = queuedInfo;
       importDialogOpen = false;
       importTargets = [];
-      clearSelection();
+      selection.clearSelection();
       onqueued?.(queuedInfo);
     } catch (cause) {
       importError =
@@ -536,7 +395,11 @@
   }
 </script>
 
-<svelte:window onpointerup={stopDragSelect} onpointercancel={stopDragSelect} onblur={stopDragSelect} />
+<svelte:window
+  onpointerup={selection.stopDragSelect}
+  onpointercancel={selection.stopDragSelect}
+  onblur={selection.stopDragSelect}
+/>
 
 <section
   class="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-3.5 sm:p-4"
@@ -690,14 +553,14 @@
           class="field !w-auto min-w-[150px] flex-1 text-xs"
           aria-label="Cari nama di folder share"
           placeholder="Cari nama di folder share..."
-          bind:value={filterText}
-          oninput={resetPage}
+          value={selection.query}
+          oninput={(event) => selection.setQuery(event.currentTarget.value)}
         />
         <select
           class="field !w-32 text-xs"
           aria-label="Filter ukuran share"
-          bind:value={sizeFilter}
-          onchange={resetPage}
+          value={selection.sizeFilter}
+          onchange={(event) => selection.setSizeFilter(event.currentTarget.value as SizeFilter)}
         >
           <option value="all">Semua ukuran</option>
           <option value="small">&lt; 100 MiB</option>
@@ -707,8 +570,8 @@
         <select
           class="field !w-36 text-xs"
           aria-label="Urutkan share"
-          bind:value={sortMode}
-          onchange={resetPage}
+          value={selection.sortMode}
+          onchange={(event) => selection.setSortMode(event.currentTarget.value as SortMode)}
         >
           <option value="name_asc">Nama A–Z</option>
           <option value="name_desc">Nama Z–A</option>
@@ -746,100 +609,53 @@
 
       {#if loadingShare}
         <p class="muted py-4 text-sm">Memuat isi link share…</p>
-      {:else if !visibleEntries.length}
+      {:else if !selection.visibleEntries.length}
         <p class="muted py-4 text-sm">
-          {filterText.trim() || sizeFilter !== 'all'
+          {selection.query.trim() || selection.sizeFilter !== 'all'
             ? 'Tidak ada item share yang cocok dengan pencarian/filter.'
             : 'Folder share ini kosong.'}
         </p>
       {:else}
-        <div
-          data-testid="pikpak-share-pagination"
-          class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs"
-        >
-          <span class="muted">
-            Menampilkan {pagination.startIndex}–{pagination.endIndex} dari {pagination.totalItems}
-          </span>
-          <div class="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              class="button px-2 py-1 text-xs"
-              disabled={pagination.page <= 1}
-              onclick={() => setPage(pagination.page - 1)}
-            >
-              <ChevronLeft size={13} /> Sebelumnya
-            </button>
-            <span class="px-1.5 font-semibold">
-              Hal. {pagination.page} / {pagination.totalPages}
-            </span>
-            <button
-              type="button"
-              class="button px-2 py-1 text-xs"
-              disabled={pagination.page >= pagination.totalPages}
-              onclick={() => setPage(pagination.page + 1)}
-            >
-              Berikutnya <ChevronRight size={13} />
-            </button>
-            <form class="flex items-center gap-1" novalidate onsubmit={handleJumpPageSubmit}>
-              <input
-                type="number"
-                min="1"
-                max={pagination.totalPages}
-                class="field !w-16 px-2 py-1 text-center text-xs"
-                aria-label="Lompat ke halaman"
-                bind:value={jumpPageInput}
-              />
-              <button type="submit" class="button secondary px-2 py-1 text-xs">
-                Lompat
-              </button>
-            </form>
-          </div>
+        <div class="pt-1">
+          <ExplorerPagination
+            pagination={selection.pagination}
+            showJumpToPage
+            testId="pikpak-share-pagination"
+            onpagechange={selection.setPage}
+          />
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div class="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              class="button px-2 py-1 text-xs {allPageSelected ? '' : 'secondary'}"
-              aria-pressed={allPageSelected}
-              onclick={toggleSelectCurrentPage}
-            >
-              Pilih halaman ini ({pageEntries.length})
-            </button>
-            <button
-              type="button"
-              class="button px-2 py-1 text-xs {allVisibleSelected ? '' : 'secondary'}"
-              aria-pressed={allVisibleSelected}
-              onclick={toggleSelectAllVisible}
-            >
-              Pilih semua hasil ({visibleEntries.length})
-            </button>
-          </div>
-          <span class="muted text-[11px]">Shift+Klik atau seret baris untuk block select</span>
-        </div>
+        <ExplorerSelectionToolbar
+          pageSelectableCount={selection.pageSelectableEntries.length}
+          allMatchingCount={selection.selectableEntries.length}
+          allPageSelected={selection.allPageSelected}
+          allMatchingSelected={selection.allVisibleSelected}
+          ontogglepage={selection.toggleSelectCurrentPage}
+          ontoggleall={selection.toggleSelectAllMatching}
+        />
 
         <ul
           data-testid="pikpak-share-list"
           class="divide-y divide-[var(--line)] overflow-hidden rounded-xl border border-[var(--line)]"
-          class:select-none={dragging}
+          class:select-none={selection.dragging}
         >
           {#each pageEntries as entry (entry.id)}
-            {@const isSelected = selectedIdSet.has(entry.id)}
+            {@const isSelected = selection.isSelected(entry.id)}
             <li
               class="flex items-center gap-2.5 px-2.5 py-2 transition-colors {isSelected
                 ? 'bg-sky-50/75 dark:bg-sky-950/35'
                 : 'hover:bg-[var(--panel)]'}"
               data-testid="pikpak-share-row"
               data-selected={isSelected ? 'true' : 'false'}
-              onpointerdown={(event) => handleRowPointerDown(entry.id, event)}
-              onpointerenter={() => handleRowPointerEnter(entry.id)}
+              onpointerdown={(event) => selection.handleRowPointerDown(entry.id, event)}
+              onpointerenter={() => selection.handleRowPointerEnter(entry.id)}
             >
               <input
                 type="checkbox"
                 class="shrink-0 cursor-pointer"
                 aria-label="Pilih share {entry.name}"
                 checked={isSelected}
-                onclick={(event) => handleCheckboxClick(entry.id, event)}
+                onclick={(event) => selection.handleCheckboxClick(entry.id, event)}
               />
               <div class="min-w-0 flex-1">
                 <div class="flex min-w-0 items-center gap-1.5 text-sm">
@@ -897,36 +713,23 @@
         </ul>
       {/if}
 
-      {#if selectedEntries.length > 0}
-        <div
-          data-testid="pikpak-share-sticky-bar"
-          class="sticky bottom-2 z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50/95 px-3 py-2 text-xs shadow-md backdrop-blur dark:border-sky-800 dark:bg-sky-950/95"
-        >
-          <span class="font-bold">
-            {selectedEntries.length} item dipilih{selectedSizeLabel
-              ? ` · ${selectedSizeLabel}`
-              : ''}
-          </span>
-          <div class="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              class="button primary px-2.5 py-1 text-xs"
-              disabled={!canImportSelection}
-              title={importDisabledReason || 'Unduh item terpilih ke Worker'}
-              onclick={() => openImportDialog(selectedEntries)}
-            >
-              <Import size={13} /> {shareProvider === 'terabox' ? 'Unduh' : 'Import & Unduh'} terpilih ({selectedEntries.length})
-            </button>
-            <button
-              type="button"
-              class="button px-2.5 py-1 text-xs"
-              onclick={clearSelection}
-            >
-              Bersihkan
-            </button>
-          </div>
-        </div>
-      {/if}
+      <ExplorerSelectionBar
+        summary={selection.selectionSummary}
+        testId="pikpak-share-sticky-bar"
+        onclear={selection.clearSelection}
+      >
+        {#snippet actions()}
+          <button
+            type="button"
+            class="button primary px-2.5 py-1 text-xs"
+            disabled={!canImportSelection}
+            title={importDisabledReason || 'Unduh item terpilih ke Worker'}
+            onclick={() => openImportDialog(selectedEntries)}
+          >
+            <Import size={13} /> {shareProvider === 'terabox' ? 'Unduh' : 'Import & Unduh'} terpilih ({selectedEntries.length})
+          </button>
+        {/snippet}
+      </ExplorerSelectionBar>
     </div>
   {/if}
 </section>

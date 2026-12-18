@@ -23,13 +23,17 @@
     X,
   } from '@lucide/svelte';
   import { api, patch, post, put, remove } from '$lib/api';
+  import ExplorerPagination from '$lib/components/ExplorerPagination.svelte';
+  import ExplorerSelectionBar from '$lib/components/ExplorerSelectionBar.svelte';
+  import ExplorerSelectionToolbar from '$lib/components/ExplorerSelectionToolbar.svelte';
   import PikpakFolderPickerModal from '$lib/components/PikpakFolderPickerModal.svelte';
   import PikpakShareImportPanel from '$lib/components/PikpakShareImportPanel.svelte';
   import PikpakWorkerDownloadModal from '$lib/components/PikpakWorkerDownloadModal.svelte';
+  import { createExplorerSelection } from '$lib/explorer-selection.svelte';
   import {
     canPikpakManage,
     canPikpakWrite,
-    filterAndSortPikpakEntries,
+    driveEntryToExplorerEntry,
     formatPikpakBytes,
     formatPikpakEntrySize,
     type Crumb,
@@ -117,14 +121,11 @@
   let notice = $state('');
 
   // Explorer state
+  const EXPLORER_PAGE_SIZE = 10;
   let breadcrumbs = $state<Crumb[]>([{ id: '', name: 'Root' }]);
   let entries = $state<DriveEntry[]>([]);
-  let selectedIds = $state<string[]>([]);
   let loadingFiles = $state(false);
   let filesError = $state('');
-  let filterText = $state('');
-  let sizeFilter = $state<SizeFilter>('all');
-  let sortMode = $state<SortMode>('name_asc');
   let explorerSeq = 0;
 
   // Explorer write-action modal state
@@ -244,32 +245,15 @@
       ? `Item: ${downloadTargets[0].name}`
       : `${downloadTargets.length} item dipilih`
   );
-  let selectedEntries = $derived(entries.filter((item) => selectedIds.includes(item.id)));
-  let visibleEntries = $derived(
-    filterAndSortPikpakEntries(entries, filterText, sizeFilter, sortMode)
-  );
-
-  let allVisibleSelected = $derived(
-    visibleEntries.length > 0 && visibleEntries.every((item) => selectedIds.includes(item.id))
-  );
+  let explorerEntries = $derived(entries.map(driveEntryToExplorerEntry));
+  const explorerSelection = createExplorerSelection<DriveEntry>(() => explorerEntries, {
+    initialPageSize: EXPLORER_PAGE_SIZE,
+    initialSortMode: 'name_asc',
+  });
+  let pageEntries = $derived(explorerSelection.pageEntries.map((item) => item.raw!));
+  let selectedEntries = $derived(explorerSelection.selectedEntries.map((item) => item.raw!));
 
   const formatBytes = formatPikpakBytes;
-
-  function toggleSelect(id: string) {
-    selectedIds = selectedIds.includes(id)
-      ? selectedIds.filter((item) => item !== id)
-      : [...selectedIds, id];
-  }
-
-  function toggleSelectAllVisible() {
-    if (allVisibleSelected) {
-      const visibleSet = new Set(visibleEntries.map((item) => item.id));
-      selectedIds = selectedIds.filter((id) => !visibleSet.has(id));
-      return;
-    }
-    const merged = new Set([...selectedIds, ...visibleEntries.map((item) => item.id)]);
-    selectedIds = [...merged];
-  }
 
   function looksLikeNetscapeCookie(raw: string): boolean {
     for (const line of raw.split(/\r?\n/)) {
@@ -713,7 +697,7 @@
       }
       downloadDialogOpen = false;
       downloadTargets = [];
-      selectedIds = [];
+      explorerSelection.clearSelection();
       selectedDetailBatch = null;
       await loadBatches();
     } catch (cause) {
@@ -727,7 +711,7 @@
   async function loadFolder(accountId: string | null, folderId: string) {
     const seq = ++explorerSeq;
     filesError = '';
-    selectedIds = [];
+    explorerSelection.resetForFolderChange();
     if (!accountId) {
       entries = [];
       loadingFiles = false;
@@ -774,7 +758,7 @@
       }
       if (accountChanged) {
         breadcrumbs = [{ id: '', name: 'Root' }];
-        filterText = '';
+        explorerSelection.resetForFolderChange({ clearQuery: true });
       }
       loading = false;
       if (reloadExplorer) {
@@ -789,14 +773,14 @@
   async function openFolder(folder: DriveEntry) {
     if (!activeAccountId) return;
     breadcrumbs = [...breadcrumbs, { id: folder.id, name: folder.name }];
-    filterText = '';
+    explorerSelection.resetForFolderChange({ clearQuery: true });
     await loadFolder(activeAccountId, folder.id);
   }
 
   async function jumpBreadcrumb(index: number) {
     if (!activeAccountId) return;
     breadcrumbs = breadcrumbs.slice(0, index + 1);
-    filterText = '';
+    explorerSelection.resetForFolderChange({ clearQuery: true });
     await loadFolder(activeAccountId, breadcrumbs[breadcrumbs.length - 1]?.id ?? '');
   }
 
@@ -907,7 +891,7 @@
       const count = moveTargets.length;
       moveDialogOpen = false;
       moveTargets = [];
-      selectedIds = [];
+      explorerSelection.clearSelection();
       notice =
         res.status === 'pending'
           ? `Pemindahan ${count} item ke "${destination.name}" diterima dan sedang diproses di server PikPak${res.task_id ? ` (ID tugas: ${res.task_id})` : ''}. Klik Muat ulang setelah beberapa detik.`
@@ -950,7 +934,7 @@
       const count = trashTargets.length;
       trashDialogOpen = false;
       trashTargets = [];
-      selectedIds = [];
+      explorerSelection.clearSelection();
       notice =
         res.status === 'pending'
           ? `Penghapusan ${count} item ke Trash diterima dan sedang diproses di server PikPak${res.task_id ? ` (ID tugas: ${res.task_id})` : ''}. Klik Muat ulang setelah beberapa detik.`
@@ -1054,7 +1038,7 @@
       );
       activeAccountId = res.active_account_id ?? account.id;
       breadcrumbs = [{ id: '', name: 'Root' }];
-      filterText = '';
+      explorerSelection.resetForFolderChange({ clearQuery: true });
       notice = `Akun aktif berpindah ke ${account.label}.`;
       await loadFolder(activeAccountId, '');
     } catch (cause) {
@@ -1168,6 +1152,12 @@
     stopTaskPolling();
   });
 </script>
+
+<svelte:window
+  onpointerup={explorerSelection.stopDragSelect}
+  onpointercancel={explorerSelection.stopDragSelect}
+  onblur={explorerSelection.stopDragSelect}
+/>
 
 <div class="space-y-6">
   <header class="flex flex-wrap items-start justify-between gap-4">
@@ -1552,13 +1542,15 @@
             class="field w-48 text-xs"
             aria-label="Filter nama"
             placeholder="Filter nama di folder ini..."
-            bind:value={filterText}
+            value={explorerSelection.query}
+            oninput={(event) => explorerSelection.setQuery(event.currentTarget.value)}
             disabled={!activeAccountId}
           />
           <select
             class="field w-40 text-xs"
             aria-label="Filter ukuran"
-            bind:value={sizeFilter}
+            value={explorerSelection.sizeFilter}
+            onchange={(event) => explorerSelection.setSizeFilter(event.currentTarget.value as SizeFilter)}
             disabled={!activeAccountId}
           >
             <option value="all">Semua ukuran</option>
@@ -1569,7 +1561,8 @@
           <select
             class="field w-44 text-xs"
             aria-label="Urutkan"
-            bind:value={sortMode}
+            value={explorerSelection.sortMode}
+            onchange={(event) => explorerSelection.setSortMode(event.currentTarget.value as SortMode)}
             disabled={!activeAccountId}
           >
             <option value="name_asc">Nama A–Z</option>
@@ -1634,73 +1627,46 @@
         </p>
       {/if}
 
-      {#if selectedEntries.length > 0}
-        <div
-          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50/60 px-3 py-2 text-xs dark:border-sky-800 dark:bg-sky-950/30"
-        >
-          <span class="font-bold">{selectedEntries.length} item dipilih</span>
-          <div class="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              class="button primary text-xs"
-              disabled={!canTrashDrive}
-              title={trashDisabledReason || 'Unduh item terpilih ke Worker lalu hapus ke Trash'}
-              onclick={() => openDownloadDialog(selectedEntries)}
-            >
-              <Download size={14} /> Unduh terpilih ({selectedEntries.length})
-            </button>
-            <button
-              type="button"
-              class="button text-xs"
-              disabled={!canWriteDrive}
-              title={writeDisabledReason || 'Pindahkan item terpilih'}
-              onclick={() => openMoveDialog(selectedEntries)}
-            >
-              <FolderInput size={14} /> Pindahkan ({selectedEntries.length})
-            </button>
-            <button
-              type="button"
-              class="button text-xs text-rose-700 dark:text-rose-300"
-              disabled={!canTrashDrive}
-              title={trashDisabledReason || 'Pindahkan item terpilih ke Trash'}
-              onclick={() => openTrashDialog(selectedEntries)}
-            >
-              <Trash2 size={14} /> Hapus ke Trash ({selectedEntries.length})
-            </button>
-            <button
-              type="button"
-              class="button text-xs"
-              onclick={() => {
-                selectedIds = [];
-              }}
-            >
-              Bersihkan pilihan
-            </button>
-          </div>
-        </div>
-      {/if}
-
       {#if !activeAccountId}
         <p class="muted text-sm">Belum ada akun PikPak aktif.</p>
       {:else if loadingFiles}
         <p class="muted text-sm">Memuat isi folder…</p>
-      {:else if !visibleEntries.length}
+      {:else if !explorerSelection.visibleEntries.length}
         <p class="muted text-sm">
-          {filterText.trim() || sizeFilter !== 'all'
+          {explorerSelection.query.trim() || explorerSelection.sizeFilter !== 'all'
             ? 'Tidak ada item yang cocok dengan filter.'
             : 'Folder ini kosong.'}
         </p>
       {:else}
+        <ExplorerPagination
+          pagination={explorerSelection.pagination}
+          showJumpToPage
+          testId="pikpak-explorer-pagination"
+          onpagechange={explorerSelection.setPage}
+        />
+
+        <ExplorerSelectionToolbar
+          pageSelectableCount={explorerSelection.pageSelectableEntries.length}
+          allMatchingCount={explorerSelection.selectableEntries.length}
+          allPageSelected={explorerSelection.allPageSelected}
+          allMatchingSelected={explorerSelection.allVisibleSelected}
+          ontogglepage={explorerSelection.toggleSelectCurrentPage}
+          ontoggleall={explorerSelection.toggleSelectAllMatching}
+        />
+
         <div class="overflow-x-auto">
-          <table class="w-full text-left text-sm">
+          <table
+            class="w-full text-left text-sm"
+            class:select-none={explorerSelection.dragging}
+          >
             <thead class="muted border-b border-[var(--line)] text-xs">
               <tr>
                 <th class="w-8 py-2 pr-2">
                   <input
                     type="checkbox"
                     aria-label="Pilih semua item"
-                    checked={allVisibleSelected}
-                    onchange={toggleSelectAllVisible}
+                    checked={explorerSelection.allPageSelected}
+                    onclick={explorerSelection.toggleSelectCurrentPage}
                   />
                 </th>
                 <th class="py-2 pr-3">Nama</th>
@@ -1710,14 +1676,23 @@
               </tr>
             </thead>
             <tbody class="divide-y divide-[var(--line)]">
-              {#each visibleEntries as entry (entry.id)}
-                <tr>
+              {#each pageEntries as entry (entry.id)}
+                {@const isSelected = explorerSelection.isSelected(entry.id)}
+                <tr
+                  data-testid="pikpak-explorer-row"
+                  data-selected={isSelected ? 'true' : 'false'}
+                  class="transition-colors {isSelected
+                    ? 'bg-sky-50/75 dark:bg-sky-950/35'
+                    : 'hover:bg-[var(--panel)]'}"
+                  onpointerdown={(event) => explorerSelection.handleRowPointerDown(entry.id, event)}
+                  onpointerenter={() => explorerSelection.handleRowPointerEnter(entry.id)}
+                >
                   <td class="py-2.5 pr-2">
                     <input
                       type="checkbox"
                       aria-label="Pilih {entry.name}"
-                      checked={selectedIds.includes(entry.id)}
-                      onchange={() => toggleSelect(entry.id)}
+                      checked={isSelected}
+                      onclick={(event) => explorerSelection.handleCheckboxClick(entry.id, event)}
                     />
                   </td>
                   <td class="py-2.5 pr-3">
@@ -1794,6 +1769,43 @@
           </table>
         </div>
       {/if}
+
+      <ExplorerSelectionBar
+        summary={explorerSelection.selectionSummary}
+        testId="pikpak-explorer-selection-bar"
+        clearLabel="Bersihkan pilihan"
+        onclear={explorerSelection.clearSelection}
+      >
+        {#snippet actions()}
+          <button
+            type="button"
+            class="button primary px-2.5 py-1 text-xs"
+            disabled={!canTrashDrive}
+            title={trashDisabledReason || 'Unduh item terpilih ke Worker lalu hapus ke Trash'}
+            onclick={() => openDownloadDialog(selectedEntries)}
+          >
+            <Download size={14} /> Unduh terpilih ({selectedEntries.length})
+          </button>
+          <button
+            type="button"
+            class="button px-2.5 py-1 text-xs"
+            disabled={!canWriteDrive}
+            title={writeDisabledReason || 'Pindahkan item terpilih'}
+            onclick={() => openMoveDialog(selectedEntries)}
+          >
+            <FolderInput size={14} /> Pindahkan ({selectedEntries.length})
+          </button>
+          <button
+            type="button"
+            class="button px-2.5 py-1 text-xs text-rose-700 dark:text-rose-300"
+            disabled={!canTrashDrive}
+            title={trashDisabledReason || 'Pindahkan item terpilih ke Trash'}
+            onclick={() => openTrashDialog(selectedEntries)}
+          >
+            <Trash2 size={14} /> Hapus ke Trash ({selectedEntries.length})
+          </button>
+        {/snippet}
+      </ExplorerSelectionBar>
     </section>
   {/if}
 

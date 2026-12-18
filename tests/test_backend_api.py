@@ -6760,6 +6760,133 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(invalid_cpu.status_code, 422, invalid_cpu.text)
         self.assertEqual(invalid_cpu.json()["error"]["code"], "UTILITY_VIDEO_OPTIONS_INVALID")
 
+    def test_utility_per_job_size_and_compress_password_overrides(self):
+        self.utility_settings.set("move_size", "4g")
+        self.utility_settings.set("compress_size", "4g")
+        self.utility_settings.set("compress_password", "saved-default-pass")
+        headers = self.login()
+
+        # 1. Pindah with move_size override does not mutate saved defaults.
+        pindah_override = self.client.post(
+            "/api/v1/utility/jobs",
+            headers=headers,
+            json={
+                "utility": "pindah",
+                "folders": ["/workspace/biasa-1"],
+                "worker": "local",
+                "move_size": "750m",
+            },
+        )
+        self.assertEqual(pindah_override.status_code, 200, pindah_override.text)
+        worker_payload = self.dispatcher.commands[-1][1]["payload"]
+        self.assertEqual(worker_payload["settings"]["move_size"], "750m")
+        self.assertEqual(self.utility_settings.get()["move_size"], "4g")
+
+        # 2. Pindah with blank move_size falls back to saved default.
+        pindah_default = self.client.post(
+            "/api/v1/utility/jobs",
+            headers=headers,
+            json={
+                "utility": "pindah",
+                "folders": ["/workspace/biasa-2"],
+                "worker": "local",
+                "move_size": "   ",
+            },
+        )
+        self.assertEqual(pindah_default.status_code, 200, pindah_default.text)
+        worker_payload = self.dispatcher.commands[-1][1]["payload"]
+        self.assertEqual(worker_payload["settings"]["move_size"], "4g")
+
+        # 3. Compress with compress_size + compress_password overrides; secrets redacted in public job.
+        compress_override = self.client.post(
+            "/api/v1/utility/jobs",
+            headers=headers,
+            json={
+                "utility": "compress",
+                "folders": ["/workspace/biasa-3"],
+                "worker": "local",
+                "compress_size": "1.5g",
+                "compress_password": "override-secret-99",
+            },
+        )
+        self.assertEqual(compress_override.status_code, 200, compress_override.text)
+        worker_payload = self.dispatcher.commands[-1][1]["payload"]
+        self.assertEqual(worker_payload["settings"]["compress_size"], "1.5g")
+        self.assertEqual(worker_payload["settings"]["compress_password"], "override-secret-99")
+        self.assertEqual(self.utility_settings.get()["compress_size"], "4g")
+        self.assertEqual(self.utility_settings.get()["compress_password"], "saved-default-pass")
+        self.assertNotIn("override-secret-99", compress_override.text)
+        self.assertNotIn("saved-default-pass", compress_override.text)
+        self.assertEqual(
+            compress_override.json()["payload"]["settings"]["compress_password"], "***"
+        )
+        detail = self.client.get(
+            f"/api/v1/jobs/{compress_override.json()['id']}", headers=headers
+        )
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertNotIn("override-secret-99", detail.text)
+        self.assertEqual(detail.json()["payload"]["settings"]["compress_password"], "***")
+
+        # 4. Compress with blank overrides falls back to saved defaults (no way to disable default password).
+        compress_default = self.client.post(
+            "/api/v1/utility/jobs",
+            headers=headers,
+            json={
+                "utility": "compress",
+                "folders": ["/workspace/biasa-4"],
+                "worker": "local",
+                "compress_size": "",
+                "compress_password": "   ",
+            },
+        )
+        self.assertEqual(compress_default.status_code, 200, compress_default.text)
+        worker_payload = self.dispatcher.commands[-1][1]["payload"]
+        self.assertEqual(worker_payload["settings"]["compress_size"], "4g")
+        self.assertEqual(worker_payload["settings"]["compress_password"], "saved-default-pass")
+        self.assertNotIn("saved-default-pass", compress_default.text)
+
+        # 5. Extract keeps existing optional password behavior and redacts it.
+        extract_pw = self.client.post(
+            "/api/v1/utility/jobs",
+            headers=headers,
+            json={
+                "utility": "extract",
+                "folders": ["/workspace/biasa-5"],
+                "worker": "local",
+                "password": "extract-only-pw",
+            },
+        )
+        self.assertEqual(extract_pw.status_code, 200, extract_pw.text)
+        self.assertEqual(
+            self.dispatcher.commands[-1][1]["payload"]["password"], "extract-only-pw"
+        )
+        self.assertNotIn("extract-only-pw", extract_pw.text)
+        self.assertEqual(extract_pw.json()["payload"]["password"], "***")
+
+        # 6. Validation constraints and utility-type scoping.
+        invalid_cases = [
+            {"utility": "pindah", "move_size": "not-a-size"},
+            {"utility": "compress", "compress_size": "4"},
+            {"utility": "compress", "compress_password": "short"},
+            {"utility": "compress", "compress_password": "x" * 129},
+            {"utility": "pindah", "compress_size": "500m"},
+            {"utility": "pindah", "compress_password": "valid-pass-123"},
+            {"utility": "compress", "move_size": "500m"},
+            {"utility": "extract", "move_size": "500m"},
+            {"utility": "extract", "compress_size": "500m"},
+            {"utility": "extract", "compress_password": "valid-pass-123"},
+        ]
+        for case in invalid_cases:
+            response = self.client.post(
+                "/api/v1/utility/jobs",
+                headers=headers,
+                json={"folders": ["/workspace/biasa"], "worker": "local", **case},
+            )
+            self.assertEqual(response.status_code, 422, f"{case}: {response.text}")
+            if "compress_password" in case:
+                self.assertNotIn(case["compress_password"], response.text)
+
+
     def test_context_checker_does_not_use_catalog_as_a_profile_worker_gate(self):
         headers = self.login()
         self.workers.values["remote-1"] = {"url": "http://remote", "token": "secret"}

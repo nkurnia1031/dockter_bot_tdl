@@ -170,6 +170,16 @@ class TeraBoxShareServiceTests(unittest.TestCase):
         )
         self.assertEqual(
             [(item["file_id"], item["relative_dir"]) for item in prepared["items"]],
+            [("root-file", ""), ("nested-file", "Nested")],
+        )
+        prepared_with_root = self.service.prepare_download_manifest(
+            "1ShareKey",
+            pass_code="secret-passcode",
+            selections=[{"id": "folder", "kind": "drive#folder", "name": "Folder", "path": "/Folder"}],
+            include_share_root=True,
+        )
+        self.assertEqual(
+            [(item["file_id"], item["relative_dir"]) for item in prepared_with_root["items"]],
             [("root-file", "Folder"), ("nested-file", "Folder/Nested")],
         )
         self.assertEqual(prepared["context"]["files"]["nested-file"]["parent_id"], "/Folder/Nested")
@@ -302,8 +312,21 @@ class TeraBoxClientTests(unittest.TestCase):
                 ],
             )
             by_name = {item["file_name"]: item for item in manifest["items"]}
-            self.assertEqual(by_name["sibling.bin"]["relative_dir"], "A/B")
-            self.assertEqual(by_name["child.bin"]["relative_dir"], "A/B/Sub")
+            self.assertEqual(by_name["sibling.bin"]["relative_dir"], "B")
+            self.assertEqual(by_name["child.bin"]["relative_dir"], "B/Sub")
+
+            manifest_with_root = service.prepare_download_manifest(
+                share_id="1ShareKey",
+                pass_code="",
+                selections=[
+                    {"id": "10", "kind": "drive#file", "path": "/A/B/sibling.bin"},
+                    {"id": "11", "kind": "drive#folder", "path": "/A/B/Sub"},
+                ],
+                include_share_root=True,
+            )
+            by_name_with_root = {item["file_name"]: item for item in manifest_with_root["items"]}
+            self.assertEqual(by_name_with_root["sibling.bin"]["relative_dir"], "A/B")
+            self.assertEqual(by_name_with_root["child.bin"]["relative_dir"], "A/B/Sub")
 
     def test_parse_terabox_share_url_strips_trailing_ellipsis_and_uses_canonical_url(self) -> None:
         from tme3bot.terabox import parse_terabox_share_url
@@ -688,6 +711,174 @@ class TeraBoxClientTests(unittest.TestCase):
         self.assertEqual(summaries["s-done"]["status"], "succeeded")
         self.assertEqual(summaries["s-done"]["label"], "Sudah diunduh")
         self.assertTrue(summaries["s-done"]["downloaded"])
+
+    def test_prepare_download_manifest_optional_share_root_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = SqliteTeraBoxSessionStore(Path(temp_dir) / "storage.db", Path(temp_dir) / "terabox.key")
+            store.save("ndus=valid-session-value")
+            api = FakeTeraBoxApi()
+            api.responses = {
+                "": {
+                    "items": [
+                        {"id": "top-file", "kind": "drive#file", "name": "top.mp4", "size": 100, "path": "/top.mp4"},
+                        {"id": "root-dir", "kind": "drive#folder", "name": "RootFolder", "size": 0, "path": "/RootFolder"},
+                    ]
+                },
+                "/RootFolder": {
+                    "items": [
+                        {"id": "direct-child", "kind": "drive#file", "name": "direct.mp4", "size": 200, "path": "/RootFolder/direct.mp4"},
+                        {"id": "sub-dir", "kind": "drive#folder", "name": "SubA", "size": 0, "path": "/RootFolder/SubA"},
+                        {"id": "empty-sub", "kind": "drive#folder", "name": "EmptySub", "size": 0, "path": "/RootFolder/EmptySub"},
+                    ]
+                },
+                "/RootFolder/SubA": {
+                    "items": [
+                        {"id": "nested-file", "kind": "drive#file", "name": "file.mp4", "size": 300, "path": "/RootFolder/SubA/file.mp4"},
+                    ]
+                },
+                "/RootFolder/EmptySub": {"items": []},
+            }
+            service = TeraBoxShareService(store, api)
+
+            # 1. Top-level file stays at root in both modes
+            for include_root in (False, True):
+                res = service.prepare_download_manifest(
+                    "1ShareKey",
+                    selections=[{"id": "top-file", "kind": "drive#file", "path": "/top.mp4"}],
+                    include_share_root=include_root,
+                )
+                self.assertEqual(res["items"][0]["relative_dir"], "")
+
+            # 2. Nested file preserves SubA when root omitted, RootFolder/SubA when included
+            nested_omitted = service.prepare_download_manifest(
+                "1ShareKey",
+                selections=[{"id": "nested-file", "kind": "drive#file", "path": "/RootFolder/SubA/file.mp4"}],
+            )
+            self.assertEqual(nested_omitted["items"][0]["relative_dir"], "SubA")
+            nested_included = service.prepare_download_manifest(
+                "1ShareKey",
+                selections=[{"id": "nested-file", "kind": "drive#file", "path": "/RootFolder/SubA/file.mp4"}],
+                include_share_root=True,
+            )
+            self.assertEqual(nested_included["items"][0]["relative_dir"], "RootFolder/SubA")
+
+            # 3. Selected root folder expands children and empty subfolders consistently
+            folder_omitted = service.prepare_download_manifest(
+                "1ShareKey",
+                selections=[{"id": "root-dir", "kind": "drive#folder", "name": "RootFolder", "path": "/RootFolder"}],
+            )
+            self.assertEqual(
+                [(item["file_id"], item["relative_dir"]) for item in folder_omitted["items"]],
+                [("direct-child", ""), ("nested-file", "SubA")],
+            )
+            self.assertEqual(folder_omitted["empty_dirs"], ["EmptySub"])
+
+            folder_included = service.prepare_download_manifest(
+                "1ShareKey",
+                selections=[{"id": "root-dir", "kind": "drive#folder", "name": "RootFolder", "path": "/RootFolder"}],
+                include_share_root=True,
+            )
+            self.assertEqual(
+                [(item["file_id"], item["relative_dir"]) for item in folder_included["items"]],
+                [("direct-child", "RootFolder"), ("nested-file", "RootFolder/SubA")],
+            )
+            self.assertEqual(folder_included["empty_dirs"], ["RootFolder/EmptySub"])
+
+    def test_terabox_schema_and_control_plane_propagate_include_share_root_including_retry(self) -> None:
+        from types import SimpleNamespace
+        from tme3bot.api.schemas import TeraBoxShareDownloadRequest
+        from tme3bot.application.pikpak_jobs import (
+            retry_pikpak_download_job,
+            submit_terabox_share_download_job,
+        )
+        from tme3bot.infrastructure.job_store import SqliteJobRepository
+
+        req_default = TeraBoxShareDownloadRequest(
+            share_id="1ShareKey",
+            worker="bot.utama.naufix.space",
+            directory="/workspace/aria2",
+            selections=[
+                {"id": "10", "kind": "drive#file", "name": "file.mp4", "size": 100, "path": "/RootFolder/SubA/file.mp4"}
+            ],
+        )
+        self.assertFalse(req_default.include_share_root)
+
+        req_true = TeraBoxShareDownloadRequest(
+            share_id="1ShareKey",
+            worker="bot.utama.naufix.space",
+            directory="/workspace/aria2",
+            selections=[
+                {"id": "10", "kind": "drive#file", "name": "file.mp4", "size": 100, "path": "/RootFolder/SubA/file.mp4"}
+            ],
+            include_share_root=True,
+        )
+        self.assertTrue(req_true.include_share_root)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "storage.db"
+            job_store = SqliteJobRepository(db_path)
+            tb_store = SqliteTeraBoxSessionStore(db_path, Path(temp_dir) / "terabox.key")
+            tb_store.save("ndus=valid-session-value")
+            api = FakeTeraBoxApi()
+            api.responses = {
+                "/RootFolder/SubA": {
+                    "items": [
+                        {"id": "10", "kind": "drive#file", "name": "file.mp4", "size": 100, "path": "/RootFolder/SubA/file.mp4"}
+                    ]
+                }
+            }
+            service = TeraBoxShareService(tb_store, api)
+            ctx = SimpleNamespace(control_plane=SimpleNamespace(jobs=job_store), terabox_share_service=service)
+            actor = SimpleNamespace(profile="default", telegram_user_id=1234)
+            dispatched: list[dict] = []
+
+            def fake_dispatch(_ctx, worker, action, payload, **_kwargs):
+                dispatched.append({"worker": worker, "action": action, "payload": payload})
+                return {"items": payload.get("items", [])}
+
+            # Default omits root segment
+            default_res = submit_terabox_share_download_job(
+                ctx,
+                actor=actor,
+                share_id="1ShareKey",
+                pass_code="",
+                selections=[{"id": "10", "kind": "drive#file", "name": "file.mp4", "size": 100, "path": "/RootFolder/SubA/file.mp4"}],
+                worker_name="bot.utama.naufix.space",
+                directory="/workspace/aria2",
+                dispatch_fn=fake_dispatch,
+                service=service,
+                run_inline=True,
+            )
+            self.assertEqual(dispatched[-1]["payload"]["items"][0]["relative_dir"], "SubA")
+            self.assertFalse(job_store.get(default_res["job_id"]).payload["include_share_root"])
+
+            # include_share_root=True fails first, then retry preserves include_share_root=True
+            api.error = TeraBoxUpstreamError("verification_required")
+            failed_res = submit_terabox_share_download_job(
+                ctx,
+                actor=actor,
+                share_id="1ShareKey",
+                pass_code="",
+                selections=[{"id": "10", "kind": "drive#file", "name": "file.mp4", "size": 100, "path": "/RootFolder/SubA/file.mp4"}],
+                worker_name="bot.utama.naufix.space",
+                directory="/workspace/aria2",
+                include_share_root=True,
+                dispatch_fn=fake_dispatch,
+                service=service,
+                run_inline=True,
+            )
+            self.assertTrue(job_store.get(failed_res["job_id"]).payload["include_share_root"])
+
+            api.error = None
+            retry_pikpak_download_job(
+                ctx,
+                job_id=failed_res["job_id"],
+                actor=actor,
+                dispatch_fn=fake_dispatch,
+                terabox_service=service,
+                run_inline=True,
+            )
+            self.assertEqual(dispatched[-1]["payload"]["items"][0]["relative_dir"], "RootFolder/SubA")
 
 
 if __name__ == "__main__":

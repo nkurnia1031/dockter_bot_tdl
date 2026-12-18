@@ -1,23 +1,29 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, post } from '$lib/api';
-  import { formatBytes } from '$lib/presentation';
+  import ExplorerPagination from '$lib/components/ExplorerPagination.svelte';
+  import ExplorerSelectionBar from '$lib/components/ExplorerSelectionBar.svelte';
+  import ExplorerSelectionToolbar from '$lib/components/ExplorerSelectionToolbar.svelte';
+  import type { ExplorerSizeFilter, ExplorerSortMode } from '$lib/explorer-selection';
+  import { createExplorerSelection } from '$lib/explorer-selection.svelte';
   import { rcloneTypeLabel } from '$lib/rclone-utils';
+  import {
+    formatTransferEntrySize,
+    resolveTransferItemSize,
+    transferItemToExplorerEntry,
+    type TransferBrowserItem,
+    type TransferEndpointKind,
+  } from '$lib/storage-transfer-utils';
   import { ArrowRight, ArrowUp, File, Folder, Plus, RefreshCw, Send, Trash2 } from '@lucide/svelte';
 
-  type EndpointKind = 'rclone' | 'workspace' | 'telegram';
+  const SOURCE_PAGE_SIZE = 10;
+  const SOURCE_PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
+  const REMOTE_FETCH_LIMIT = 200;
+  const MAX_FETCH_PAGES = 100;
+
+  type EndpointKind = TransferEndpointKind;
   type RcloneRemote = { name: string; type: string };
-  type BrowserItem = {
-    key: string;
-    name: string;
-    path: string;
-    is_dir: boolean;
-    size: number;
-    item_id?: number | null;
-    folder_id?: number | null;
-    folder_path?: string;
-    keywords?: string;
-  };
+  type BrowserItem = TransferBrowserItem;
   type EndpointDescriptor =
     | { kind: 'rclone'; remote: string; path: string; provider?: string; label: string }
     | { kind: 'workspace'; worker: string; path: string; label: string }
@@ -54,7 +60,6 @@
   let srcItems = $state<BrowserItem[]>([]);
   let srcLoading = $state(false);
   let srcError = $state('');
-  let selectedSourceKeys = $state<string[]>([]);
 
   // Destination Explorer state
   let dstKind = $state<EndpointKind>('rclone');
@@ -79,9 +84,23 @@
   let submitNotice = $state('');
   let submitError = $state('');
 
-  const selectedSourceItems = $derived(
-    srcItems.filter((item) => selectedSourceKeys.includes(item.key))
-  );
+  const sourceExplorerEntries = $derived(srcItems.map(transferItemToExplorerEntry));
+  const sourceSelection = createExplorerSelection<BrowserItem>(() => sourceExplorerEntries, {
+    initialPageSize: SOURCE_PAGE_SIZE,
+    initialSortMode: 'name_asc',
+    canInteract: () => !srcLoading,
+  });
+  const sourcePageItems = $derived(sourceSelection.pageEntries.map((entry) => entry.raw!));
+  const selectedSourceItems = $derived(sourceSelection.selectedEntries.map((entry) => entry.raw!));
+
+  let lastSelectionSignature = '';
+  $effect(() => {
+    const signature = sourceSelection.selectedIds.join('\u0000');
+    if (signature !== lastSelectionSignature) {
+      lastSelectionSignature = signature;
+      preview = null;
+    }
+  });
 
   const pinnedWorkspaceWorker = $derived.by(() => {
     if (srcKind === 'workspace' && srcWorker) return srcWorker;
@@ -175,65 +194,163 @@
   ): Promise<BrowserItem[]> {
     if (kind === 'rclone') {
       if (!remote) return [];
-      const params = new URLSearchParams({ remote, path, limit: '100', offset: '0' });
-      if (workerName || defaultWorker) params.set('worker', workerName || defaultWorker);
-      const res = await api<{ items?: Record<string, any>[] }>(`/storage/rclone/browser?${params.toString()}`);
-      return (res.items || []).map((entry, idx) => ({
-        key: `rc:${entry.path}:${entry.id || ''}:${idx}`,
-        name: String(entry.name || entry.path || ''),
-        path: String(entry.path || ''),
-        is_dir: Boolean(entry.is_dir),
-        size: Number(entry.size || 0),
-      }));
+      const collected: BrowserItem[] = [];
+      let offset = 0;
+      for (let pageIdx = 0; pageIdx < MAX_FETCH_PAGES; pageIdx += 1) {
+        const params = new URLSearchParams({
+          remote,
+          path,
+          limit: String(REMOTE_FETCH_LIMIT),
+          offset: String(offset),
+        });
+        if (workerName || defaultWorker) params.set('worker', workerName || defaultWorker);
+        const res = await api<{
+          items?: Record<string, any>[];
+          total?: number;
+          limit?: number;
+        }>(`/storage/rclone/browser?${params.toString()}`);
+        const batch = Array.isArray(res.items) ? res.items : [];
+        for (let idx = 0; idx < batch.length; idx += 1) {
+          const entry = batch[idx];
+          const isDir = Boolean(entry.is_dir);
+          const sizeMeta = resolveTransferItemSize(entry, isDir);
+          collected.push({
+            key: `rc:${entry.path}:${entry.id || ''}:${offset + idx}`,
+            name: String(entry.name || entry.path || ''),
+            path: String(entry.path || ''),
+            is_dir: isDir,
+            ...sizeMeta,
+            modified_at: entry.updated_at ?? entry.modified_at ?? null,
+          });
+        }
+        if (batch.length === 0) break;
+        offset += batch.length;
+        const total = typeof res.total === 'number' && Number.isFinite(res.total) ? res.total : null;
+        if (total !== null) {
+          if (offset >= total) break;
+        } else {
+          const effectiveLimit =
+            typeof res.limit === 'number' && res.limit > 0 ? res.limit : REMOTE_FETCH_LIMIT;
+          if (batch.length < effectiveLimit) break;
+        }
+      }
+      return collected;
     }
     if (kind === 'workspace') {
       if (!workerName) return [];
       const targetPath = path || '/workspace';
       const params = new URLSearchParams({ worker: workerName, path: targetPath });
       const res = await api<{ items?: Record<string, any>[] }>(`/utility/tree?${params.toString()}`);
-      return (res.items || []).map((entry, idx) => ({
-        key: `ws:${entry.path}:${idx}`,
-        name: String(entry.name || ''),
-        path: String(entry.path || ''),
-        is_dir: entry.kind === 'directory' || Boolean(entry.is_dir),
-        size: Number(entry.size || 0),
-      }));
+      return (res.items || []).map((entry, idx) => {
+        const isDir = entry.kind === 'directory' || Boolean(entry.is_dir);
+        const sizeMeta = resolveTransferItemSize(entry, isDir);
+        return {
+          key: `ws:${entry.path}:${idx}`,
+          name: String(entry.name || ''),
+          path: String(entry.path || ''),
+          is_dir: isDir,
+          ...sizeMeta,
+          modified_at: entry.modified_at ?? entry.updated_at ?? null,
+          file_count: typeof entry.files === 'number' ? entry.files : null,
+          folder_count: typeof entry.directories === 'number' ? entry.directories : null,
+        };
+      });
     }
-    // Telegram Storage
-    const params = new URLSearchParams({ scope: 'current' });
-    if (tgFolderId !== null) params.set('folder_id', String(tgFolderId));
-    const res = await api<{ folders?: Record<string, any>[]; items?: Record<string, any>[] }>(`/storage/browser?${params.toString()}`);
-    const folderItems: BrowserItem[] = (res.folders || []).map((f, idx) => ({
-      key: `tg:dir:${f.id}:${idx}`,
-      name: String(f.name || ''),
-      path: String(f.path || f.name || ''),
-      is_dir: true,
-      size: Number(f.size_bytes || 0),
-      folder_id: Number(f.id),
-      folder_path: String(f.path || f.name || ''),
-    }));
-    const fileItems: BrowserItem[] = (res.items || []).map((it, idx) => ({
-      key: `tg:file:${it.id}:${idx}`,
-      name: String(it.display_name || it.original_name || `item-${it.id}`),
-      path: tgFolderPath ? `${tgFolderPath}/${it.display_name || it.original_name}` : String(it.display_name || it.original_name || ''),
-      is_dir: false,
-      size: Number(it.file_size || 0),
-      item_id: Number(it.id),
-      folder_id: it.folder_id ?? tgFolderId,
-      folder_path: String(it.folder || tgFolderPath || ''),
-      keywords: String(it.keywords || ''),
-    }));
+    // Telegram Storage: paginate through all folders and items in current folder
+    const folderItems: BrowserItem[] = [];
+    const fileItems: BrowserItem[] = [];
+    const seenFolderIds = new Set<number>();
+    const seenItemIds = new Set<number>();
+    let offset = 0;
+    for (let pageIdx = 0; pageIdx < MAX_FETCH_PAGES; pageIdx += 1) {
+      const params = new URLSearchParams({
+        scope: 'current',
+        limit: String(REMOTE_FETCH_LIMIT),
+        offset: String(offset),
+      });
+      if (tgFolderId !== null) params.set('folder_id', String(tgFolderId));
+      const res = await api<{
+        folders?: Record<string, any>[];
+        items?: Record<string, any>[];
+        total_folders?: number;
+        total_items?: number;
+      }>(`/storage/browser?${params.toString()}`);
+      const batchFolders = Array.isArray(res.folders) ? res.folders : [];
+      const batchItems = Array.isArray(res.items) ? res.items : [];
+
+      for (let idx = 0; idx < batchFolders.length; idx += 1) {
+        const f = batchFolders[idx];
+        const folderId = Number(f.id);
+        if (Number.isFinite(folderId) && seenFolderIds.has(folderId)) continue;
+        if (Number.isFinite(folderId)) seenFolderIds.add(folderId);
+        const sizeMeta = resolveTransferItemSize(f, true);
+        folderItems.push({
+          key: `tg:dir:${f.id}:${folderItems.length}`,
+          name: String(f.name || ''),
+          path: String(f.path || f.name || ''),
+          is_dir: true,
+          ...sizeMeta,
+          modified_at: f.updated_at ?? null,
+          folder_id: Number.isFinite(folderId) ? folderId : null,
+          folder_path: String(f.path || f.name || ''),
+          file_count: typeof f.file_count === 'number' ? f.file_count : null,
+          folder_count: typeof f.folder_count === 'number' ? f.folder_count : null,
+        });
+      }
+
+      for (let idx = 0; idx < batchItems.length; idx += 1) {
+        const it = batchItems[idx];
+        const itemId = Number(it.id);
+        if (Number.isFinite(itemId) && seenItemIds.has(itemId)) continue;
+        if (Number.isFinite(itemId)) seenItemIds.add(itemId);
+        const sizeMeta = resolveTransferItemSize(it, false);
+        const displayName = String(it.display_name || it.original_name || `item-${it.id}`);
+        fileItems.push({
+          key: `tg:file:${it.id}:${fileItems.length}`,
+          name: displayName,
+          path: tgFolderPath ? `${tgFolderPath}/${displayName}` : displayName,
+          is_dir: false,
+          ...sizeMeta,
+          modified_at: it.updated_at ?? null,
+          item_id: Number.isFinite(itemId) ? itemId : null,
+          folder_id: it.folder_id ?? tgFolderId,
+          folder_path: String(it.folder || tgFolderPath || ''),
+          keywords: String(it.keywords || ''),
+        });
+      }
+
+      const step = Math.max(batchFolders.length, batchItems.length);
+      if (step === 0) break;
+      const totalFolders =
+        typeof res.total_folders === 'number' && Number.isFinite(res.total_folders)
+          ? res.total_folders
+          : null;
+      const totalItems =
+        typeof res.total_items === 'number' && Number.isFinite(res.total_items)
+          ? res.total_items
+          : null;
+      const moreFolders =
+        totalFolders !== null
+          ? folderItems.length < totalFolders && batchFolders.length > 0
+          : batchFolders.length >= REMOTE_FETCH_LIMIT;
+      const moreItems =
+        totalItems !== null
+          ? fileItems.length < totalItems && batchItems.length > 0
+          : batchItems.length >= REMOTE_FETCH_LIMIT;
+      if (!moreFolders && !moreItems) break;
+      offset += step;
+    }
     return [...folderItems, ...fileItems];
   }
 
   let srcLoadGeneration = 0;
   let dstLoadGeneration = 0;
 
-  async function loadSourcePane() {
+  async function loadSourcePane(options?: { clearQuery?: boolean }) {
     const reqId = ++srcLoadGeneration;
     srcLoading = true;
     srcError = '';
-    selectedSourceKeys = [];
+    sourceSelection.resetForFolderChange({ clearQuery: options?.clearQuery });
     try {
       const next = await fetchPaneItems(srcKind, srcRemote, srcWorker, srcPath, srcTelegramFolderId, srcTelegramFolderPath);
       if (reqId !== srcLoadGeneration) return;
@@ -269,9 +386,8 @@
     srcPath = next === 'workspace' ? '/workspace' : '';
     srcTelegramFolderId = null;
     srcTelegramFolderPath = '';
-    selectedSourceKeys = [];
     preview = null;
-    void loadSourcePane();
+    void loadSourcePane({ clearQuery: true });
   }
 
   function switchDstKind(next: EndpointKind) {
@@ -295,7 +411,7 @@
         srcTelegramFolderId = null;
         srcTelegramFolderPath = parts.slice(0, -1).join('/');
       }
-      void loadSourcePane();
+      void loadSourcePane({ clearQuery: true });
     } else {
       if (dstKind === 'workspace') {
         const parts = (dstPath || '/workspace').split('/').filter(Boolean);
@@ -321,7 +437,7 @@
       } else {
         srcPath = item.path;
       }
-      void loadSourcePane();
+      void loadSourcePane({ clearQuery: true });
     } else {
       if (dstKind === 'telegram') {
         dstTelegramFolderId = item.folder_id ?? null;
@@ -331,15 +447,6 @@
       }
       void loadDestPane();
     }
-  }
-
-  function toggleSourceItem(key: string) {
-    if (selectedSourceKeys.includes(key)) {
-      selectedSourceKeys = selectedSourceKeys.filter((k) => k !== key);
-    } else {
-      selectedSourceKeys = [...selectedSourceKeys, key];
-    }
-    preview = null;
   }
 
   function addCurrentDestination() {
@@ -374,7 +481,7 @@
         name: it.name,
         display_name: it.name,
         is_dir: it.is_dir,
-        size: it.size,
+        size: it.size ?? 0,
         ...(it.item_id != null ? { item_id: it.item_id } : {}),
         ...(it.folder_id != null ? { folder_id: it.folder_id } : {}),
         ...(it.folder_path ? { folder_path: it.folder_path } : {}),
@@ -422,7 +529,7 @@
       const payload = mode === 'sync' ? { ...body, sync_confirmed: true } : body;
       const job = await post<{ id: string; worker: string }>('/storage/transfer/jobs', payload);
       submitNotice = `Job transfer #${String(job.id).slice(0, 8)} dikirim ke ${job.worker}.`;
-      selectedSourceKeys = [];
+      sourceSelection.clearSelection();
       syncConfirmed = false;
       preview = null;
       if (typeof window !== 'undefined') {
@@ -440,6 +547,12 @@
   });
 </script>
 
+<svelte:window
+  onpointerup={sourceSelection.stopDragSelect}
+  onpointercancel={sourceSelection.stopDragSelect}
+  onblur={sourceSelection.stopDragSelect}
+/>
+
 <section class="space-y-4">
   <div class="grid gap-4 lg:grid-cols-2">
     <!-- Source Explorer -->
@@ -455,13 +568,13 @@
 
       <div class="flex flex-wrap items-center gap-2">
         {#if srcKind === 'rclone'}
-          <select aria-label="Remote sumber" class="field flex-1 text-xs" bind:value={srcRemote} onchange={() => { srcPath = ''; void loadSourcePane(); }}>
+          <select aria-label="Remote sumber" class="field flex-1 text-xs" bind:value={srcRemote} onchange={() => { srcPath = ''; void loadSourcePane({ clearQuery: true }); }}>
             {#each remotes as r (r.name)}
               <option value={r.name}>{r.name} ({rcloneTypeLabel(r.type)})</option>
             {/each}
           </select>
         {:else if srcKind === 'workspace'}
-          <select aria-label="Worker sumber Workspace" class="field flex-1 text-xs" bind:value={srcWorker} onchange={() => { srcPath = '/workspace'; void loadSourcePane(); }}>
+          <select aria-label="Worker sumber Workspace" class="field flex-1 text-xs" bind:value={srcWorker} onchange={() => { srcPath = '/workspace'; void loadSourcePane({ clearQuery: true }); }}>
             {#each workers as w (w)}
               <option value={w}>{w}</option>
             {/each}
@@ -474,35 +587,119 @@
       </div>
 
       <p class="muted truncate font-mono text-xs">{currentSourceEndpoint()?.label || '-'}</p>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <input
+          class="field !w-auto min-w-[140px] flex-1 text-xs"
+          aria-label="Cari nama di sumber"
+          placeholder="Cari nama di folder sumber..."
+          value={sourceSelection.query}
+          oninput={(event) => sourceSelection.setQuery(event.currentTarget.value)}
+        />
+        <select
+          class="field !w-32 text-xs"
+          aria-label="Filter ukuran sumber"
+          value={sourceSelection.sizeFilter}
+          onchange={(event) => sourceSelection.setSizeFilter(event.currentTarget.value as ExplorerSizeFilter)}
+        >
+          <option value="all">Semua ukuran</option>
+          <option value="small">&lt; 100 MiB</option>
+          <option value="medium">100 MiB – 1 GiB</option>
+          <option value="large">&gt; 1 GiB</option>
+        </select>
+        <select
+          class="field !w-36 text-xs"
+          aria-label="Urutkan sumber"
+          value={sourceSelection.sortMode}
+          onchange={(event) => sourceSelection.setSortMode(event.currentTarget.value as ExplorerSortMode)}
+        >
+          <option value="name_asc">Nama A–Z</option>
+          <option value="name_desc">Nama Z–A</option>
+          <option value="size_desc">Ukuran terbesar</option>
+          <option value="size_asc">Ukuran terkecil</option>
+          <option value="modified_desc">Terbaru</option>
+          <option value="modified_asc">Terlama</option>
+        </select>
+      </div>
+
       {#if srcError}<p role="alert" class="rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{srcError}</p>{/if}
 
-      <div class="max-h-64 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)]">
+      {#if !srcLoading && sourceSelection.visibleEntries.length > 0}
+        <ExplorerPagination
+          pagination={sourceSelection.pagination}
+          showJumpToPage
+          pageSizeOptions={SOURCE_PAGE_SIZE_OPTIONS}
+          testId="transfer-source-pagination"
+          onpagechange={sourceSelection.setPage}
+          onpagesizechange={sourceSelection.setPageSize}
+        />
+
+        <ExplorerSelectionToolbar
+          pageSelectableCount={sourceSelection.pageSelectableEntries.length}
+          allMatchingCount={sourceSelection.selectableEntries.length}
+          allPageSelected={sourceSelection.allPageSelected}
+          allMatchingSelected={sourceSelection.allVisibleSelected}
+          disabled={srcLoading}
+          ontogglepage={sourceSelection.toggleSelectCurrentPage}
+          ontoggleall={sourceSelection.toggleSelectAllMatching}
+        />
+      {/if}
+
+      <div class="max-h-72 overflow-y-auto rounded-xl border border-[var(--line)]">
         {#if srcLoading}
           <p class="muted p-3 text-xs">Memuat sumber…</p>
         {:else if !srcItems.length}
           <p class="muted p-3 text-xs">Folder kosong.</p>
+        {:else if !sourceSelection.visibleEntries.length}
+          <p class="muted p-3 text-xs">Tidak ada item sumber yang cocok dengan pencarian/filter.</p>
         {:else}
-          {#each srcItems as item (item.key)}
-            <div class="flex items-center gap-2 px-3 py-2 text-xs">
-              <input
-                type="checkbox"
-                aria-label={`Pilih sumber ${item.name}`}
-                checked={selectedSourceKeys.includes(item.key)}
-                onchange={() => toggleSourceItem(item.key)}
-              />
-              {#if item.is_dir}
-                <Folder size={14} class="shrink-0 text-amber-500"/>
-                <button type="button" class="min-w-0 flex-1 truncate text-left font-semibold hover:underline" onclick={() => openFolder('src', item)}>{item.name}</button>
-              {:else}
-                <File size={14} class="shrink-0 text-sky-500"/>
-                <span class="min-w-0 flex-1 truncate">{item.name}</span>
-                <span class="muted shrink-0">{formatBytes(item.size)}</span>
-              {/if}
-            </div>
-          {/each}
+          <ul
+            data-testid="transfer-source-list"
+            class="divide-y divide-[var(--line)]"
+            class:select-none={sourceSelection.dragging}
+          >
+            {#each sourcePageItems as item (item.key)}
+              {@const isSelected = sourceSelection.isSelected(item.key)}
+              <li
+                data-testid="transfer-source-row"
+                data-selected={isSelected ? 'true' : 'false'}
+                class="flex items-center gap-2 px-3 py-2 text-xs transition-colors {isSelected
+                  ? 'bg-sky-50/75 dark:bg-sky-950/35'
+                  : 'hover:bg-[var(--surface-soft)]'}"
+                onpointerdown={(event) => sourceSelection.handleRowPointerDown(item.key, event)}
+                onpointerenter={() => sourceSelection.handleRowPointerEnter(item.key)}
+              >
+                <input
+                  type="checkbox"
+                  class="shrink-0 cursor-pointer"
+                  aria-label={`Pilih sumber ${item.name}`}
+                  checked={isSelected}
+                  onclick={(event) => sourceSelection.handleCheckboxClick(item.key, event)}
+                />
+                {#if item.is_dir}
+                  <Folder size={14} class="shrink-0 text-amber-500"/>
+                  <button type="button" class="min-w-0 flex-1 truncate text-left font-semibold hover:underline" onclick={() => openFolder('src', item)}>{item.name}</button>
+                {:else}
+                  <File size={14} class="shrink-0 text-sky-500"/>
+                  <span class="min-w-0 flex-1 truncate">{item.name}</span>
+                {/if}
+                <span class="muted shrink-0">{formatTransferEntrySize(item)}</span>
+              </li>
+            {/each}
+          </ul>
         {/if}
       </div>
-      <p class="muted text-xs">{selectedSourceItems.length} item sumber dipilih</p>
+
+      <ExplorerSelectionBar
+        summary={sourceSelection.selectionSummary}
+        itemLabel="item sumber"
+        sticky={false}
+        testId="transfer-source-selection-bar"
+        onclear={sourceSelection.clearSelection}
+      />
+      {#if sourceSelection.selectedCount === 0}
+        <p class="muted text-xs">0 item sumber dipilih</p>
+      {/if}
     </div>
 
     <!-- Destination Explorer -->

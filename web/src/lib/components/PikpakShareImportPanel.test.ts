@@ -198,6 +198,7 @@ describe('PikpakShareImportPanel split-screen UX', () => {
         ],
         worker: 'bot.worker1.naufix.space',
         directory: '/workspace',
+        include_share_root: false,
       });
     });
   });
@@ -591,5 +592,58 @@ describe('PikpakShareImportPanel split-screen UX', () => {
 
     await screen.findByText(/Antrean unduhan TeraBox/i);
     expect(screen.queryByText(/folder staging PikPak/i)).toBeNull();
+  });
+
+  it('marks combined selection size as partial when unknown-size folders are selected and preserves selection across search/filter/sort', async () => {
+    postMock.mockImplementation(async (path: string) => {
+      if (path === '/pikpak/shares/inspect') {
+        return {
+          share_id: 'SH_PARTIAL',
+          url: 'https://mypikpak.com/s/SH_PARTIAL',
+          title: 'Mixed Share',
+          owner: 'Owner',
+          status: 'OK',
+          status_text: '',
+          needs_pass_code: false,
+          file_count: 3,
+          parent_id: '',
+          pass_code_token: 'pct-partial',
+          items: [
+            { id: 'dir-unknown', kind: 'drive#folder', name: 'UnknownFolder', size: 0 },
+            { id: 'f-10', kind: 'drive#file', name: 'ClipA.mp4', size: 10 * 1024 * 1024 },
+            { id: 'f-20', kind: 'drive#file', name: 'ClipB.mp4', size: 20 * 1024 * 1024 },
+          ],
+        };
+      }
+      return {};
+    });
+
+    render(PikpakShareImportPanel, { props: { activeAccount, workers } });
+    await fireEvent.input(screen.getByLabelText('Link Share PikPak atau TeraBox'), {
+      target: { value: 'https://mypikpak.com/s/SH_PARTIAL' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/ }));
+    await screen.findByText('UnknownFolder');
+
+    await fireEvent.click(screen.getByLabelText('Pilih share UnknownFolder'));
+    await fireEvent.click(screen.getByLabelText('Pilih share ClipA.mp4'));
+
+    const stickyBar = screen.getByTestId('pikpak-share-sticky-bar');
+    expect(stickyBar.getAttribute('data-partial')).toBe('true');
+    expect(stickyBar.textContent).toContain('2 item dipilih');
+    expect(stickyBar.textContent).toContain('10 MiB+ (parsial)');
+
+    // Search narrows visible rows to ClipB.mp4, yet the 2 selected items stay preserved
+    await fireEvent.input(screen.getByLabelText('Cari nama di folder share'), {
+      target: { value: 'ClipB' },
+    });
+    expect(screen.queryByText('ClipA.mp4')).toBeNull();
+    expect(screen.getByTestId('pikpak-share-sticky-bar').textContent).toContain('2 item dipilih');
+
+    // Change sort -> still preserved
+    await fireEvent.change(screen.getByLabelText('Urutkan share'), {
+      target: { value: 'name_desc' },
+    });
+    expect(screen.getByTestId('pikpak-share-sticky-bar').textContent).toContain('2 item dipilih');
   });
 });

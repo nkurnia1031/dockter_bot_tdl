@@ -44,6 +44,8 @@ from tme3bot.tdl_access_fingerprint import (
 from tme3bot.url_parser import parse_tme3_url
 from tme3bot.utility import (
     DEFAULT_UTILITY_SETTINGS,
+    _validate_password,
+    _validate_size,
     normalize_video_options,
     validate_rclone_destination,
 )
@@ -1453,7 +1455,8 @@ class ControlPlane:
                 {
                     key: internal_payload.get(key)
                     for key in (
-                        "utility", "folders", "password", "flatten_action",
+                        "utility", "folders", "password", "move_size",
+                        "compress_size", "compress_password", "flatten_action",
                         "flatten_fingerprints", "video_options",
                     )
                     if key in internal_payload
@@ -2042,7 +2045,8 @@ class ControlPlane:
             "leave": {"chat_refs"},
             "download": {"artifact_ids", "priority"},
             "utility": {
-                "utility", "folders", "password", "flatten_action",
+                "utility", "folders", "password", "move_size",
+                "compress_size", "compress_password", "flatten_action",
                 "flatten_fingerprints", "video_options",
             },
             "storage_upload": {
@@ -2374,6 +2378,58 @@ class ControlPlane:
             password = payload.get("password")
             if password is not None and (not isinstance(password, str) or len(password) > 512):
                 raise DomainError("JOB_PAYLOAD_INVALID", "Password utility tidak valid.", status_code=422)
+            settings = self._utility_settings_snapshot()
+            raw_move_size = payload.get("move_size")
+            if raw_move_size is not None:
+                if not isinstance(raw_move_size, str):
+                    raise DomainError("UTILITY_SETTING_INVALID", "Batas ukuran grup pindah tidak valid.", status_code=422)
+                move_size = raw_move_size.strip()
+                if move_size:
+                    if utility != "pindah":
+                        raise DomainError(
+                            "UTILITY_SETTING_INVALID",
+                            "Batas ukuran grup hanya berlaku untuk Pindah / group.",
+                            status_code=422,
+                        )
+                    try:
+                        _validate_size(move_size)
+                    except ValueError as exc:
+                        raise DomainError("UTILITY_SETTING_INVALID", str(exc), status_code=422) from exc
+                    settings["move_size"] = move_size
+            raw_compress_size = payload.get("compress_size")
+            if raw_compress_size is not None:
+                if not isinstance(raw_compress_size, str):
+                    raise DomainError("UTILITY_SETTING_INVALID", "Ukuran volume arsip 7z tidak valid.", status_code=422)
+                compress_size = raw_compress_size.strip()
+                if compress_size:
+                    if utility != "compress":
+                        raise DomainError(
+                            "UTILITY_SETTING_INVALID",
+                            "Ukuran volume arsip hanya berlaku untuk Compress 7z.",
+                            status_code=422,
+                        )
+                    try:
+                        _validate_size(compress_size)
+                    except ValueError as exc:
+                        raise DomainError("UTILITY_SETTING_INVALID", str(exc), status_code=422) from exc
+                    settings["compress_size"] = compress_size
+            raw_compress_password = payload.get("compress_password")
+            if raw_compress_password is not None:
+                if not isinstance(raw_compress_password, str):
+                    raise DomainError("UTILITY_SETTING_INVALID", "Password compress tidak valid.", status_code=422)
+                compress_password = raw_compress_password.strip()
+                if compress_password:
+                    if utility != "compress":
+                        raise DomainError(
+                            "UTILITY_SETTING_INVALID",
+                            "Password compress hanya berlaku untuk Compress 7z.",
+                            status_code=422,
+                        )
+                    try:
+                        _validate_password(compress_password)
+                    except ValueError as exc:
+                        raise DomainError("UTILITY_SETTING_INVALID", str(exc), status_code=422) from exc
+                    settings["compress_password"] = compress_password
             submitted_video_options = payload.get("video_options")
             if utility in {"video_convert", "media_pipeline"}:
                 try:
@@ -2443,7 +2499,7 @@ class ControlPlane:
                 "utility": utility,
                 "folders": normalized_folders,
                 "password": password,
-                "settings": self._utility_settings_snapshot(),
+                "settings": settings,
             }
             if utility == "flatten":
                 normalized["flatten_action"] = flatten_action

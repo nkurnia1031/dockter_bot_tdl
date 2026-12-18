@@ -10,11 +10,20 @@
     X,
   } from '@lucide/svelte';
   import { api, post } from '$lib/api';
+  import ExplorerPagination from '$lib/components/ExplorerPagination.svelte';
+  import ExplorerSelectionBar from '$lib/components/ExplorerSelectionBar.svelte';
+  import ExplorerSelectionToolbar from '$lib/components/ExplorerSelectionToolbar.svelte';
   import WorkspaceExplorer from '$lib/components/WorkspaceExplorer.svelte';
   import {
-    formatPikpakEntrySize,
-    resolvePikpakWorkspaceTarget,
-  } from '$lib/pikpak-explorer-utils';
+    formatExplorerBytes,
+    type ExplorerEntry,
+    type ExplorerSizeFilter,
+    type ExplorerSortMode,
+  } from '$lib/explorer-selection';
+  import { createExplorerSelection } from '$lib/explorer-selection.svelte';
+  import { resolvePikpakWorkspaceTarget } from '$lib/pikpak-explorer-utils';
+
+  const PAGE_SIZE = 10;
 
   type WorkerOption = {
     name: string;
@@ -26,7 +35,7 @@
     kind: 'drive#folder' | 'drive#file';
     name: string;
     path?: string;
-    size: number;
+    size?: number | null;
     modified_time?: string;
   };
 
@@ -75,6 +84,7 @@
   let initialFolder = $state('/workspace');
   let explorerLoading = $state(false);
   let subfolder = $state('');
+  let includeShareRoot = $state(false);
   let lastBrowsedFolder = '/workspace';
 
   let shareId = $state('');
@@ -84,12 +94,49 @@
   let passCodeHint = $state('');
   let breadcrumbs = $state<Crumb[]>([{ id: '', name: 'Root Share' }]);
   let entries = $state<ShareEntry[]>([]);
-  let selectedIds = $state<string[]>([]);
   let loadingShare = $state(false);
   let shareError = $state('');
   let submitting = $state(false);
   let submitError = $state('');
   let inspectSeq = 0;
+
+  function parseOptionalSize(raw: unknown): number | null {
+    if (raw === null || raw === undefined || raw === '') return null;
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value < 0) return null;
+    return value;
+  }
+
+  function shareEntryToExplorerEntry(entry: ShareEntry): ExplorerEntry<ShareEntry> {
+    const isFolder = entry.kind === 'drive#folder';
+    const numericSize = parseOptionalSize(entry.size);
+    return {
+      id: entry.id,
+      name: entry.name,
+      kind: isFolder ? 'folder' : 'file',
+      size: numericSize,
+      sizeKnown: isFolder ? numericSize !== null && numericSize > 0 : numericSize !== null,
+      modifiedAt: entry.modified_time || null,
+      raw: entry,
+    };
+  }
+
+  function formatShareEntrySize(entry: ShareEntry): string {
+    const numericSize = parseOptionalSize(entry.size);
+    if (entry.kind === 'drive#folder') {
+      return numericSize !== null && numericSize > 0 ? formatExplorerBytes(numericSize) : 'Folder';
+    }
+    return numericSize !== null ? formatExplorerBytes(numericSize) : 'Ukuran tidak diketahui';
+  }
+
+  let explorerEntries = $derived(entries.map(shareEntryToExplorerEntry));
+  const selection = createExplorerSelection<ShareEntry>(() => explorerEntries, {
+    initialPageSize: PAGE_SIZE,
+    initialSortMode: 'name_asc',
+    canInteract: () => !loadingShare && !submitting,
+  });
+  let pageEntries = $derived(selection.pageEntries.map((item) => item.raw!));
+  let selectedEntries = $derived(selection.selectedEntries.map((item) => item.raw!));
 
   function readStorage(key: string): string {
     try {
@@ -157,7 +204,7 @@
     loadingShare = true;
     shareError = '';
     submitError = '';
-    selectedIds = [];
+    selection.clearSelection();
     try {
       const res = await post<ShareInspectResponse>('/pikpak/shares/inspect', {
         url: cleanUrl,
@@ -180,11 +227,13 @@
         breadcrumbs = [{ id: '', name: shareTitle || 'Root Share' }];
       }
       const nextEntries = Array.isArray(res.items)
-        ? res.items.map((item) => ({ ...item, size: Number(item.size || 0) }))
+        ? res.items.map((item) => ({ ...item, size: parseOptionalSize(item.size) }))
         : [];
       entries = nextEntries;
-      if (nextEntries.length === 1) {
-        selectedIds = [nextEntries[0].id];
+      if (nextEntries.length === 1 && nextEntries[0].kind === 'drive#file') {
+        selection.setSelectedIds([nextEntries[0].id]);
+      } else {
+        selection.clearSelection();
       }
     } catch (cause) {
       if (seq !== inspectSeq) return;
@@ -204,10 +253,13 @@
     passCodeHint = '';
     breadcrumbs = [{ id: '', name: 'Root Share' }];
     entries = [];
-    selectedIds = [];
     shareError = '';
     submitError = '';
     subfolder = '';
+    includeShareRoot = false;
+    selection.resetForFolderChange({ clearQuery: true });
+    selection.setSizeFilter('all');
+    selection.setSortMode('name_asc');
     void loadWorkers();
     void inspectShare('', { resetBreadcrumbs: true });
   }
@@ -241,24 +293,13 @@
   );
   let baseFolder = $derived(selectedFolders[0] || browsedFolder);
   let resolvedTarget = $derived(resolvePikpakWorkspaceTarget(baseFolder, subfolder));
-  let allSelected = $derived(entries.length > 0 && selectedIds.length === entries.length);
-  let selectedEntries = $derived(entries.filter((item) => selectedIds.includes(item.id)));
   let displayError = $derived(submitError || resolvedTarget.error);
-
-  function toggleEntry(id: string) {
-    selectedIds = selectedIds.includes(id)
-      ? selectedIds.filter((item) => item !== id)
-      : [...selectedIds, id];
-  }
-
-  function toggleAll() {
-    selectedIds = allSelected ? [] : entries.map((item) => item.id);
-  }
 
   async function openFolder(entry: ShareEntry) {
     if (entry.kind !== 'drive#folder') return;
     const nextParentId = entry.path || entry.id;
     breadcrumbs = [...breadcrumbs, { id: nextParentId, name: entry.name }];
+    selection.resetForFolderChange({ clearQuery: true });
     await inspectShare(nextParentId);
   }
 
@@ -266,6 +307,7 @@
     const target = breadcrumbs[index];
     if (!target) return;
     breadcrumbs = breadcrumbs.slice(0, index + 1);
+    selection.resetForFolderChange({ clearQuery: true });
     await inspectShare(target.id);
   }
 
@@ -274,8 +316,7 @@
     submitError = '';
   }
 
-  async function handleConfirm(event?: SubmitEvent) {
-    event?.preventDefault();
+  async function handleConfirm() {
     if (submitting) return;
     if (!shareId) {
       submitError = 'Isi link share TeraBox belum dimuat.';
@@ -307,11 +348,12 @@
           id: item.id,
           kind: item.kind,
           name: item.name,
-          size: item.size || 0,
+          size: item.size && item.size > 0 ? item.size : 0,
           path: item.path || '',
         })),
         worker: selectedWorker,
         directory: target.path,
+        include_share_root: includeShareRoot,
       });
       onqueued?.({
         job_id: res.job_id,
@@ -337,7 +379,12 @@
   }
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window
+  onkeydown={handleWindowKeydown}
+  onpointerup={selection.stopDragSelect}
+  onpointercancel={selection.stopDragSelect}
+  onblur={selection.stopDragSelect}
+/>
 
 {#if open}
   <div
@@ -367,10 +414,10 @@
         </button>
       </div>
 
-      <form class="flex min-h-0 flex-1 flex-col" onsubmit={handleConfirm}>
+      <div class="flex min-h-0 flex-1 flex-col">
         <div class="flex-1 space-y-4 overflow-y-auto px-4 py-3.5 sm:px-5">
           <!-- Step 1: TeraBox Share Files -->
-          <div class="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3">
+          <div class="space-y-2.5 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <p class="text-xs font-extrabold uppercase tracking-wide">1. Pilih file / folder TeraBox</p>
@@ -428,42 +475,119 @@
             {:else if loadingShare}
               <p class="muted py-4 text-center text-xs" role="status">Memuat isi link share TeraBox…</p>
             {:else if entries.length}
-              <div class="flex items-center justify-between border-b border-[var(--line)] pb-1.5 text-xs">
-                <label class="inline-flex cursor-pointer items-center gap-2 font-semibold">
-                  <input type="checkbox" checked={allSelected} onchange={toggleAll} />
-                  <span>Pilih semua ({selectedIds.length}/{entries.length})</span>
-                </label>
+              <div class="flex flex-wrap items-center gap-2">
+                <input
+                  class="field !w-auto min-w-[140px] flex-1 text-xs"
+                  aria-label="Cari nama file/folder TeraBox"
+                  placeholder="Cari nama di folder share..."
+                  value={selection.query}
+                  disabled={loadingShare || submitting}
+                  oninput={(event) => selection.setQuery(event.currentTarget.value)}
+                />
+                <select
+                  class="field !w-32 text-xs"
+                  aria-label="Filter ukuran TeraBox"
+                  value={selection.sizeFilter}
+                  disabled={loadingShare || submitting}
+                  onchange={(event) =>
+                    selection.setSizeFilter(event.currentTarget.value as ExplorerSizeFilter)}
+                >
+                  <option value="all">Semua ukuran</option>
+                  <option value="small">&lt; 100 MiB</option>
+                  <option value="medium">100 MiB – 1 GiB</option>
+                  <option value="large">&gt; 1 GiB</option>
+                </select>
+                <select
+                  class="field !w-36 text-xs"
+                  aria-label="Urutkan item TeraBox"
+                  value={selection.sortMode}
+                  disabled={loadingShare || submitting}
+                  onchange={(event) =>
+                    selection.setSortMode(event.currentTarget.value as ExplorerSortMode)}
+                >
+                  <option value="name_asc">Nama A–Z</option>
+                  <option value="name_desc">Nama Z–A</option>
+                  <option value="size_desc">Ukuran terbesar</option>
+                  <option value="size_asc">Ukuran terkecil</option>
+                </select>
               </div>
-              <ul class="max-h-48 divide-y divide-[var(--line)] overflow-y-auto rounded-lg border border-[var(--line)] bg-[var(--panel-strong)]">
-                {#each entries as entry (entry.id)}
-                  <li class="flex items-center gap-2.5 px-2.5 py-2 text-xs">
-                    <input
-                      type="checkbox"
-                      aria-label={`Pilih ${entry.name}`}
-                      checked={selectedIds.includes(entry.id)}
-                      onchange={() => toggleEntry(entry.id)}
-                    />
-                    <div class="min-w-0 flex-1">
-                      {#if entry.kind === 'drive#folder'}
-                        <button
-                          type="button"
-                          class="inline-flex max-w-full items-center gap-1.5 font-semibold hover:underline"
-                          onclick={() => void openFolder(entry)}
-                        >
-                          <Folder size={14} class="shrink-0 text-amber-600 dark:text-amber-400" />
-                          <span class="truncate" title={entry.name}>{entry.name}</span>
-                        </button>
-                      {:else}
-                        <span class="inline-flex max-w-full items-center gap-1.5">
-                          <FileText size={14} class="muted shrink-0" />
-                          <span class="truncate" title={entry.name}>{entry.name}</span>
-                        </span>
-                      {/if}
-                    </div>
-                    <span class="muted shrink-0 text-[11px]">{formatPikpakEntrySize(entry)}</span>
-                  </li>
-                {/each}
-              </ul>
+
+              {#if !selection.visibleEntries.length}
+                <p class="muted py-3 text-center text-xs">
+                  Tidak ada item yang cocok dengan pencarian/filter.
+                </p>
+              {:else}
+                <ExplorerPagination
+                  pagination={selection.pagination}
+                  showJumpToPage
+                  testId="terabox-share-pagination"
+                  onpagechange={selection.setPage}
+                />
+
+                <ExplorerSelectionToolbar
+                  pageSelectableCount={selection.pageSelectableEntries.length}
+                  allMatchingCount={selection.selectableEntries.length}
+                  allPageSelected={selection.allPageSelected}
+                  allMatchingSelected={selection.allVisibleSelected}
+                  disabled={loadingShare || submitting}
+                  ontogglepage={selection.toggleSelectCurrentPage}
+                  ontoggleall={selection.toggleSelectAllMatching}
+                />
+
+                <ul
+                  data-testid="terabox-share-list"
+                  class="max-h-60 divide-y divide-[var(--line)] overflow-y-auto rounded-lg border border-[var(--line)] bg-[var(--panel-strong)]"
+                  class:select-none={selection.dragging}
+                >
+                  {#each pageEntries as entry (entry.id)}
+                    {@const isSelected = selection.isSelected(entry.id)}
+                    <li
+                      data-testid="terabox-share-row"
+                      data-selected={isSelected ? 'true' : 'false'}
+                      class="flex items-center gap-2.5 px-2.5 py-2 text-xs transition-colors {isSelected
+                        ? 'bg-sky-50/75 dark:bg-sky-950/35'
+                        : 'hover:bg-[var(--panel)]'}"
+                      onpointerdown={(event) => selection.handleRowPointerDown(entry.id, event)}
+                      onpointerenter={() => selection.handleRowPointerEnter(entry.id)}
+                    >
+                      <input
+                        type="checkbox"
+                        class="shrink-0 cursor-pointer"
+                        aria-label={`Pilih ${entry.name}`}
+                        checked={isSelected}
+                        disabled={submitting}
+                        onclick={(event) => selection.handleCheckboxClick(entry.id, event)}
+                      />
+                      <div class="min-w-0 flex-1">
+                        {#if entry.kind === 'drive#folder'}
+                          <button
+                            type="button"
+                            class="inline-flex max-w-full items-center gap-1.5 font-semibold hover:underline"
+                            onclick={() => void openFolder(entry)}
+                          >
+                            <Folder size={14} class="shrink-0 text-amber-600 dark:text-amber-400" />
+                            <span class="truncate" title={entry.name}>{entry.name}</span>
+                          </button>
+                        {:else}
+                          <span class="inline-flex max-w-full items-center gap-1.5">
+                            <FileText size={14} class="muted shrink-0" />
+                            <span class="truncate" title={entry.name}>{entry.name}</span>
+                          </span>
+                        {/if}
+                      </div>
+                      <span class="muted shrink-0 text-[11px]">{formatShareEntrySize(entry)}</span>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+
+              <ExplorerSelectionBar
+                summary={selection.selectionSummary}
+                sticky={false}
+                testId="terabox-share-selection-bar"
+                disabled={submitting}
+                onclear={selection.clearSelection}
+              />
             {:else if !needsPassCode}
               <p class="muted py-3 text-center text-xs">Folder share ini kosong.</p>
             {/if}
@@ -519,6 +643,21 @@
                 </code>
               </div>
             </div>
+
+            <label class="flex cursor-pointer items-start gap-2 rounded-lg border border-[var(--line)] bg-[var(--panel-strong)] p-2.5 text-xs">
+              <input
+                type="checkbox"
+                class="mt-0.5 shrink-0 cursor-pointer"
+                bind:checked={includeShareRoot}
+                disabled={submitting}
+              />
+              <span>
+                <span class="block font-semibold">Sertakan folder root share di path tujuan</span>
+                <span class="muted block text-[11px]">
+                  Default nonaktif: nama folder teratas share dilewati, sementara subfolder di dalamnya tetap dipertahankan.
+                </span>
+              </span>
+            </label>
           </div>
 
           {#if displayError}
@@ -539,15 +678,16 @@
             Batal
           </button>
           <button
-            type="submit"
+            type="button"
             class="button"
             disabled={submitting || loadingShare || !selectedEntries.length || !selectedWorkerEnabled || Boolean(resolvedTarget.error)}
+            onclick={() => void handleConfirm()}
           >
             <Download size={15} />
             {submitting ? 'Mengirim…' : 'Unduh ke Worker'}
           </button>
         </div>
-      </form>
+      </div>
     </div>
   </div>
 {/if}

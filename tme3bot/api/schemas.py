@@ -382,6 +382,9 @@ class UtilityJobRequest(BaseModel):
     utility: str
     folders: list[str]
     password: str | None = None
+    move_size: str | None = None
+    compress_size: str | None = None
+    compress_password: str | None = None
     flatten_action: str | None = None
     flatten_fingerprints: dict[str, str] | None = None
     video_options: UtilityVideoOptionsRequest | None = None
@@ -747,6 +750,7 @@ class TeraBoxShareDownloadRequest(BaseModel):
     worker: str = Field(min_length=1, max_length=120)
     directory: str = Field(min_length=1, max_length=500)
     selections: list[TeraBoxShareSelectionRequest] = Field(min_length=1, max_length=500)
+    include_share_root: bool = False
 
 
 class WorkerEventRequest(BaseModel):

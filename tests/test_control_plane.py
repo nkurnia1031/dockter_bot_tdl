@@ -2567,6 +2567,126 @@ class ControlPlaneTests(unittest.TestCase):
             "extract-secret",
         )
 
+    def test_utility_per_job_size_and_compress_password_overrides(self):
+        import json
+        from tme3bot.api.schemas import UtilityJobRequest
+        from tme3bot.utility import UtilitySettingsStore
+
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        settings_store = UtilitySettingsStore(Path(temp_dir.name) / "utility_settings.json")
+        settings_store.set("move_size", "4g")
+        settings_store.set("compress_size", "4g")
+        settings_store.set("compress_password", "saved-default-pass")
+        self.control.utility_settings = settings_store
+
+        # 1. Pindah with move_size override via UtilityJobRequest does not mutate saved defaults.
+        pindah_req = UtilityJobRequest(
+            utility="pindah",
+            folders=["/workspace/folder-1"],
+            move_size="750m",
+        ).model_dump()
+        pindah_job = self.control.submit_job(self.actor, "utility", pindah_req)
+        self.assertEqual(
+            self.dispatcher.commands[-1]["payload"]["settings"]["move_size"], "750m"
+        )
+        self.assertEqual(settings_store.get()["move_size"], "4g")
+        self.assertEqual(
+            self.jobs.get(pindah_job.id).payload["settings"]["move_size"], "750m"
+        )
+
+        # 2. Pindah with blank/omitted move_size falls back to saved default.
+        pindah_default_req = UtilityJobRequest(
+            utility="pindah",
+            folders=["/workspace/folder-2"],
+            move_size="   ",
+        ).model_dump()
+        self.control.submit_job(self.actor, "utility", pindah_default_req)
+        self.assertEqual(
+            self.dispatcher.commands[-1]["payload"]["settings"]["move_size"], "4g"
+        )
+
+        # 3. Compress with compress_size + compress_password overrides; secrets redacted in public payload.
+        compress_req = UtilityJobRequest(
+            utility="compress",
+            folders=["/workspace/folder-3"],
+            compress_size="1.5g",
+            compress_password="override-secret-99",
+        ).model_dump()
+        compress_job = self.control.submit_job(self.actor, "utility", compress_req)
+        worker_payload = self.dispatcher.commands[-1]["payload"]
+        self.assertEqual(worker_payload["settings"]["compress_size"], "1.5g")
+        self.assertEqual(
+            worker_payload["settings"]["compress_password"], "override-secret-99"
+        )
+        self.assertEqual(settings_store.get()["compress_size"], "4g")
+        self.assertEqual(settings_store.get()["compress_password"], "saved-default-pass")
+        persisted = self.jobs.get(compress_job.id)
+        self.assertEqual(persisted.payload["settings"]["compress_password"], "***")
+        self.assertNotIn("override-secret-99", json.dumps(persisted.payload))
+        self.assertNotIn("saved-default-pass", json.dumps(persisted.payload))
+
+        # 4. Compress with blank overrides falls back to saved defaults.
+        compress_default_req = UtilityJobRequest(
+            utility="compress",
+            folders=["/workspace/folder-4"],
+            compress_size="",
+            compress_password="   ",
+        ).model_dump()
+        compress_default_job = self.control.submit_job(
+            self.actor, "utility", compress_default_req
+        )
+        worker_payload = self.dispatcher.commands[-1]["payload"]
+        self.assertEqual(worker_payload["settings"]["compress_size"], "4g")
+        self.assertEqual(
+            worker_payload["settings"]["compress_password"], "saved-default-pass"
+        )
+        self.assertNotIn(
+            "saved-default-pass",
+            json.dumps(self.jobs.get(compress_default_job.id).payload),
+        )
+
+        # 5. Extract keeps existing optional password behavior and redacts it.
+        extract_req = UtilityJobRequest(
+            utility="extract",
+            folders=["/workspace/folder-5"],
+            password="extract-only-pw",
+        ).model_dump()
+        extract_job = self.control.submit_job(self.actor, "utility", extract_req)
+        self.assertEqual(
+            self.dispatcher.commands[-1]["payload"]["password"], "extract-only-pw"
+        )
+        self.assertEqual(self.jobs.get(extract_job.id).payload["password"], "***")
+        self.assertNotIn(
+            "extract-only-pw", json.dumps(self.jobs.get(extract_job.id).payload)
+        )
+
+        # 6. Validation constraints and utility-type scoping.
+        invalid_cases = [
+            {"utility": "pindah", "move_size": "not-a-size"},
+            {"utility": "compress", "compress_size": "4"},
+            {"utility": "compress", "compress_password": "short"},
+            {"utility": "compress", "compress_password": "x" * 129},
+            {"utility": "pindah", "compress_size": "500m"},
+            {"utility": "pindah", "compress_password": "valid-pass-123"},
+            {"utility": "compress", "move_size": "500m"},
+            {"utility": "extract", "move_size": "500m"},
+            {"utility": "extract", "compress_size": "500m"},
+            {"utility": "extract", "compress_password": "valid-pass-123"},
+        ]
+        for case in invalid_cases:
+            with self.subTest(case=case):
+                with self.assertRaises(DomainError) as ctx:
+                    self.control.submit_job(
+                        self.actor,
+                        "utility",
+                        {"folders": ["/workspace/folder"], **case},
+                    )
+                self.assertEqual(ctx.exception.status_code, 422)
+                if "compress_password" in case:
+                    self.assertNotIn(case["compress_password"], ctx.exception.message)
+
+
     def test_terminate_waits_for_worker_terminal_event(self):
         job = self.control.submit_job(
             self.actor, "export", {"url": "https://t.me/c/1/2"}

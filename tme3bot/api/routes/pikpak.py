@@ -319,6 +319,7 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
             selections=[item.model_dump() for item in body.selections],
             worker_name=worker_name,
             directory=str(body.directory).strip(),
+            include_share_root=bool(body.include_share_root),
             dispatch_fn=_dispatch_worker_pikpak,
             service=_terabox_service(context),
         )

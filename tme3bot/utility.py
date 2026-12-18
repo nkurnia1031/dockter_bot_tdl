@@ -1064,6 +1064,7 @@ class UtilityRunner:
                 folder,
                 "utility-extract",
                 allow_result_on_failure=True,
+                secrets=(password,) if password else (),
             )
         elif utility == "compress":
             self._command(["bash", str(self.root / "compress" / "compress.sh")], folder, "utility-compress", settings)
@@ -1084,6 +1085,14 @@ class UtilityRunner:
         else:
             raise ValueError(f"Utility tidak dikenal: {utility}")
 
+    @staticmethod
+    def _redact_secrets(text: str, secrets: tuple[str, ...]) -> str:
+        redacted = text
+        for secret in secrets:
+            if secret:
+                redacted = redacted.replace(secret, "***")
+        return redacted
+
     def _command(
         self,
         command: list[str],
@@ -1099,6 +1108,7 @@ class UtilityRunner:
         cpu_quota_percent: int | None = None,
         cpu_threads: int = 1,
         lower_priority: bool = False,
+        secrets: tuple[str, ...] = (),
     ) -> dict[str, object] | None:
         with self._process_lock:
             # Preserve the private single-command seam used by lightweight
@@ -1111,6 +1121,14 @@ class UtilityRunner:
         started_at = time.monotonic()
         env = dict(os.environ)
         env["PYTHONUNBUFFERED"] = "1"
+        active_secrets = tuple(
+            value
+            for value in (
+                *secrets,
+                str(settings.get("compress_password") or "") if settings else "",
+            )
+            if value
+        )
         if settings:
             env["UTILITY_MOVE_SIZE"] = settings.get("move_size", "4g")
             env["UTILITY_COMPRESS_SIZE"] = settings.get("compress_size", "4g")
@@ -1236,6 +1254,8 @@ class UtilityRunner:
             clean = raw_line.strip()
             if not clean:
                 return
+            if active_secrets:
+                clean = self._redact_secrets(clean, active_secrets)
             if clean.startswith("TME3_RESULT "):
                 try:
                     decoded_result = json.loads(clean.removeprefix("TME3_RESULT "))

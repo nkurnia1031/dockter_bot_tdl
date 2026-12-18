@@ -3131,11 +3131,16 @@ class WorkerJobExecutor(
         self._job_log.snapshot = snapshot
         payload = command.get("payload") if isinstance(command.get("payload"), dict) else {}
         quick_settings = payload.get("quick_settings") if isinstance(payload, dict) else {}
+        utility_settings = payload.get("settings") if isinstance(payload, dict) else {}
         secrets = [
             str(payload.get("password") or "") if isinstance(payload, dict) else "",
+            str(payload.get("compress_password") or "") if isinstance(payload, dict) else "",
             str(payload.get("tdl_access_target") or "") if isinstance(payload, dict) else "",
             str(quick_settings.get("compress_password") or "")
             if isinstance(quick_settings, dict)
+            else "",
+            str(utility_settings.get("compress_password") or "")
+            if isinstance(utility_settings, dict)
             else "",
             str(Path(getattr(self.config, "rclone_config_path", "/data/.config/rclone.conf")).resolve()),
         ]
@@ -3657,13 +3662,14 @@ class WorkerJobExecutor(
 
 
     def _append_job_log(self, line: str) -> None:
+        secrets = getattr(self._job_log, "secrets", [])
+        safe_line = sanitize_text(str(line), secrets) if secrets else str(line)
         snapshot = getattr(self._job_log, "snapshot", None)
         if snapshot is not None:
-            snapshot.add(line)
+            snapshot.add(safe_line)
         file_path = getattr(self._job_log, "file_path", None)
         if isinstance(file_path, Path):
-            secrets = getattr(self._job_log, "secrets", [])
-            safe_lines = sanitize_text(str(line), secrets).splitlines() or [str(line)]
+            safe_lines = safe_line.splitlines() or [safe_line]
             job_id = getattr(self._job_log, "job_id", None)
             if job_id:
                 for value in safe_lines:

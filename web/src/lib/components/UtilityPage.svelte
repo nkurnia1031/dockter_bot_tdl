@@ -40,6 +40,12 @@
   let saved = $state<string[]>([]);
   let utility = $state('pindah');
   let password = $state('');
+  let moveSize = $state('');
+  let compressSize = $state('');
+  let compressPassword = $state('');
+  let defaultMoveSize = $state('');
+  let defaultCompressSize = $state('');
+  let defaultCompressPasswordConfigured = $state(false);
   let pending = $state(false);
   let message = $state('');
   let worker = $state('');
@@ -50,6 +56,8 @@
   let videoCpuMode = $state<VideoCpuMode>('safe');
   let flattenPreview = $state<FlattenPreviewState | null>(null);
   let pageDisposed = false;
+
+  const SIZE_PATTERN = /^[1-9][0-9]{0,5}(?:\.[0-9]{1,2})?(?:[kmgt]i?b?|b)$/i;
 
   const selectionKey = () => JSON.stringify({ worker, folders: [...selected].sort() });
   const currentFlattenPreview = $derived(
@@ -62,6 +70,21 @@
   async function loadSaved() {
     try { saved = (await api<{items:string[]}>('/utility/folders')).items || []; }
     catch (cause) { message = cause instanceof Error ? cause.message : 'Daftar folder gagal dimuat.'; }
+  }
+
+  async function loadSettings() {
+    try {
+      const data = await api<{
+        move_size?: string;
+        compress_size?: string;
+        compress_password_configured?: boolean;
+      }>('/utility/settings');
+      defaultMoveSize = typeof data?.move_size === 'string' ? data.move_size : '';
+      defaultCompressSize = typeof data?.compress_size === 'string' ? data.compress_size : '';
+      defaultCompressPasswordConfigured = Boolean(data?.compress_password_configured);
+    } catch {
+      // Keep generic placeholders when defaults cannot be loaded.
+    }
   }
 
   async function saveFolders() {
@@ -168,6 +191,25 @@
       await previewFlatten();
       return;
     }
+    const trimmedMoveSize = moveSize.trim();
+    const trimmedCompressSize = compressSize.trim();
+    const trimmedCompressPassword = compressPassword.trim();
+    if (utility === 'pindah' && trimmedMoveSize && !SIZE_PATTERN.test(trimmedMoveSize)) {
+      message = 'Ukuran harus berupa angka positif dengan satuan, misalnya 500m, 4g, atau 1.5g.';
+      return;
+    }
+    if (utility === 'compress' && trimmedCompressSize && !SIZE_PATTERN.test(trimmedCompressSize)) {
+      message = 'Ukuran harus berupa angka positif dengan satuan, misalnya 500m, 4g, atau 1.5g.';
+      return;
+    }
+    if (
+      utility === 'compress' &&
+      trimmedCompressPassword &&
+      (trimmedCompressPassword.length < 8 || trimmedCompressPassword.length > 128)
+    ) {
+      message = 'Password compress harus terdiri dari 8 sampai 128 karakter.';
+      return;
+    }
     pending = true;
     try {
       const includesVideo = utility === 'video_convert' || utility === 'media_pipeline';
@@ -175,7 +217,10 @@
         utility,
         folders: selected,
         worker,
-        ...(password ? { password } : {}),
+        ...(utility === 'extract' && password ? { password } : {}),
+        ...(utility === 'pindah' && trimmedMoveSize ? { move_size: trimmedMoveSize } : {}),
+        ...(utility === 'compress' && trimmedCompressSize ? { compress_size: trimmedCompressSize } : {}),
+        ...(utility === 'compress' && trimmedCompressPassword ? { compress_password: trimmedCompressPassword } : {}),
         ...(includesVideo ? {
           video_options: {
             codec: videoCodec,
@@ -186,6 +231,7 @@
           }
         } : {})
       });
+      if (utility === 'compress' && trimmedCompressPassword) compressPassword = '';
       message = `${selected.length} folder masuk antrean utility.`;
     } catch (cause) { message = cause instanceof Error ? cause.message : 'Utility gagal dibuat.'; }
     finally { pending = false; }
@@ -195,6 +241,11 @@
     utility = (event.currentTarget as HTMLSelectElement).value;
     flattenPreview = null;
     if (utility !== 'extract') password = '';
+    if (utility !== 'pindah') moveSize = '';
+    if (utility !== 'compress') {
+      compressSize = '';
+      compressPassword = '';
+    }
     message = '';
   }
 
@@ -212,6 +263,7 @@
 
   onDestroy(() => { pageDisposed = true; });
   void loadSaved();
+  void loadSettings();
 </script>
 
 <header class="flex flex-wrap items-end justify-between gap-4"><div><p class="eyebrow">UTILITY</p><h1 class="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Utility workspace</h1><p class="muted mt-2">Jelajahi folder pada worker aktif dan proses beberapa folder sekaligus.</p></div><div class="page-icon"><FolderCog size={23}/></div></header>
@@ -224,6 +276,27 @@
   </section>
   <section class="card p-5 sm:p-6">
     <label class="block text-sm font-bold">Jenis operasi<select class="field mt-2" value={utility} onchange={changeUtility}><option value="pindah">Pindah / group</option><option value="compress">Compress 7z</option><option value="extract">Extract</option><option value="export">Organizer export</option><option value="flatten">Flatten folder</option><option value="video_convert">Konversi video</option><option value="image_compress">Kompres gambar</option><option value="media_pipeline">Video + gambar</option></select></label>
+    {#if utility === 'pindah'}
+      <label class="mt-4 block text-sm font-bold">
+        Batas ukuran grup pindah
+        <input class="field mt-2" type="text" bind:value={moveSize} placeholder={defaultMoveSize ? `Kosongkan untuk default (${defaultMoveSize})` : 'Kosongkan untuk default'} />
+        <span class="muted mt-1 block text-xs font-normal">Opsional untuk job ini. Contoh: 500m, 4g, 1.5g.</span>
+      </label>
+    {/if}
+    {#if utility === 'compress'}
+      <div class="mt-4 space-y-4">
+        <label class="block text-sm font-bold">
+          Ukuran volume arsip 7z
+          <input class="field mt-2" type="text" bind:value={compressSize} placeholder={defaultCompressSize ? `Kosongkan untuk default (${defaultCompressSize})` : 'Kosongkan untuk default'} />
+          <span class="muted mt-1 block text-xs font-normal">Opsional untuk job ini. Contoh: 500m, 4g, 1.5g.</span>
+        </label>
+        <label class="block text-sm font-bold">
+          Password arsip 7z
+          <input class="field mt-2" type="password" bind:value={compressPassword} autocomplete="new-password" placeholder={defaultCompressPasswordConfigured ? 'Kosongkan untuk password default tersimpan' : 'Kosongkan untuk default'} />
+          <span class="muted mt-1 block text-xs font-normal">Opsional untuk job ini (8–128 karakter). Kosongkan untuk memakai password default tersimpan.</span>
+        </label>
+      </div>
+    {/if}
     {#if utility === 'extract'}<label class="mt-4 block text-sm font-bold">Password arsip<input class="field mt-2" type="password" bind:value={password} autocomplete="new-password" placeholder="Kosongkan untuk default"/></label>{/if}
     {#if utility === 'video_convert' || utility === 'media_pipeline'}
       <section class="mt-4 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-4" aria-label="Pengaturan konversi video">

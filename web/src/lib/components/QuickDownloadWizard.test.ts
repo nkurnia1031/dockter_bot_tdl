@@ -79,6 +79,11 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
 
     expect(await screen.findByText('archive.bin')).toBeTruthy();
     expect(screen.getAllByText(/Ukuran tidak tersedia/).length).toBeGreaterThanOrEqual(1);
+    // Single-file direct URL stays simple without multi-select controls
+    expect(screen.queryByRole('button', { name: /Pilih halaman ini/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Pilih semua hasil/ })).toBeNull();
+    expect(screen.queryByLabelText('Cari file pratinjau')).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: /Pilih file archive\.bin/ })).toBeNull();
 
     await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
     const workerSelect = await screen.findByLabelText('Worker tujuan unduhan');
@@ -92,7 +97,7 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
     })));
   });
 
-  it('supports Bunkr range selection, Back preserving selection, and Aria2 enqueue (#210)', async () => {
+  it('supports Bunkr Shift-click, partial size indicator, Back preserving selection, and Aria2 enqueue (#210, #220)', async () => {
     mockApi.mockImplementation(async (path: string) => {
       if (path === '/workers') {
         return { items: [{ name: 'bot.utama.naufix.space', enabled: true }, { name: 'bot.worker2.naufix.space', enabled: true }] };
@@ -124,17 +129,22 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
     quickDownload.open({ url: 'https://bunkr.cr/a/demo', autoInspect: true, onQueued });
 
     expect(await screen.findByText('part1.mp4')).toBeTruthy();
-    // Deselect all, then select range 1..2
-    await fireEvent.click(screen.getByRole('button', { name: 'Batal semua' }));
-    await fireEvent.input(screen.getByLabelText('Rentang mulai'), { target: { value: '1' } });
-    await fireEvent.input(screen.getByLabelText('Rentang akhir'), { target: { value: '2' } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Pilih rentang' }));
-    expect(screen.getByText(/2 file/)).toBeTruthy();
+    // Clear pre-selected all, then Shift-click part1 -> part2 (part2 has unknown size -> partial)
+    await fireEvent.click(screen.getByRole('button', { name: 'Bersihkan' }));
+    await fireEvent.click(screen.getByLabelText('Pilih file part1.mp4'));
+    await fireEvent.click(screen.getByLabelText('Pilih file part2.mp4'), { shiftKey: true });
+
+    const bar = screen.getByTestId('quick-aria-selection-bar');
+    expect(bar.getAttribute('data-partial')).toBe('true');
+    expect(bar.textContent).toContain('2 file dipilih');
+    expect(bar.textContent).toContain('1.0 KiB+ (parsial)');
 
     await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+    expect(screen.getByText(/1\.0 KiB\+ \(parsial\)/)).toBeTruthy();
+
     // Back preserves selection
     await fireEvent.click(await screen.findByRole('button', { name: /Kembali/ }));
-    expect(screen.getByText(/2 file/)).toBeTruthy();
+    expect(screen.getByTestId('quick-aria-selection-bar').textContent).toContain('2 file dipilih');
 
     await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
     await fireEvent.change(await screen.findByLabelText('Worker tujuan unduhan'), { target: { value: 'bot.worker2.naufix.space' } });
@@ -145,6 +155,48 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
       worker: 'bot.worker2.naufix.space',
       count: 2,
     })));
+  });
+
+  it('supports Bunkr pagination, search preservation, select-current-page, and pointer-drag (#220)', async () => {
+    const files = Array.from({ length: 12 }, (_, idx) => ({
+      item_id: `b-${idx + 1}`,
+      file_name: `clip-${String(idx + 1).padStart(2, '0')}.mp4`,
+      size_bytes: 1024 * 1024,
+    }));
+    mockApi.mockImplementation(async (path: string) => {
+      if (path === '/workers') {
+        return { items: [{ name: 'bot.utama.naufix.space', enabled: true }] };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/preview') {
+        return { items: [{ source_index: 0, kind: 'album', title: 'Big Album', files }] };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/enqueue') {
+        return { items: [{ status: 'queued' }] };
+      }
+      return { items: [] };
+    });
+
+    const onQueued = vi.fn();
+    render(QuickDownloadWizard);
+    quickDownload.open({ url: 'https://bunkr.cr/a/big', autoInspect: true, onQueued });
+
+    expect(await screen.findByText('clip-01.mp4')).toBeTruthy();
+    expect(screen.getByText('Menampilkan 1–10 dari 12')).toBeTruthy();
+    expect(screen.queryByText('clip-11.mp4')).toBeNull();
+
+    // Clear initial selection, then pointer-drag clip-01 -> clip-02
+    await fireEvent.click(screen.getByRole('button', { name: 'Bersihkan' }));
+    const rows = screen.getAllByTestId('quick-aria-row');
+    await fireEvent.pointerDown(rows[0], { button: 0, isPrimary: true, pointerType: 'mouse' });
+    await fireEvent.pointerEnter(rows[1]);
+    await fireEvent.pointerUp(window);
+    expect(screen.getByTestId('quick-aria-selection-bar').textContent).toContain('2 file dipilih');
+
+    // Filter to clip-12 -> preserves prior 2 selections, select matching adds clip-12
+    await fireEvent.input(screen.getByLabelText('Cari file pratinjau'), { target: { value: 'clip-12' } });
+    expect(screen.getByText('clip-12.mp4')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Pilih semua hasil (1)' }));
+    expect(screen.getByTestId('quick-aria-selection-bar').textContent).toContain('3 file dipilih');
   });
 
   it('runs PikPak 2-step wizard with search, required account, and Back preserving selection (#211)', async () => {
@@ -192,7 +244,17 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
     })));
   });
 
-  it('runs TeraBox 2-step wizard with prefilled URL and submits TeraBox download job (#212)', async () => {
+  it('runs TeraBox 2-step wizard with shared pagination, search, block select, and partial size indicator (#212, #220)', async () => {
+    const shareItems = [
+      { id: 'tb-dir', kind: 'drive#folder', name: 'Bonus', path: '/Bonus', size: 0 },
+      ...Array.from({ length: 11 }, (_, idx) => ({
+        id: `tb-${idx + 1}`,
+        kind: 'drive#file',
+        name: `movie-${String(idx + 1).padStart(2, '0')}.rar`,
+        path: `/movie-${String(idx + 1).padStart(2, '0')}.rar`,
+        size: 1024 * 1024,
+      })),
+    ];
     mockApi.mockImplementation(async (path: string) => {
       if (path === '/workers') return { items: [{ name: 'bot.utama.naufix.space', enabled: true }] };
       return { items: [] };
@@ -203,11 +265,11 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
           provider: 'terabox',
           share_id: '1tbshare',
           title: 'Share TeraBox',
-          items: [{ id: '4601', kind: 'drive#file', name: 'movie.rar', path: '/movie.rar', size: 5000 }],
+          items: shareItems,
         };
       }
       if (path === '/pikpak/shares/terabox/downloads') {
-        return { job_id: 'tb-job-1', worker: 'bot.utama.naufix.space', directory: '/workspace', count: 1 };
+        return { job_id: 'tb-job-1', worker: 'bot.utama.naufix.space', directory: '/workspace', count: 3 };
       }
       return {};
     });
@@ -216,14 +278,33 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
     render(QuickDownloadWizard);
     quickDownload.open({ url: 'https://1024terabox.com/s/1tbshare', provider: 'terabox', autoInspect: true, onQueued });
 
-    await fireEvent.click(await screen.findByLabelText('Pilih item movie.rar'));
+    expect(await screen.findByText('Bonus')).toBeTruthy();
+    expect(screen.getByText('Menampilkan 1–10 dari 12')).toBeTruthy();
+    expect(screen.getByLabelText('Cari file share')).toBeTruthy();
+
+    // Pointer-drag rows 0..1 (Bonus folder with size 0 + movie-01.rar) -> 2 items, partial
+    const rows = screen.getAllByTestId('quick-share-row');
+    await fireEvent.pointerDown(rows[0], { button: 0, isPrimary: true, pointerType: 'mouse' });
+    await fireEvent.pointerEnter(rows[1]);
+    await fireEvent.pointerUp(window);
+
+    let bar = screen.getByTestId('quick-share-selection-bar');
+    expect(bar.getAttribute('data-partial')).toBe('true');
+    expect(bar.textContent).toContain('2 item dipilih');
+    expect(bar.textContent).toContain('1.0 MiB+ (parsial)');
+
+    // Go to page 2 and select movie-11.rar -> preserves previous 2 selections
+    await fireEvent.click(screen.getByRole('button', { name: 'Berikutnya' }));
+    await fireEvent.click(await screen.findByLabelText('Pilih item movie-11.rar'));
+    expect(screen.getByTestId('quick-share-selection-bar').textContent).toContain('3 item dipilih');
+
     await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
     await fireEvent.click(await screen.findByRole('button', { name: /Mulai Unduh/ }));
 
     await waitFor(() => expect(onQueued).toHaveBeenCalledWith(expect.objectContaining({
       provider: 'terabox',
       job_id: 'tb-job-1',
-      count: 1,
+      count: 3,
     })));
   });
 });

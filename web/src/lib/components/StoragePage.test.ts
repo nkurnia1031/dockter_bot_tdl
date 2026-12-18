@@ -354,7 +354,7 @@ describe('Storage file manager', () => {
     render(StoragePage);
 
     await screen.findByText('report.pdf');
-    await fireEvent.click(screen.getByRole('button',{name:'Pilih semua'}));
+    await fireEvent.click(screen.getByRole('button',{name:'Pilih semua hasil (1)'}));
     await fireEvent.click(screen.getByRole('button',{name:/Download/}));
     expect(await screen.findByRole('heading',{name:'Download ke worker'})).toBeTruthy();
     expect(screen.getByLabelText('Profil yang akan dicoba oleh TDL')).toBeTruthy();
@@ -878,5 +878,292 @@ describe('Storage file manager', () => {
     expect(screen.queryByText('Aktivitas Storage Telegram')).toBeNull();
     expect(screen.queryByText('Aktivitas Storage Rclone')).toBeNull();
     expect(screen.queryByText('Transfer antar endpoint Storage')).toBeNull();
+  }, 15000);
+
+  it('standardizes Telegram Storage multi-select with pagination, block select, preserved selections, recursive size summaries, and scoped actions', async () => {
+    window.history.replaceState({}, '', '/');
+    enableDialogMethods();
+    const moveRequests: Record<string, unknown>[] = [];
+    const trashRequests: Record<string, unknown>[] = [];
+    const restoreRequests: Record<string, unknown>[] = [];
+
+    const activeFolders = [
+      {
+        id: 101, parent_id: null, name: 'Alpha', path: 'Alpha', status: 'active',
+        updated_at: '2026-11-01T00:00:00Z', file_count: 2, folder_count: 0,
+        size_bytes: 1024, size_complete: true,
+      },
+      {
+        id: 102, parent_id: null, name: 'Beta', path: 'Beta', status: 'active',
+        updated_at: '2026-11-02T00:00:00Z', file_count: 3, folder_count: 1,
+        size_bytes: 2048, size_complete: false,
+      },
+    ];
+    const activeItems = Array.from({ length: 10 }, (_, idx) => ({
+      id: 200 + idx,
+      display_name: `doc-${String(idx + 1).padStart(2, '0')}.pdf`,
+      original_name: `doc-${String(idx + 1).padStart(2, '0')}.pdf`,
+      file_size: idx === 9 ? 2 * 1024 * 1024 * 1024 : 512,
+      mime_type: 'application/pdf',
+      uploaded_at: `2026-11-${String(idx + 1).padStart(2, '0')}T00:00:00Z`,
+      updated_at: `2026-11-${String(idx + 1).padStart(2, '0')}T00:00:00Z`,
+      status: 'active',
+    }));
+    const trashItems = [
+      {
+        id: 301, display_name: 'deleted-a.txt', original_name: 'deleted-a.txt',
+        file_size: 256, mime_type: 'text/plain', uploaded_at: '2026-11-01T00:00:00Z', status: 'trashed',
+      },
+      {
+        id: 302, display_name: 'deleted-b.txt', original_name: 'deleted-b.txt',
+        file_size: 512, mime_type: 'text/plain', uploaded_at: '2026-11-02T00:00:00Z', status: 'trashed',
+      },
+    ];
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://ui.test');
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.pathname.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true, profiles: ['default'], actor: { telegram_user_id: 1, profile: 'default', worker_route: 'local' },
+      }), { status: 200 });
+      if (url.pathname.endsWith('/workers')) return new Response(JSON.stringify({ items: [{ name: 'local', url: 'http://worker', enabled: true }] }), { status: 200 });
+      if (url.pathname.endsWith('/profiles/local')) return new Response(JSON.stringify({
+        profiles: [{ name: 'default', workers: ['local'] }],
+        runtime_readiness: { checked_at: 'now', workers: [], cells: [] },
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/browser')) {
+        const currentScope = url.searchParams.get('scope') || 'current';
+        if (currentScope === 'trash') {
+          return new Response(JSON.stringify({
+            current_folder: null, breadcrumbs: [], folders: [], items: trashItems,
+            total_folders: 0, total_items: trashItems.length,
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          current_folder: null, breadcrumbs: [], folders: activeFolders, items: activeItems,
+          total_folders: activeFolders.length, total_items: activeItems.length,
+        }), { status: 200 });
+      }
+      if (url.pathname.endsWith('/storage/folders/tree')) {
+        return new Response(JSON.stringify({ items: activeFolders }), { status: 200 });
+      }
+      if (url.pathname.endsWith('/storage/actions/move') && method === 'POST') {
+        moveRequests.push(JSON.parse(String(init?.body || '{}')));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname.endsWith('/storage/actions/trash') && method === 'POST') {
+        trashRequests.push(JSON.parse(String(init?.body || '{}')));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname.endsWith('/storage/actions/restore') && method === 'POST') {
+        restoreRequests.push(JSON.parse(String(init?.body || '{}')));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    await restoreFullSession();
+    render(StoragePage);
+
+    expect(await screen.findByText('Alpha')).toBeTruthy();
+    // Pagination defaults to 10 per page -> 12 total items = 2 pages
+    expect(screen.getByTestId('telegram-pagination').textContent).toContain('Menampilkan 1–10 dari 12');
+
+    // Select current page (10 items) and verify partial size marker from incomplete Beta folder
+    await fireEvent.click(screen.getByRole('button', { name: 'Pilih halaman ini (10)' }));
+    const bar = screen.getByTestId('telegram-selection-bar');
+    expect(bar.textContent).toContain('10 item dipilih');
+    expect(bar.getAttribute('data-partial')).toBe('true');
+    expect(bar.textContent).toContain('(parsial)');
+
+    // Select all matching (12 items across both pages)
+    await fireEvent.click(screen.getByRole('button', { name: 'Pilih semua hasil (12)' }));
+    expect(screen.getByTestId('telegram-selection-bar').textContent).toContain('12 item dipilih');
+
+    // Clear and test Shift+Click block select on complete folder Alpha + doc-01..doc-02
+    await fireEvent.click(screen.getByRole('button', { name: 'Bersihkan' }));
+    expect(screen.queryByTestId('telegram-selection-bar')).toBeNull();
+
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih folder Alpha' }));
+    // Complete folder only -> 1024 B = 1.0 KB, not partial
+    expect(screen.getByTestId('telegram-selection-bar').getAttribute('data-partial')).toBe('false');
+    expect(screen.getByTestId('telegram-selection-bar').textContent).toContain('1 item dipilih');
+    expect(screen.getByTestId('telegram-selection-bar').textContent).toContain('1.0 KB');
+
+    // Shift+Click doc-02.pdf -> selects Alpha, Beta, doc-01.pdf, doc-02.pdf (4 items, now partial due to Beta)
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih file doc-02.pdf' }), { shiftKey: true });
+    expect(screen.getByTestId('telegram-selection-bar').textContent).toContain('4 item dipilih');
+    expect(screen.getByTestId('telegram-selection-bar').getAttribute('data-partial')).toBe('true');
+
+    // Preserve selection across pagination, search, size filter, and sort order
+    await fireEvent.click(screen.getByRole('button', { name: /Berikutnya/ }));
+    expect(await screen.findByText('doc-10.pdf')).toBeTruthy();
+    expect(screen.getByTestId('telegram-selection-bar').textContent).toContain('4 item dipilih');
+
+    // Also select doc-10.pdf via pointer-drag on page 2
+    const rowsPage2 = screen.getAllByTestId('telegram-storage-row');
+    await fireEvent.pointerDown(rowsPage2[0], { button: 0, pointerType: 'mouse', isPrimary: true });
+    await fireEvent.pointerEnter(rowsPage2[1]);
+    await fireEvent.pointerUp(window);
+    expect(screen.getByTestId('telegram-selection-bar').textContent).toContain('6 item dipilih');
+
+    // Search narrows visible entries, selection remains 6
+    await fireEvent.input(screen.getByPlaceholderText('Cari file atau folder...'), { target: { value: 'doc-10' } });
+    expect(screen.getByTestId('telegram-selection-bar').textContent).toContain('6 item dipilih');
+
+    // Clear search and apply size filter (> 1 GiB) and sort order change, selection remains 6
+    await fireEvent.input(screen.getByPlaceholderText('Cari file atau folder...'), { target: { value: '' } });
+    await fireEvent.change(screen.getByLabelText('Filter ukuran Telegram'), { target: { value: 'large' } });
+    expect(screen.getByTestId('telegram-selection-bar').textContent).toContain('6 item dipilih');
+    await fireEvent.change(screen.getByDisplayValue('Nama'), { target: { value: 'size' } });
+    expect(screen.getByTestId('telegram-selection-bar').textContent).toContain('6 item dipilih');
+
+    // Move action submits all preserved selected items & folders
+    await fireEvent.click(screen.getByRole('button', { name: 'Move' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Pindahkan' }));
+    await waitFor(() => expect(moveRequests).toHaveLength(1));
+    expect(moveRequests[0]).toEqual({
+      item_ids: [200, 201, 208, 209],
+      folder_ids: [101, 102],
+      destination_folder_id: null,
+    });
+
+    // Switch to Recycle Bin and verify Restore scoped to selected items
+    await fireEvent.click(screen.getByRole('button', { name: 'Recycle Bin' }));
+    expect(await screen.findByText('deleted-a.txt')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih file deleted-a.txt' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+    await waitFor(() => expect(restoreRequests).toHaveLength(1));
+    expect(restoreRequests[0]).toEqual({ item_ids: [301], folder_ids: [] });
+  }, 15000);
+
+  it('standardizes Rclone multi-select with ambiguous restrictions, recursive summaries, block select, preservation, and capability checks', async () => {
+    window.history.replaceState({}, '', '/');
+    enableDialogMethods();
+    const downloadBodies: Record<string, unknown>[] = [];
+
+    const rcloneItems = [
+      { name: 'CompleteDir', path: 'CompleteDir', is_dir: true, size: 0, updated_at: '2026-11-01T00:00:00Z' },
+      { name: 'PartialDir', path: 'PartialDir', is_dir: true, size: 0, updated_at: '2026-11-02T00:00:00Z' },
+      { name: 'ambiguous.bin', path: 'ambiguous.bin', is_dir: false, size: 1024, updated_at: '2026-11-03T00:00:00Z', ambiguous: true },
+      ...Array.from({ length: 9 }, (_, idx) => ({
+        name: `clip-${String(idx + 1).padStart(2, '0')}.mp4`,
+        path: `clip-${String(idx + 1).padStart(2, '0')}.mp4`,
+        is_dir: false,
+        size: idx === 8 ? 2 * 1024 * 1024 * 1024 : 1024 * 1024,
+        updated_at: `2026-11-${String(idx + 4).padStart(2, '0')}T00:00:00Z`,
+      })),
+    ];
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://ui.test');
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.pathname.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true, profiles: ['default'], actor: { telegram_user_id: 1, profile: 'default', worker_route: 'local' },
+      }), { status: 200 });
+      if (url.pathname.endsWith('/workers')) return new Response(JSON.stringify({
+        items: [{ name: 'local', url: 'http://worker', enabled: true }],
+      }), { status: 200 });
+      if (url.pathname.endsWith('/profiles/local')) return new Response(JSON.stringify({
+        profiles: [{ name: 'default', workers: ['local'] }],
+        runtime_readiness: {
+          checked_at: 'now',
+          workers: [{ name: 'local', status: 'success', checked_at: 'now', reason_code: '' }],
+          cells: [{ worker: 'local', profile: null, runtime: 'rclone_storage', status: 'ready', checked_at: 'now', reason_code: '' }],
+        },
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/browser')) return new Response(JSON.stringify({
+        current_folder: null, breadcrumbs: [], folders: [], items: [], total_folders: 0, total_items: 0,
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/folders/tree')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      if (url.pathname.endsWith('/utility/tree')) return new Response(JSON.stringify({
+        path: '/workspace',
+        items: [{ name: 'downloads', path: '/workspace/downloads', kind: 'directory', files: 0, directories: 0 }],
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/rclone/remotes')) return new Response(JSON.stringify({
+        worker: 'local', default_remote: 'gdrive', items: [{ name: 'gdrive', type: 'drive' }],
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/rclone/browser')) return new Response(JSON.stringify({
+        path: '', breadcrumbs: [], items: rcloneItems, total: rcloneItems.length, limit: 100, offset: 0,
+        trash_supported: true, permanent_delete_supported: false,
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/rclone/folder-summaries')) return new Response(JSON.stringify({
+        path: '',
+        summaries: [
+          { path: 'CompleteDir', file_count: 1, folder_count: 0, size_bytes: 2 * 1024 * 1024, size_complete: true },
+          { path: 'PartialDir', file_count: 2, folder_count: 1, size_bytes: 3 * 1024 * 1024, size_complete: false },
+        ],
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/downloads') && method === 'POST') {
+        downloadBodies.push(JSON.parse(String(init?.body || '{}')));
+        return new Response(JSON.stringify({ id: 'dl-rclone-1' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    await restoreFullSession();
+    render(StoragePage);
+    await fireEvent.click(await screen.findByRole('tab', { name: 'Rclone' }));
+
+    expect(await screen.findByText('CompleteDir')).toBeTruthy();
+    expect(await screen.findByText('1 file · 0 folder · 2.0 MB')).toBeTruthy();
+
+    // Ambiguous item is disabled and excluded from selectable counts (12 total, 1 ambiguous -> 11 selectable; page 1 has 9 selectable)
+    const dupCheckbox = screen.getByRole('checkbox', { name: 'Pilih file ambiguous.bin' }) as HTMLInputElement;
+    expect(dupCheckbox.disabled).toBe(true);
+    expect(screen.getByTestId('rclone-pagination').textContent).toContain('Menampilkan 1–10 dari 12');
+    expect(screen.getByRole('button', { name: 'Pilih halaman ini (9)' })).toBeTruthy();
+
+    // Select all matching excludes ambiguous item -> 11 selected, partial due to PartialDir
+    await fireEvent.click(screen.getByRole('button', { name: 'Pilih semua hasil (11)' }));
+    const bar = screen.getByTestId('rclone-selection-bar');
+    expect(bar.textContent).toContain('11 item dipilih');
+    expect(bar.getAttribute('data-partial')).toBe('true');
+    expect(dupCheckbox.checked).toBe(false);
+
+    // Capability check preserved: trash_supported=true, permanent_delete_supported=false
+    expect(screen.getByRole('button', { name: 'Pindahkan ke Trash' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Hapus permanen' })).toBeNull();
+
+    // Clear, select CompleteDir (2.0 MB complete) -> not partial
+    await fireEvent.click(screen.getByRole('button', { name: 'Bersihkan' }));
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih folder CompleteDir' }));
+    expect(screen.getByTestId('rclone-selection-bar').getAttribute('data-partial')).toBe('false');
+    expect(screen.getByTestId('rclone-selection-bar').textContent).toContain('2.0 MB');
+
+    // Shift+Click clip-02.mp4 -> selects CompleteDir, PartialDir, clip-01.mp4, clip-02.mp4 (skips ambiguous.bin in range)
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih file clip-02.mp4' }), { shiftKey: true });
+    expect(screen.getByTestId('rclone-selection-bar').textContent).toContain('4 item dipilih');
+    expect(screen.getByTestId('rclone-selection-bar').getAttribute('data-partial')).toBe('true');
+    expect(dupCheckbox.checked).toBe(false);
+
+    // Preserve selection across pagination, search, size filter, and sort order
+    await fireEvent.click(screen.getByRole('button', { name: /Berikutnya/ }));
+    expect(await screen.findByText('clip-09.mp4')).toBeTruthy();
+    expect(screen.getByTestId('rclone-selection-bar').textContent).toContain('4 item dipilih');
+
+    // Pointer-drag on page 2 adds clip-08.mp4 and clip-09.mp4 -> 6 items
+    const rowsPage2 = screen.getAllByTestId('rclone-storage-row');
+    await fireEvent.pointerDown(rowsPage2[0], { button: 0, pointerType: 'mouse', isPrimary: true });
+    await fireEvent.pointerEnter(rowsPage2[1]);
+    await fireEvent.pointerUp(window);
+    expect(screen.getByTestId('rclone-selection-bar').textContent).toContain('6 item dipilih');
+
+    await fireEvent.input(screen.getByPlaceholderText('Cari di folder ini'), { target: { value: 'clip-09' } });
+    expect(screen.getByTestId('rclone-selection-bar').textContent).toContain('6 item dipilih');
+    await fireEvent.input(screen.getByPlaceholderText('Cari di folder ini'), { target: { value: '' } });
+    await fireEvent.change(screen.getByLabelText('Filter ukuran Rclone'), { target: { value: 'large' } });
+    expect(screen.getByTestId('rclone-selection-bar').textContent).toContain('6 item dipilih');
+
+    // Download action submits only selected non-ambiguous entries
+    await fireEvent.click(screen.getByRole('button', { name: 'Download 6 dipilih' }));
+    await fireEvent.click(await screen.findByRole('radio', { name: 'Pilih downloads' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Mulai download' }));
+    await waitFor(() => expect(downloadBodies).toHaveLength(1));
+    const sources = downloadBodies[0].rclone_sources as { path: string }[];
+    expect(sources.map((s) => s.path)).toEqual([
+      'CompleteDir', 'PartialDir', 'clip-01.mp4', 'clip-02.mp4', 'clip-08.mp4', 'clip-09.mp4',
+    ]);
+    expect(sources.some((s) => s.path === 'ambiguous.bin')).toBe(false);
   }, 15000);
 });

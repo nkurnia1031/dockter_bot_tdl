@@ -716,6 +716,7 @@ class TeraBoxShareService:
         share_url: str = "",
         pass_code: str = "",
         selections: list[dict[str, Any]],
+        include_share_root: bool = False,
     ) -> dict[str, Any]:
         """Expand selected share entries into a bounded file manifest and private refresh map."""
         clean_share_id = str(share_id or "").strip()
@@ -734,6 +735,7 @@ class TeraBoxShareService:
             canonical_url = parsed_share.canonical_url
         else:
             canonical_url = _share_url_for_id(clean_share_id)
+        keep_share_root = bool(include_share_root)
         manifest: list[dict[str, Any]] = []
         empty_dirs: list[str] = []
         file_context: dict[str, dict[str, str]] = {}
@@ -749,6 +751,12 @@ class TeraBoxShareService:
             if any(part in {".", ".."} for part in parts):
                 raise DomainError("TERABOX_SHARE_PARENT_INVALID", "Path item share TeraBox tidak valid.", status_code=422)
             return "/" + "/".join(parts)
+
+        def relative_dir_for_share_path(path_value: str) -> str:
+            parts = [part for part in str(path_value or "").split("/") if part]
+            if not keep_share_root:
+                parts = parts[1:]
+            return "/".join(parts)
 
         def listing(parent_id: str) -> list[dict[str, Any]]:
             result = self.inspect_share(canonical_url, pass_code=clean_code, parent_id=parent_id)
@@ -783,7 +791,8 @@ class TeraBoxShareService:
             seen_dirs.add(folder_path)
             children = listing(folder_path)
             if not children:
-                empty_dirs.append(relative_dir)
+                if relative_dir:
+                    empty_dirs.append(relative_dir)
                 return
             for child in children:
                 child_path = clean_path(child.get("path"))
@@ -820,9 +829,9 @@ class TeraBoxShareService:
             if actual is None or str(actual.get("kind") or "") != selected_kind or clean_path(actual.get("path")) != selected_path:
                 raise DomainError("TERABOX_SELECTION_STALE", "Isi share berubah. Muat ulang folder lalu pilih kembali item.", status_code=409)
             if selected_kind == "drive#file":
-                add_file(actual, parent_path.strip("/"), resolved_parent_id)
+                add_file(actual, relative_dir_for_share_path(parent_path), resolved_parent_id)
             else:
-                folder_rel = selected_path.strip("/") or str(actual.get("name") or "").strip()
+                folder_rel = relative_dir_for_share_path(selected_path)
                 walk_folder(actual, folder_rel)
         if not manifest and not empty_dirs:
             raise DomainError("TERABOX_SELECTION_EMPTY", "Pilihan tidak berisi file atau folder yang dapat diunduh.", status_code=422)

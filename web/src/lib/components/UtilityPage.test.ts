@@ -268,4 +268,155 @@ describe('UtilityPage access controls', () => {
     });
     expect(screen.getByRole('combobox', { name: 'Mode CPU' })).toBeTruthy();
   });
+
+  it('supports per-job move_size override for Pindah/group, validates it, and omits blank override', async () => {
+    const submissions: any[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (url.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true,
+        actor: { telegram_user_id: 42, profile: 'default', worker_route: 'local' },
+        profiles: ['default']
+      }), { status: 200 });
+      if (url.endsWith('/workers')) return new Response(JSON.stringify({ items: [
+        { name: 'local', url: 'http://worker-local', enabled: true }
+      ] }), { status: 200 });
+      if (url.endsWith('/profiles/local')) return readinessResponse();
+      if (url.endsWith('/utility/folders')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      if (url.endsWith('/utility/settings')) return new Response(JSON.stringify({
+        move_size: '4g', compress_size: '2g', rclone_destination: 'googledrive:backup', compress_password_configured: true
+      }), { status: 200 });
+      if (url.includes('/utility/tree')) return new Response(JSON.stringify({ path: '/workspace', items: [
+        { name: 'biasa', path: '/workspace/biasa', kind: 'directory', files: 2, directories: 0, has_children: false }
+      ] }), { status: 200 });
+      if (url.endsWith('/utility/jobs') && method === 'POST') {
+        submissions.push(body);
+        return new Response(JSON.stringify({ id: `pindah-${submissions.length}`, kind: 'utility', status: 'queued' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    await session.restore();
+    render(UtilityPage);
+    await fireEvent.click(await screen.findByRole('checkbox', { name: 'Pilih biasa' }));
+
+    const moveSizeInput = screen.getByLabelText(/Batas ukuran grup pindah/i) as HTMLInputElement;
+    expect(moveSizeInput.value).toBe('');
+
+    // Blank input omits move_size so backend inherits saved default.
+    await fireEvent.click(screen.getByRole('button', { name: 'Jalankan utility' }));
+    await waitFor(() => expect(submissions).toHaveLength(1));
+    expect(submissions[0]).toEqual({
+      utility: 'pindah',
+      folders: ['/workspace/biasa'],
+      worker: 'local'
+    });
+
+    // Invalid size is rejected client-side without submitting.
+    await fireEvent.input(moveSizeInput, { target: { value: 'not-a-size' } });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Jalankan utility' }));
+    expect(submissions).toHaveLength(1);
+    expect(screen.getByRole('status').textContent).toMatch(/angka positif/i);
+
+    // Valid size override is submitted.
+    await fireEvent.input(moveSizeInput, { target: { value: '750m' } });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Jalankan utility' }));
+    await waitFor(() => expect(submissions).toHaveLength(2));
+    expect(submissions[1]).toEqual({
+      utility: 'pindah',
+      folders: ['/workspace/biasa'],
+      worker: 'local',
+      move_size: '750m'
+    });
+  });
+
+  it('supports per-job compress_size and compress_password for Compress 7z and keeps Extract password', async () => {
+    const submissions: any[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (url.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true,
+        actor: { telegram_user_id: 42, profile: 'default', worker_route: 'local' },
+        profiles: ['default']
+      }), { status: 200 });
+      if (url.endsWith('/workers')) return new Response(JSON.stringify({ items: [
+        { name: 'local', url: 'http://worker-local', enabled: true }
+      ] }), { status: 200 });
+      if (url.endsWith('/profiles/local')) return readinessResponse();
+      if (url.endsWith('/utility/folders')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      if (url.endsWith('/utility/settings')) return new Response(JSON.stringify({
+        move_size: '4g', compress_size: '2g', rclone_destination: 'googledrive:backup', compress_password_configured: true
+      }), { status: 200 });
+      if (url.includes('/utility/tree')) return new Response(JSON.stringify({ path: '/workspace', items: [
+        { name: 'biasa', path: '/workspace/biasa', kind: 'directory', files: 2, directories: 0, has_children: false }
+      ] }), { status: 200 });
+      if (url.endsWith('/utility/jobs') && method === 'POST') {
+        submissions.push(body);
+        return new Response(JSON.stringify({ id: `job-${submissions.length}`, kind: 'utility', status: 'queued' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    await session.restore();
+    render(UtilityPage);
+    await fireEvent.click(await screen.findByRole('checkbox', { name: 'Pilih biasa' }));
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Jenis operasi' }), {
+      target: { value: 'compress' }
+    });
+
+    expect(screen.queryByLabelText(/Batas ukuran grup pindah/i)).toBeNull();
+    const compressSizeInput = screen.getByLabelText(/Ukuran volume arsip 7z/i) as HTMLInputElement;
+    const compressPasswordInput = screen.getByLabelText(/Password arsip 7z/i) as HTMLInputElement;
+    expect(compressPasswordInput.type).toBe('password');
+    // No option to disable configured default password.
+    expect(screen.queryByRole('checkbox', { name: /tanpa password|nonaktifkan password/i })).toBeNull();
+
+    // Blank inputs omit both overrides so saved defaults apply.
+    await fireEvent.click(await screen.findByRole('button', { name: 'Jalankan utility' }));
+    await waitFor(() => expect(submissions).toHaveLength(1));
+    expect(submissions[0]).toEqual({
+      utility: 'compress',
+      folders: ['/workspace/biasa'],
+      worker: 'local'
+    });
+
+    // Short password rejected client-side without submitting.
+    await fireEvent.input(compressPasswordInput, { target: { value: 'short' } });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Jalankan utility' }));
+    expect(submissions).toHaveLength(1);
+    expect(screen.getByRole('status').textContent).toMatch(/8 sampai 128/i);
+
+    // Valid compress_size + compress_password submitted and password cleared after submit.
+    await fireEvent.input(compressSizeInput, { target: { value: '1.5g' } });
+    await fireEvent.input(compressPasswordInput, { target: { value: 'override-secret-99' } });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Jalankan utility' }));
+    await waitFor(() => expect(submissions).toHaveLength(2));
+    expect(submissions[1]).toEqual({
+      utility: 'compress',
+      folders: ['/workspace/biasa'],
+      worker: 'local',
+      compress_size: '1.5g',
+      compress_password: 'override-secret-99'
+    });
+    await waitFor(() => expect(compressPasswordInput.value).toBe(''));
+
+    // Switch to Extract: keeps existing optional password input without compress/pindah overrides.
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Jenis operasi' }), {
+      target: { value: 'extract' }
+    });
+    const extractPasswordInput = screen.getByLabelText(/^Password arsip$/i) as HTMLInputElement;
+    await fireEvent.input(extractPasswordInput, { target: { value: 'extract-pw' } });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Jalankan utility' }));
+    await waitFor(() => expect(submissions).toHaveLength(3));
+    expect(submissions[2]).toEqual({
+      utility: 'extract',
+      folders: ['/workspace/biasa'],
+      worker: 'local',
+      password: 'extract-pw'
+    });
+  });
 });

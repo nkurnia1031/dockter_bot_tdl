@@ -1415,4 +1415,153 @@ describe('PikpakPage', () => {
     expect(screen.queryByText('/workspace/aria2/batch-1')).toBeNull();
     expect(screen.getByText('Halaman 2 / 2')).toBeTruthy();
   });
+
+  it('standardizes Explorer with pagination, select-page/all-matching, filter preservation, and partial size summary (#220)', async () => {
+    const entries = [
+      {
+        id: 'dir-unknown',
+        kind: 'drive#folder' as const,
+        name: 'Folder Tanpa Ukuran',
+        size: 0,
+        modified_time: '2026-12-01T10:00:00Z',
+        phase: 'PHASE_TYPE_COMPLETE',
+      },
+      ...Array.from({ length: 11 }, (_, idx) => ({
+        id: `file-${idx + 1}`,
+        kind: 'drive#file' as const,
+        name: `Video ${String(idx + 1).padStart(2, '0')}.mkv`,
+        size: 1024 * 1024, // 1 MiB
+        modified_time: '2026-12-02T10:00:00Z',
+        phase: 'PHASE_TYPE_COMPLETE',
+      })),
+    ];
+
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({
+          items: [{ ...fullAccount, link_check: undefined }],
+          active_account_id: 'pp-user-1',
+        });
+      }
+      if (path === '/pikpak/accounts/pp-user-1/files?parent_id=') {
+        return Promise.resolve({
+          account_id: 'pp-user-1',
+          parent_id: '',
+          items: entries,
+        });
+      }
+      if (path === '/workers') {
+        return Promise.resolve({ items: [{ name: 'bot.worker1.naufix.space', enabled: true }] });
+      }
+      return Promise.resolve({ items: [] });
+    });
+
+    render(PikpakPage);
+    expect(await screen.findByText('Folder Tanpa Ukuran')).toBeTruthy();
+
+    // Paginated 10 per page
+    expect(screen.getByTestId('pikpak-explorer-pagination')).toBeTruthy();
+    expect(screen.getByText('Menampilkan 1–10 dari 12')).toBeTruthy();
+    expect(screen.getByText('Hal. 1 / 2')).toBeTruthy();
+    expect(screen.queryByText('Video 10.mkv')).toBeNull();
+
+    // Select current page (1 folder with unknown size + 9 files of 1 MiB = 9 MiB+ parsial)
+    await fireEvent.click(screen.getByRole('button', { name: 'Pilih halaman ini (10)' }));
+    const bar = screen.getByTestId('pikpak-explorer-selection-bar');
+    expect(bar.getAttribute('data-partial')).toBe('true');
+    expect(bar.textContent).toContain('10 item dipilih');
+    expect(bar.textContent).toContain('9.0 MiB+ (parsial)');
+
+    // Navigate to page 2 -> selection preserved
+    await fireEvent.click(screen.getByRole('button', { name: 'Berikutnya' }));
+    expect(screen.getByText('Video 10.mkv')).toBeTruthy();
+    expect(screen.getByText('Video 11.mkv')).toBeTruthy();
+    expect(screen.getByTestId('pikpak-explorer-selection-bar').textContent).toContain('10 item dipilih');
+
+    // Filter to Video 11 -> selection from page 1 still preserved; select all matching adds Video 11
+    await fireEvent.input(screen.getByLabelText('Filter nama'), { target: { value: 'Video 11' } });
+    expect(screen.getByText('Video 11.mkv')).toBeTruthy();
+    expect(screen.queryByText('Video 10.mkv')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Pilih semua hasil (1)' }));
+    expect(screen.getByTestId('pikpak-explorer-selection-bar').textContent).toContain('11 item dipilih');
+    expect(screen.getByTestId('pikpak-explorer-selection-bar').textContent).toContain('10 MiB+ (parsial)');
+  });
+
+  it('supports Shift-click and pointer-drag block selection in Explorer and submits exact selected items (#220)', async () => {
+    const entries = Array.from({ length: 6 }, (_, idx) => ({
+      id: `f-${idx + 1}`,
+      kind: 'drive#file' as const,
+      name: `Episode ${idx + 1}.mkv`,
+      size: 2 * 1024 * 1024, // 2 MiB
+      modified_time: '2026-12-02T10:00:00Z',
+      phase: 'PHASE_TYPE_COMPLETE',
+    }));
+
+    apiMock.mockImplementation((path: string) => {
+      if (path === '/pikpak/accounts') {
+        return Promise.resolve({
+          items: [{ ...fullAccount, link_check: undefined }],
+          active_account_id: 'pp-user-1',
+        });
+      }
+      if (path === '/pikpak/accounts/pp-user-1/files?parent_id=') {
+        return Promise.resolve({ account_id: 'pp-user-1', parent_id: '', items: entries });
+      }
+      if (path === '/workers') {
+        return Promise.resolve({ items: [{ name: 'bot.worker1.naufix.space', enabled: true }] });
+      }
+      if (path.startsWith('/utility/tree')) {
+        return Promise.resolve({
+          path: '/workspace',
+          items: [{ name: 'biasa', path: '/workspace/biasa', kind: 'directory', files: 0, directories: 0 }],
+        });
+      }
+      return Promise.resolve({ items: [] });
+    });
+    postMock.mockResolvedValue({
+      accepted: true,
+      worker: 'bot.worker1.naufix.space',
+      directory: '/workspace',
+      account_id: 'pp-user-1',
+      items: [],
+    });
+
+    render(PikpakPage);
+    expect(await screen.findByText('Episode 1.mkv')).toBeTruthy();
+
+    // Shift-click range: Episode 1 -> Episode 3
+    await fireEvent.click(screen.getByLabelText('Pilih Episode 1.mkv'));
+    await fireEvent.click(screen.getByLabelText('Pilih Episode 3.mkv'), { shiftKey: true });
+    let bar = screen.getByTestId('pikpak-explorer-selection-bar');
+    expect(bar.getAttribute('data-partial')).toBe('false');
+    expect(bar.textContent).toContain('3 item dipilih');
+    expect(bar.textContent).toContain('6.0 MiB');
+
+    // Pointer-drag range: Episode 5 -> Episode 6
+    const rows = screen.getAllByTestId('pikpak-explorer-row');
+    await fireEvent.pointerDown(rows[4], { button: 0, isPrimary: true, pointerType: 'mouse' });
+    await fireEvent.pointerEnter(rows[5]);
+    await fireEvent.pointerUp(window);
+
+    bar = screen.getByTestId('pikpak-explorer-selection-bar');
+    expect(bar.textContent).toContain('5 item dipilih');
+    expect(bar.textContent).toContain('10 MiB');
+
+    // Submit download for the 5 selected items
+    await fireEvent.click(screen.getByRole('button', { name: /Unduh terpilih \(5\)/ }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Mulai unduhan' }));
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith('/pikpak/accounts/pp-user-1/downloads', {
+        worker: 'bot.worker1.naufix.space',
+        directory: '/workspace',
+        items: [
+          { id: 'f-1', kind: 'drive#file', name: 'Episode 1.mkv', size: 2 * 1024 * 1024 },
+          { id: 'f-2', kind: 'drive#file', name: 'Episode 2.mkv', size: 2 * 1024 * 1024 },
+          { id: 'f-3', kind: 'drive#file', name: 'Episode 3.mkv', size: 2 * 1024 * 1024 },
+          { id: 'f-5', kind: 'drive#file', name: 'Episode 5.mkv', size: 2 * 1024 * 1024 },
+          { id: 'f-6', kind: 'drive#file', name: 'Episode 6.mkv', size: 2 * 1024 * 1024 },
+        ],
+      })
+    );
+  });
 });

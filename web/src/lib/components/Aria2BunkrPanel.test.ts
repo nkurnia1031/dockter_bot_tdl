@@ -48,7 +48,7 @@ describe('Aria2 Bunkr panel', () => {
 
     await fireEvent.click(screen.getByLabelText('Rute unduh'));
     await fireEvent.change(screen.getByLabelText('Rute unduh'), { target: { value: 'tor' } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Pilih semua' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Pilih semua hasil (2)' }));
     await fireEvent.click(screen.getByRole('checkbox', { name: /episode-02\.mp4/ }));
     await fireEvent.click(screen.getByRole('button', { name: 'Masukkan pilihan ke Aria2' }));
 
@@ -104,21 +104,22 @@ describe('Aria2 Bunkr panel', () => {
     await screen.findByAltText('episode-06.mp4');
     expect(screen.queryByAltText('episode-07.mp4')).toBeNull();
     expect(screen.getAllByRole('checkbox')).toHaveLength(6);
-    expect(screen.getByLabelText('Daftar file album uflash').className).toContain('grid-cols-2');
-    expect(screen.getByText('Menampilkan 1–6 dari 8 file')).toBeTruthy();
+    expect(screen.getByLabelText('Daftar file pratinjau').className).toContain('grid-cols-2');
+    expect(screen.getByText('Menampilkan 1–6 dari 8')).toBeTruthy();
 
     const previewCalls = () => apiMock.mock.calls.filter(([path]) => String(path).endsWith('/aria2/links/preview'));
     expect(JSON.parse(String(previewCalls()[1][1]?.body)).sources).toEqual(files.slice(0, 6).map((file) => file.source_url));
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Halaman berikutnya uflash' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Berikutnya' }));
     await screen.findByAltText('episode-08.mp4');
     expect(screen.getAllByRole('checkbox')).toHaveLength(2);
-    expect(screen.getByText('Menampilkan 7–8 dari 8 file')).toBeTruthy();
+    expect(screen.getByText('Menampilkan 7–8 dari 8')).toBeTruthy();
     expect(JSON.parse(String(previewCalls()[2][1]?.body)).sources).toEqual(files.slice(6).map((file) => file.source_url));
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Pilih semua' }));
-    expect(screen.getByText('8 dipilih')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Batalkan semua pilihan' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Pilih semua hasil (8)' }));
+    const bar = screen.getByTestId('bunkr-selection-bar');
+    expect(bar.textContent).toContain('8 file dipilih');
+    expect(bar.getAttribute('data-partial')).toBe('true');
   });
 
   it('retries a failed thumbnail request when its page is visited again', async () => {
@@ -163,9 +164,9 @@ describe('Aria2 Bunkr panel', () => {
     await waitFor(() => expect(screen.queryByText('Memuat thumbnail…')).toBeNull());
     expect(screen.queryByAltText('episode-01.mp4')).toBeNull();
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Halaman berikutnya uflash' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Berikutnya' }));
     await screen.findByAltText('episode-07.mp4');
-    await fireEvent.click(screen.getByRole('button', { name: 'Halaman sebelumnya uflash' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Sebelumnya' }));
 
     await screen.findByAltText('episode-01.mp4');
     const thumbnailRequests = apiMock.mock.calls.filter(([path]) => String(path).endsWith('/aria2/links/preview'));
@@ -241,5 +242,165 @@ describe('Aria2 Bunkr panel', () => {
 
     expect(screen.queryByText('Pilih file untuk antrean')).toBeNull();
     expect(screen.getByText(/berubah.*periksa ulang/i)).toBeTruthy();
+  });
+
+  it('supports search, sort, Shift-click, pointer-drag, partial size summary, and preserves selection across filters (#220)', async () => {
+    const files = Array.from({ length: 8 }, (_, index) => ({
+      item_id: `file-${index + 1}`,
+      file_name: `clip-${String(index + 1).padStart(2, '0')}.mp4`,
+      thumbnail_url: `https://img.test/clip-${index + 1}.jpg`,
+      size_bytes: index % 2 === 0 ? 1024 * 1024 : null, // odd indices missing size
+    }));
+    apiMock.mockImplementation(async (path: string) => {
+      if (path.endsWith('/aria2/links/tasks')) return { items: [] };
+      if (path.endsWith('/aria2/links/preview')) {
+        return { items: [{ source_index: 0, kind: 'album', title: 'MixedSizes', error: '', files }] };
+      }
+      if (path.endsWith('/aria2/links/enqueue')) {
+        return { items: [{ status: 'queued' }, { status: 'queued' }, { status: 'queued' }, { status: 'queued' }, { status: 'queued' }] };
+      }
+      throw new Error(`Unexpected request ${path}`);
+    });
+    render(Aria2BunkrPanel, { worker: 'remote-1', directory: '/workspace/aria2', active: true });
+
+    await fireEvent.input(screen.getByLabelText('Link Bunkr atau URL langsung'), {
+      target: { value: 'https://bunkr.cr/a/mixed' }
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Periksa link' }));
+    await screen.findByText('clip-01.mp4');
+
+    // Select current page (6 items: 3 known 1 MiB + 3 unknown -> 3.0 MiB+ (parsial))
+    await fireEvent.click(screen.getByRole('button', { name: 'Pilih halaman ini (6)' }));
+    let bar = screen.getByTestId('bunkr-selection-bar');
+    expect(bar.getAttribute('data-partial')).toBe('true');
+    expect(bar.textContent).toContain('6 file dipilih');
+    expect(bar.textContent).toContain('3.0 MiB+ (parsial)');
+
+    // Filter to clip-08 -> previous 6 selections preserved across filter
+    await fireEvent.input(screen.getByLabelText('Cari file pratinjau'), { target: { value: 'clip-08' } });
+    expect(screen.getByText('clip-08.mp4')).toBeTruthy();
+    expect(screen.queryByText('clip-01.mp4')).toBeNull();
+    expect(screen.getByTestId('bunkr-selection-bar').textContent).toContain('6 file dipilih');
+
+    // Clear filter and selection, then test Shift-click + pointer-drag
+    await fireEvent.input(screen.getByLabelText('Cari file pratinjau'), { target: { value: '' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Bersihkan' }));
+
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih clip-01.mp4' }));
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih clip-03.mp4' }), { shiftKey: true });
+    expect(screen.getByTestId('bunkr-selection-bar').textContent).toContain('3 file dipilih');
+
+    const cards = screen.getAllByTestId('bunkr-preview-card');
+    await fireEvent.pointerDown(cards[3], { button: 0, isPrimary: true, pointerType: 'mouse' });
+    await fireEvent.pointerEnter(cards[4]);
+    await fireEvent.pointerUp(window);
+
+    bar = screen.getByTestId('bunkr-selection-bar');
+    expect(bar.textContent).toContain('5 file dipilih');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Masukkan pilihan ke Aria2' }));
+    const enqueueCall = apiMock.mock.calls.find(([path]) => String(path).endsWith('/aria2/links/enqueue'));
+    expect(JSON.parse(String(enqueueCall?.[1]?.body))).toEqual({
+      sources: ['https://bunkr.cr/a/mixed'],
+      selections: { '0': ['file-1', 'file-2', 'file-3', 'file-4', 'file-5'] },
+      directory: '/workspace/aria2',
+      route: 'non'
+    });
+  });
+
+  it('keeps single-file direct URL preview simple without multi-select controls (#220)', async () => {
+    apiMock.mockImplementation(async (path: string) => {
+      if (path.endsWith('/aria2/links/tasks')) return { items: [] };
+      if (path.endsWith('/aria2/links/preview')) {
+        return {
+          items: [
+            {
+              source_index: 0,
+              kind: 'direct',
+              title: 'single.zip',
+              error: '',
+              files: [{ item_id: 'd-1', file_name: 'single.zip', thumbnail_url: '', size_bytes: 2048 }]
+            }
+          ]
+        };
+      }
+      if (path.endsWith('/aria2/links/enqueue')) {
+        return { items: [{ status: 'queued', file_name: 'single.zip' }] };
+      }
+      throw new Error(`Unexpected request ${path}`);
+    });
+    render(Aria2BunkrPanel, { worker: 'remote-1', directory: '/workspace/aria2', active: true });
+
+    await fireEvent.input(screen.getByLabelText('Link Bunkr atau URL langsung'), {
+      target: { value: 'https://cdn.example.com/single.zip' }
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Periksa link' }));
+
+    expect(await screen.findByText('single.zip')).toBeTruthy();
+    expect(screen.queryByLabelText('Cari file pratinjau')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Pilih halaman ini/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Pilih semua hasil/ })).toBeNull();
+    expect(screen.queryByTestId('bunkr-preview-pagination')).toBeNull();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Masukkan pilihan ke Aria2' }));
+    const enqueueCall = apiMock.mock.calls.find(([path]) => String(path).endsWith('/aria2/links/enqueue'));
+    expect(JSON.parse(String(enqueueCall?.[1]?.body))).toEqual({
+      sources: ['https://cdn.example.com/single.zip'],
+      selections: { '0': ['d-1'] },
+      directory: '/workspace/aria2',
+      route: 'non'
+    });
+  });
+
+  it('supports shared multi-select for multi-file direct URL lists (#220)', async () => {
+    apiMock.mockImplementation(async (path: string) => {
+      if (path.endsWith('/aria2/links/tasks')) return { items: [] };
+      if (path.endsWith('/aria2/links/preview')) {
+        return {
+          items: [
+            {
+              source_index: 0,
+              kind: 'direct',
+              title: 'alpha.zip',
+              error: '',
+              files: [{ item_id: 'd-1', file_name: 'alpha.zip', thumbnail_url: '', size_bytes: 1024 }]
+            },
+            {
+              source_index: 1,
+              kind: 'direct',
+              title: 'beta.zip',
+              error: '',
+              files: [{ item_id: 'd-2', file_name: 'beta.zip', thumbnail_url: '', size_bytes: 2048 }]
+            }
+          ]
+        };
+      }
+      if (path.endsWith('/aria2/links/enqueue')) {
+        return { items: [{ status: 'queued', file_name: 'alpha.zip' }] };
+      }
+      throw new Error(`Unexpected request ${path}`);
+    });
+    render(Aria2BunkrPanel, { worker: 'remote-1', directory: '/workspace/aria2', active: true });
+
+    await fireEvent.input(screen.getByLabelText('Link Bunkr atau URL langsung'), {
+      target: { value: 'https://cdn.example.com/alpha.zip\nhttps://cdn.example.com/beta.zip' }
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Periksa link' }));
+
+    expect(await screen.findByText('alpha.zip')).toBeTruthy();
+    expect(screen.getByLabelText('Cari file pratinjau')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Pilih semua hasil (2)' })).toBeTruthy();
+
+    // Uncheck beta.zip and enqueue only alpha.zip
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih beta.zip' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Masukkan pilihan ke Aria2' }));
+
+    const enqueueCall = apiMock.mock.calls.find(([path]) => String(path).endsWith('/aria2/links/enqueue'));
+    expect(JSON.parse(String(enqueueCall?.[1]?.body))).toEqual({
+      sources: ['https://cdn.example.com/alpha.zip', 'https://cdn.example.com/beta.zip'],
+      selections: { '0': ['d-1'], '1': [] },
+      directory: '/workspace/aria2',
+      route: 'non'
+    });
   });
 });

@@ -303,6 +303,88 @@ class UtilitySummaryTests(unittest.TestCase):
         self.assertEqual(values[-1]["eta_seconds"], 15)
         self.assertEqual(values[-1]["name"], "group-1")
 
+    def test_runner_redacts_passwords_from_logs_and_errors(self):
+        logged: list[str] = []
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runner = UtilityRunner(
+                Path("utility"),
+                log_callback=logged.append,
+            )
+            script = "import sys; print('echo super-secret-7z'); sys.exit(1)"
+            with self.assertLogs("tme3bot.utility", level="INFO") as captured_logs:
+                with self.assertRaises(RuntimeError) as ctx:
+                    runner._command(
+                        ["python3", "-c", script],
+                        Path(temp_dir),
+                        "utility-compress",
+                        settings={"compress_password": "super-secret-7z"},
+                    )
+        self.assertNotIn("super-secret-7z", str(ctx.exception))
+        self.assertIn("***", str(ctx.exception))
+        self.assertTrue(any("***" in line for line in logged))
+        self.assertFalse(any("super-secret-7z" in line for line in logged))
+        self.assertFalse(any("super-secret-7z" in line for line in captured_logs.output))
+
+    def test_runner_passes_per_job_settings_to_subprocess_env(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runner = UtilityRunner(Path("utility"))
+            script = (
+                "import json, os; "
+                "print(json.dumps({"
+                "'move_size': os.environ.get('UTILITY_MOVE_SIZE'), "
+                "'compress_size': os.environ.get('UTILITY_COMPRESS_SIZE'), "
+                "'compress_password_len': len(os.environ.get('UTILITY_COMPRESS_PASSWORD', ''))"
+                "}))"
+            )
+            result = runner._command(
+                ["python3", "-c", script],
+                Path(temp_dir),
+                "utility-compress",
+                settings={
+                    "move_size": "750m",
+                    "compress_size": "1.5g",
+                    "compress_password": "override-secret-99",
+                },
+                capture_output=True,
+                capture_log=False,
+            )
+        assert isinstance(result, dict)
+        decoded = json.loads(str(result["stdout"]))
+        self.assertEqual(
+            decoded,
+            {
+                "move_size": "750m",
+                "compress_size": "1.5g",
+                "compress_password_len": len("override-secret-99"),
+            },
+        )
+
+    def test_executor_append_job_log_redacts_utility_compress_password(self):
+        import json
+        from types import SimpleNamespace
+        try:
+            from tme3bot.worker.executor import WorkerExecutor
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"WorkerExecutor dependency unavailable: {exc}")
+        from tme3bot.worker.executor_support import JobLogSnapshot
+
+        executor = WorkerExecutor.__new__(WorkerExecutor)
+        snapshot = JobLogSnapshot()
+        executor._job_log = SimpleNamespace(
+            snapshot=snapshot,
+            file_path=None,
+            job_id="job-1",
+            secrets=["override-secret-99"],
+        )
+        executor._append_job_log("compressing with override-secret-99")
+        tail = snapshot.tail_value()
+        self.assertNotIn("override-secret-99", json.dumps(tail))
+        self.assertIn("[REDACTED]", json.dumps(tail))
+
+
+
 
 class ProtectedWorkspaceTests(unittest.TestCase):
     def test_default_utility_folders_and_tme3bot_protection(self) -> None:
