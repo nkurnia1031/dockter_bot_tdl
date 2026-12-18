@@ -328,6 +328,7 @@ class ExportArtifactCatalog:
         worker: str | None = None,
         label: str | None = None,
         chat_ref: str | None = None,
+        export_job_id: str | None = None,
         available: bool | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -342,6 +343,9 @@ class ExportArtifactCatalog:
         if worker:
             clauses.append("worker=?")
             params.append(worker)
+        if export_job_id and export_job_id.strip():
+            clauses.append("export_job_id=?")
+            params.append(export_job_id.strip())
         if label and label.strip():
             value = label.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             clauses.append("LOWER(COALESCE(label, '')) LIKE ? ESCAPE '\\'")

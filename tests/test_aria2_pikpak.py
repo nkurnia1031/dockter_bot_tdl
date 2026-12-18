@@ -1308,6 +1308,111 @@ class PikpakJobRecoveryTests(unittest.TestCase):
             self.assertNotIn("terminal_phase", running_recovered.progress)
             self.assertNotIn("finished_at", running_recovered.progress)
 
+    def test_share_import_status_tracks_active_jobs_and_excludes_terabox_or_terminal(self) -> None:
+        from types import SimpleNamespace
+        from tme3bot.application.pikpak_jobs import share_import_status
+        from tme3bot.domain.models import Job, JobStatus
+        from tme3bot.infrastructure.job_store import SqliteJobRepository
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = SqliteJobRepository(Path(tmp) / "storage.db")
+            for idx, (status, payload) in enumerate(
+                [
+                    (
+                        JobStatus.QUEUED,
+                        {
+                            "source": "share_import",
+                            "share_id": "SH_ACTIVE",
+                            "file_ids": ["fid-q"],
+                            "selected_names": ["q.mkv"],
+                        },
+                    ),
+                    (
+                        JobStatus.DISPATCHED,
+                        {
+                            "source": "share_import",
+                            "share_id": "SH_ACTIVE",
+                            "file_ids": ["fid-d"],
+                            "selected_names": ["d.mkv"],
+                        },
+                    ),
+                    (
+                        JobStatus.RUNNING,
+                        {
+                            "source": "share_import",
+                            "share_id": "SH_ACTIVE",
+                            "file_ids": ["fid-r"],
+                            "selected_names": ["r.mkv"],
+                        },
+                    ),
+                    (
+                        JobStatus.PAUSED,
+                        {
+                            "source": "share_import",
+                            "share_id": "SH_ACTIVE",
+                            "file_ids": [],
+                            "selected_names": ["legacy-paused.mkv"],
+                        },
+                    ),
+                    (
+                        JobStatus.FAILED,
+                        {
+                            "source": "share_import",
+                            "share_id": "SH_ACTIVE",
+                            "file_ids": ["fid-fail"],
+                            "selected_names": ["fail.mkv"],
+                        },
+                    ),
+                    (
+                        JobStatus.CANCELLED,
+                        {
+                            "source": "share_import",
+                            "share_id": "SH_ACTIVE",
+                            "file_ids": ["fid-cancel"],
+                            "selected_names": ["cancel.mkv"],
+                        },
+                    ),
+                    (
+                        JobStatus.SUCCEEDED,
+                        {
+                            "source": "share_import",
+                            "share_id": "SH_ACTIVE",
+                            "file_ids": ["fid-done"],
+                            "selected_names": ["done.mkv"],
+                        },
+                    ),
+                    (
+                        JobStatus.RUNNING,
+                        {
+                            "source": "share_import",
+                            "provider": "terabox",
+                            "share_id": "SH_ACTIVE",
+                            "file_ids": ["fid-tb"],
+                            "selected_names": ["tb.mkv"],
+                        },
+                    ),
+                ]
+            ):
+                jobs.create(
+                    Job(
+                        id=f"pp-status-{idx}",
+                        kind="pikpak_download",
+                        profile="default",
+                        actor_user_id=1,
+                        worker="bot.worker1.naufix.space",
+                        status=status,
+                        payload=payload,
+                    )
+                )
+
+            ctx = SimpleNamespace(control_plane=SimpleNamespace(jobs=jobs))
+            result = share_import_status(ctx, "SH_ACTIVE")
+            self.assertEqual(result["share_id"], "SH_ACTIVE")
+            self.assertEqual(set(result["active_file_ids"]), {"fid-q", "fid-d", "fid-r"})
+            self.assertEqual(result["active_names"], ["legacy-paused.mkv"])
+            self.assertEqual(result["imported_file_ids"], ["fid-done"])
+            self.assertEqual(result["imported_names"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

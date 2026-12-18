@@ -214,6 +214,29 @@ class ExportArtifactCatalogTests(unittest.TestCase):
             refreshed = catalog.get(item["id"])
             self.assertEqual(refreshed["archived_at"], archived["archived_at"])
 
+    def test_list_filters_by_exact_export_job_id(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            catalog = ExportArtifactCatalog(Path(temp_dir) / "app.db")
+            a1 = catalog.upsert(
+                profile="default",
+                worker="local",
+                filename="exp-1.json",
+                artifact_key="exp-1.json",
+                export_job_id="export-job-1",
+                status="pending",
+            )
+            catalog.upsert(
+                profile="default",
+                worker="local",
+                filename="exp-10.json",
+                artifact_key="exp-10.json",
+                export_job_id="export-job-10",
+                status="pending",
+            )
+            items, total = catalog.list(export_job_id="export-job-1")
+            self.assertEqual(total, 1)
+            self.assertEqual([item["id"] for item in items], [a1["id"]])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import DownloadsPage from '$lib/components/DownloadsPage.svelte';
+  import ExportDownloadWorkspace from '$lib/components/ExportDownloadWorkspace.svelte';
 </script>
 
-<DownloadsPage />
+<ExportDownloadWorkspace initialTab="download" legacyRoute={true} />

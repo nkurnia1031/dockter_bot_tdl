@@ -96,6 +96,8 @@
   let entries = $state<DriveEntry[]>([]);
   let importedFileIds = $state<string[]>([]);
   let importedNames = $state<string[]>([]);
+  let activeFileIds = $state<string[]>([]);
+  let activeNames = $state<string[]>([]);
   let folderChildrenById = $state<Record<string, { id: string; name: string }[]>>({});
   let reqSeq = 0;
 
@@ -151,6 +153,8 @@
     folderChildrenById = {};
     importedFileIds = [];
     importedNames = [];
+    activeFileIds = [];
+    activeNames = [];
   }
 
   async function fetchShareFolder(
@@ -194,6 +198,7 @@
             ? 'Kode ekstraksi salah. Periksa kembali lalu coba lagi.'
             : 'Link share ini dilindungi kode ekstraksi. Masukkan kode ekstraksi untuk membuka isinya.';
         entries = [];
+        resetShareBadgeState();
         return;
       }
       passCodeHint = '';
@@ -243,25 +248,37 @@
         share_id?: string;
         imported_file_ids?: string[];
         imported_names?: string[];
+        active_file_ids?: string[];
+        active_names?: string[];
       }>(
         `/pikpak/shares/${encodeURIComponent(cleanId)}/import-status`
       );
       if (expectedSeq !== reqSeq) return;
       importedFileIds = normalizeStringList(res.imported_file_ids);
       importedNames = normalizeStringList(res.imported_names);
+      activeFileIds = normalizeStringList(res.active_file_ids);
+      activeNames = normalizeStringList(res.active_names);
     } catch {
       // Ignore status fetch failures so share browsing remains usable
     }
   }
 
   let importBadgeById = $derived.by(() => {
-    const map: Record<string, 'imported' | 'partial'> = {};
+    const map: Record<string, 'active' | 'active_partial' | 'imported' | 'partial'> = {};
+    if (shareProvider !== 'pikpak') return map;
+
+    const isActive = (id: string, name: string) =>
+      activeFileIds.includes(id) || (Boolean(name) && activeNames.includes(name));
     const isImported = (id: string, name: string) =>
       importedFileIds.includes(id) || (Boolean(name) && importedNames.includes(name));
     const singleRootWrapperFolder =
       breadcrumbs.length === 1 &&
       entries.length === 1 &&
       entries[0].kind === 'drive#folder';
+    const hasNonRootActive =
+      (activeFileIds.length > 0 || activeNames.length > 0) &&
+      (activeFileIds.some((id) => !entries.some((item) => item.id === id)) ||
+        activeNames.some((name) => !entries.some((item) => String(item.name || '').trim() === name)));
     const hasNonRootImports =
       (importedFileIds.length > 0 || importedNames.length > 0) &&
       (importedFileIds.some((id) => !entries.some((item) => item.id === id)) ||
@@ -269,20 +286,41 @@
 
     for (const entry of entries) {
       const entryName = String(entry.name || '').trim();
-      if (isImported(entry.id, entryName)) {
-        map[entry.id] = 'imported';
+      if (isActive(entry.id, entryName)) {
+        map[entry.id] = 'active';
       } else if (entry.kind === 'drive#folder') {
         const children = folderChildrenById[entry.id];
         if (children && children.length > 0) {
+          const activeCount = children.filter((child) => isActive(child.id, child.name)).length;
+          if (activeCount === children.length) {
+            map[entry.id] = 'active';
+            continue;
+          }
+          if (activeCount > 0) {
+            map[entry.id] = 'active_partial';
+            continue;
+          }
+          if (isImported(entry.id, entryName)) {
+            map[entry.id] = 'imported';
+            continue;
+          }
           const importedCount = children.filter((child) => isImported(child.id, child.name)).length;
           if (importedCount === children.length) {
             map[entry.id] = 'imported';
           } else if (importedCount > 0) {
             map[entry.id] = 'partial';
           }
-        } else if (children === undefined && singleRootWrapperFolder && hasNonRootImports) {
-          map[entry.id] = 'partial';
+        } else if (isImported(entry.id, entryName)) {
+          map[entry.id] = 'imported';
+        } else if (children === undefined && singleRootWrapperFolder) {
+          if (hasNonRootActive) {
+            map[entry.id] = 'active_partial';
+          } else if (hasNonRootImports) {
+            map[entry.id] = 'partial';
+          }
         }
+      } else if (isImported(entry.id, entryName)) {
+        map[entry.id] = 'imported';
       }
     }
     return map;
@@ -362,7 +400,12 @@
             directory: target.directory,
             include_share_root: Boolean(target.includeShareRoot),
           })
-        : await post<QueuedShareImport>(
+        : await post<
+            QueuedShareImport & {
+              file_ids?: string[];
+              selected_names?: string[];
+            }
+          >(
             `/pikpak/accounts/${encodeURIComponent(activeAccount!.id)}/shares/import`,
             {
               share_id: shareId,
@@ -373,6 +416,22 @@
               directory: target.directory,
             }
           );
+      if (shareProvider === 'pikpak') {
+        const resRecord = res as QueuedShareImport & {
+          file_ids?: string[];
+          selected_names?: string[];
+        };
+        const submittedIds = normalizeStringList(
+          resRecord.file_ids?.length ? resRecord.file_ids : importTargets.map((item) => item.id)
+        );
+        const submittedNames = normalizeStringList(
+          resRecord.selected_names?.length
+            ? resRecord.selected_names
+            : importTargets.map((item) => item.name)
+        );
+        activeFileIds = Array.from(new Set([...activeFileIds, ...submittedIds]));
+        activeNames = Array.from(new Set([...activeNames, ...submittedNames]));
+      }
       const queuedInfo: QueuedShareImport = {
         provider: shareProvider,
         job_id: res.job_id,
@@ -685,7 +744,11 @@
                       {entry.name}
                     </span>
                   {/if}
-                  {#if importBadgeById[entry.id] === 'imported'}
+                  {#if importBadgeById[entry.id] === 'active'}
+                    <span class="badge running shrink-0 text-[10px]">Dalam job</span>
+                  {:else if importBadgeById[entry.id] === 'active_partial'}
+                    <span class="badge queued shrink-0 text-[10px]">Dalam job · Partial</span>
+                  {:else if importBadgeById[entry.id] === 'imported'}
                     <span class="badge done shrink-0 text-[10px]">Sudah di-import</span>
                   {:else if importBadgeById[entry.id] === 'partial'}
                     <span class="badge queued shrink-0 text-[10px]">Partial</span>

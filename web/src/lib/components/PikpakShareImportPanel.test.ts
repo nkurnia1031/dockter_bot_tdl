@@ -646,4 +646,108 @@ describe('PikpakShareImportPanel split-screen UX', () => {
     });
     expect(screen.getByTestId('pikpak-share-sticky-bar').textContent).toContain('2 item dipilih');
   });
+
+  it('shows Dalam job badge prioritized over Sudah di-import, updates optimistically on submit, and resets on share/passcode change', async () => {
+    postMock.mockImplementation(async (path: string, body?: unknown) => {
+      if (path === '/pikpak/shares/inspect') {
+        const req = body as { url?: string; parent_id?: string } | undefined;
+        if (req?.url?.includes('sh-locked')) {
+          return {
+            share_id: 'sh-locked',
+            provider: 'pikpak',
+            needs_pass_code: true,
+            status: 'PASS_CODE_REQUIRED',
+            items: [],
+          };
+        }
+        if (req?.parent_id === 'folder-partial-active') {
+          return {
+            share_id: 'sh-active',
+            provider: 'pikpak',
+            title: 'Folder Partial Active',
+            items: [
+              { id: 'f-child-active', name: 'child-active.mkv', kind: 'drive#file', size: 100 },
+              { id: 'f-child-idle', name: 'child-idle.mkv', kind: 'drive#file', size: 200 },
+            ],
+          };
+        }
+        return {
+          share_id: 'sh-active',
+          provider: 'pikpak',
+          title: 'Active Share',
+          items: [
+            { id: 'folder-partial-active', name: 'Folder Partial Active', kind: 'drive#folder', size: 0 },
+            { id: 'f-both', name: 'both.mkv', kind: 'drive#file', size: 50 },
+            { id: 'f-done-only', name: 'done-only.mkv', kind: 'drive#file', size: 60 },
+            { id: 'f-retry', name: 'retry.mkv', kind: 'drive#file', size: 70 },
+          ],
+        };
+      }
+      if (path === '/pikpak/accounts/acc-1/shares/import') {
+        return {
+          accepted: true,
+          job_id: 'job-opt-1',
+          batch_id: 'batch-opt-1',
+          worker: 'bot.worker1.naufix.space',
+          directory: '/workspace/berlabel',
+          count: 1,
+          file_ids: ['f-retry'],
+          selected_names: ['retry.mkv'],
+        };
+      }
+      return {};
+    });
+
+    const prevApiImpl = apiMock.getMockImplementation();
+    apiMock.mockImplementation(async (path: string, ...rest: unknown[]) => {
+      if (path === '/pikpak/shares/sh-active/import-status') {
+        return {
+          share_id: 'sh-active',
+          imported_file_ids: ['f-both', 'f-done-only'],
+          active_file_ids: ['f-both', 'f-child-active'],
+        };
+      }
+      return prevApiImpl ? prevApiImpl(path, ...rest) : { items: [] };
+    });
+
+    render(PikpakShareImportPanel, {
+      props: { activeAccount, workers },
+    });
+
+    await fireEvent.input(screen.getByPlaceholderText(/https:\/\/mypikpak\.com\/s\//i), {
+      target: { value: 'https://mypikpak.com/s/sh-active' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/i }));
+
+    await screen.findByText('both.mkv');
+    // f-both has both imported and active -> Dalam job wins; f-done-only -> Sudah di-import
+    await waitFor(() => {
+      expect(screen.getAllByText('Dalam job').length).toBe(1);
+      expect(screen.getAllByText('Sudah di-import').length).toBe(1);
+    });
+
+    // Open Folder Partial Active to populate children, then return to Root -> Dalam job · Partial
+    await fireEvent.click(screen.getByRole('button', { name: 'Buka folder share Folder Partial Active' }));
+    await screen.findByText('child-active.mkv');
+    await fireEvent.click(screen.getByRole('button', { name: 'Active Share' }));
+    await screen.findByText('Folder Partial Active');
+    expect(screen.getByText('Dalam job · Partial')).toBeTruthy();
+
+    // Submit retry.mkv -> immediately becomes Dalam job optimistically
+    await fireEvent.click(screen.getByRole('button', { name: 'Import & Unduh retry.mkv' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Import & Unduh ke Worker' }));
+    await waitFor(() => {
+      expect(screen.getAllByText('Dalam job').length).toBe(2);
+    });
+
+    // Opening passcode-gated share clears active/imported badges
+    await fireEvent.click(screen.getByRole('button', { name: /Ganti link/i }));
+    await fireEvent.input(screen.getByPlaceholderText(/https:\/\/mypikpak\.com\/s\//i), {
+      target: { value: 'https://mypikpak.com/s/sh-locked' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/i }));
+    await screen.findByText(/dilindungi kode ekstraksi/i);
+    expect(screen.queryByText('Dalam job')).toBeNull();
+    expect(screen.queryByText('Sudah di-import')).toBeNull();
+  });
 });

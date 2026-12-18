@@ -14,7 +14,7 @@
   import QuickDownloadWizard from './QuickDownloadWizard.svelte';
   import { quickDownload } from '$lib/quick-download.svelte';
   import {
-    Activity, Archive, Boxes, ChevronLeft, ChevronRight, Code2, Download, FileDown,
+    Activity, Archive, Boxes, ChevronLeft, ChevronRight, Code2, FileDown,
     HardDrive, KeyRound, LayoutDashboard, LogOut, Menu, MessageCircle, Moon,
     Cloud, Monitor, Plus, RefreshCw, Server, Settings, Sun, UserRoundPlus, Users, Volume2, Wrench, X, Zap
   } from '@lucide/svelte';
@@ -30,13 +30,12 @@
     ] },
     { label: 'Transfer', links: [
       { href: '/storage/', label: 'Storage', icon: HardDrive },
-      { href: '/downloads/', label: 'Download', icon: Download },
+      { href: '/export-download/', label: 'Export & Download', icon: FileDown },
       { href: '/aria2/', label: 'AriaNg', icon: Boxes },
       { href: '/pikpak/', label: 'PikPak', icon: Cloud },
       { href: '/chat-send/', label: 'Kirim ke Chat', icon: MessageCircle }
     ] },
     { label: 'Pemrosesan', links: [
-      { href: '/exports/', label: 'Export', icon: FileDown },
       { href: '/quick-mode/', label: 'Quick Mode', icon: Zap },
       { href: '/tts/', label: 'TTS', icon: Volume2 },
       { href: '/decrypt/', label: 'Dekripsi', icon: KeyRound },
@@ -91,7 +90,15 @@
     }
   }
 
-  const active = (href: string) => href === '/' ? page.url.pathname === '/' : page.url.pathname === href || page.url.pathname.startsWith(href);
+  const active = (href: string) => {
+    if (href === '/') return page.url.pathname === '/';
+    if (href === '/export-download/') {
+      return page.url.pathname.startsWith('/export-download')
+        || page.url.pathname.startsWith('/exports')
+        || page.url.pathname.startsWith('/downloads');
+    }
+    return page.url.pathname === href || page.url.pathname.startsWith(href);
+  };
   const titleForPath = (pathname: string) => {
     if (pathname.startsWith('/profiles/vault')) return 'Vault profil';
     for (const group of navigationGroups) {

@@ -6318,6 +6318,35 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(response.json()["total"], 1)
         self.assertEqual(response.json()["items"][0]["artifact_key"], "labelled.json")
 
+    def test_download_artifacts_filters_by_exact_export_job_id_respecting_scope(self):
+        headers = self.login()
+        self.export_catalog.upsert(
+            profile="default", worker="local", filename="e1.json",
+            artifact_key="e1.json", export_job_id="exp-abc", status="pending",
+        )
+        self.export_catalog.upsert(
+            profile="default", worker="local", filename="e2.json",
+            artifact_key="e2.json", export_job_id="exp-abcdef", status="pending",
+        )
+        self.export_catalog.upsert(
+            profile="archive", worker="local", filename="e3.json",
+            artifact_key="e3.json", export_job_id="exp-abc", status="pending",
+        )
+        current_res = self.client.get(
+            "/api/v1/downloads/artifacts?scope=current&export_job_id=exp-abc",
+            headers=headers,
+        )
+        self.assertEqual(current_res.status_code, 200)
+        self.assertEqual(current_res.json()["total"], 1)
+        self.assertEqual(current_res.json()["items"][0]["artifact_key"], "e1.json")
+
+        global_res = self.client.get(
+            "/api/v1/downloads/artifacts?scope=global&export_job_id=exp-abc",
+            headers=headers,
+        )
+        self.assertEqual(global_res.status_code, 200)
+        self.assertEqual(global_res.json()["total"], 2)
+
     def test_global_artifact_scope_and_batch_pin_each_origin(self):
         headers = self.login()
         self.workers.values["remote-1"] = {"url": "http://remote", "token": "secret"}

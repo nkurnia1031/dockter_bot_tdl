@@ -100,7 +100,11 @@ export function exportQuickAction(notice: ExportNotice): { href: string; label: 
   const quick = Boolean(value.quick_mode || notice.job.payload?.quick_mode || notice.quickModeHint);
   if (quick) return { href: '/quick-mode/', label: 'Buka Quick Mode' };
   if (value.artifact_deleted) return null;
-  return { href: '/downloads/', label: 'Buka Download' };
+  const jobId = String(notice.job.id || '').trim();
+  const href = jobId
+    ? `/export-download/?tab=download&export_job_id=${encodeURIComponent(jobId)}`
+    : '/export-download/?tab=download';
+  return { href, label: 'Buka Download' };
 }
 
 function readStoredIds(): string[] {

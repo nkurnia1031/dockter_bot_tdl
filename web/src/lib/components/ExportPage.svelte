@@ -8,6 +8,8 @@
   import TargetPicker from './TargetPicker.svelte';
   import { CalendarRange, FileDown, ListFilter, Plus, Trash2 } from '@lucide/svelte';
 
+  let { embedded = false }: { embedded?: boolean } = $props();
+
   let activeTab = $state<'standard' | 'advanced'>('standard');
   let advancedMode = $state<'channel_discussion' | 'by_date'>('channel_discussion');
   let advChatRef = $state('');
@@ -220,9 +222,11 @@
   });
 </script>
 
+{#if !embedded}
 <header class="flex flex-wrap items-end justify-between gap-4"><div><p class="eyebrow">EXPORT</p><h1 class="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Source & pembuatan export</h1><p class="muted mt-2">Pilih source tersimpan atau masukkan @username, ID, link publik t.me, atau nomor telepon.</p></div><div class="hidden rounded-2xl bg-violet-50 p-3 text-violet-700 sm:block dark:bg-violet-950 dark:text-violet-200"><FileDown size={24}/></div></header>
+{/if}
 
-<div class="mt-6"><TargetPicker purpose="export" quickMode={activeTab === 'standard' && quickMode} requiresVerification={false} readinessRuntime={activeTab === 'standard' && quickMode ? 'quick_mode' : 'export'} bind:profile={targetProfile} bind:worker={targetWorker} /></div>
+<div class={embedded ? '' : 'mt-6'}><TargetPicker purpose="export" quickMode={activeTab === 'standard' && quickMode} requiresVerification={false} readinessRuntime={activeTab === 'standard' && quickMode ? 'quick_mode' : 'export'} bind:profile={targetProfile} bind:worker={targetWorker} /></div>
 
 <div class="mt-5 inline-flex rounded-xl border border-[var(--line)] bg-[var(--panel)] p-1" role="tablist" aria-label="Mode halaman Export">
   <button type="button" role="tab" aria-selected={activeTab === 'standard'} class={`rounded-lg px-4 py-2 text-sm font-bold transition-colors ${activeTab === 'standard' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted hover:text-[var(--ink)]'}`} onclick={() => activeTab = 'standard'}>Export Standar</button>

@@ -64,6 +64,16 @@
   const terminal = ['downloaded', 'failed', 'deleted'];
   const wait = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
+  let {
+    embedded = false,
+    exportJobId = '',
+    onClearExportJobId,
+  }: {
+    embedded?: boolean;
+    exportJobId?: string;
+    onClearExportJobId?: () => void;
+  } = $props();
+
   let workspaceTab = $state<WorkspaceTab>('artifacts');
   let activeTab = $state<Tab>('pending');
   let artifacts = $state<Artifact[]>([]);
@@ -77,8 +87,13 @@
   let workerFilter = $state('');
   let labelFilter = $state('');
   let chatRefFilter = $state('');
+  let localExportJobId = $state('');
   let confirm = $state<'delete' | 'purge' | null>(null);
   let generation = 0;
+  let mounted = $state(false);
+  let lastLoadedExportJobId = '';
+
+  let activeExportJobId = $derived((exportJobId || localExportJobId).trim());
 
   let profileOptions = $derived(session.profileCatalog);
   let workerOptions = $derived(
@@ -177,6 +192,7 @@
     if (workerFilter) params.set('worker', workerFilter);
     if (labelFilter.trim()) params.set('label', labelFilter.trim());
     if (chatRefFilter.trim()) params.set('chat_ref', chatRefFilter.trim());
+    if (activeExportJobId) params.set('export_job_id', activeExportJobId);
     const page = await api<{ items: Artifact[]; total?: number }>(`/downloads/artifacts?${params}`);
     if (request !== generation) return [];
     return page.items || [];
@@ -334,8 +350,38 @@
     }
   }
 
+  function clearExportJobFilter() {
+    localExportJobId = '';
+    if (onClearExportJobId) {
+      onClearExportJobId();
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('export_job_id');
+      window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+    if (lastLoadedExportJobId !== '') {
+      lastLoadedExportJobId = '';
+      void changeFilter();
+    }
+  }
+
+  $effect(() => {
+    if (!mounted) return;
+    if (activeExportJobId !== lastLoadedExportJobId) {
+      lastLoadedExportJobId = activeExportJobId;
+      void changeFilter();
+    }
+  });
+
   onMount(() => {
     let disposed = false;
+    mounted = true;
+    if (!exportJobId && typeof window !== 'undefined') {
+      localExportJobId = new URLSearchParams(window.location.search).get('export_job_id')?.trim() || '';
+    }
+    lastLoadedExportJobId = activeExportJobId;
     void session.refreshProfileCatalog();
     const onJobFinished = () => {
       void session.refreshProfileCatalog();
@@ -350,6 +396,7 @@
     })();
     return () => {
       disposed = true;
+      mounted = false;
       generation += 1;
       window.removeEventListener('tme3:job-finished', onJobFinished);
     };
@@ -365,13 +412,15 @@
 <div class="flex flex-col gap-2.5 md:h-[calc(100vh-5.5rem)] md:overflow-hidden">
   <!-- Compact 1-Row Header & Top-Level Workspace Tabs (PikPak / Rclone Principle) -->
   <header class="flex shrink-0 flex-wrap items-center justify-between gap-3">
-    <div class="flex items-center gap-3">
-      <div class="page-icon !h-10 !w-10"><Boxes size={20} /></div>
-      <div>
-        <p class="eyebrow text-[10px]">DOWNLOAD</p>
-        <h1 class="text-xl font-black tracking-tight sm:text-2xl">Download manager</h1>
+    {#if !embedded}
+      <div class="flex items-center gap-3">
+        <div class="page-icon !h-10 !w-10"><Boxes size={20} /></div>
+        <div>
+          <p class="eyebrow text-[10px]">DOWNLOAD</p>
+          <h1 class="text-xl font-black tracking-tight sm:text-2xl">Download manager</h1>
+        </div>
       </div>
-    </div>
+    {/if}
 
     <div
       role="tablist"
@@ -420,6 +469,25 @@
       </button>
     </div>
   </header>
+
+  {#if activeExportJobId}
+    <div
+      class="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-xs"
+      role="status"
+      aria-label="Filter hasil Export aktif"
+    >
+      <span>
+        <b>Hasil Export</b> <span class="font-mono">#{activeExportJobId.slice(0, 8)}</span>
+      </span>
+      <button
+        type="button"
+        class="button secondary !px-2.5 !py-1 text-xs"
+        onclick={clearExportJobFilter}
+      >
+        Hapus filter
+      </button>
+    </div>
+  {/if}
 
   <!-- Compact 1-Line Active Job Bar when viewing Artifacts -->
   {#if workspaceTab === 'artifacts' && activeDownloadJobs.length > 0}
@@ -787,7 +855,11 @@
           {:else}
             <li class="py-12 text-center">
               <History class="mx-auto mb-2 text-violet-400" />
-              <b>Tidak ada artifact pada tab ini.</b>
+              <b>
+                {activeExportJobId
+                  ? `Tidak ada artifact yang cocok untuk Export #${activeExportJobId.slice(0, 8)} pada status ini.`
+                  : 'Tidak ada artifact pada tab ini.'}
+              </b>
             </li>
           {/each}
         </ul>

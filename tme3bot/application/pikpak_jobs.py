@@ -797,6 +797,8 @@ def submit_pikpak_share_import_download_job(
         "batch_id": batch_id,
         "share_id": clean_share_id,
         "count": len(clean_ids),
+        "file_ids": list(clean_ids),
+        "selected_names": clean_names[:500],
         "items": [],
         "created_dirs": [],
     }
@@ -1146,7 +1148,7 @@ def _append_unique_strings(target: list[str], seen: set[str], values: Any) -> No
 
 
 def share_import_status(context: Any, share_id: str) -> dict[str, Any]:
-    """Return distinct imported IDs and legacy name fallbacks for one PikPak share."""
+    """Return distinct imported and active IDs/name fallbacks for one PikPak share."""
     clean_share_id = str(share_id or "").strip()
     store = _job_store(context)
     if not clean_share_id or store is None:
@@ -1154,6 +1156,8 @@ def share_import_status(context: Any, share_id: str) -> dict[str, Any]:
             "share_id": clean_share_id,
             "imported_file_ids": [],
             "imported_names": [],
+            "active_file_ids": [],
+            "active_names": [],
         }
 
     seen_ids: set[str] = set()
@@ -1161,39 +1165,73 @@ def share_import_status(context: Any, share_id: str) -> dict[str, Any]:
     seen_names: set[str] = set()
     imported_names: list[str] = []
 
-    page_size = 200
-    offset = 0
-    while offset < 1000:
-        batch = store.list(
-            kind="pikpak_download",
-            status="succeeded",
-            limit=page_size,
-            offset=offset,
-        )
-        if not batch:
-            break
-        for job in batch:
-            payload = getattr(job, "payload", None) or {}
-            if not isinstance(payload, dict):
-                continue
-            if payload.get("source") != "share_import":
-                continue
-            if str(payload.get("share_id") or "").strip() != clean_share_id:
-                continue
-            raw_ids = payload.get("file_ids") or []
-            _append_unique_strings(imported_ids, seen_ids, raw_ids)
-            if not raw_ids:
-                _append_unique_strings(
-                    imported_names, seen_names, payload.get("selected_names") or []
-                )
-        if len(batch) < page_size:
-            break
-        offset += len(batch)
+    seen_active_ids: set[str] = set()
+    active_ids: list[str] = []
+    seen_active_names: set[str] = set()
+    active_names: list[str] = []
+
+    def _collect_share_jobs(
+        *,
+        status: str | None = None,
+        statuses: tuple[str, ...] | None = None,
+        ids_out: list[str],
+        seen_id_set: set[str],
+        names_out: list[str],
+        seen_name_set: set[str],
+    ) -> None:
+        page_size = 200
+        offset = 0
+        while offset < 1000:
+            batch = store.list(
+                kind="pikpak_download",
+                status=status,
+                statuses=statuses,
+                limit=page_size,
+                offset=offset,
+            )
+            if not batch:
+                break
+            for job in batch:
+                payload = getattr(job, "payload", None) or {}
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get("source") != "share_import":
+                    continue
+                if str(payload.get("provider") or "").strip().lower() == "terabox":
+                    continue
+                if str(payload.get("share_id") or "").strip() != clean_share_id:
+                    continue
+                raw_ids = payload.get("file_ids") or []
+                _append_unique_strings(ids_out, seen_id_set, raw_ids)
+                if not raw_ids:
+                    _append_unique_strings(
+                        names_out, seen_name_set, payload.get("selected_names") or []
+                    )
+            if len(batch) < page_size:
+                break
+            offset += len(batch)
+
+    _collect_share_jobs(
+        status="succeeded",
+        ids_out=imported_ids,
+        seen_id_set=seen_ids,
+        names_out=imported_names,
+        seen_name_set=seen_names,
+    )
+    _collect_share_jobs(
+        statuses=("queued", "dispatched", "running", "paused"),
+        ids_out=active_ids,
+        seen_id_set=seen_active_ids,
+        names_out=active_names,
+        seen_name_set=seen_active_names,
+    )
 
     return {
         "share_id": clean_share_id,
         "imported_file_ids": imported_ids,
         "imported_names": imported_names,
+        "active_file_ids": active_ids,
+        "active_names": active_names,
     }
 
 

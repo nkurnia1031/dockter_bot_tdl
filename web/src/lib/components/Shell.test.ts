@@ -48,12 +48,13 @@ describe('Shell operations layout', () => {
       expect(screen.getByRole('heading', { name: group })).toBeTruthy();
     }
     for (const destination of [
-      'Ringkasan', 'Aktivitas', 'Storage', 'Download', 'AriaNg', 'Kirim ke Chat',
-      'Export', 'Quick Mode', 'TTS', 'Dekripsi', 'Utility', 'Backup',
+      'Ringkasan', 'Aktivitas', 'Storage', 'Export & Download', 'AriaNg', 'Kirim ke Chat',
+      'Quick Mode', 'TTS', 'Dekripsi', 'Utility', 'Backup',
       'Profil / Vault', 'Workers', 'Pengaturan', 'Pengembangan'
     ]) {
       expect(screen.getAllByRole('link').some((link) => link.textContent?.trim() === destination)).toBe(true);
     }
+    expect(screen.getAllByRole('link').filter((link) => ['Export', 'Download'].includes(link.textContent?.trim() || ''))).toHaveLength(0);
   });
 
   it('starts in dark mode and lets the operator change the theme', async () => {
@@ -114,7 +115,9 @@ describe('Shell operations layout', () => {
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('Export selesai');
     expect(alert.textContent).toContain('15 pesan · 6 media · 4 foto · 2 video');
-    expect(screen.getByRole('link', { name: /Buka Download/ })).toBeTruthy();
+    const cta = screen.getByRole('link', { name: /Buka Download/ });
+    expect(cta).toBeTruthy();
+    expect(cta.getAttribute('href')).toBe('/export-download/?tab=download&export_job_id=global-export-1');
 
     const viewport = container.querySelector('.export-notice-viewport');
     const routeTransition = container.querySelector('.route-transition');
