@@ -309,3 +309,20 @@ describe('createExplorerSelection reactive controller', () => {
     expect(controller.selectedIds).toEqual(['s1', 's2']);
   });
 });
+
+describe('retainOffscreen', () => {
+  it('keeps selected entries after they leave the loaded list', () => {
+    let entries = [
+      { id: 'a', name: 'a', kind: 'file' as const, size: 10 },
+      { id: 'b', name: 'b', kind: 'file' as const, size: 20 },
+    ];
+    const sel = createExplorerSelection(() => entries, { retainOffscreen: true });
+    sel.setSelectedIds(['a', 'b']);
+    expect(sel.selectedCount).toBe(2);
+    entries = [entries[1]];
+    expect(sel.selectedCount).toBe(2);
+    expect(sel.selectionSummary.bytes).toBe(30);
+    sel.clearSelection();
+    expect(sel.selectedCount).toBe(0);
+  });
+});

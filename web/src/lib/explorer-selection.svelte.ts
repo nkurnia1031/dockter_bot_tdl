@@ -21,6 +21,8 @@ export type ExplorerSelectionControllerOptions<T = unknown> = {
   partialSuffix?: string;
   unknownOnlyLabel?: string;
   canInteract?: () => boolean;
+  /** Keep selected entries that are no longer in the loaded list (server-side search/batches). */
+  retainOffscreen?: boolean;
 };
 
 export type ExplorerSelectionController<T = unknown> = {
@@ -103,7 +105,21 @@ export function createExplorerSelection<T = unknown>(
     pageEntries.filter((entry) => entry.selectable !== false)
   );
   const selectedIdSet = $derived(new Set(selectedIds));
-  const selectedEntries = $derived(allEntries.filter((entry) => selectedIdSet.has(entry.id)));
+  const retainedEntries = new Map<string, ExplorerEntry<T>>();
+  const selectedEntries = $derived.by(() => {
+    if (!options.retainOffscreen) {
+      return allEntries.filter((entry) => selectedIdSet.has(entry.id));
+    }
+    const byId = new Map(allEntries.map((entry) => [entry.id, entry] as const));
+    const result: ExplorerEntry<T>[] = [];
+    for (const id of selectedIds) {
+      const live = byId.get(id);
+      if (live) retainedEntries.set(id, live);
+      const entry = live ?? retainedEntries.get(id);
+      if (entry) result.push(entry);
+    }
+    return result;
+  });
   const selectedCount = $derived(selectedEntries.length);
   const selectionSummary = $derived(
     summarizeExplorerSelection(selectedEntries, {
@@ -156,6 +172,7 @@ export function createExplorerSelection<T = unknown>(
   }
 
   function clearSelection() {
+    retainedEntries.clear();
     selectedIds = [];
     lastAnchorId = null;
   }
@@ -166,6 +183,7 @@ export function createExplorerSelection<T = unknown>(
   }
 
   function pruneSelection() {
+    if (options.retainOffscreen) return;
     const validIds = new Set(allEntries.map((entry) => entry.id));
     selectedIds = selectedIds.filter((id) => validIds.has(id));
     if (lastAnchorId && !validIds.has(lastAnchorId)) {

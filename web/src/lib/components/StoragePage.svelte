@@ -179,6 +179,7 @@
     () => telegramExplorerEntries,
     {
       initialPageSize: 10,
+      retainOffscreen: true,
       initialSortMode: 'name_asc',
       foldersFirst: true,
       formatBytes: (bytes) => formatBytes(bytes),
@@ -250,6 +251,7 @@
     () => rcloneExplorerEntries,
     {
       initialPageSize: 10,
+      retainOffscreen: true,
       initialSortMode: 'name_asc',
       foldersFirst: true,
       formatBytes: (bytes) => formatBytes(bytes),
