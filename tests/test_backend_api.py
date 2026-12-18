@@ -6790,9 +6790,10 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(invalid_cpu.json()["error"]["code"], "UTILITY_VIDEO_OPTIONS_INVALID")
 
     def test_utility_per_job_size_and_compress_password_overrides(self):
-        self.utility_settings.set("move_size", "4g")
-        self.utility_settings.set("compress_size", "4g")
-        self.utility_settings.set("compress_password", "saved-default-pass")
+        self.control.utility_settings = self.context.utility_settings
+        self.context.utility_settings.set("move_size", "4g")
+        self.context.utility_settings.set("compress_size", "4g")
+        self.context.utility_settings.set("compress_password", "saved-default-pass")
         headers = self.login()
 
         # 1. Pindah with move_size override does not mutate saved defaults.
@@ -6809,7 +6810,7 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(pindah_override.status_code, 200, pindah_override.text)
         worker_payload = self.dispatcher.commands[-1][1]["payload"]
         self.assertEqual(worker_payload["settings"]["move_size"], "750m")
-        self.assertEqual(self.utility_settings.get()["move_size"], "4g")
+        self.assertEqual(self.context.utility_settings.get()["move_size"], "4g")
 
         # 2. Pindah with blank move_size falls back to saved default.
         pindah_default = self.client.post(
@@ -6842,8 +6843,8 @@ class BackendApiTests(unittest.TestCase):
         worker_payload = self.dispatcher.commands[-1][1]["payload"]
         self.assertEqual(worker_payload["settings"]["compress_size"], "1.5g")
         self.assertEqual(worker_payload["settings"]["compress_password"], "override-secret-99")
-        self.assertEqual(self.utility_settings.get()["compress_size"], "4g")
-        self.assertEqual(self.utility_settings.get()["compress_password"], "saved-default-pass")
+        self.assertEqual(self.context.utility_settings.get()["compress_size"], "4g")
+        self.assertEqual(self.context.utility_settings.get()["compress_password"], "saved-default-pass")
         self.assertNotIn("override-secret-99", compress_override.text)
         self.assertNotIn("saved-default-pass", compress_override.text)
         self.assertEqual(

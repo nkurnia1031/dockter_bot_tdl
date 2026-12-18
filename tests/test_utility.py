@@ -365,13 +365,14 @@ class UtilitySummaryTests(unittest.TestCase):
         import json
         from types import SimpleNamespace
         try:
-            from tme3bot.worker.executor import WorkerExecutor
+            from tme3bot.worker.executor import WorkerJobExecutor
         except ModuleNotFoundError as exc:
-            self.skipTest(f"WorkerExecutor dependency unavailable: {exc}")
+            self.skipTest(f"WorkerJobExecutor dependency unavailable: {exc}")
         from tme3bot.worker.executor_support import JobLogSnapshot
 
-        executor = WorkerExecutor.__new__(WorkerExecutor)
+        executor = WorkerJobExecutor.__new__(WorkerJobExecutor)
         snapshot = JobLogSnapshot()
+        executor.publisher = SimpleNamespace(emit=lambda *_args, **_kwargs: None)
         executor._job_log = SimpleNamespace(
             snapshot=snapshot,
             file_path=None,
@@ -381,7 +382,7 @@ class UtilitySummaryTests(unittest.TestCase):
         executor._append_job_log("compressing with override-secret-99")
         tail = snapshot.tail_value()
         self.assertNotIn("override-secret-99", json.dumps(tail))
-        self.assertIn("[REDACTED]", json.dumps(tail))
+        self.assertIn("[redacted]", json.dumps(tail).lower())
 
 
 
