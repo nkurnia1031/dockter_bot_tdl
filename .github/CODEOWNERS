@@ -1,0 +1,6 @@
+# Sensitive CI/CD, container, and deployment paths
+/.github/ @nkurnia1031
+/Dockerfile* @nkurnia1031
+/docker-compose*.yml @nkurnia1031
+/deploy/ @nkurnia1031
+/scripts/ @nkurnia1031
