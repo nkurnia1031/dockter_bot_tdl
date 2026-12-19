@@ -12,11 +12,13 @@ export type TransferBrowserItem = {
   size_incomplete: boolean;
   modified_at?: string | number | null;
   item_id?: number | null;
+  message_id?: number | null;
   folder_id?: number | null;
   folder_path?: string;
   keywords?: string;
   file_count?: number | null;
   folder_count?: number | null;
+  selectable?: boolean;
 };
 
 function parseNonNegativeNumber(raw: unknown): number | null {
@@ -71,6 +73,7 @@ export function transferItemToExplorerEntry(
     sizeIncomplete: item.size_incomplete,
     modifiedAt: item.modified_at ?? null,
     searchText: [item.path, item.folder_path, item.keywords].filter(Boolean).join(' '),
+    selectable: item.selectable,
     raw: item,
   };
 }

@@ -707,6 +707,68 @@ class StorageTransferTests(unittest.TestCase):
         self.assertEqual(retried.status_code, 200)
         self.assertEqual(retried.json()["payload"]["retry_of_job_id"], job_id)
 
+        telegram_move_body = {
+            "mode": "move",
+            "source": {"kind": "telegram", "folder_path": "docs"},
+            "items": [{
+                "item_id": 7,
+                "message_id": 71,
+                "name": "report.pdf",
+                "folder_path": "docs",
+                "is_dir": False,
+                "size": 12,
+            }],
+            "destinations": [{
+                "kind": "workspace",
+                "worker": self.WORKERS[0],
+                "path": "/workspace/backup",
+            }],
+        }
+        rejected_tg_preview = client.post(
+            "/api/v1/storage/transfer/preview", json=telegram_move_body
+        )
+        self.assertEqual(rejected_tg_preview.status_code, 422)
+        self.assertEqual(
+            rejected_tg_preview.json()["error"]["code"],
+            "TELEGRAM_SOURCE_MODE_UNSUPPORTED",
+        )
+        rejected_tg_move = client.post(
+            "/api/v1/storage/transfer/jobs", json=telegram_move_body
+        )
+        self.assertEqual(rejected_tg_move.status_code, 422)
+        self.assertEqual(
+            rejected_tg_move.json()["error"]["code"],
+            "TELEGRAM_SOURCE_MODE_UNSUPPORTED",
+        )
+
+        telegram_sync_body = {**telegram_move_body, "mode": "sync"}
+        for endpoint in (
+            "/api/v1/storage/transfer/preview",
+            "/api/v1/storage/transfer/jobs",
+        ):
+            rejected_tg_sync = client.post(endpoint, json=telegram_sync_body)
+            self.assertEqual(rejected_tg_sync.status_code, 422)
+            self.assertEqual(
+                rejected_tg_sync.json()["error"]["code"],
+                "TELEGRAM_SOURCE_MODE_UNSUPPORTED",
+            )
+
+        telegram_folder_body = {
+            **telegram_move_body,
+            "mode": "copy",
+            "items": [{"folder_id": 1, "name": "docs", "folder_path": "docs", "is_dir": True}],
+        }
+        for endpoint in (
+            "/api/v1/storage/transfer/preview",
+            "/api/v1/storage/transfer/jobs",
+        ):
+            rejected_tg_folder = client.post(endpoint, json=telegram_folder_body)
+            self.assertEqual(rejected_tg_folder.status_code, 422)
+            self.assertEqual(
+                rejected_tg_folder.json()["error"]["code"],
+                "TELEGRAM_SOURCE_FOLDER_UNSUPPORTED",
+            )
+
         # POST /jobs with mode=sync requires sync_confirmed=True
         sync_body = dict(req_body, mode="sync")
         rejected_sync = client.post("/api/v1/storage/transfer/jobs", json=sync_body)

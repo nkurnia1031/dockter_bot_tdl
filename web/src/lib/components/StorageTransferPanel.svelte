@@ -84,7 +84,14 @@
   let submitNotice = $state('');
   let submitError = $state('');
 
-  const sourceExplorerEntries = $derived(srcItems.map(transferItemToExplorerEntry));
+  const sourceExplorerEntries = $derived(
+    srcItems.map((item) =>
+      transferItemToExplorerEntry({
+        ...item,
+        selectable: isSourceItemSelectable(item),
+      })
+    )
+  );
   const sourceSelection = createExplorerSelection<BrowserItem>(() => sourceExplorerEntries, {
     initialPageSize: SOURCE_PAGE_SIZE,
     initialSortMode: 'name_asc',
@@ -92,6 +99,10 @@
   });
   const sourcePageItems = $derived(sourceSelection.pageEntries.map((entry) => entry.raw!));
   const selectedSourceItems = $derived(sourceSelection.selectedEntries.map((entry) => entry.raw!));
+
+  function isSourceItemSelectable(item: BrowserItem): boolean {
+    return srcKind !== 'telegram' || !item.is_dir;
+  }
 
   let lastSelectionSignature = '';
   $effect(() => {
@@ -316,6 +327,9 @@
           folder_id: it.folder_id ?? tgFolderId,
           folder_path: String(it.folder || tgFolderPath || ''),
           keywords: String(it.keywords || ''),
+          message_id: it.channel_message_id != null && Number(it.channel_message_id) > 0 && Number.isFinite(Number(it.channel_message_id))
+            ? Number(it.channel_message_id)
+            : null,
         });
       }
 
@@ -383,6 +397,10 @@
 
   function switchSrcKind(next: EndpointKind) {
     srcKind = next;
+    if (next === 'telegram' && mode !== 'copy') {
+      mode = 'copy';
+      syncConfirmed = false;
+    }
     srcPath = next === 'workspace' ? '/workspace' : '';
     srcTelegramFolderId = null;
     srcTelegramFolderPath = '';
@@ -482,7 +500,9 @@
         display_name: it.name,
         is_dir: it.is_dir,
         size: it.size ?? 0,
+        size_known: it.size_known,
         ...(it.item_id != null ? { item_id: it.item_id } : {}),
+        ...(it.message_id != null ? { message_id: it.message_id } : {}),
         ...(it.folder_id != null ? { folder_id: it.folder_id } : {}),
         ...(it.folder_path ? { folder_path: it.folder_path } : {}),
         ...(it.keywords ? { keywords: it.keywords } : {}),
@@ -673,6 +693,7 @@
                   type="checkbox"
                   class="shrink-0 cursor-pointer"
                   aria-label={`Pilih sumber ${item.name}`}
+                  disabled={!isSourceItemSelectable(item)}
                   checked={isSelected}
                   onclick={(event) => sourceSelection.handleCheckboxClick(item.key, event)}
                 />
@@ -689,6 +710,10 @@
           </ul>
         {/if}
       </div>
+
+      {#if srcKind === 'telegram'}
+        <p class="muted text-xs">Pilih file saja; folder Telegram belum dapat dipindahkan sebagai satu sumber karena cakupan inventori tidak dapat dibuktikan lengkap.</p>
+      {/if}
 
       <ExplorerSelectionBar
         summary={sourceSelection.selectionSummary}
@@ -784,8 +809,8 @@
         <span class="block text-xs font-bold">Mode transfer</span>
         <div class="inline-flex rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] p-0.5 text-xs">
           <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'copy' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => { mode = 'copy'; syncConfirmed = false; preview = null; }}>Copy</button>
-          <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'move' ? 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'muted'}`} onclick={() => { mode = 'move'; syncConfirmed = false; preview = null; }}>Move</button>
-          <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'sync' ? 'bg-rose-100 text-rose-900 dark:bg-rose-950 dark:text-rose-200' : 'muted'}`} onclick={() => { mode = 'sync'; syncConfirmed = false; preview = null; }}>Sync</button>
+          <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'move' ? 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'muted'}`} disabled={srcKind === 'telegram'} title={srcKind === 'telegram' ? 'Telegram sebagai sumber hanya mendukung Copy.' : undefined} onclick={() => { mode = 'move'; syncConfirmed = false; preview = null; }}>Move</button>
+          <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'sync' ? 'bg-rose-100 text-rose-900 dark:bg-rose-950 dark:text-rose-200' : 'muted'}`} disabled={srcKind === 'telegram'} title={srcKind === 'telegram' ? 'Telegram sebagai sumber hanya mendukung Copy.' : undefined} onclick={() => { mode = 'sync'; syncConfirmed = false; preview = null; }}>Sync</button>
         </div>
       </div>
 
@@ -824,7 +849,11 @@
       </div>
     </div>
 
-    {#if mode === 'move'}
+    {#if srcKind === 'telegram'}
+      <p class="rounded-lg border border-sky-300 bg-sky-50 px-3 py-2 text-xs text-sky-900 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-200">
+        Telegram sebagai sumber hanya mendukung Copy file satu per satu. Folder tidak dapat dipilih karena TDL belum membuktikan inventori lengkap; Move dan Sync juga tidak tersedia.
+      </p>
+    {:else if mode === 'move'}
       <p class="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
         Mode Move menyalin ke semua tujuan terlebih dahulu, lalu menghapus sumber per file hanya setelah semua tujuan selesai (atau cocok duplikat ukuran sama).
       </p>

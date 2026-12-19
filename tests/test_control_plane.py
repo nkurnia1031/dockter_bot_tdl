@@ -2497,6 +2497,22 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertTrue(dispatcher.commands[-1]["payload"]["_shared_export_cursor"])
         self.assertNotIn("_shared_export_cursor", job.payload)
 
+    def test_storage_transfer_worker_payload_receives_private_tdl_target(self):
+        from unittest.mock import patch
+
+        with patch.object(
+            self.control,
+            "private_job_value",
+            return_value="-10012345",
+        ):
+            payload = self.control._worker_payload(
+                "transfer-job",
+                "storage_transfer",
+                {"source": {"kind": "workspace"}},
+            )
+
+        self.assertEqual(payload["tdl_access_target"], "-10012345")
+
     def test_utility_sibling_paths_can_run_but_nested_path_waits(self):
         first = self.control.submit_job(
             self.actor, "utility", {"utility": "compress", "folders": ["/workspace/a"]}

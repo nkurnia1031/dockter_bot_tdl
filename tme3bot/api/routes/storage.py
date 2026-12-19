@@ -1031,21 +1031,10 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
 
     @app.post("/api/v1/storage/transfer/preview", response_model=ObjectResponse)
     def preview_storage_transfer(body: dict[str, Any] = Body(...), actor=Depends(current_actor)):
-        from tme3bot.application.storage_transfer import plan_storage_transfer
-
-        remote_types, workers_list, default_worker = _transfer_remote_types_and_workers()
-        return plan_storage_transfer(
-            body,
-            remote_types=remote_types,
-            available_workers=workers_list,
-            default_worker=default_worker,
+        from tme3bot.application.storage_transfer import (
+            plan_storage_transfer,
+            validate_telegram_transfer_source,
         )
-
-    @app.post("/api/v1/storage/transfer/jobs", response_model=JobResponse)
-    def submit_storage_transfer_job(
-        request: Request, body: dict[str, Any] = Body(...), actor=Depends(current_actor)
-    ):
-        from tme3bot.application.storage_transfer import plan_storage_transfer
 
         remote_types, workers_list, default_worker = _transfer_remote_types_and_workers()
         plan = plan_storage_transfer(
@@ -1054,6 +1043,26 @@ def register_storage(app, context, *, _active_storage_item, _deliver_storage_tel
             available_workers=workers_list,
             default_worker=default_worker,
         )
+        validate_telegram_transfer_source(plan)
+        return plan
+
+    @app.post("/api/v1/storage/transfer/jobs", response_model=JobResponse)
+    def submit_storage_transfer_job(
+        request: Request, body: dict[str, Any] = Body(...), actor=Depends(current_actor)
+    ):
+        from tme3bot.application.storage_transfer import (
+            plan_storage_transfer,
+            validate_telegram_transfer_source,
+        )
+
+        remote_types, workers_list, default_worker = _transfer_remote_types_and_workers()
+        plan = plan_storage_transfer(
+            body,
+            remote_types=remote_types,
+            available_workers=workers_list,
+            default_worker=default_worker,
+        )
+        validate_telegram_transfer_source(plan)
         if plan["mode"] == "sync" and body.get("sync_confirmed") is not True:
             raise DomainError(
                 "STORAGE_SYNC_CONFIRMATION_REQUIRED",

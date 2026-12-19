@@ -456,6 +456,7 @@ describe('StorageTransferPanel', () => {
     const requests: { url: string; method: string; body?: string }[] = [];
     const tgItems = Array.from({ length: 11 }, (_, idx) => ({
       id: 100 + idx,
+      channel_message_id: 900 + idx,
       display_name: `doc-${String(idx + 1).padStart(2, '0')}.pdf`,
       original_name: `doc-${String(idx + 1).padStart(2, '0')}.pdf`,
       file_size: 1024,
@@ -556,37 +557,33 @@ describe('StorageTransferPanel', () => {
     // Switch Source to Telegram Storage (multi-page: 2 folders + 11 files = 13 items)
     const telegramButtons = screen.getAllByRole('button', { name: 'Telegram' });
     await fireEvent.click(telegramButtons[0]);
+    expect((screen.getByRole('button', { name: 'Move' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Sync' }) as HTMLButtonElement).disabled).toBe(true);
 
     await screen.findByLabelText('Pilih sumber AlbumLengkap');
+    expect((screen.getByRole('checkbox', { name: 'Pilih sumber AlbumLengkap' }) as HTMLInputElement).disabled).toBe(true);
     expect(screen.getByTestId('transfer-source-pagination').textContent).toContain('Menampilkan 1–10 dari 13');
 
-    // Select folder with complete recursive size + one file -> exact total, not partial
-    await fireEvent.click(screen.getByLabelText('Pilih sumber AlbumLengkap'));
+    // Telegram folders cannot be selected because the worker cannot prove their full inventory.
     await fireEvent.click(screen.getByLabelText('Pilih sumber doc-01.pdf'));
     bar = screen.getByTestId('transfer-source-selection-bar');
     expect(bar.getAttribute('data-partial')).toBe('false');
-    expect(bar.textContent).toContain('2 item sumber dipilih');
-    expect(bar.textContent).toContain('5.0 KiB');
+    expect(bar.textContent).toContain('1 item sumber dipilih');
+    expect(bar.textContent).toContain('1.0 KiB');
 
-    // Also select partial folder -> marked partial
-    await fireEvent.click(screen.getByLabelText('Pilih sumber AlbumParsial'));
-    expect(bar.getAttribute('data-partial')).toBe('true');
-    expect(bar.textContent).toContain('6.0 KiB+ (parsial)');
-
-    // Submit and verify Telegram metadata is sent for all 3 selected items
+    // Submit and verify the exact Telegram message ID is preserved.
     await fireEvent.click(screen.getByRole('button', { name: 'Tambah tujuan ini' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Mulai Copy' }));
     expect(await screen.findByText(/Job transfer #xfer-tg-/)).toBeTruthy();
 
     const submitReq = requests.find((r) => r.url === '/api/v1/storage/transfer/jobs' && r.method === 'POST');
     const payload = JSON.parse(submitReq?.body || '{}');
-    expect(payload.items).toHaveLength(3);
+    expect(payload.items).toHaveLength(1);
     expect(payload.items.map((it: { name: string }) => it.name)).toEqual([
-      'AlbumLengkap',
-      'AlbumParsial',
       'doc-01.pdf',
     ]);
-    expect(payload.items[0].folder_id).toBe(1);
-    expect(payload.items[2].item_id).toBe(100);
+    expect(payload.items[0].item_id).toBe(100);
+    expect(payload.items[0].message_id).toBe(900);
+    expect(payload.items[0].size_known).toBe(true);
   });
 });
