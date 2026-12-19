@@ -1448,6 +1448,106 @@ class ControlPlane:
                 worker=worker,
             )
             execution_profile = owner_profile
+        if kind == "storage_transfer":
+            destinations = internal_payload.get("destinations") or []
+            tg_destinations = [
+                dest
+                for dest in destinations
+                if isinstance(dest, dict) and str(dest.get("kind") or "").strip().lower() == "telegram"
+            ]
+            if tg_destinations:
+                if self.storage_catalog is None:
+                    raise DomainError(
+                        "STORAGE_UNAVAILABLE",
+                        "Katalog Storage belum tersedia.",
+                        status_code=503,
+                    )
+                target_chat = self._tdl_access_target("storage")
+                if not target_chat:
+                    raise DomainError(
+                        "TDL_ACCESS_TARGET_UNAVAILABLE",
+                        "Tujuan TDL Storage belum dikonfigurasi.",
+                        status_code=503,
+                    )
+                execution_profile, sender_profiles, _session_fingerprints = (
+                    self._storage_sender_snapshot(
+                        selected_worker,
+                        destination=target_chat,
+                        fallback_profile=owner_profile,
+                    )
+                )
+                internal_payload = dict(internal_payload)
+                internal_payload.update(
+                    owner_user_id=actor.telegram_user_id,
+                    owner_profile=actor.profile,
+                    _tdl_sender_profile=execution_profile,
+                    _tdl_sender_profiles=[
+                        execution_profile,
+                        *[item for item in sender_profiles if item != execution_profile],
+                    ],
+                )
+                if self.gateway_mode == "lite":
+                    internal_payload["_tdl_sender_profiles_use_worker_inventory"] = True
+                else:
+                    internal_payload.pop("_tdl_sender_profiles_use_worker_inventory", None)
+                private_values["tdl_storage_chat_ref"] = target_chat
+                inventories: dict[str, dict[str, Any]] = {}
+                list_target_items = getattr(self.storage_catalog, "upload_target_items", None)
+                if callable(list_target_items):
+                    for dest in tg_destinations:
+                        dest_id = str(dest.get("destination_id") or "")
+                        raw_folder_id = dest.get("folder_id")
+                        folder_id = (
+                            int(raw_folder_id)
+                            if raw_folder_id is not None and not isinstance(raw_folder_id, bool)
+                            else None
+                        )
+                        base_folder = str(
+                            self.storage_catalog.folder_path(folder_id)
+                            if folder_id is not None
+                            else (dest.get("folder_path") or "")
+                        ).strip("/")
+                        try:
+                            target_items = list_target_items(folder_id, preserve_structure=True)
+                            entries = []
+                            for item in target_items or []:
+                                if not isinstance(item, dict):
+                                    continue
+                                rel_path = str(item.get("relative_path") or "").strip("/")
+                                name = str(item.get("name") or "").strip()
+                                if not name:
+                                    continue
+                                rel_dir = (
+                                    rel_path.rsplit("/", 1)[0]
+                                    if "/" in rel_path
+                                    else ""
+                                )
+                                full_folder = (
+                                    f"{base_folder}/{rel_dir}"
+                                    if base_folder and rel_dir
+                                    else (base_folder or rel_dir)
+                                )
+                                entries.append(
+                                    {
+                                        "folder_path": full_folder,
+                                        "display_name": name,
+                                        "name": name,
+                                        "size": item.get("size"),
+                                    }
+                                )
+                            inventories[dest_id] = {
+                                "complete": True,
+                                "folder_path": base_folder,
+                                "items": entries,
+                            }
+                        except Exception as exc:
+                            inventories[dest_id] = {
+                                "complete": False,
+                                "folder_path": base_folder,
+                                "items": [],
+                                "error": str(exc),
+                            }
+                internal_payload["_telegram_target_inventories"] = inventories
         if kind == "tts":
             if self.gateway_mode == "lite":
                 self._require_lite_remote_worker(
