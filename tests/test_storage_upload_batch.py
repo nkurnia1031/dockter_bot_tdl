@@ -1826,6 +1826,175 @@ class StorageUploadBatchTests(unittest.TestCase):
             self.assertEqual(len(store.updated), 2)
             self.assertEqual(store.updated[-1][1]["result_item"]["provider"], "rclone")
 
+    def test_telegram_upload_preflight_emits_skips_before_first_write_renames_diff_size_and_handles_partial_move(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace" / "batch"
+            (root / "sub").mkdir(parents=True)
+            (root / "sub" / "dup.mp4").write_bytes(b"123456")       # 6 bytes -> matches live target -> skip & move-cleanup
+            (root / "sub" / "diff.mp4").write_bytes(b"123456789")   # 9 bytes != 4 bytes -> suffixed diff (1).mp4
+            (root / "sub" / "unverified.mp4").write_bytes(b"abcd")  # not in partial listing & exact check fails -> preflight_failed
+            (root / "sub" / "new.mp4").write_bytes(b"new-bytes")    # exact check returns None -> uploaded
+
+            store = StorageUploadBatchTests._MemoryStore(Path(tmp) / "store.db") if hasattr(StorageUploadBatchTests, "_MemoryStore") else None
+            # Reuse _BatchUploader + store from StorageUploadBatchTests pattern
+            from tme3bot.worker.command_store import WorkerCommandStore
+            cmd_store = WorkerCommandStore(Path(tmp) / "commands.db")
+            uploader = _BatchUploader(root, cmd_store)
+
+            event_log: list[str] = []
+            orig_emit = uploader.publisher.emit
+
+            def tracked_emit(job_id, status, event_type, **kwargs):
+                event_log.append(f"event:{event_type}")
+                return orig_emit(job_id, status, event_type, **kwargs)
+
+            uploader.publisher.emit = tracked_emit
+
+            for runtime in uploader.runtimes.values():
+                orig_upload = runtime.upload_tdl_client.upload
+
+                def tracked_upload(path, target_chat, caption, *args, _orig=orig_upload, **kwargs):
+                    event_log.append(f"write:{path.name}")
+                    return _orig(path, target_chat, caption, *args, **kwargs)
+
+                runtime.upload_tdl_client.upload = tracked_upload
+
+            class _LiveAdapter:
+                def list_folder_items(self, *, folder_id=None, folder_path="", recursive=True):
+                    raise TimeoutError("partial telegram listing")
+
+                def find_existing_item(self, *, folder_path="", display_name=""):
+                    if display_name in {"new.mp4", "diff (1).mp4"}:
+                        return None
+                    raise TimeoutError("exact check timed out")
+
+            uploader._storage_transfer_telegram_adapter = _LiveAdapter()
+
+            command = uploader.command(root)
+            command["payload"].update({
+                "destination_folder_path": "dest",
+                "preserve_structure": True,
+                "transfer_mode": "move",
+                "_telegram_target_inventory": {
+                    "complete": False,
+                    "items": [
+                        {"relative_path": "sub", "name": "sub", "kind": "dir"},
+                        {"relative_path": "sub/dup.mp4", "name": "dup.mp4", "kind": "file", "size": 6},
+                        {"relative_path": "sub/diff.mp4", "name": "diff.mp4", "kind": "file", "size": 4},
+                    ],
+                },
+            })
+
+            result = uploader._storage_upload(command)
+
+            # All proven skips must be emitted BEFORE the first write call
+            first_write_idx = next(i for i, e in enumerate(event_log) if e.startswith("write:"))
+            first_skip_idx = next(i for i, e in enumerate(event_log) if e == "event:storage.item_skipped")
+            self.assertLess(first_skip_idx, first_write_idx)
+
+            self.assertEqual(result["skipped"], 1)
+            self.assertEqual(result["succeeded"], 2)  # diff (1).mp4 + new.mp4
+            self.assertEqual(len(result["failed"]), 1)  # unverified.mp4
+
+            # Move cleanup: dup.mp4 (proven size-matched duplicate) & uploaded files deleted; unverified retained!
+            self.assertFalse((root / "sub" / "dup.mp4").exists())
+            self.assertFalse((root / "sub" / "diff.mp4").exists())
+            self.assertFalse((root / "sub" / "new.mp4").exists())
+            self.assertTrue((root / "sub" / "unverified.mp4").exists())
+
+            # Suffixed display_name used for diff.mp4
+            uploaded_names = {item["display_name"] for item in result["uploaded_items"]}
+            self.assertIn("diff (1).mp4", uploaded_names)
+            self.assertIn("new.mp4", uploaded_names)
+
+    def test_rclone_upload_preflight_skips_before_copy_renames_diff_size_and_handles_partial_move(self):
+        import tempfile
+        from tme3bot.storage_preflight import InventoryItem, InventorySnapshot
+        from tme3bot.worker.command_store import WorkerCommandStore
+
+        call_order: list[str] = []
+
+        class PreflightUploadRcloneRunner(_FakeRcloneRunner):
+            uploaded_sizes: dict[str, int] = {}
+
+            def list_remote_inventory(self, destination, rel_path, config_path, *, config_root, recursive=True):
+                return InventorySnapshot(
+                    items=[
+                        InventoryItem(rel_path="sub", name="sub", kind="dir"),
+                        InventoryItem(rel_path="sub/dup.bin", name="dup.bin", kind="file", size=5),
+                        InventoryItem(rel_path="sub/diff.bin", name="diff.bin", kind="file", size=2),
+                    ],
+                    complete=False,
+                    error="partial rclone list",
+                )
+
+            def stat_remote_file(self, destination, base_rel, item_rel, config_path, *, config_root):
+                full_target = "/".join(p for p in (base_rel.strip("/"), item_rel.strip("/")) if p)
+                if full_target in self.uploaded_sizes:
+                    return InventoryItem(
+                        rel_path=item_rel,
+                        name=item_rel.rsplit("/", 1)[-1],
+                        kind="file",
+                        size=self.uploaded_sizes[full_target],
+                    )
+                if item_rel in {"sub/new.bin", "sub/diff (1).bin"}:
+                    return None
+                raise RcloneError("unverified", code="RCLONE_ACCESS_FAILED")
+
+            def copy_file_to_remote(self, local_path, destination, target_rel, config_path, *, config_root):
+                self.uploaded_sizes[target_rel] = local_path.stat().st_size
+                call_order.append(f"copyto:{target_rel}")
+
+            def copy_folder(self, source, _destination, _config, *, files_from0, expected_paths, **kwargs):
+                for p in expected_paths:
+                    call_order.append(f"copy_folder:{p}")
+                return super().copy_folder(source, _destination, _config, files_from0=files_from0, expected_paths=expected_paths, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace" / "rc-batch"
+            (root / "sub").mkdir(parents=True)
+            (root / "sub" / "dup.bin").write_bytes(b"12345")
+            (root / "sub" / "diff.bin").write_bytes(b"1234567")
+            (root / "sub" / "unverified.bin").write_bytes(b"abcd")
+            (root / "sub" / "new.bin").write_bytes(b"new123")
+
+            cmd_store = WorkerCommandStore(Path(tmp) / "commands.db")
+            uploader = _BatchUploader(root, cmd_store)
+            orig_emit = uploader.publisher.emit
+            uploader.publisher.emit = lambda jid, st, et, **kw: (
+                call_order.append(f"event:{et}"),
+                orig_emit(jid, st, et, **kw),
+            )
+
+            _FakeRcloneRunner.instances = []
+            _FakeRcloneRunner.behavior = {}
+            command = uploader.command(root)
+            command["payload"].update({
+                "provider": "rclone",
+                "rclone_destination": "drive:backup",
+                "rclone_path": "target",
+                "preserve_structure": True,
+                "transfer_mode": "move",
+            })
+            with patch("tme3bot.worker.executor_storage.RcloneRunner", PreflightUploadRcloneRunner):
+                result = uploader._storage_upload(command)
+
+            first_write_idx = next(
+                i for i, e in enumerate(call_order) if e.startswith("copyto:") or e.startswith("copy_folder:")
+            )
+            first_skip_idx = next(i for i, e in enumerate(call_order) if e == "event:storage.item_skipped")
+            self.assertLess(first_skip_idx, first_write_idx)
+            self.assertEqual(result["skipped"], 1)
+            self.assertEqual(result["succeeded"], 2)  # diff (1).bin + new.bin
+            self.assertEqual(len(result["failed"]), 1)  # unverified.bin
+            self.assertIn("copyto:target/sub/diff (1).bin", call_order)
+            self.assertIn("copy_folder:sub/new.bin", call_order)
+            self.assertFalse((root / "sub" / "dup.bin").exists())
+            self.assertFalse((root / "sub" / "diff.bin").exists())
+            self.assertFalse((root / "sub" / "new.bin").exists())
+            self.assertTrue((root / "sub" / "unverified.bin").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

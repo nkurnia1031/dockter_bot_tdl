@@ -1304,6 +1304,14 @@ class ControlPlane:
                             internal_payload.get("preserve_structure", True)
                         ),
                     )
+                list_target_items = getattr(self.storage_catalog, "upload_target_items", None)
+                if callable(list_target_items):
+                    internal_payload["_existing_storage_target_items"] = list_target_items(
+                        internal_payload.get("destination_folder_id"),
+                        preserve_structure=bool(
+                            internal_payload.get("preserve_structure", True)
+                        ),
+                    )
         elif kind == "storage_download":
             owner_profile, selected_worker = self.resolve_target(
                 actor,

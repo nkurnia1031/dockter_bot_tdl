@@ -24,6 +24,14 @@ from tme3bot.application.storage_transfer import (
     collision_free_filename,
     normalize_relative_path,
 )
+from tme3bot.storage_preflight import (
+    InventoryItem,
+    InventorySnapshot,
+    PreflightDecision,
+    exact_workspace_target_check,
+    plan_inventory_preflight,
+    scan_workspace_inventory,
+)
 from tme3bot.utility import is_protected_workspace_path
 
 
@@ -459,6 +467,8 @@ class StorageTransferExecutor:
         folder_path: str,
         display_name: str,
         src_size: int,
+        *,
+        overwrite_diff: bool = False,
     ) -> tuple[str, str]:
         assert self.telegram is not None
         existing = self.telegram.find_existing_item(folder_path=folder_path, display_name=display_name)
@@ -467,6 +477,8 @@ class StorageTransferExecutor:
         existing_size = int(existing.get("size") or existing.get("file_size") or 0)
         if existing_size == src_size:
             return "skip_duplicate", display_name
+        if overwrite_diff:
+            return "overwrite", display_name
         siblings = self.telegram.list_folder_items(folder_path=folder_path, recursive=False)
         existing_names = {
             str(entry.get("display_name") or entry.get("name") or "")
@@ -641,7 +653,7 @@ class StorageTransferExecutor:
                     keywords = ""
 
                 action, resolved_name = self._resolve_telegram_collision(
-                    dst_folder_path, display_name, file.size
+                    dst_folder_path, display_name, file.size, overwrite_diff=(mode == "sync")
                 )
                 base_leg["resolved_path"] = (
                     f"Telegram:/{dst_folder_path}/{resolved_name}"
@@ -654,6 +666,8 @@ class StorageTransferExecutor:
                     return base_leg
                 if action == "suffixed":
                     base_leg["collision"] = "suffixed"
+                elif action == "overwrite":
+                    base_leg["collision"] = "overwritten"
 
                 local_file = self._ensure_staged_local(file, staging_dir, staged_cache)
                 uploaded = self.telegram.upload_item(
@@ -730,6 +744,206 @@ class StorageTransferExecutor:
             record["error"] = str(exc)
             return record
 
+    def _destination_inventory_for_route(
+        self, route: dict[str, Any]
+    ) -> tuple[InventorySnapshot, Any | None]:
+        dest = route["destination"]
+        dest_kind = dest["kind"]
+        if dest_kind == "rclone" and self.rclone is not None:
+            dst_remote = dest["remote"]
+            dst_base = normalize_relative_path(dest.get("path") or "")
+
+            def _stat_rclone(rel: str) -> InventoryItem | None:
+                target_path = f"{dst_base}/{rel}" if dst_base else rel
+                found = self.rclone.stat_file(dst_remote, target_path)
+                if found is None:
+                    return None
+                raw_size = found.get("size")
+                size = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+                return InventoryItem(
+                    rel_path=rel,
+                    name=str(found.get("name") or posixpath.basename(rel)),
+                    kind="file",
+                    size=size,
+                )
+
+            try:
+                try:
+                    entries = self.rclone.list_files(
+                        dst_remote, dst_base, recursive=True, allow_missing=True
+                    )
+                except TypeError:
+                    entries = self.rclone.list_files(dst_remote, dst_base, recursive=True)
+                items: list[InventoryItem] = []
+                prefix = f"{dst_base}/" if dst_base else ""
+                for entry in entries or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    raw_p = normalize_relative_path(str(entry.get("path") or entry.get("name") or ""))
+                    if prefix and raw_p.startswith(prefix):
+                        rel = raw_p[len(prefix) :]
+                    elif dst_base and raw_p == dst_base:
+                        continue
+                    else:
+                        rel = raw_p
+                    if not rel:
+                        continue
+                    is_dir = bool(entry.get("is_dir"))
+                    raw_size = entry.get("size")
+                    size = int(raw_size) if not is_dir and isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+                    items.append(
+                        InventoryItem(
+                            rel_path=rel,
+                            name=str(entry.get("name") or posixpath.basename(rel)),
+                            kind="dir" if is_dir else "file",
+                            size=size,
+                        )
+                    )
+                return InventorySnapshot(items=items, complete=True), _stat_rclone
+            except Exception as exc:
+                return InventorySnapshot(items=[], complete=False, error=str(exc)), _stat_rclone
+
+        if dest_kind == "workspace":
+            try:
+                dst_dir = _safe_workspace_resolve(self.workspace_root, dest.get("path") or "")
+            except Exception as exc:
+                return InventorySnapshot(items=[], complete=False, error=str(exc)), None
+            return scan_workspace_inventory(dst_dir), (
+                lambda rel: exact_workspace_target_check(dst_dir, rel)
+            )
+
+        if dest_kind == "telegram" and self.telegram is not None:
+            dst_base = normalize_relative_path(dest.get("folder_path") or "")
+            folder_id = dest.get("folder_id")
+
+            def _stat_tg(rel: str) -> InventoryItem | None:
+                parent = posixpath.dirname(rel)
+                name = posixpath.basename(rel)
+                folder = f"{dst_base}/{parent}" if dst_base and parent else (dst_base or parent)
+                found = self.telegram.find_existing_item(folder_path=folder, display_name=name)
+                if found is None:
+                    return None
+                raw_size = found.get("size", found.get("file_size"))
+                size = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+                return InventoryItem(rel_path=rel, name=name, kind="file", size=size)
+
+            try:
+                listed = self.telegram.list_folder_items(
+                    folder_id=folder_id,
+                    folder_path=dst_base,
+                    recursive=True,
+                )
+                items = []
+                for entry in listed or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    ef = normalize_relative_path(str(entry.get("folder_path") or ""))
+                    name = str(entry.get("display_name") or entry.get("name") or "").strip()
+                    if not name:
+                        continue
+                    if dst_base:
+                        if ef == dst_base:
+                            sub = ""
+                        elif ef.startswith(dst_base + "/"):
+                            sub = ef[len(dst_base) + 1 :]
+                        else:
+                            continue
+                    else:
+                        sub = ef
+                    rel = f"{sub}/{name}" if sub else name
+                    raw_size = entry.get("size", entry.get("file_size"))
+                    size = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+                    items.append(InventoryItem(rel_path=rel, name=name, kind="file", size=size))
+                return InventorySnapshot(items=items, complete=True), _stat_tg
+            except Exception as exc:
+                return InventorySnapshot(items=[], complete=False, error=str(exc)), _stat_tg
+
+        return InventorySnapshot(items=[], complete=False, error="Adapter tujuan tidak tersedia."), None
+
+    def _preflight_transfer_routes(
+        self,
+        *,
+        files: list[_ExpandedFile],
+        routes: list[dict[str, Any]],
+        completed_leg_keys: set[str],
+        mode: str,
+        source_complete: bool,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, bool]]:
+        """Preflight all unfinished source-destination legs before transferring any data."""
+        pre_legs_by_key: dict[str, dict[str, Any]] = {}
+        dest_completeness: dict[str, bool] = {}
+        preflight_mode = mode if mode in {"copy", "move", "sync"} else "copy"
+
+        for route in routes:
+            dest_id = route["destination_id"]
+            dest_label = str(route["destination"]["label"])
+            unfinished_files = [
+                file for file in files if f"{file.source_key}::{dest_id}" not in completed_leg_keys
+            ]
+            if not unfinished_files:
+                dest_completeness[dest_id] = True
+                continue
+
+            dest_inv, exact_check = self._destination_inventory_for_route(route)
+            dest_completeness[dest_id] = dest_inv.complete
+            src_items = [
+                InventoryItem(
+                    rel_path=file.relative_path,
+                    name=file.name,
+                    kind="file",
+                    size=file.size,
+                    metadata={"source_key": file.source_key, "file": file},
+                )
+                for file in unfinished_files
+            ]
+            plan = plan_inventory_preflight(
+                src_items,
+                dest_inv,
+                mode=preflight_mode,  # type: ignore[arg-type]
+                source_complete=source_complete,
+                exact_target_check=exact_check,
+            )
+            for decision in plan.decisions:
+                file_obj = decision.source.metadata.get("file")
+                if not isinstance(file_obj, _ExpandedFile):
+                    continue
+                leg_key = f"{file_obj.source_key}::{dest_id}"
+                if decision.action == "skip":
+                    pre_legs_by_key[leg_key] = {
+                        "leg_key": leg_key,
+                        "source_key": file_obj.source_key,
+                        "source_name": file_obj.name,
+                        "relative_path": file_obj.relative_path,
+                        "size": file_obj.size,
+                        "destination_id": dest_id,
+                        "destination_label": dest_label,
+                        "method": route["method"],
+                        "fallback_used": False,
+                        "collision": "skip_duplicate",
+                        "resolved_path": decision.target_rel_path,
+                        "status": "skipped_duplicate",
+                        "reason_code": decision.reason_code or "STORAGE_TARGET_EXISTS",
+                        "error": None,
+                    }
+                elif decision.action == "preflight_failed":
+                    pre_legs_by_key[leg_key] = {
+                        "leg_key": leg_key,
+                        "source_key": file_obj.source_key,
+                        "source_name": file_obj.name,
+                        "relative_path": file_obj.relative_path,
+                        "size": file_obj.size,
+                        "destination_id": dest_id,
+                        "destination_label": dest_label,
+                        "method": route["method"],
+                        "fallback_used": False,
+                        "collision": "none",
+                        "resolved_path": "",
+                        "status": "failed",
+                        "error_code": decision.reason_code or "PREFLIGHT_TARGET_UNVERIFIED",
+                        "error": decision.reason or "Target tidak dapat diperiksa saat preflight.",
+                    }
+        return pre_legs_by_key, dest_completeness
+
     def execute(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Run the full transfer plan and return the aggregate job result."""
         mode = str(payload.get("mode") or "copy").lower()
@@ -753,6 +967,7 @@ class StorageTransferExecutor:
         )
 
         files = self._expand_sources(payload)
+        source_complete = bool(payload.get("_source_inventory_complete", True))
         total_legs = len(files) * len(routes)
         total_bytes = sum(max(0, int(f.size)) for f in files) * len(routes)
         completed_bytes = 0
@@ -760,6 +975,28 @@ class StorageTransferExecutor:
         source_cleanup: list[dict[str, Any]] = []
         interrupted = False
         set_rclone_cb = getattr(self.rclone, "set_progress_callback", None)
+
+        pre_legs_by_key, dest_completeness = self._preflight_transfer_routes(
+            files=files,
+            routes=routes,
+            completed_leg_keys=completed_leg_keys,
+            mode=mode,
+            source_complete=source_complete,
+        )
+        if pre_legs_by_key:
+            pre_skipped = [leg for leg in pre_legs_by_key.values() if leg["status"] == "skipped_duplicate"]
+            if pre_skipped:
+                self._log(f"[{mode_tag}] Preflight: {len(pre_skipped)} leg duplikat dilewati sebelum transfer.")
+            self._emit(
+                files,
+                routes,
+                list(pre_legs_by_key.values()),
+                source_cleanup,
+                phase="preflight",
+                message=f"[{mode_tag}] Preflight: {len(pre_skipped)} leg dilewati",
+                total_bytes=total_bytes,
+                completed_bytes=completed_bytes,
+            )
 
         self._log(
             f"[TRANSFER] Mode: {mode_tag} | Sumber: {source_label} | Tujuan: {dest_labels} "
@@ -831,7 +1068,19 @@ class StorageTransferExecutor:
                             legs.append(leg)
                             file_legs.append(leg)
                         continue
-                    if leg_key in completed_leg_keys:
+                    if leg_key in pre_legs_by_key:
+                        leg = dict(pre_legs_by_key[leg_key])
+                        if leg["status"] == "skipped_duplicate":
+                            self._log(
+                                f"[{leg_index}/{total_legs}] LEWATI duplikat ({_fmt_bytes(file.size)}): "
+                                f"{file.relative_path} -> {dest_label}"
+                            )
+                        else:
+                            self._log(
+                                f"[{leg_index}/{total_legs}] GAGAL: {file.relative_path} -> {dest_label}: "
+                                f"{leg.get('error') or 'preflight gagal'}"
+                            )
+                    elif leg_key in completed_leg_keys:
                         leg = {
                             "leg_key": leg_key,
                             "source_key": file.source_key,
@@ -1037,7 +1286,14 @@ class StorageTransferExecutor:
                 total_bytes=total_bytes,
                 completed_bytes=completed_bytes,
             )
-            sync_pruned = self._prune_sync_extras(payload, files, routes, legs)
+            sync_pruned = self._prune_sync_extras(
+                payload,
+                files,
+                routes,
+                legs,
+                source_complete=source_complete,
+                dest_completeness=dest_completeness,
+            )
             for item in sync_pruned:
                 if item["status"] == "deleted":
                     self._log(f"[SYNC] Hapus file ekstra: {item['path']}")
@@ -1152,8 +1408,13 @@ class StorageTransferExecutor:
         files: list[_ExpandedFile],
         routes: list[dict[str, Any]],
         legs: list[dict[str, Any]],
+        *,
+        source_complete: bool = True,
+        dest_completeness: dict[str, bool] | None = None,
     ) -> list[dict[str, Any]]:
         """Delete extra destination files inside synced folders after all copies for that destination succeeded."""
+        if not source_complete:
+            return []
         dir_scopes: list[str] = []
         seen_scopes: set[str] = set()
         source_kind = str((payload.get("source") or {}).get("kind") or "")
@@ -1180,6 +1441,8 @@ class StorageTransferExecutor:
             dest_id = route["destination_id"]
             dest_kind = dest["kind"]
             if dest_kind == "telegram":
+                continue
+            if dest_completeness is not None and not dest_completeness.get(dest_id, True):
                 continue
             d_legs = [leg for leg in legs if leg["destination_id"] == dest_id]
             all_dest_ok = len(d_legs) == len(files) and all(

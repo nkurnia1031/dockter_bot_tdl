@@ -44,6 +44,18 @@ from tme3bot.worker.telegram_upload_verification import (
     TELEGRAM_UPLOAD_VERIFICATION_METHOD,
     TelegramUploadBatchVerifier,
 )
+import posixpath
+
+from tme3bot.storage_preflight import (
+    InventoryItem,
+    InventorySnapshot,
+    PreflightDecision,
+    PreflightPlan,
+    exact_workspace_target_check,
+    normalize_relative_path,
+    plan_inventory_preflight,
+    scan_workspace_inventory,
+)
 from typing import (
     Any,
 )
@@ -69,6 +81,224 @@ def _storage_upload_target_path(root: Path, path: Path, preserve_structure: bool
 
 
 class StorageExecutorMixin:
+
+    def _telegram_upload_target_inventory(
+        self,
+        payload: dict[str, Any],
+        *,
+        preserve_structure: bool,
+    ) -> tuple[InventorySnapshot, Any | None, bool]:
+        """Build current Telegram target inventory from live adapter/reader + catalog metadata."""
+        base_folder = normalize_relative_path(
+            str(payload.get("destination_folder_path") or payload.get("folder") or "")
+        )
+        folder_id = payload.get("destination_folder_id")
+        items_by_path: dict[str, InventoryItem] = {}
+        complete = True
+        error: str | None = None
+        has_live_source = False
+        exact_check = None
+
+        raw_injected = payload.get("_telegram_target_inventory")
+        if isinstance(raw_injected, dict):
+            has_live_source = True
+            complete = bool(raw_injected.get("complete", True))
+            error = raw_injected.get("error")
+            for entry in raw_injected.get("items") or []:
+                if not isinstance(entry, dict):
+                    continue
+                rel = normalize_relative_path(
+                    str(entry.get("relative_path") or entry.get("rel_path") or entry.get("name") or "")
+                )
+                if not rel:
+                    continue
+                kind = "dir" if str(entry.get("kind") or "file").strip().lower() in {"dir", "folder"} or entry.get("is_dir") else "file"
+                raw_size = entry.get("size", entry.get("file_size"))
+                size = int(raw_size) if kind == "file" and isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+                items_by_path[rel] = InventoryItem(
+                    rel_path=rel,
+                    name=str(entry.get("name") or posixpath.basename(rel)),
+                    kind=kind,
+                    size=size,
+                )
+
+        adapter = getattr(self, "_storage_transfer_telegram_adapter", None)
+        if adapter is not None:
+            has_live_source = True
+            try:
+                listed = adapter.list_folder_items(
+                    folder_id=folder_id,
+                    folder_path=base_folder,
+                    recursive=bool(preserve_structure),
+                )
+                for entry in listed or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_folder = normalize_relative_path(str(entry.get("folder_path") or entry.get("folder") or ""))
+                    name = str(entry.get("display_name") or entry.get("name") or "").strip()
+                    if not name:
+                        continue
+                    if not preserve_structure:
+                        rel_folder = ""
+                    elif base_folder:
+                        if entry_folder == base_folder:
+                            rel_folder = ""
+                        elif entry_folder.startswith(f"{base_folder}/"):
+                            rel_folder = entry_folder[len(base_folder) + 1 :]
+                        else:
+                            continue
+                    else:
+                        rel_folder = entry_folder
+                    rel = normalize_relative_path(f"{rel_folder}/{name}" if rel_folder else name)
+                    if not rel:
+                        continue
+                    if rel_folder:
+                        parts = rel_folder.split("/")
+                        for i in range(1, len(parts) + 1):
+                            dir_rel = "/".join(parts[:i])
+                            items_by_path.setdefault(
+                                dir_rel,
+                                InventoryItem(rel_path=dir_rel, name=parts[i - 1], kind="dir"),
+                            )
+                    kind = "dir" if str(entry.get("kind") or "file").strip().lower() in {"dir", "folder"} or entry.get("is_dir") else "file"
+                    raw_size = entry.get("size", entry.get("file_size"))
+                    size = int(raw_size) if kind == "file" and isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+                    items_by_path[rel] = InventoryItem(rel_path=rel, name=name, kind=kind, size=size)
+            except Exception as exc:
+                complete = False
+                error = str(exc)
+
+            def _adapter_exact_check(rel_path: str) -> InventoryItem | None:
+                clean_rel = normalize_relative_path(rel_path)
+                parent_rel = posixpath.dirname(clean_rel)
+                target_name = posixpath.basename(clean_rel)
+                full_folder = (
+                    f"{base_folder}/{parent_rel}" if base_folder and parent_rel else (base_folder or parent_rel)
+                )
+                found = adapter.find_existing_item(folder_path=full_folder, display_name=target_name)
+                if found is None:
+                    return None
+                raw_size = found.get("size", found.get("file_size"))
+                size = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+                return InventoryItem(rel_path=clean_rel, name=target_name, kind="file", size=size)
+
+            exact_check = _adapter_exact_check
+
+        raw_exact_override = getattr(self, "_telegram_exact_target_check", None)
+        if callable(raw_exact_override):
+            exact_check = raw_exact_override
+
+        raw_items = payload.get("_existing_storage_target_items")
+        if isinstance(raw_items, list):
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    continue
+                rel = normalize_relative_path(str(entry.get("relative_path") or entry.get("name") or ""))
+                if not rel or rel in items_by_path:
+                    continue
+                raw_size = entry.get("size", entry.get("file_size"))
+                size = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+                items_by_path[rel] = InventoryItem(
+                    rel_path=rel,
+                    name=str(entry.get("name") or posixpath.basename(rel)),
+                    kind="file",
+                    size=size,
+                )
+
+        has_legacy_paths = False
+        for raw_path in payload.get("_existing_storage_target_paths") or []:
+            if not isinstance(raw_path, str):
+                continue
+            rel = normalize_relative_path(raw_path)
+            if not rel:
+                continue
+            has_legacy_paths = True
+            if rel not in items_by_path:
+                items_by_path[rel] = InventoryItem(
+                    rel_path=rel,
+                    name=posixpath.basename(rel),
+                    kind="file",
+                    size=None,
+                )
+
+        legacy_unknown_size_skip = has_legacy_paths and not has_live_source
+        return (
+            InventorySnapshot(items=list(items_by_path.values()), complete=complete, error=error),
+            exact_check,
+            legacy_unknown_size_skip,
+        )
+
+    def _plan_telegram_upload_preflight(
+        self,
+        *,
+        payload: dict[str, Any],
+        files: list[Path],
+        file_sizes: dict[Path, int],
+        root: Path,
+        preserve_structure: bool,
+    ) -> tuple[PreflightPlan, dict[Path, PreflightDecision]]:
+        source_items: list[InventoryItem] = []
+        if preserve_structure:
+            for rel_dir in storage_relative_folders(root):
+                clean_dir = normalize_relative_path(rel_dir)
+                if clean_dir:
+                    source_items.append(
+                        InventoryItem(
+                            rel_path=clean_dir,
+                            name=posixpath.basename(clean_dir),
+                            kind="dir",
+                        )
+                    )
+        for path in files:
+            rel = _storage_upload_target_path(root, path, preserve_structure)
+            source_items.append(
+                InventoryItem(
+                    rel_path=rel,
+                    name=path.name,
+                    kind="file",
+                    size=file_sizes[path],
+                    metadata={"workspace_path": path},
+                )
+            )
+
+        target_snapshot, exact_check, legacy_unknown_size_skip = self._telegram_upload_target_inventory(
+            payload,
+            preserve_structure=preserve_structure,
+        )
+        raw_plan = plan_inventory_preflight(
+            source_items,
+            target_snapshot,
+            mode="upload",
+            exact_target_check=exact_check,
+            legacy_unknown_size_skip=legacy_unknown_size_skip,
+        )
+        normalized_decisions: list[PreflightDecision] = []
+        by_path: dict[Path, PreflightDecision] = {}
+        for decision in raw_plan.decisions:
+            if decision.source.kind == "file":
+                if decision.action == "rename" and decision.matched_target is None:
+                    decision = PreflightDecision(
+                        source=decision.source,
+                        action="skip",
+                        target_rel_path=decision.source.rel_path,
+                        reason_code="STORAGE_TARGET_EXISTS",
+                        reason="File dengan nama ini sudah ada di folder tujuan; file dilewati tanpa menimpa.",
+                        matched_target=None,
+                        size_verified=False,
+                    )
+                ws_path = decision.source.metadata.get("workspace_path")
+                if isinstance(ws_path, Path):
+                    by_path[ws_path] = decision
+            normalized_decisions.append(decision)
+        return (
+            PreflightPlan(
+                decisions=normalized_decisions,
+                source_complete=raw_plan.source_complete,
+                target_complete=raw_plan.target_complete,
+                extra_target_paths=raw_plan.extra_target_paths,
+            ),
+            by_path,
+        )
 
     def _storage_upload_verifier(self, job_id: str) -> TelegramUploadBatchVerifier:
         factory = getattr(self, "_telegram_upload_verifier", None)
@@ -988,6 +1218,268 @@ class StorageExecutorMixin:
             limit=limit, offset=offset,
         )
 
+    def _storage_rclone_manage_preflight(
+        self,
+        *,
+        job_id: str,
+        destination: str,
+        action: str,
+        sources: list[dict[str, Any]],
+        destination_path: str,
+        config_path: Path,
+        config_root: Path,
+        runner: Any,
+        reporter: ProgressReporter,
+    ) -> dict[str, Any]:
+        clean_dst = normalize_relative_path(destination_path)
+        items: list[dict[str, Any]] = []
+        skipped_items: list[dict[str, Any]] = []
+        succeeded = failed = skipped = 0
+
+        expanded_items: list[InventoryItem] = []
+        source_complete = True
+        stat_fn = getattr(runner, "stat_remote_file", None)
+        delete_fn = getattr(runner, "delete_remote_file", None)
+
+        for source in sources:
+            src_path = normalize_relative_path(str(source["path"]))
+            is_dir = source.get("is_dir") is True
+            src_name = posixpath.basename(src_path)
+            target_rel_root = f"{clean_dst}/{src_name}" if clean_dst else src_name
+            if target_rel_root == src_path or (is_dir and target_rel_root.startswith(src_path + "/")):
+                failed += 1
+                items.append({
+                    "path": src_path,
+                    "is_dir": is_dir,
+                    "status": "failed",
+                    "error_code": "RCLONE_TARGET_INVALID",
+                    "error": (
+                        "Item tidak dapat dipindahkan ke lokasi asalnya sendiri."
+                        if action == "move"
+                        else "Item tidak dapat disalin ke lokasi asalnya sendiri."
+                    ),
+                })
+                continue
+
+            if is_dir:
+                expanded_items.append(
+                    InventoryItem(
+                        rel_path=src_name,
+                        name=src_name,
+                        kind="dir",
+                        metadata={"src_path": src_path},
+                    )
+                )
+                src_inv = runner.list_remote_inventory(
+                    destination,
+                    src_path,
+                    config_path,
+                    config_root=config_root,
+                    recursive=True,
+                )
+                if not getattr(src_inv, "complete", True):
+                    source_complete = False
+                    failed += 1
+                    items.append({
+                        "path": src_path,
+                        "is_dir": True,
+                        "status": "failed",
+                        "cleanup_status": "retained_ambiguous" if action == "move" else "not_requested",
+                        "error_code": "RCLONE_LIST_FAILED",
+                        "error": getattr(src_inv, "error", None) or "Listing direktori sumber rclone tidak lengkap.",
+                    })
+                    continue
+                for entry in getattr(src_inv, "items", []):
+                    child_rel = f"{src_name}/{entry.rel_path}" if entry.rel_path else src_name
+                    expanded_items.append(
+                        InventoryItem(
+                            rel_path=child_rel,
+                            name=entry.name,
+                            kind=entry.kind,
+                            size=entry.size,
+                            metadata={"src_path": f"{src_path}/{entry.rel_path}"},
+                        )
+                    )
+            else:
+                src_size: int | None = None
+                if callable(stat_fn):
+                    try:
+                        stat_item = stat_fn(destination, "", src_path, config_path, config_root=config_root)
+                        if stat_item is not None:
+                            src_size = stat_item.size
+                    except Exception:
+                        src_size = None
+                expanded_items.append(
+                    InventoryItem(
+                        rel_path=src_name,
+                        name=src_name,
+                        kind="file",
+                        size=src_size,
+                        metadata={"src_path": src_path},
+                    )
+                )
+
+        target_inv = runner.list_remote_inventory(
+            destination,
+            clean_dst,
+            config_path,
+            config_root=config_root,
+            recursive=True,
+        )
+        exact_check = (
+            (lambda rel: stat_fn(destination, clean_dst, rel, config_path, config_root=config_root))
+            if callable(stat_fn)
+            else None
+        )
+        plan = plan_inventory_preflight(
+            expanded_items,
+            target_inv,
+            mode=action,  # type: ignore[arg-type]
+            source_complete=source_complete,
+            exact_target_check=exact_check,
+        )
+
+        # Emit all proven skips and preflight failures BEFORE executing any write/copy/move command.
+        transfer_decisions = []
+        for decision in plan.decisions:
+            src_path = str(decision.source.metadata.get("src_path") or decision.source.rel_path)
+            if decision.action in {"merge", "mkdir"}:
+                continue
+            if decision.action == "skip":
+                skipped += 1
+                cleanup_status = "not_requested"
+                if action == "move" and decision.size_verified and callable(delete_fn):
+                    try:
+                        delete_fn(destination, src_path, config_path, config_root=config_root)
+                        cleanup_status = "deleted"
+                    except Exception:
+                        cleanup_status = "retained_ambiguous"
+                elif action == "move":
+                    cleanup_status = "retained_existing_target"
+                skipped_item = {
+                    "path": src_path,
+                    "name": decision.source.name,
+                    "target_path": f"{clean_dst}/{decision.target_rel_path}".strip("/"),
+                    "status": "skipped",
+                    "cleanup_status": cleanup_status,
+                    "reason_code": decision.reason_code or "STORAGE_TARGET_EXISTS",
+                    "reason": decision.reason or "File dengan path dan ukuran sama sudah ada di tujuan; dilewati.",
+                }
+                skipped_items.append(skipped_item)
+                items.append(skipped_item)
+                try:
+                    self.publisher.emit(job_id, "running", "storage.item_skipped", result={"item": skipped_item})
+                except Exception:
+                    pass
+            elif decision.action == "preflight_failed":
+                failed += 1
+                items.append({
+                    "path": src_path,
+                    "name": decision.source.name,
+                    "status": "failed",
+                    "cleanup_status": "retained_ambiguous" if action == "move" else "not_requested",
+                    "error_code": decision.reason_code or "PREFLIGHT_TARGET_UNVERIFIED",
+                    "error": decision.reason or "Target rclone tidak dapat diperiksa saat preflight.",
+                })
+            else:
+                transfer_decisions.append(decision)
+
+        total_transfers = len(transfer_decisions)
+        for index, decision in enumerate(transfer_decisions, start=1):
+            src_path = str(decision.source.metadata.get("src_path") or decision.source.rel_path)
+            dst_rel = f"{clean_dst}/{decision.target_rel_path}".strip("/")
+            if self._storage_download_cancelled(job_id):
+                items.append({"path": src_path, "status": "cancelled", "error_code": "JOB_TERMINATED"})
+                skipped += 1
+                continue
+            try:
+                runner.copy_remote_file(
+                    destination,
+                    src_path,
+                    dst_rel,
+                    config_path,
+                    config_root=config_root,
+                )
+                cleanup_status = "not_requested"
+                if action == "move":
+                    verified = False
+                    if callable(stat_fn):
+                        try:
+                            stat_item = stat_fn(
+                                destination,
+                                clean_dst,
+                                decision.target_rel_path,
+                                config_path,
+                                config_root=config_root,
+                            )
+                            verified = stat_item is not None and (
+                                decision.source.size is None or stat_item.size == decision.source.size
+                            )
+                        except Exception:
+                            verified = False
+                    if verified and callable(delete_fn):
+                        try:
+                            delete_fn(destination, src_path, config_path, config_root=config_root)
+                            cleanup_status = "deleted"
+                        except Exception:
+                            cleanup_status = "retained_ambiguous"
+                    else:
+                        cleanup_status = "retained_ambiguous"
+                succeeded += 1
+                items.append({
+                    "path": src_path,
+                    "name": decision.source.name,
+                    "target_path": dst_rel,
+                    "status": "succeeded",
+                    "cleanup_status": cleanup_status,
+                })
+            except RcloneError as exc:
+                failed += 1
+                items.append({
+                    "path": src_path,
+                    "name": decision.source.name,
+                    "status": "failed",
+                    "cleanup_status": "retained_ambiguous" if action == "move" else "not_requested",
+                    "error_code": exc.code or "RCLONE_OPERATION_FAILED",
+                    "error": str(exc),
+                })
+            except Exception as exc:
+                failed += 1
+                items.append({
+                    "path": src_path,
+                    "name": decision.source.name,
+                    "status": "failed",
+                    "cleanup_status": "retained_ambiguous" if action == "move" else "not_requested",
+                    "error_code": "RCLONE_OPERATION_FAILED",
+                    "error": str(exc),
+                })
+            reporter.report(
+                phase=action,
+                message=f"{action.capitalize()} {decision.source.name} selesai",
+                overall={"current": index, "total": max(1, total_transfers), "unit": "items"},
+                counters={"succeeded": succeeded, "failed": failed, "skipped": skipped},
+                force=True,
+            )
+
+        outcome = "succeeded" if failed == 0 else "partial_failure" if (succeeded or skipped) else "failed"
+        reporter.report(
+            phase=outcome,
+            message=f"{action.capitalize()} rclone selesai ({succeeded} berhasil, {skipped} dilewati, {failed} gagal)",
+            overall={"current": len(items), "total": max(1, len(items)), "unit": "items"},
+            counters={"succeeded": succeeded, "failed": failed, "skipped": skipped},
+            force=True,
+        )
+        return {
+            "outcome": outcome,
+            "action": action,
+            "total": len(items),
+            "succeeded": succeeded,
+            "skipped": skipped,
+            "skipped_items": skipped_items,
+            "failed": failed,
+            "items": items,
+        }
+
     def _storage_rclone_manage(self, command: dict[str, Any]) -> dict[str, Any]:
         payload = command.get("payload") if isinstance(command.get("payload"), dict) else {}
         job_id = str(command.get("job_id") or "")
@@ -1046,6 +1538,28 @@ class StorageExecutorMixin:
                 continue
             selected_roots.append(path)
             sources.append(item)
+
+        if (
+            action in {"copy", "move"}
+            and callable(getattr(runner, "list_remote_inventory", None))
+            and callable(getattr(runner, "copy_remote_file", None))
+        ):
+            try:
+                return self._storage_rclone_manage_preflight(
+                    job_id=job_id,
+                    destination=destination,
+                    action=action,
+                    sources=sources,
+                    destination_path=destination_path,
+                    config_path=config_path,
+                    config_root=config_root,
+                    runner=runner,
+                    reporter=reporter,
+                )
+            finally:
+                with self._lock:
+                    if self._rclone_runners.get(job_id) is runner:
+                        self._rclone_runners.pop(job_id, None)
 
         items: list[dict[str, Any]] = []
         succeeded = failed = skipped = 0
@@ -1854,6 +2368,158 @@ class StorageExecutorMixin:
                 transfer_candidates.append(record)
                 verification_candidates.append(record)
 
+            renamed_candidates: list[tuple[dict[str, Any], str]] = []
+            list_remote_inv = getattr(runner, "list_remote_inventory", None)
+            if transfer_candidates and callable(list_remote_inv):
+                target_inv = list_remote_inv(
+                    destination,
+                    rclone_path,
+                    config_path,
+                    config_root=config_root,
+                    recursive=preserve_structure,
+                )
+                stat_remote = getattr(runner, "stat_remote_file", None)
+                exact_remote_check = (
+                    (lambda rel: stat_remote(destination, rclone_path, rel, config_path, config_root=config_root))
+                    if callable(stat_remote)
+                    else None
+                )
+                src_inv_items = [
+                    InventoryItem(
+                        rel_path=str(rec["target_relative"]),
+                        name=rec["path"].name,
+                        kind="file",
+                        size=rec["size"],
+                        metadata={"relative": rec["relative"]},
+                    )
+                    for rec in transfer_candidates
+                ]
+                plan = plan_inventory_preflight(
+                    src_inv_items,
+                    target_inv,
+                    mode="upload",
+                    exact_target_check=exact_remote_check,
+                )
+                rec_by_rel = {rec["relative"]: rec for rec in transfer_candidates}
+                kept_transfers: list[dict[str, Any]] = []
+                kept_verifications: list[dict[str, Any]] = [
+                    rec for rec in verification_candidates if rec not in transfer_candidates
+                ]
+                for decision in plan.decisions:
+                    rec = rec_by_rel.get(str(decision.source.metadata.get("relative") or ""))
+                    if rec is None:
+                        continue
+                    if decision.action == "skip":
+                        mark_skipped(rec)
+                        if transfer_mode == "move" and decision.size_verified:
+                            cleanup = self._storage_move_cleanup(
+                                rec["path"], root, rec["item"].get("source_identity", {})
+                            )
+                            rec["item"]["cleanup_status"] = cleanup
+                            persist_record(rec, "skipped")
+                        try:
+                            self.publisher.emit(
+                                job_id,
+                                "running",
+                                "storage.item_skipped",
+                                result={"item": rec["item"]},
+                            )
+                        except Exception:
+                            pass
+                    elif decision.action == "preflight_failed":
+                        rec["item"]["cleanup_status"] = (
+                            "retained_ambiguous" if transfer_mode == "move" else "not_requested"
+                        )
+                        persist_record(
+                            rec,
+                            "failed",
+                            retryable=True,
+                            error_code=decision.reason_code or "PREFLIGHT_TARGET_UNVERIFIED",
+                            error=decision.reason or "Target rclone tidak dapat diperiksa.",
+                        )
+                        failures.append(rec["item"])
+                        completed_count += 1
+                    elif decision.action == "rename":
+                        renamed_candidates.append((rec, decision.target_rel_path))
+                    else:
+                        kept_transfers.append(rec)
+                        kept_verifications.append(rec)
+                transfer_candidates = kept_transfers
+                verification_candidates = kept_verifications
+
+            stat_remote_fn = getattr(runner, "stat_remote_file", None)
+            for rec, renamed_rel in renamed_candidates:
+                if self._job_cancelled(job_id):
+                    raise QuickModeError("Upload dibatalkan oleh user.")
+                remote_target_rel = "/".join(part for part in (rclone_path, renamed_rel) if part)
+                copy_file_fn = getattr(runner, "copy_file_to_remote", None)
+                if not callable(copy_file_fn):
+                    rec["item"]["cleanup_status"] = (
+                        "retained_upload_failed" if transfer_mode == "move" else "not_requested"
+                    )
+                    persist_record(
+                        rec,
+                        "failed",
+                        retryable=True,
+                        error_code="RCLONE_RUNTIME_UNAVAILABLE",
+                        error="Worker tidak mendukung copy_file_to_remote untuk file bersuffix.",
+                    )
+                    failures.append(rec["item"])
+                    completed_count += 1
+                    continue
+                rec["item"].update(status="sending", upload_status="sending", target_path=remote_target_rel)
+                persist_record(rec, "sending")
+                try:
+                    copy_file_fn(
+                        rec["path"],
+                        destination,
+                        remote_target_rel,
+                        config_path,
+                        config_root=config_root,
+                    )
+                    cleanup = "not_requested"
+                    if transfer_mode == "move":
+                        verified = False
+                        if callable(stat_remote_fn):
+                            try:
+                                stat_item = stat_remote_fn(
+                                    destination,
+                                    rclone_path,
+                                    renamed_rel,
+                                    config_path,
+                                    config_root=config_root,
+                                )
+                                verified = stat_item is not None and (
+                                    rec["size"] is None or stat_item.size == rec["size"]
+                                )
+                            except Exception:
+                                verified = False
+                        if verified:
+                            cleanup = self._storage_move_cleanup(
+                                rec["path"], root, rec["item"].get("source_identity", {})
+                            )
+                        else:
+                            cleanup = "retained_ambiguous"
+                    rec["item"]["cleanup_status"] = cleanup
+                    persist_record(rec, "succeeded")
+                    successes += 1
+                    completed_count += 1
+                    if completed_bytes is not None and rec["size"] is not None:
+                        completed_bytes += int(rec["size"])
+                except Exception as exc:
+                    rec["item"]["cleanup_status"] = (
+                        "retained_upload_failed" if transfer_mode == "move" else "not_requested"
+                    )
+                    persist_record(
+                        rec,
+                        "failed",
+                        retryable=True,
+                        error_code=getattr(exc, "code", "") or "RCLONE_UPLOAD_FAILED",
+                        error=str(exc),
+                    )
+                    failures.append(rec["item"])
+                    completed_count += 1
+
             if transfer_candidates or verification_candidates:
                 copy_files = [record["target_relative"] for record in transfer_candidates]
                 verify_files = [record["target_relative"] for record in verification_candidates]
@@ -2645,63 +3311,115 @@ class StorageExecutorMixin:
             if storage_profile not in sender_profiles:
                 storage_profile = sender_profiles[0]
                 runtime = sender_runtimes[storage_profile]
+            _, decisions_by_path = self._plan_telegram_upload_preflight(
+                payload=payload,
+                files=files,
+                file_sizes=file_sizes,
+                root=root,
+                preserve_structure=preserve_structure,
+            )
+            transfer_files: list[tuple[int, Path, PreflightDecision]] = []
+            for index, path in enumerate(files, start=1):
+                decision = decisions_by_path.get(path)
+                if decision is not None and decision.action == "skip":
+                    size = file_sizes[path]
+                    completed_bytes += size
+                    target_path = decision.target_rel_path or _storage_upload_target_path(
+                        root, path, preserve_structure
+                    )
+                    if payload.get("transfer_mode") == "move" and decision.size_verified:
+                        cleanup_status = self._storage_move_cleanup(
+                            path, root, self._storage_source_identity(path)
+                        )
+                    elif payload.get("transfer_mode") == "move":
+                        cleanup_status = "retained_existing_target"
+                    else:
+                        cleanup_status = "not_requested"
+                    skipped_item = {
+                        "path": path.relative_to(root).as_posix(),
+                        "name": path.name,
+                        "provider": "telegram",
+                        "upload_status": "skipped",
+                        "target_path": target_path,
+                        "cleanup_status": cleanup_status,
+                        "reason_code": decision.reason_code or "STORAGE_TARGET_EXISTS",
+                        "reason": decision.reason or "File dengan nama ini sudah ada di folder tujuan; file dilewati tanpa menimpa.",
+                    }
+                    skipped_items.append(skipped_item)
+                    progress_payload = reporter.report(
+                        phase="uploading",
+                        message=f"Melewati {path.name} — sudah ada di tujuan",
+                        overall={
+                            "current": len(skipped_items) + len(failed),
+                            "total": len(files),
+                            "percent": completed_bytes * 100 / total_bytes if total_bytes else 100,
+                            "unit": "files",
+                            "bytes_current": completed_bytes,
+                            "bytes_total": total_bytes,
+                        },
+                        item={
+                            "name": path.name,
+                            "path": skipped_item["path"],
+                            "target_path": target_path,
+                            "index": index,
+                            "total": len(files),
+                            "size_bytes": size,
+                        },
+                        counters={
+                            "succeeded": succeeded,
+                            "failed": len(failed),
+                            "skipped": len(skipped_items),
+                        },
+                        force=True,
+                    )
+                    reporter.milestone(
+                        "storage.item_skipped",
+                        progress=progress_payload,
+                        result={"item": skipped_item},
+                    )
+                elif decision is not None and decision.action == "preflight_failed":
+                    size = file_sizes[path]
+                    completed_bytes += size
+                    failed.append({
+                        "name": path.name,
+                        "path": path.relative_to(root).as_posix(),
+                        "error_code": decision.reason_code or "PREFLIGHT_TARGET_UNVERIFIED",
+                        "error": decision.reason or "Target tidak dapat diperiksa saat preflight.",
+                    })
+                    progress_payload = reporter.report(
+                        phase="uploading",
+                        message=f"Preflight gagal: {path.name}",
+                        overall={
+                            "current": len(skipped_items) + len(failed),
+                            "total": len(files),
+                            "percent": completed_bytes * 100 / total_bytes if total_bytes else 100,
+                            "unit": "files",
+                            "bytes_current": completed_bytes,
+                            "bytes_total": total_bytes,
+                        },
+                        item={"name": path.name, "index": index, "total": len(files), "size_bytes": size},
+                        counters={"succeeded": succeeded, "failed": len(failed), "skipped": len(skipped_items)},
+                        force=True,
+                    )
+                    reporter.milestone(
+                        "item_failed",
+                        progress=progress_payload,
+                        error={"code": decision.reason_code, "message": decision.reason[:500], "item": path.name},
+                    )
+                else:
+                    transfer_files.append((index, path, decision))
+
             with self._capture_storage_upload_output(sender_runtimes):
-                for index, path in enumerate(files, start=1):
+                for index, path, decision in transfer_files:
                     if self._job_cancelled(str(command["job_id"])):
                         raise QuickModeError("Upload dibatalkan oleh user.")
                     size = file_sizes[path]
-                    target_path = _storage_upload_target_path(
-                        root, path, preserve_structure
+                    target_path = (
+                        decision.target_rel_path
+                        if decision is not None and decision.target_rel_path
+                        else _storage_upload_target_path(root, path, preserve_structure)
                     )
-                    if target_path in occupied_targets:
-                        completed_bytes += size
-                        skipped_item = {
-                            "path": path.relative_to(root).as_posix(),
-                            "name": path.name,
-                            "provider": "telegram",
-                            "upload_status": "skipped",
-                            "target_path": target_path,
-                            "cleanup_status": (
-                                "retained_existing_target"
-                                if payload.get("transfer_mode") == "move"
-                                else "not_requested"
-                            ),
-                            "reason_code": "STORAGE_TARGET_EXISTS",
-                            "reason": "File dengan nama ini sudah ada di folder tujuan; file dilewati tanpa menimpa.",
-                        }
-                        skipped_items.append(skipped_item)
-                        progress_payload = reporter.report(
-                            phase="uploading",
-                            message=f"Melewati {path.name} — sudah ada di tujuan",
-                            overall={
-                                "current": index,
-                                "total": len(files),
-                                "percent": completed_bytes * 100 / total_bytes if total_bytes else 100,
-                                "unit": "files",
-                                "bytes_current": completed_bytes,
-                                "bytes_total": total_bytes,
-                            },
-                            item={
-                                "name": path.name,
-                                "path": skipped_item["path"],
-                                "target_path": target_path,
-                                "index": index,
-                                "total": len(files),
-                                "size_bytes": size,
-                            },
-                            counters={
-                                "succeeded": succeeded,
-                                "failed": len(failed),
-                                "skipped": len(skipped_items),
-                            },
-                            force=True,
-                        )
-                        reporter.milestone(
-                            "storage.item_skipped",
-                            progress=progress_payload,
-                            result={"item": skipped_item},
-                        )
-                        continue
+                    target_display_name = posixpath.basename(target_path) or path.name
                     occupied_targets.add(target_path)
                     upload_state = {"phase": "uploading"}
                     reporter.reset_transfer()
@@ -2770,12 +3488,12 @@ class StorageExecutorMixin:
                             str(payload.get("caption") or "")
                             if caption_override
                             else build_storage_caption(
-                                logical_folder, path.name, str(payload.get("keywords", ""))
+                                logical_folder, target_display_name, str(payload.get("keywords", ""))
                             )
                         )
                         if not caption:
                             caption = build_storage_caption(
-                                logical_folder, path.name, str(payload.get("keywords", ""))
+                                logical_folder, target_display_name, str(payload.get("keywords", ""))
                             )
                         reporter.report(
                             phase="uploading",
@@ -2958,7 +3676,7 @@ class StorageExecutorMixin:
                             "channel_id": runtime.config.storage_channel_id,
                             "channel_message_id": message_id,
                             "original_name": path.name,
-                            "display_name": path.name,
+                            "display_name": target_display_name,
                             "folder": logical_folder,
                             "folder_id": payload.get("destination_folder_id"),
                             "relative_folder": relative_parent,
@@ -3360,6 +4078,7 @@ class StorageExecutorMixin:
         )
         succeeded = 0
         failed: list[dict[str, Any]] = []
+        skipped_items: list[dict[str, Any]] = []
         public_links_failed = 0
         results: list[dict[str, Any]] = []
         processed_indexes: set[int] = set()
@@ -3371,9 +4090,116 @@ class StorageExecutorMixin:
             phase="downloading",
             message=f"Menyiapkan {total} file untuk diunduh",
             overall={"current": 0, "total": total, "percent": 0, "unit": "files", "files_current": 0, "files_total": total, "bytes_total": total_bytes},
-            counters={"succeeded": 0, "failed": 0},
+            counters={"succeeded": 0, "failed": 0, "skipped": 0},
             force=True,
         )
+
+        # Preflight against current Workspace destination before any download starts.
+        source_items: list[InventoryItem] = []
+        valid_items_by_index: dict[int, tuple[dict[str, Any], str, PurePosixPath]] = {}
+        for index, item in enumerate(files, start=1):
+            name = str(item.get("name") or "File")[:255]
+            relative = str(item.get("relative_path") or name)
+            raw_parts = relative.split("/")
+            relative_path = PurePosixPath(relative)
+            if (
+                not relative
+                or relative_path.is_absolute()
+                or any(part in {"", ".", ".."} for part in raw_parts)
+                or any(ord(char) < 32 for char in relative)
+            ):
+                failed.append({
+                    "name": name,
+                    "relative_path": relative[:512],
+                    "download_status": "failed",
+                    "link_status": "not_requested" if not publish_links else "not_created",
+                    "error_code": "STORAGE_DOWNLOAD_PATH_INVALID",
+                })
+                results.append(failed[-1])
+                processed_indexes.add(index)
+                continue
+            valid_items_by_index[index] = (item, name, relative_path)
+            source_items.append(
+                InventoryItem(
+                    rel_path=relative_path.as_posix(),
+                    name=name,
+                    kind="file",
+                    size=file_sizes[index - 1],
+                    metadata={"index": index},
+                )
+            )
+
+        ws_scanner = getattr(self, "_workspace_inventory_scanner", None)
+        target_inventory = ws_scanner(destination) if callable(ws_scanner) else scan_workspace_inventory(destination)
+        ws_exact_check = getattr(self, "_workspace_exact_target_check", None)
+        exact_check = (
+            ws_exact_check
+            if callable(ws_exact_check)
+            else (lambda rel: exact_workspace_target_check(destination, rel))
+        )
+        preflight_plan = plan_inventory_preflight(
+            source_items,
+            target_inventory,
+            mode="download",
+            exact_target_check=exact_check,
+        )
+        transfer_plan: list[tuple[int, dict[str, Any], str, PurePosixPath]] = []
+        for decision in preflight_plan.decisions:
+            idx = int(decision.source.metadata.get("index") or 0)
+            if idx not in valid_items_by_index:
+                continue
+            item, name, orig_rel_path = valid_items_by_index[idx]
+            if decision.action == "skip":
+                skipped_item = {
+                    "name": name,
+                    "relative_path": orig_rel_path.as_posix()[:512],
+                    "target_path": decision.target_rel_path[:512],
+                    "download_status": "skipped",
+                    "link_status": "not_requested" if not publish_links else "not_created",
+                    "reason_code": decision.reason_code or "STORAGE_TARGET_EXISTS",
+                    "reason": decision.reason or "File dengan path dan ukuran sama sudah ada di tujuan; dilewati tanpa overwrite.",
+                }
+                skipped_items.append(skipped_item)
+                results.append(skipped_item)
+                processed_indexes.add(idx)
+                file_size = file_sizes[idx - 1]
+                if isinstance(file_size, int):
+                    completed_bytes += file_size
+                reporter.milestone(
+                    "storage.item_skipped",
+                    progress={
+                        "phase": "downloading",
+                        "overall": {"current": len(skipped_items) + len(failed), "total": total, "unit": "files"},
+                        "item": {"name": name, "index": idx, "total": total, "percent": 100},
+                        "counters": {"succeeded": succeeded, "failed": len(failed), "skipped": len(skipped_items)},
+                    },
+                    result={"item": skipped_item},
+                )
+            elif decision.action == "preflight_failed":
+                failed_item = {
+                    "name": name,
+                    "relative_path": orig_rel_path.as_posix()[:512],
+                    "download_status": "failed",
+                    "link_status": "not_created" if publish_links else "not_requested",
+                    "error_code": decision.reason_code or "PREFLIGHT_TARGET_UNVERIFIED",
+                    "error": decision.reason or "Target tidak dapat diperiksa saat preflight.",
+                }
+                failed.append(failed_item)
+                results.append(failed_item)
+                processed_indexes.add(idx)
+                reporter.milestone(
+                    "storage.download_item_failed",
+                    progress={
+                        "phase": "downloading",
+                        "overall": {"current": len(skipped_items) + len(failed), "total": total, "unit": "files"},
+                        "item": {"name": name, "index": idx, "total": total},
+                        "counters": {"succeeded": succeeded, "failed": len(failed), "skipped": len(skipped_items)},
+                    },
+                    error={"code": failed_item["error_code"], "message": failed_item["error"]},
+                )
+            else:
+                resolved_rel_path = PurePosixPath(decision.target_rel_path or orig_rel_path.as_posix())
+                transfer_plan.append((idx, item, name, resolved_rel_path))
 
         with tempfile.TemporaryDirectory(prefix=".storage-download-", dir=destination) as raw_staging:
             staging_root = Path(raw_staging)
@@ -3391,29 +4217,9 @@ class StorageExecutorMixin:
                 client.output_callback = None
                 client.command_callback = JobOwnerCommandCallback(job_id)
             try:
-                for index, item in enumerate(files, start=1):
+                for index, item, name, relative_path in transfer_plan:
                     if self._storage_download_cancelled(job_id):
                         break
-                    name = str(item.get("name") or "File")[:255]
-                    relative = str(item.get("relative_path") or name)
-                    raw_parts = relative.split("/")
-                    relative_path = PurePosixPath(relative)
-                    if (
-                        not relative
-                        or relative_path.is_absolute()
-                        or any(part in {"", ".", ".."} for part in raw_parts)
-                        or any(ord(char) < 32 for char in relative)
-                    ):
-                        failed.append({
-                            "name": name,
-                            "relative_path": relative[:512],
-                            "download_status": "failed",
-                            "link_status": "not_requested" if not publish_links else "not_created",
-                            "error_code": "STORAGE_DOWNLOAD_PATH_INVALID",
-                        })
-                        results.append(failed[-1])
-                        processed_indexes.add(index)
-                        continue
 
                     target = destination.joinpath(*relative_path.parts)
                     stage = staging_root / f"{index:05d}"
@@ -3738,26 +4544,26 @@ class StorageExecutorMixin:
             with self._lock:
                 self._rclone_runners.pop(job_id, None)
         outcome = (
-            "partial_failure" if failed and succeeded
+            "partial_failure" if failed and (succeeded or skipped_items)
             else "failed" if failed
             else "succeeded"
         )
         reporter.report(
             phase="cancelled" if cancelled else "completed",
             message=(
-                f"Dibatalkan: {succeeded} file selesai, {len(failed)} gagal"
+                f"Dibatalkan: {succeeded} file selesai, {len(skipped_items)} dilewati, {len(failed)} gagal"
                 if cancelled
-                else f"Unduhan selesai: {succeeded} berhasil, {len(failed)} gagal"
+                else f"Unduhan selesai: {succeeded} berhasil, {len(skipped_items)} dilewati, {len(failed)} gagal"
             ),
             overall={
-                "current": succeeded + len(failed) + cancelled_items,
+                "current": succeeded + len(skipped_items) + len(failed) + cancelled_items,
                 "total": total,
-                "percent": (succeeded + len(failed) + cancelled_items) * 100 / total if total else 100,
+                "percent": (succeeded + len(skipped_items) + len(failed) + cancelled_items) * 100 / total if total else 100,
                 "unit": "files",
                 "bytes_current": completed_bytes,
                 "bytes_total": total_bytes,
             },
-            counters={"succeeded": succeeded, "failed": len(failed), "cancelled": cancelled_items},
+            counters={"succeeded": succeeded, "skipped": len(skipped_items), "failed": len(failed), "cancelled": cancelled_items},
             force=True,
         )
         return {
@@ -3765,6 +4571,8 @@ class StorageExecutorMixin:
             "provider": provider,
             "total": total,
             "succeeded": succeeded,
+            "skipped": len(skipped_items),
+            "skipped_items": skipped_items,
             "failed": len(failed),
             "cancelled_items": cancelled_items,
             "public_links_failed": public_links_failed,
@@ -3892,11 +4700,8 @@ class StorageExecutorMixin:
         # contents; pre-hashing the whole batch delays every upload.
         tasks: deque[dict[str, Any]] = deque()
         skipped_tasks: list[dict[str, Any]] = []
-        occupied_targets = {
-            str(item).strip("/")
-            for item in payload.get("_existing_storage_target_paths", [])
-            if isinstance(item, str) and str(item).strip()
-        }
+        preflight_failed_tasks: list[dict[str, Any]] = []
+        readable_files: list[Path] = []
         for path in files:
             relative = path.relative_to(root).as_posix()
             base_attempt = base_attempts[relative]
@@ -3913,21 +4718,7 @@ class StorageExecutorMixin:
                 metadata[relative] = size
                 source_identities[relative] = identity
                 file_sizes[path] = size
-                target_path = _storage_upload_target_path(
-                    root, path, preserve_structure
-                )
-                task = {
-                    "path": path,
-                    "relative": relative,
-                    "target_path": target_path,
-                    "attempt": base_attempt + 1,
-                }
-                if target_path in occupied_targets:
-                    task["attempt"] = base_attempt
-                    skipped_tasks.append(task)
-                else:
-                    occupied_targets.add(target_path)
-                    tasks.append(task)
+                readable_files.append(path)
             except Exception:
                 persist(
                     relative,
@@ -3952,6 +4743,42 @@ class StorageExecutorMixin:
                         "error": "File tidak dapat dibaca sebelum dikirim.",
                         "attempts": [],
                     }
+
+        _, decisions_by_path = self._plan_telegram_upload_preflight(
+            payload=payload,
+            files=readable_files,
+            file_sizes=file_sizes,
+            root=root,
+            preserve_structure=preserve_structure,
+        )
+        for path in readable_files:
+            relative = path.relative_to(root).as_posix()
+            base_attempt = base_attempts[relative]
+            decision = decisions_by_path.get(path)
+            target_path = (
+                decision.target_rel_path
+                if decision is not None and decision.target_rel_path
+                else _storage_upload_target_path(root, path, preserve_structure)
+            )
+            target_display_name = posixpath.basename(target_path) or path.name
+            task = {
+                "path": path,
+                "relative": relative,
+                "target_path": target_path,
+                "target_display_name": target_display_name,
+                "attempt": base_attempt + 1,
+                "size_verified": bool(decision.size_verified) if decision is not None else False,
+                "reason_code": decision.reason_code if decision is not None else "",
+                "reason": decision.reason if decision is not None else "",
+            }
+            if decision is not None and decision.action == "skip":
+                task["attempt"] = base_attempt
+                skipped_tasks.append(task)
+            elif decision is not None and decision.action == "preflight_failed":
+                task["attempt"] = base_attempt
+                preflight_failed_tasks.append(task)
+            else:
+                tasks.append(task)
 
         def report_progress(
             *,
@@ -4059,11 +4886,14 @@ class StorageExecutorMixin:
             relative = task["relative"]
             attempt = int(task.get("attempt") or 0)
             if status == "skipped":
-                cleanup_status = (
-                    "retained_existing_target"
-                    if payload.get("transfer_mode") == "move"
-                    else "not_requested"
-                )
+                if payload.get("transfer_mode") == "move" and task.get("size_verified"):
+                    cleanup_status = self._storage_move_cleanup(
+                        path, root, source_identities.get(relative, {})
+                    )
+                elif payload.get("transfer_mode") == "move":
+                    cleanup_status = "retained_existing_target"
+                else:
+                    cleanup_status = "not_requested"
                 uploaded_item = {
                     "path": relative,
                     "name": path.name,
@@ -4168,8 +4998,17 @@ class StorageExecutorMixin:
                 status="skipped",
                 profile="",
                 retryable=False,
-                error_code="STORAGE_TARGET_EXISTS",
-                error_message="File dengan nama ini sudah ada di folder tujuan; file dilewati tanpa menimpa.",
+                error_code=str(task.get("reason_code") or "STORAGE_TARGET_EXISTS"),
+                error_message=str(task.get("reason") or "File dengan nama ini sudah ada di folder tujuan; file dilewati tanpa menimpa."),
+            )
+        for task in preflight_failed_tasks:
+            finish_item(
+                task,
+                status="failed",
+                profile="",
+                retryable=True,
+                error_code=str(task.get("reason_code") or "PREFLIGHT_TARGET_UNVERIFIED"),
+                error_message=str(task.get("reason") or "Target tidak dapat diperiksa saat preflight."),
             )
 
         def worker_for_lane(profile: str) -> None:
@@ -4228,17 +5067,18 @@ class StorageExecutorMixin:
                             f"tme3bot:{payload['batch_id']}:{relative}",
                         )
                     )
+                    target_display_name = str(task.get("target_display_name") or path.name)
                     caption_override = bool(payload.get("caption_override"))
                     caption = (
                         str(payload.get("caption") or "")
                         if caption_override
                         else build_storage_caption(
-                            logical_folder, path.name, str(payload.get("keywords", ""))
+                            logical_folder, target_display_name, str(payload.get("keywords", ""))
                         )
                     )
                     if not caption:
                         caption = build_storage_caption(
-                            logical_folder, path.name, str(payload.get("keywords", ""))
+                            logical_folder, target_display_name, str(payload.get("keywords", ""))
                         )
                     persist(
                         relative,
@@ -4672,7 +5512,7 @@ class StorageExecutorMixin:
                         "channel_id": runtime.config.storage_channel_id,
                         "channel_message_id": message_id,
                         "original_name": path.name,
-                        "display_name": path.name,
+                        "display_name": target_display_name,
                         "folder": logical_folder,
                         "folder_id": payload.get("destination_folder_id"),
                         "relative_folder": relative_parent,

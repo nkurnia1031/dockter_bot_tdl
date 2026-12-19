@@ -1243,6 +1243,111 @@ class StorageTransferTests(unittest.TestCase):
             self.assertNotIn("SECRET_TOK_999", res_redact["legs"][0]["error"])
             self.assertIn("permission denied", res_redact["legs"][0]["error"])
 
+    def test_230_cross_endpoint_preflight_multi_dest_move_sync_partial_and_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "workspace"
+            src_dir = ws / "src"
+            src_dir.mkdir(parents=True)
+            (src_dir / "dup.bin").write_bytes(b"same-6")   # 6 bytes
+            (src_dir / "diff.bin").write_bytes(b"diff-new")  # 8 bytes
+
+            rc = _FakeRcloneAdapter()
+            rc.files["cloudA"] = {
+                "target/src/dup.bin": b"same-6",
+                "target/src/diff.bin": b"old",  # 3 bytes
+            }
+            rc.files["cloudB"] = {
+                "backup/src/dup.bin": b"same-6",
+                "backup/src/extra.bin": b"extra-file",
+            }
+            tg = _FakeTelegramAdapter()
+            tg.add_item(item_id=1, display_name="dup.bin", folder_path="tg/src", content=b"same-6", folder_id=10)
+
+            events: list[tuple[str, int]] = []
+
+            def emit_fn(prog: dict[str, Any]) -> None:
+                counters = prog.get("counters") if isinstance(prog.get("counters"), dict) else {}
+                events.append((str(prog.get("phase") or ""), int(counters.get("skipped") or 0)))
+
+            # 1) Multi-destination Move: preflight phase emits skips across ALL destinations before first write!
+            move_plan = {
+                "mode": "move",
+                "source": {"kind": "workspace", "label": "Workspace", "path": "src"},
+                "items": [{"path": "src", "name": "src", "is_dir": True}],
+                "routes": [
+                    {
+                        "destination_id": "dA",
+                        "method": "relay",
+                        "destination": {"kind": "rclone", "label": "CloudA", "remote": "cloudA", "path": "target"},
+                    },
+                    {
+                        "destination_id": "dB",
+                        "method": "relay",
+                        "destination": {"kind": "rclone", "label": "CloudB", "remote": "cloudB", "path": "backup"},
+                    },
+                    {
+                        "destination_id": "dTG",
+                        "method": "relay",
+                        "destination": {"kind": "telegram", "label": "Telegram", "folder_path": "tg", "folder_id": 10},
+                    },
+                ],
+            }
+            res_move = StorageTransferExecutor(
+                workspace_root=ws, rclone=rc, telegram=tg, emit_progress=emit_fn
+            ).execute("job-230-move", move_plan)
+
+            preflight_idx = next(i for i, (ph, _) in enumerate(events) if ph == "preflight")
+            first_transfer_idx = next(
+                i for i, (ph, _) in enumerate(events) if ph == "transferring"
+            )
+            self.assertLess(preflight_idx, first_transfer_idx)
+            # dup.bin skipped on all 3 destinations in preflight before any transfer!
+            self.assertEqual(events[preflight_idx][1], 3)
+            self.assertEqual(res_move["summary"]["skipped_duplicate_legs"], 3)
+            self.assertEqual(res_move["summary"]["succeeded_legs"], 3)  # diff.bin -> CloudA (suffixed), CloudB, Telegram
+            self.assertIn("target/src/diff (1).bin", rc.files["cloudA"])
+            self.assertEqual(rc.files["cloudA"]["target/src/diff.bin"], b"old")
+            # All 3 legs succeeded/skipped -> source dup.bin & diff.bin deleted!
+            self.assertFalse((src_dir / "dup.bin").exists())
+            self.assertFalse((src_dir / "diff.bin").exists())
+
+            # 2) Sync with partial source inventory must NOT prune extra.bin on CloudB!
+            (src_dir / "dup.bin").write_bytes(b"same-6")
+            (src_dir / "diff.bin").write_bytes(b"diff-new")
+            sync_plan = {
+                "mode": "sync",
+                "_source_inventory_complete": False,
+                "source": {"kind": "workspace", "label": "Workspace", "path": "src"},
+                "items": [{"path": "src", "name": "src", "is_dir": True}],
+                "routes": [
+                    {
+                        "destination_id": "dB",
+                        "method": "relay",
+                        "destination": {"kind": "rclone", "label": "CloudB", "remote": "cloudB", "path": "backup"},
+                    }
+                ],
+            }
+            res_sync = StorageTransferExecutor(
+                workspace_root=ws, rclone=rc
+            ).execute("job-230-sync-partial", sync_plan)
+            self.assertEqual(res_sync["summary"]["sync_deleted"], 0)
+            self.assertIn("backup/src/extra.bin", rc.files["cloudB"])
+
+            # 3) Retry only preflights & transfers unfinished legs
+            completed_keys = {
+                leg["leg_key"]
+                for leg in res_move["legs"]
+                if leg["destination_id"] in {"dA", "dB"}
+            }
+            retry_exec = StorageTransferExecutor(workspace_root=ws, rclone=rc, telegram=tg)
+            # Only dTG legs remain unfinished; remove one tg item so it transfers, keep dup.bin
+            res_retry = retry_exec.execute(
+                "job-230-retry",
+                {**move_plan, "completed_leg_keys": sorted(completed_keys)},
+            )
+            resumed = [l for l in res_retry["legs"] if l.get("resumed_skipped")]
+            self.assertEqual(len(resumed), len(completed_keys))
+
 
 if __name__ == "__main__":
     unittest.main()

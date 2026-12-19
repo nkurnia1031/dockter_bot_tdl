@@ -2390,6 +2390,193 @@ class RcloneRunner:
             for item in entries
         )
 
+    def list_remote_inventory(
+        self,
+        destination: str,
+        relative_path: str,
+        config_path: Path,
+        *,
+        config_root: Path,
+        recursive: bool = True,
+    ):
+        """Return an InventorySnapshot for remote entries relative to destination/relative_path."""
+        from tme3bot.storage_preflight import InventoryItem, InventorySnapshot
+
+        remote, _ = self._remote_path(destination, relative_path)
+        config = self._storage_config(config_path, config_root)
+        command = ["rclone", "lsjson", remote]
+        if recursive:
+            command.append("--recursive")
+        else:
+            command.extend(["--max-depth", "1"])
+        command.extend(["--config", str(config), "--log-level", "ERROR"])
+        try:
+            result = self.runner.run(
+                command,
+                log_prefix="rclone-storage-preflight-list",
+                output_callback=self.log_callback,
+                stall_timeout_seconds=self.stall_timeout_seconds,
+                command_callback=self.command_callback,
+            )
+        except (TDLStalledError, TDLCommandError, OSError) as exc:
+            return InventorySnapshot(items=[], complete=False, error=str(exc))
+
+        if result.returncode != 0:
+            detail = self._command_output(result).casefold()
+            if any(
+                marker in detail
+                for marker in ("directory not found", "object not found", "not found", "doesn't exist", "does not exist")
+            ):
+                return InventorySnapshot(items=[], complete=True)
+            return InventorySnapshot(items=[], complete=False, error=self._command_output(result)[:300])
+
+        try:
+            entries = json.loads(getattr(result, "stdout", "") or "[]")
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            return InventorySnapshot(items=[], complete=False, error=str(exc))
+        if not isinstance(entries, list):
+            return InventorySnapshot(items=[], complete=False, error="Invalid rclone lsjson output")
+
+        items: list[InventoryItem] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            rel = str(entry.get("Path") or entry.get("Name") or "").strip("/")
+            parts = rel.split("/")
+            if not rel or any(not p or p in {".", ".."} for p in parts) or any(ord(c) < 32 for c in rel):
+                continue
+            is_dir = entry.get("IsDir") is True
+            raw_size = entry.get("Size")
+            size = int(raw_size) if not is_dir and isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+            items.append(
+                InventoryItem(
+                    rel_path="/".join(parts),
+                    name=str(entry.get("Name") or parts[-1]),
+                    kind="dir" if is_dir else "file",
+                    size=size,
+                    metadata={"remote_entry": dict(entry)},
+                )
+            )
+        return InventorySnapshot(items=items, complete=True)
+
+    def stat_remote_file(
+        self,
+        destination: str,
+        base_relative_path: str,
+        item_relative_path: str,
+        config_path: Path,
+        *,
+        config_root: Path,
+    ):
+        """Check one exact remote path relative to base_relative_path; raise on access failure."""
+        from tme3bot.storage_preflight import InventoryItem
+
+        combined = "/".join(part for part in (base_relative_path.strip("/"), item_relative_path.strip("/")) if part)
+        _, normalized = self._remote_path(destination, combined)
+        if not normalized:
+            raise RcloneError("Path target rclone tidak valid.")
+        parent_name, _, file_name = normalized.rpartition("/")
+        parent, _ = self._remote_path(destination, parent_name)
+        config = self._storage_config(config_path, config_root)
+        command = ["rclone", "lsjson", parent, "--max-depth", "1", "--config", str(config), "--log-level", "ERROR"]
+        try:
+            result = self.runner.run(
+                command,
+                log_prefix="rclone-storage-preflight-stat",
+                output_callback=self.log_callback,
+                stall_timeout_seconds=self.stall_timeout_seconds,
+                command_callback=self.command_callback,
+            )
+        except (TDLStalledError, TDLCommandError, OSError) as exc:
+            raise RcloneError("Worker tidak dapat memeriksa target rclone.", code="RCLONE_ACCESS_FAILED") from exc
+        if result.returncode != 0:
+            detail = self._command_output(result).casefold()
+            if any(
+                marker in detail
+                for marker in ("directory not found", "object not found", "not found", "doesn't exist", "does not exist")
+            ):
+                return None
+            raise RcloneError("Worker tidak dapat memeriksa target rclone.", code="RCLONE_ACCESS_FAILED")
+        try:
+            entries = json.loads(getattr(result, "stdout", "") or "[]")
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise RcloneError("Worker menerima listing rclone yang tidak valid.") from exc
+        if not isinstance(entries, list):
+            raise RcloneError("Worker menerima listing rclone yang tidak valid.")
+        for entry in entries:
+            if not isinstance(entry, dict) or str(entry.get("Name") or "") != file_name:
+                continue
+            is_dir = entry.get("IsDir") is True
+            raw_size = entry.get("Size")
+            size = int(raw_size) if not is_dir and isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+            return InventoryItem(
+                rel_path=item_relative_path.strip("/"),
+                name=file_name,
+                kind="dir" if is_dir else "file",
+                size=size,
+            )
+        return None
+
+    def copy_file_to_remote(
+        self,
+        local_path: Path,
+        destination: str,
+        target_relative_path: str,
+        config_path: Path,
+        *,
+        config_root: Path,
+    ) -> None:
+        """Upload one local file to an exact remote relative path without overwriting existing targets."""
+        target_remote, _ = self._remote_path(destination, target_relative_path)
+        config = self._storage_config(config_path, config_root)
+        self._run_storage_transfer_command(
+            ["rclone", "copyto", str(local_path), target_remote, "--ignore-existing"],
+            config=config,
+            file_name=local_path.name,
+            log_prefix="rclone-storage-copyto",
+            failure_message="rclone gagal mengunggah file ke tujuan.",
+        )
+
+    def copy_remote_file(
+        self,
+        destination: str,
+        src_relative_path: str,
+        dst_relative_path: str,
+        config_path: Path,
+        *,
+        config_root: Path,
+        progress_callback: Callable[[dict[str, object]], None] | None = None,
+    ) -> None:
+        """Copy one remote file to another path on the same remote without overwriting existing targets."""
+        src_remote, _ = self._remote_path(destination, src_relative_path)
+        dst_remote, _ = self._remote_path(destination, dst_relative_path)
+        config = self._storage_config(config_path, config_root)
+        self._run_storage_transfer_command(
+            ["rclone", "copyto", src_remote, dst_remote, "--ignore-existing"],
+            config=config,
+            file_name=src_relative_path.rsplit("/", 1)[-1],
+            progress_callback=progress_callback,
+            log_prefix="rclone-storage-remote-copy",
+            failure_message="rclone gagal menyalin file.",
+        )
+
+    def delete_remote_file(
+        self,
+        destination: str,
+        relative_path: str,
+        config_path: Path,
+        *,
+        config_root: Path,
+    ) -> None:
+        """Delete one remote file after destination safety is confirmed."""
+        target_remote, _ = self._remote_path(destination, relative_path)
+        config = self._storage_config(config_path, config_root)
+        self._run_storage_command(
+            ["rclone", "deletefile", target_remote, "--config", str(config), "--log-level", "ERROR"],
+            log_prefix="rclone-storage-delete-source",
+            error_code="RCLONE_DELETE_FAILED",
+        )
+
     def copy_folder(
         self,
         source: Path,

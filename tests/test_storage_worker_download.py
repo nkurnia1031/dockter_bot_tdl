@@ -166,11 +166,12 @@ class StorageWorkerDownloadTests(unittest.TestCase):
         result = worker._storage_download(command)
         items = {item["name"]: item for item in result["items"]}
 
-        self.assertEqual((result["succeeded"], result["failed"]), (1, 1))
+        self.assertEqual((result["succeeded"], result["skipped"], result["failed"]), (1, 1, 0))
         self.assertEqual(items["ok.bin"]["download_status"], "succeeded")
         self.assertEqual(items["ok.bin"]["link_status"], "succeeded")
         self.assertTrue(items["ok.bin"]["public_url"].startswith("https://worker.example.test/public/download/"))
-        self.assertEqual(items["conflict.bin"]["error_code"], "STORAGE_DOWNLOAD_CONFLICT")
+        self.assertEqual(items["conflict.bin"]["download_status"], "skipped")
+        self.assertEqual(items["conflict.bin"]["reason_code"], "STORAGE_TARGET_EXISTS")
         self.assertEqual(items["conflict.bin"]["link_status"], "not_created")
         self.assertEqual(conflict.read_bytes(), b"existing")
         self.assertEqual((self.destination / "album" / "ok.bin").read_bytes(), b"telegram bytes")
@@ -203,8 +204,9 @@ class StorageWorkerDownloadTests(unittest.TestCase):
             result = worker._storage_download(command)
         items = {item["name"]: item for item in result["items"]}
 
-        self.assertEqual((result["succeeded"], result["failed"]), (1, 1))
-        self.assertEqual(items["conflict.bin"]["error_code"], "STORAGE_DOWNLOAD_CONFLICT")
+        self.assertEqual((result["succeeded"], result["skipped"], result["failed"]), (1, 1, 0))
+        self.assertEqual(items["conflict.bin"]["download_status"], "skipped")
+        self.assertEqual(items["conflict.bin"]["reason_code"], "STORAGE_TARGET_EXISTS")
         self.assertEqual((self.destination / "archive" / "conflict.bin").read_bytes(), b"keep")
         self.assertEqual(
             (self.destination / "archive" / "nested" / "ok.bin").read_bytes(),
@@ -447,6 +449,72 @@ class StorageWorkerDownloadTests(unittest.TestCase):
         error = worker.publisher.events[-1][3]["error"]
         self.assertEqual(error["code"], "RCLONE_ACCESS_FAILED")
         self.assertNotIn("internal command details", error["message"])
+
+    def test_telegram_download_preflight_skips_before_export_renames_diff_size_and_handles_partial_inventory(self):
+        from tme3bot.storage_preflight import InventoryItem, InventorySnapshot
+
+        (self.destination / "album").mkdir(parents=True, exist_ok=True)
+        (self.destination / "album" / "dup.bin").write_bytes(b"exact-8b")
+        (self.destination / "album" / "diff.bin").write_bytes(b"old")
+
+        client = FakeTdlClient()
+        worker = StorageDownloadHarness(self.workspace, client)
+        call_order: list[str] = []
+        orig_emit = worker.publisher.emit
+        orig_export = client.export_messages
+
+        def tracked_emit(job_id, status, event_type, **kwargs):
+            call_order.append(f"event:{event_type}")
+            return orig_emit(job_id, status, event_type, **kwargs)
+
+        def tracked_export(*args, **kwargs):
+            call_order.append(f"export:{args[1]}")
+            return orig_export(*args, **kwargs)
+
+        worker.publisher.emit = tracked_emit
+        client.export_messages = tracked_export
+        worker._workspace_inventory_scanner = lambda _dest: InventorySnapshot(
+            items=[
+                InventoryItem(rel_path="album", name="album", kind="dir"),
+                InventoryItem(rel_path="album/dup.bin", name="dup.bin", kind="file", size=8),
+                InventoryItem(rel_path="album/diff.bin", name="diff.bin", kind="file", size=3),
+            ],
+            complete=False,
+            error="partial scan",
+        )
+
+        def exact_check(rel_path: str):
+            if rel_path == "album/unverified.bin":
+                raise OSError("unreadable target")
+            return None
+
+        worker._workspace_exact_target_check = exact_check
+
+        command = {
+            "job_id": "tg-preflight-job",
+            "profile": "default",
+            "payload": {
+                "provider": "telegram",
+                "destination_path": str(self.destination),
+                "tdl_access_target": "-100123",
+                "files": [
+                    {"channel_message_id": 21, "name": "dup.bin", "relative_path": "album/dup.bin", "file_size": 8},
+                    {"channel_message_id": 22, "name": "diff.bin", "relative_path": "album/diff.bin", "file_size": 14},
+                    {"channel_message_id": 23, "name": "unverified.bin", "relative_path": "album/unverified.bin", "file_size": 14},
+                    {"channel_message_id": 24, "name": "fresh.bin", "relative_path": "album/fresh.bin", "file_size": 14},
+                ],
+            },
+        }
+
+        result = worker._storage_download(command)
+        first_export_idx = next(i for i, e in enumerate(call_order) if e.startswith("export:"))
+        first_skip_idx = next(i for i, e in enumerate(call_order) if e == "event:storage.item_skipped")
+        self.assertLess(first_skip_idx, first_export_idx)
+        self.assertEqual((result["succeeded"], result["skipped"], result["failed"]), (2, 1, 1))
+        self.assertEqual((self.destination / "album" / "diff.bin").read_bytes(), b"old")
+        self.assertEqual((self.destination / "album" / "diff (1).bin").read_bytes(), b"telegram bytes")
+        self.assertEqual((self.destination / "album" / "fresh.bin").read_bytes(), b"telegram bytes")
+        self.assertFalse((self.destination / "album" / "unverified.bin").exists())
 
 
 if __name__ == "__main__":

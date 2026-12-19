@@ -182,3 +182,97 @@ class SharedRcloneStorageLockTests(unittest.TestCase):
         self.assertFalse(mutation.is_alive())
         self.assertFalse(job.is_alive())
         self.assertTrue(entered_job.is_set())
+
+    def test_remote_move_preflight_merges_dirs_skips_before_write_suffixes_and_handles_partial_listing(self):
+        from tme3bot.storage_preflight import InventoryItem, InventorySnapshot
+
+        call_order: list[str] = []
+
+        class PreflightRcloneRunner:
+            def __init__(self, **_kwargs):
+                self.copied = []
+                self.copied_paths = set()
+                self.deleted = []
+
+            def list_remote_inventory(self, destination, rel_path, config_path, *, config_root, recursive=True):
+                if rel_path == "src_dir":
+                    return InventorySnapshot(
+                        items=[
+                            InventoryItem(rel_path="dup.mkv", name="dup.mkv", kind="file", size=100),
+                            InventoryItem(rel_path="diff.mkv", name="diff.mkv", kind="file", size=250),
+                            InventoryItem(rel_path="unverified.mkv", name="unverified.mkv", kind="file", size=300),
+                            InventoryItem(rel_path="new.mkv", name="new.mkv", kind="file", size=400),
+                        ],
+                        complete=True,
+                    )
+                if rel_path == "dst":
+                    return InventorySnapshot(
+                        items=[
+                            InventoryItem(rel_path="src_dir", name="src_dir", kind="dir"),
+                            InventoryItem(rel_path="src_dir/dup.mkv", name="dup.mkv", kind="file", size=100),
+                            InventoryItem(rel_path="src_dir/diff.mkv", name="diff.mkv", kind="file", size=50),
+                        ],
+                        complete=False,
+                        error="partial dst",
+                    )
+                return InventorySnapshot(items=[], complete=True)
+
+            def stat_remote_file(self, destination, base_rel, item_rel, config_path, *, config_root):
+                full_dst = f"{base_rel}/{item_rel}".strip("/")
+                if full_dst in self.copied_paths:
+                    size = 400 if item_rel.endswith("new.mkv") else 250
+                    return InventoryItem(rel_path=item_rel, name=item_rel.rsplit("/", 1)[-1], kind="file", size=size)
+                if item_rel in {"src_dir/new.mkv", "src_dir/diff (1).mkv"}:
+                    return None
+                if "unverified" in item_rel:
+                    raise RcloneError("stat failed", code="RCLONE_ACCESS_FAILED")
+                return InventoryItem(rel_path=item_rel, name=item_rel.rsplit("/", 1)[-1], kind="file", size=250)
+
+            def copy_remote_file(self, destination, src_rel, dst_rel, config_path, *, config_root):
+                call_order.append(f"copy:{src_rel}->{dst_rel}")
+                self.copied.append((src_rel, dst_rel))
+                self.copied_paths.add(dst_rel)
+
+            def delete_remote_file(self, destination, rel_path, config_path, *, config_root):
+                call_order.append(f"delete:{rel_path}")
+                self.deleted.append(rel_path)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            executor = WorkerJobExecutor.__new__(WorkerJobExecutor)
+            executor.config = SimpleNamespace(profile_root=str(root), rclone_config_path=str(root / "rclone.conf"))
+            executor.publisher = SimpleNamespace(
+                events=[],
+                emit=lambda jid, st, et, **kw: (
+                    call_order.append(f"event:{et}"),
+                    executor.publisher.events.append((jid, st, et, kw)),
+                ),
+            )
+            executor._lock = threading.Lock()
+            executor._rclone_runners = {}
+            executor._storage_download_cancelled = lambda _jid: False
+            executor._append_job_log = lambda _line: None
+            executor._command_callback = lambda **_kw: None
+
+            with patch("tme3bot.worker.executor_storage.RcloneRunner", PreflightRcloneRunner):
+                result = executor._storage_rclone_manage({
+                    "job_id": "rc-move-preflight",
+                    "payload": {
+                        "rclone_destination": "drive:root",
+                        "action": "move",
+                        "destination_path": "dst",
+                        "sources": [{"path": "src_dir", "is_dir": True}],
+                    },
+                })
+
+        first_copy_idx = next(i for i, e in enumerate(call_order) if e.startswith("copy:"))
+        first_skip_idx = next(i for i, e in enumerate(call_order) if e == "event:storage.item_skipped")
+        self.assertLess(first_skip_idx, first_copy_idx)
+        self.assertEqual((result["succeeded"], result["skipped"], result["failed"]), (2, 1, 1))
+        self.assertTrue(any(e == "copy:src_dir/diff.mkv->dst/src_dir/diff (1).mkv" for e in call_order))
+        self.assertTrue(any(e == "copy:src_dir/new.mkv->dst/src_dir/new.mkv" for e in call_order))
+        # dup.mkv (proven duplicate), diff.mkv, and new.mkv deleted; unverified.mkv retained!
+        self.assertIn("delete:src_dir/dup.mkv", call_order)
+        self.assertIn("delete:src_dir/diff.mkv", call_order)
+        self.assertIn("delete:src_dir/new.mkv", call_order)
+        self.assertNotIn("delete:src_dir/unverified.mkv", call_order)
