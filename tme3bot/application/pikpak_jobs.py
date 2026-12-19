@@ -1170,61 +1170,18 @@ def share_import_status(context: Any, share_id: str) -> dict[str, Any]:
     seen_active_names: set[str] = set()
     active_names: list[str] = []
 
-    def _collect_share_jobs(
-        *,
-        status: str | None = None,
-        statuses: tuple[str, ...] | None = None,
-        ids_out: list[str],
-        seen_id_set: set[str],
-        names_out: list[str],
-        seen_name_set: set[str],
-    ) -> None:
-        page_size = 200
-        offset = 0
-        while offset < 1000:
-            batch = store.list(
-                kind="pikpak_download",
-                status=status,
-                statuses=statuses,
-                limit=page_size,
-                offset=offset,
-            )
-            if not batch:
-                break
-            for job in batch:
-                payload = getattr(job, "payload", None) or {}
-                if not isinstance(payload, dict):
-                    continue
-                if payload.get("source") != "share_import":
-                    continue
-                if str(payload.get("provider") or "").strip().lower() == "terabox":
-                    continue
-                if str(payload.get("share_id") or "").strip() != clean_share_id:
-                    continue
-                raw_ids = payload.get("file_ids") or []
-                _append_unique_strings(ids_out, seen_id_set, raw_ids)
-                if not raw_ids:
-                    _append_unique_strings(
-                        names_out, seen_name_set, payload.get("selected_names") or []
-                    )
-            if len(batch) < page_size:
-                break
-            offset += len(batch)
-
-    _collect_share_jobs(
-        status="succeeded",
-        ids_out=imported_ids,
-        seen_id_set=seen_ids,
-        names_out=imported_names,
-        seen_name_set=seen_names,
-    )
-    _collect_share_jobs(
-        statuses=("queued", "dispatched", "running", "paused"),
-        ids_out=active_ids,
-        seen_id_set=seen_active_ids,
-        names_out=active_names,
-        seen_name_set=seen_active_names,
-    )
+    for status, selection in store.pikpak_share_selections(clean_share_id):
+        raw_ids = selection.get("file_ids")
+        names = selection.get("selected_names")
+        if status == "succeeded":
+            if raw_ids:
+                _append_unique_strings(imported_ids, seen_ids, raw_ids)
+            else:
+                _append_unique_strings(imported_names, seen_names, names)
+        elif raw_ids:
+            _append_unique_strings(active_ids, seen_active_ids, raw_ids)
+        else:
+            _append_unique_strings(active_names, seen_active_names, names)
 
     return {
         "share_id": clean_share_id,

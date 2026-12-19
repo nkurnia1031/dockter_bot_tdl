@@ -58,6 +58,7 @@ describe('ExportDownloadWorkspace', () => {
       if (url.includes('/downloads/artifacts?')) {
         const parsed = new URL(url, 'http://local.test');
         const exportJobId = parsed.searchParams.get('export_job_id');
+        if (exportJobId === 'offline') return new Response('offline', { status: 503 });
         if (exportJobId === 'exp-123') {
           return new Response(JSON.stringify({
             items: [
@@ -123,12 +124,28 @@ describe('ExportDownloadWorkspace', () => {
     expect(screen.getByRole('tab', { name: 'Export' }).getAttribute('aria-selected')).toBe('true');
     cleanup();
 
-    // Legacy /downloads/ opens Download tab and switching to Export navigates to /export-download/?tab=export
-    navState.url = new URL('https://ui.test/downloads/');
+    navState.url = new URL('https://ui.test/downloads/?export_job_id=exp-123');
     render(ExportDownloadWorkspace, { initialTab: 'download', legacyRoute: true });
-    expect(screen.getByRole('tab', { name: 'Download' }).getAttribute('aria-selected')).toBe('true');
+    expect(navState.goto).toHaveBeenCalledWith('/export-download/?export_job_id=exp-123&tab=download',
+      expect.objectContaining({ replaceState: true }));
+    cleanup();
+    render(ExportDownloadWorkspace);
+    await screen.findByText('from-exp-123.json');
     await fireEvent.click(screen.getByRole('tab', { name: 'Export' }));
-    expect(navState.goto).toHaveBeenCalledWith('/export-download/?tab=export', expect.any(Object));
+    await fireEvent.click(screen.getByRole('tab', { name: 'Download' }));
+    expect(navState.url.searchParams.get('export_job_id')).toBe('exp-123');
+  });
+
+  it('removes previous artifacts when the new export fails to load', async () => {
+    const requests: string[] = [];
+    stubWorkspaceFetch(requests);
+    navState.url = new URL('https://ui.test/export-download/?tab=download&export_job_id=exp-123');
+    render(ExportDownloadWorkspace);
+    await screen.findByText('from-exp-123.json');
+    navState.url = new URL('https://ui.test/export-download/?tab=download&export_job_id=offline');
+    navState.notify();
+    await waitFor(() => expect(requests.some(url => url.includes('export_job_id=offline'))).toBe(true));
+    expect(screen.queryByText('from-exp-123.json')).toBeNull();
   });
 
   it('filters Download artifacts by export_job_id deep link and clears filter back to general catalog', async () => {

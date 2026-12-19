@@ -107,11 +107,13 @@ describe('Global ActiveJobMiniTray (#203, #204, #205, #208)', () => {
       return { notModified: false, data: { items: [], next_offset: null }, etag: null };
     });
 
+    let timeout = false;
     mockApi.mockImplementation(async (path: string) => {
       if (path === '/workers') {
         return { items: [{ name: 'worker-1', enabled: true }, { name: 'worker-2', enabled: true }, { name: 'worker-off', enabled: false }] };
       }
       if (path === '/workers/worker-1/aria2/links/tasks') {
+        if (timeout) throw new Error('timeout');
         return {
           items: [
             { gid: 'a1', kind: 'bunkr', file_name: 'clip.mp4', status: 'active', completed_bytes: 500, total_bytes: 1000, speed_bytes_per_second: 102400, route: 'tor', directory: '/workspace/bunkr' },
@@ -158,6 +160,12 @@ describe('Global ActiveJobMiniTray (#203, #204, #205, #208)', () => {
     expect(ariaDetail.textContent).toContain('Tor');
     expect(ariaDetail.textContent).not.toContain('Pause');
     expect(ariaDetail.textContent).not.toContain('Stop');
+
+    timeout = true;
+    window.dispatchEvent(new Event('tme3:aria2-tasks-changed'));
+    await screen.findByText(/Status Aria2 belum diperbarui untuk worker-1/);
+    expect(ariaDetail.textContent).not.toContain('selesai / terminal');
+    expect(badge.textContent?.trim()).toBe('4');
 
     // Escape closes detail modal first, keeping list panel open
     await fireEvent.keyDown(window, { key: 'Escape' });

@@ -445,6 +445,34 @@ class StorageUploadBatchTests(unittest.TestCase):
         self.assertEqual(item["cleanup_status"], "retained_existing_target")
         self.assertTrue((self.workspace / "raced.bin").exists())
 
+    def test_move_skip_retains_replacement_during_telegram_preflight(self):
+        for durable in (False, True):
+            with self.subTest(durable=durable):
+                path = self.workspace / "a.bin"
+                path.write_bytes(b"old")
+                store = WorkerCommandStore(self.root / f"move-{durable}.sqlite3")
+                uploader = _BatchUploader(self.workspace, store)
+                command = uploader.command(self.workspace)
+                if not durable:
+                    command.pop("command_id", None)
+                command["payload"].update(transfer_mode="move", _telegram_target_inventory={
+                    "complete": True,
+                    "items": [{"relative_path": "a.bin", "name": "a.bin", "kind": "file", "size": 3}],
+                })
+                plan = uploader._plan_telegram_upload_preflight
+
+                def replace_after_plan(**kwargs):
+                    decisions = plan(**kwargs)
+                    replacement = self.workspace / "new.bin"
+                    replacement.write_bytes(b"new")
+                    replacement.replace(path)
+                    return decisions
+
+                uploader._plan_telegram_upload_preflight = replace_after_plan
+                result = uploader._storage_upload(command)
+                self.assertEqual(result["skipped"], 1)
+                self.assertEqual(path.read_bytes(), b"new")
+
     def test_telegram_upload_skips_only_the_existing_file_in_the_same_folder(self):
         for relative in ("nested/already.bin", "nested/new.bin", "other/other.txt"):
             path = self.workspace / relative

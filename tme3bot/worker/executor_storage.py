@@ -3150,6 +3150,28 @@ class StorageExecutorMixin:
             "deletion_held": 0,
         }
 
+    def _telegram_skipped_item(
+        self, *, path: Path, root: Path, target_path: str, move: bool,
+        size_verified: bool, source_identity: dict[str, int],
+        reason_code: str, reason: str,
+    ) -> dict[str, Any]:
+        cleanup_status = "not_requested"
+        if move:
+            cleanup_status = (
+                self._storage_move_cleanup(path, root, source_identity)
+                if size_verified else "retained_existing_target"
+            )
+        return {
+            "path": path.relative_to(root).as_posix(),
+            "name": path.name,
+            "provider": "telegram",
+            "upload_status": "skipped",
+            "target_path": target_path,
+            "cleanup_status": cleanup_status,
+            "reason_code": reason_code or "STORAGE_TARGET_EXISTS",
+            "reason": reason or "File dengan nama ini sudah ada di folder tujuan; file dilewati tanpa menimpa.",
+        }
+
     def _storage_upload(
         self,
         command: dict[str, Any],
@@ -3260,7 +3282,12 @@ class StorageExecutorMixin:
                 "total": 0,
                 "provider": "telegram",
             }
-        file_sizes = {path: path.stat().st_size for path in files}
+        if durable_batch:
+            # Round-robin records its own per-item identity before preflight.
+            file_sizes = {path: path.stat().st_size for path in files}
+        else:
+            source_snapshots = {path: self._storage_source_identity(path) for path in files}
+            file_sizes = {path: identity["size"] for path, identity in source_snapshots.items()}
         total_bytes = sum(file_sizes.values())
         failed, succeeded = [], 0
         skipped_items: list[dict[str, Any]] = []
@@ -3327,24 +3354,12 @@ class StorageExecutorMixin:
                     target_path = decision.target_rel_path or _storage_upload_target_path(
                         root, path, preserve_structure
                     )
-                    if payload.get("transfer_mode") == "move" and decision.size_verified:
-                        cleanup_status = self._storage_move_cleanup(
-                            path, root, self._storage_source_identity(path)
-                        )
-                    elif payload.get("transfer_mode") == "move":
-                        cleanup_status = "retained_existing_target"
-                    else:
-                        cleanup_status = "not_requested"
-                    skipped_item = {
-                        "path": path.relative_to(root).as_posix(),
-                        "name": path.name,
-                        "provider": "telegram",
-                        "upload_status": "skipped",
-                        "target_path": target_path,
-                        "cleanup_status": cleanup_status,
-                        "reason_code": decision.reason_code or "STORAGE_TARGET_EXISTS",
-                        "reason": decision.reason or "File dengan nama ini sudah ada di folder tujuan; file dilewati tanpa menimpa.",
-                    }
+                    skipped_item = self._telegram_skipped_item(
+                        path=path, root=root, target_path=target_path,
+                        move=payload.get("transfer_mode") == "move",
+                        size_verified=decision.size_verified, source_identity=source_snapshots[path],
+                        reason_code=decision.reason_code, reason=decision.reason,
+                    )
                     skipped_items.append(skipped_item)
                     progress_payload = reporter.report(
                         phase="uploading",
@@ -4886,25 +4901,14 @@ class StorageExecutorMixin:
             relative = task["relative"]
             attempt = int(task.get("attempt") or 0)
             if status == "skipped":
-                if payload.get("transfer_mode") == "move" and task.get("size_verified"):
-                    cleanup_status = self._storage_move_cleanup(
-                        path, root, source_identities.get(relative, {})
-                    )
-                elif payload.get("transfer_mode") == "move":
-                    cleanup_status = "retained_existing_target"
-                else:
-                    cleanup_status = "not_requested"
-                uploaded_item = {
-                    "path": relative,
-                    "name": path.name,
-                    "provider": "telegram",
-                    "upload_status": "skipped",
-                    "target_path": str(task.get("target_path") or relative),
-                    "cleanup_status": cleanup_status,
-                    "reason_code": error_code or "STORAGE_TARGET_EXISTS",
-                    "reason": error_message or "File dengan nama ini sudah ada di folder tujuan; file dilewati tanpa menimpa.",
-                    "source_identity": source_identities.get(relative, {}),
-                }
+                identity = source_identities[relative]
+                uploaded_item = self._telegram_skipped_item(
+                    path=path, root=root, target_path=str(task.get("target_path") or relative),
+                    move=payload.get("transfer_mode") == "move",
+                    size_verified=bool(task.get("size_verified")), source_identity=identity,
+                    reason_code=error_code, reason=error_message,
+                )
+                uploaded_item["source_identity"] = identity
             elif status == "succeeded" and uploaded_item is not None:
                 uploaded_item = {
                     **uploaded_item, "provider": "telegram", "upload_status": "succeeded",

@@ -338,6 +338,9 @@
 
   async function changeFilter() {
     const request = ++generation;
+    artifacts = [];
+    confirm = null;
+    message = '';
     selection.resetForFolderChange();
     syncing = false;
     pending = true;

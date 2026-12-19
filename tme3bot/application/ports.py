@@ -14,6 +14,8 @@ class JobRepository(Protocol):
 
     def reset_for_retry(self, job_id: str, payload: dict[str, Any]) -> Job: ...
 
+    def pikpak_share_selections(self, share_id: str) -> list[tuple[str, dict[str, Any]]]: ...
+
     def list(
         self,
         *,

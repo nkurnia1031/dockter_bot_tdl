@@ -2149,6 +2149,28 @@ class SqliteJobRepository:
             ).fetchone()
         return f"{int(row[0] or 0)}:{row[1] or ''}:{row[2] or ''}:{int(row[3] or 0)}"
 
+    def pikpak_share_selections(self, share_id: str) -> list[tuple[str, dict[str, Any]]]:
+        """Read only the badge fields for matching PikPak imports, newest first."""
+        with self._db() as db:
+            rows = db.execute(
+                """
+                SELECT status, json_object(
+                    'file_ids', json_extract(payload, '$.file_ids'),
+                    'selected_names', json_extract(payload, '$.selected_names')
+                ) AS selection
+                FROM jobs
+                WHERE kind = 'pikpak_download'
+                  AND status IN ('succeeded', 'queued', 'dispatched', 'running', 'paused')
+                  AND json_valid(payload)
+                  AND trim(json_extract(payload, '$.share_id')) = ?
+                  AND json_extract(payload, '$.source') = 'share_import'
+                  AND lower(trim(coalesce(json_extract(payload, '$.provider'), ''))) != 'terabox'
+                ORDER BY updated_at DESC, id DESC
+                """,
+                (share_id,),
+            )
+            return [(row["status"], _load(row["selection"], {})) for row in rows]
+
     def list(
         self,
         *,

@@ -183,17 +183,17 @@
     }
   }
 
-  async function fetchAllAria2ActiveTasks(forceWorkers = false): Promise<Aria2LinkTask[]> {
-    if (isLite) return [];
+  async function fetchAllAria2ActiveTasks(forceWorkers = false) {
     const workers = await resolveEnabledWorkers(forceWorkers);
-    if (!workers.length) return [];
+    const unavailable: string[] = [];
     const results = await Promise.allSettled(
       workers.map(async (workerName) => {
         const res = await api<{ items?: Record<string, any>[] }>(
           `/workers/${encodeURIComponent(workerName)}/aria2/links/tasks`,
           { quiet: true }
         );
-        const rawItems = Array.isArray(res?.items) ? res.items : [];
+        if (!Array.isArray(res?.items)) throw new Error('Respons task Aria2 tidak valid');
+        const rawItems = res.items;
         return rawItems
           .filter((item) => item && ACTIVE_ARIA2_STATUSES.has(String(item.status || '').toLowerCase()))
           .map((item) => ({
@@ -219,12 +219,16 @@
       })
     );
     const merged: Aria2LinkTask[] = [];
-    for (const settled of results) {
+    for (const [index, settled] of results.entries()) {
       if (settled.status === 'fulfilled') {
         merged.push(...settled.value);
+      } else {
+        const worker = workers[index];
+        unavailable.push(worker);
+        merged.push(...aria2Tasks.filter((task) => task.worker === worker));
       }
     }
-    return merged.sort(compareTasksStable);
+    return { tasks: merged.sort(compareTasksStable), unavailable };
   }
 
   async function refreshAll({ force = false }: { force?: boolean } = {}) {
@@ -233,14 +237,16 @@
     loading = true;
     try {
       if (force) jobMonitor.invalidate();
-      const [jobs, tasks] = await Promise.all([
+      const [jobs, { tasks, unavailable }] = await Promise.all([
         fetchAllGatewayActiveJobs(),
         fetchAllAria2ActiveTasks(force),
       ]);
       if (unmounted || seq !== fetchSeq) return;
       gatewayJobs = jobs;
       aria2Tasks = tasks;
-      loadError = '';
+      loadError = unavailable.length
+        ? `Status Aria2 belum diperbarui untuk ${unavailable.join(', ')}. Menampilkan data terakhir.`
+        : '';
       hasLoaded = true;
 
       // Keep open detail modal synchronized (including terminal transition)

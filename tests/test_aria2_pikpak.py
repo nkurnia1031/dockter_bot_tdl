@@ -1308,6 +1308,27 @@ class PikpakJobRecoveryTests(unittest.TestCase):
             self.assertNotIn("terminal_phase", running_recovered.progress)
             self.assertNotIn("finished_at", running_recovered.progress)
 
+    def test_share_import_status_finds_active_job_after_one_thousand_other_jobs(self):
+        from types import SimpleNamespace
+        from tme3bot.application.pikpak_jobs import share_import_status
+        from tme3bot.infrastructure.job_store import SqliteJobRepository
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = SqliteJobRepository(Path(tmp) / "storage.db")
+            with jobs._db() as db:
+                db.executemany(
+                    """
+                    INSERT INTO jobs (id, kind, profile, actor_user_id, worker, status,
+                                      payload, created_at, updated_at)
+                    VALUES (?, 'pikpak_download', 'default', 1, 'local', 'paused',
+                            json_object('source', 'share_import', 'share_id', ?,
+                                        'file_ids', json_array('old')), '2026-01-01', '2026-01-01')
+                    """,
+                    [(f"job-{i:04d}", "other" if i else "target") for i in range(1001)],
+                )
+            ctx = SimpleNamespace(control_plane=SimpleNamespace(jobs=jobs))
+            self.assertEqual(share_import_status(ctx, "target")["active_file_ids"], ["old"])
+
     def test_share_import_status_tracks_active_jobs_and_excludes_terabox_or_terminal(self) -> None:
         from types import SimpleNamespace
         from tme3bot.application.pikpak_jobs import share_import_status
