@@ -36,6 +36,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
+    environment: production
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
