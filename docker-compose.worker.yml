@@ -10,6 +10,10 @@ services:
     env_file:
       - ${WORKER_ENV_FILE:-.env.worker}
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     environment:
       DATABASE_ROOT: /database
       TTS_DATA_ROOT: /data/tts
@@ -31,6 +35,10 @@ services:
     image: ${WORKER_IMAGE_NAME:-tme3bot-worker}:${IMAGE_TAG:-latest}
     command: ["python3", "-m", "tme3bot.worker.aria2_runtime"]
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     environment:
       ARIA2_STATE_ROOT: /database/aria2
       ARIA2_RPC_URL: http://127.0.0.1:6800/jsonrpc
@@ -53,6 +61,10 @@ services:
     image: ${WORKER_IMAGE_NAME:-tme3bot-worker}:${IMAGE_TAG:-latest}
     command: ["python3", "-m", "tme3bot.worker.tts_helper"]
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     expose: ["8090", "8118"]
     volumes:
       - ${DATABASE_ROOT:-/srv/tme3bot/db/worker}/aria2-proxy:/aria2-proxy:ro
@@ -75,6 +87,10 @@ services:
     image: ${WORKER_IMAGE_NAME:-tme3bot-worker}:${IMAGE_TAG:-latest}
     command: ["python3", "-m", "tme3bot.worker.tts_helper"]
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     expose: ["8090", "8118"]
     volumes:
       - ${DATABASE_ROOT:-/srv/tme3bot/db/worker}/aria2-proxy:/aria2-proxy:ro
@@ -97,6 +113,10 @@ services:
     image: ${WORKER_IMAGE_NAME:-tme3bot-worker}:${IMAGE_TAG:-latest}
     command: ["python3", "-m", "tme3bot.worker.tts_helper"]
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
     expose: ["8090", "8118"]
     volumes:
       - ${DATABASE_ROOT:-/srv/tme3bot/db/worker}/aria2-proxy:/aria2-proxy:ro
