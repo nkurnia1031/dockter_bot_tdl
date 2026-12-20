@@ -200,7 +200,10 @@ class LiveTelegramTransferReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "tidak lengkap"):
             reader.list_folder_items(folder_path="docs", recursive=True)
 
-    def test_stable_high_water_without_pagination_proof_is_not_complete(self):
+    def test_non_empty_channel_with_stable_high_water_passes_transfer_preflight(self):
+        # Mirrors tme3bot/tdl.py export_storage_history() output on any non-empty channel:
+        # latest_before == latest_after == range_max > 0, high_water_matches=True,
+        # while pagination_verified=False and history_complete=False (reserved for storage_sync deletes).
         client = _FakeTdlClient(
             [_storage_message(71, "report.pdf", "docs")],
             history_stable=True,
@@ -211,8 +214,60 @@ class LiveTelegramTransferReaderTests(unittest.TestCase):
         self.assertIsNotNone(
             reader.find_existing_item(folder_path="docs", display_name="report.pdf")
         )
-        with self.assertRaisesRegex(RuntimeError, "cakupan penuh"):
+        self.assertIsNone(
             reader.find_existing_item(folder_path="docs", display_name="missing.pdf")
+        )
+        items = reader.list_folder_items(folder_path="docs", recursive=True)
+        self.assertEqual([item["display_name"] for item in items], ["report.pdf"])
+
+        class _UploadAdapter(TelegramTransferReaderAdapter):
+            def __init__(self, inner: LiveTelegramTransferReader) -> None:
+                super().__init__(inner)
+                self.uploaded: list[str] = []
+
+            def upload_item(self, local_path, *, folder_id, folder_path, display_name, keywords=""):
+                del local_path, folder_id, folder_path, keywords
+                self.uploaded.append(display_name)
+                return {"channel_message_id": 72, "display_name": display_name}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "report.pdf").write_bytes(b"1234567")
+            (root / "new.pdf").write_bytes(b"new-content")
+            plan = plan_storage_transfer(
+                {
+                    "mode": "copy",
+                    "source": {
+                        "kind": "workspace",
+                        "worker": "bot.utama.naufix.space",
+                        "path": "/workspace",
+                    },
+                    "items": [
+                        {"path": "/workspace/report.pdf", "name": "report.pdf", "is_dir": False, "size": 7},
+                        {"path": "/workspace/new.pdf", "name": "new.pdf", "is_dir": False, "size": 11},
+                    ],
+                    "destinations": [{
+                        "kind": "telegram",
+                        "folder_id": 80,
+                        "folder_path": "docs",
+                        "label": "Telegram docs",
+                    }],
+                },
+                remote_types={},
+                available_workers=["bot.utama.naufix.space"],
+                default_worker="bot.utama.naufix.space",
+            )
+            adapter = _UploadAdapter(reader)
+            result = StorageTransferExecutor(
+                workspace_root=root,
+                telegram=adapter,
+                min_free_bytes=0,
+            ).execute("non-empty-channel-transfer", plan)
+
+        statuses = {leg["source_name"]: leg["status"] for leg in result["legs"]}
+        self.assertEqual(statuses["report.pdf"], "skipped_duplicate")
+        self.assertEqual(statuses["new.pdf"], "succeeded")
+        self.assertEqual(adapter.uploaded, ["new.pdf"])
 
     def test_incomplete_live_inventory_fails_destination_preflight_before_upload(self):
         client = _FakeTdlClient(
@@ -256,7 +311,14 @@ class LiveTelegramTransferReaderTests(unittest.TestCase):
 
         self.assertEqual(result["legs"][0]["status"], "failed")
         self.assertEqual(result["legs"][0]["error_code"], "PREFLIGHT_TARGET_UNVERIFIED")
-        self.assertIn("Inventori Telegram tidak lengkap", result["legs"][0]["error"])
+        error_text = result["legs"][0]["error"]
+        self.assertIn("Inventori Telegram tidak lengkap", error_text)
+        self.assertIn("latest_before_id=71", error_text)
+        self.assertIn("latest_after_id=72", error_text)
+        self.assertIn("range_max_id=71", error_text)
+        self.assertIn("high_water_matches=False", error_text)
+        self.assertIn("pagination_verified=True", error_text)
+        self.assertIn("history_complete=False", error_text)
 
 
 if __name__ == "__main__":

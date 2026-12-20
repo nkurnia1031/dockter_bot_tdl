@@ -176,23 +176,42 @@ class LiveTelegramTransferReader:
                 before = coverage.get("latest_before_id")
                 after = coverage.get("latest_after_id")
                 range_max = coverage.get("range_max_id")
+                export_succeeded = coverage.get("export_succeeded")
+                iterator_completed = coverage.get("iterator_completed")
+                high_water_matches = coverage.get("high_water_matches")
+                pagination_verified = coverage.get("pagination_verified")
+                history_complete = getattr(exported, "history_complete", False)
+                # Non-destructive storage transfers (copy/move) only need a stable
+                # TDL export with matching high-water marks. pagination_verified and
+                # history_complete remain strictly enforced in tme3bot/tdl.py and
+                # tme3bot/storage_sync.py so destructive catalog pruning stays fail-closed.
                 stable = (
-                    coverage.get("export_succeeded") is True
-                    and coverage.get("iterator_completed") is True
-                    and coverage.get("high_water_matches") is True
-                    and coverage.get("pagination_verified") is True
-                    and getattr(exported, "history_complete", False) is True
+                    export_succeeded is True
+                    and iterator_completed is True
+                    and high_water_matches is True
                     and type(before) is int
                     and type(after) is int
                     and type(range_max) is int
                     and before == after == range_max
                 )
                 self._inventory_complete = bool(stable)
-                self._inventory_error = (
-                    "Inventori Telegram tidak lengkap: TDL tidak membuktikan cakupan penuh dan high-water mark yang stabil."
-                    if not stable
-                    else ""
-                )
+                if stable:
+                    self._inventory_error = ""
+                else:
+                    diagnostics = (
+                        f"export_succeeded={export_succeeded}, "
+                        f"iterator_completed={iterator_completed}, "
+                        f"high_water_matches={high_water_matches}, "
+                        f"latest_before_id={before}, "
+                        f"latest_after_id={after}, "
+                        f"range_max_id={range_max}, "
+                        f"pagination_verified={pagination_verified}, "
+                        f"history_complete={history_complete}"
+                    )
+                    self._inventory_error = (
+                        "Inventori Telegram tidak lengkap: TDL tidak membuktikan "
+                        f"high-water mark yang stabil ({diagnostics})."
+                    )
                 return
 
             self._inventory_error = (
