@@ -362,6 +362,8 @@ class PikpakTaskStore:
             return self.get(task_key)
         allowed = {
             "gid",
+            "destination",
+            "file_name",
             "status",
             "reason_code",
             "reason_message",
@@ -551,7 +553,10 @@ class Aria2PikpakDownloads:
         rpc: Callable[..., Any],
         link_provider: Callable[[str, str], dict[str, Any]] | None = None,
         terabox_link_provider: Callable[[str, str], dict[str, Any]] | None = None,
+        yandex_link_provider: Callable[[str, str], dict[str, Any]] | None = None,
         terabox_cookie_add: Callable[[str, dict[str, Any], str], Any] | None = None,
+        tor_proxy_url: Callable[[], str | None] | None = None,
+        yandex_hls_runner: Any = None,
         trash_provider: Callable[[str, list[str], bool], dict[str, Any]] | None = None,
         clock: Callable[[], float] = time.time,
         max_active_per_account: int = PIKPAK_MAX_ACTIVE_PER_ACCOUNT,
@@ -561,12 +566,32 @@ class Aria2PikpakDownloads:
         self.rpc = rpc
         self.link_provider = link_provider
         self.terabox_link_provider = terabox_link_provider
+        self.yandex_link_provider = yandex_link_provider
         self.terabox_cookie_add = terabox_cookie_add
+        self.tor_proxy_url = tor_proxy_url
         self.trash_provider = trash_provider
         self.clock = clock
         self.max_active_per_account = max(1, int(max_active_per_account))
         self.store = PikpakTaskStore(self.state_root / "aria2-pikpak-tasks.sqlite3")
         self._tick_lock = threading.RLock()
+        self._yandex_hls_meta: dict[str, dict[str, Any]] = {}
+        self._yandex_hls_runner = yandex_hls_runner
+
+    def _get_yandex_hls_runner(self):
+        if self._yandex_hls_runner is None:
+            from tme3bot.worker.yandex_hls import YandexHlsFallbackRunner
+
+            self._yandex_hls_runner = YandexHlsFallbackRunner(
+                tor_proxy_url=self.tor_proxy_url,
+                on_update=self._on_yandex_hls_update,
+            )
+        return self._yandex_hls_runner
+
+    def _on_yandex_hls_update(self, task_key: str, fields: dict[str, Any]) -> None:
+        with self._tick_lock:
+            self.store.update(task_key, **fields)
+            if fields.get("status") in {"complete", "error", "cancelled"}:
+                self._yandex_hls_meta.pop(task_key, None)
 
     def is_pikpak_task(self, gid: str) -> bool:
         return self.store.contains_gid(gid)
@@ -719,13 +744,16 @@ class Aria2PikpakDownloads:
         if not isinstance(payload, dict):
             raise PikpakDownloadError("Format permintaan Unduhan PikPak tidak valid.")
         provider = str(payload.get("provider") or "pikpak").strip().lower()
-        if provider not in {"pikpak", "terabox"}:
+        if provider not in {"pikpak", "terabox", "yandex"}:
             raise PikpakDownloadError("Provider unduhan tidak didukung.")
-        account_id = str(payload.get("account_id") or ("terabox" if provider == "terabox" else "")).strip()
+        account_id = str(
+            payload.get("account_id")
+            or (provider if provider in {"terabox", "yandex"} else "")
+        ).strip()
         if not account_id:
             raise PikpakDownloadError("ID akun PikPak wajib diisi.")
-        if provider == "terabox" and not re.fullmatch(r"[a-f0-9]{32}", str(payload.get("batch_id") or "")):
-            raise PikpakDownloadError("Batch unduhan TeraBox tidak valid.")
+        if provider in {"terabox", "yandex"} and not re.fullmatch(r"[a-f0-9]{32}", str(payload.get("batch_id") or "")):
+            raise PikpakDownloadError(f"Batch unduhan {provider} tidak valid.")
         items = payload.get("items")
         if items is None:
             items = []
@@ -946,6 +974,27 @@ class Aria2PikpakDownloads:
             elif aria_status == "error":
                 error_code = str(info.get("errorCode") or "")
                 error_msg = str(info.get("errorMessage") or "")
+                provider = str(task.get("provider") or "pikpak")
+                if provider == "yandex":
+                    hls_meta = self._yandex_hls_meta.get(task["task_key"])
+                    if hls_meta and hls_meta.get("is_video"):
+                        try:
+                            self.rpc("forceRemove", gid)
+                        except Exception:
+                            pass
+                        try:
+                            self.rpc("removeDownloadResult", gid)
+                        except Exception:
+                            pass
+                        self.store.update(task["task_key"], gid="", download_speed=0)
+                        self._get_yandex_hls_runner().enqueue(
+                            task_key=task["task_key"],
+                            share_url=str(hls_meta.get("share_url") or ""),
+                            file_path=str(hls_meta.get("file_path") or ""),
+                            destination=Path(task["destination"]),
+                            optional_cookie=str(hls_meta.get("optional_cookie") or ""),
+                        )
+                        continue
                 if self._is_expired_link_error(error_code, error_msg):
                     self.store.update(
                         task["task_key"],
@@ -953,11 +1002,19 @@ class Aria2PikpakDownloads:
                         completed_length=completed,
                         total_length=total,
                         download_speed=0,
-                        reason_code=("TERABOX_LINK_REFRESH_PENDING" if task.get("provider") == "terabox" else "PIKPAK_LINK_REFRESH_PENDING"),
+                        reason_code=(
+                            "TERABOX_LINK_REFRESH_PENDING"
+                            if provider == "terabox"
+                            else ("YANDEX_LINK_REFRESH_PENDING" if provider == "yandex" else "PIKPAK_LINK_REFRESH_PENDING")
+                        ),
                         reason_message=(
                             "Link TeraBox kedaluwarsa; meminta link segar dari Gateway…"
-                            if task.get("provider") == "terabox"
-                            else "Link unduh kedaluwarsa; meminta link segar dari Gateway…"
+                            if provider == "terabox"
+                            else (
+                                "Link Yandex Disk kedaluwarsa; meminta link segar dari Gateway…"
+                                if provider == "yandex"
+                                else "Link unduh kedaluwarsa; meminta link segar dari Gateway…"
+                            )
                         ),
                         next_refresh_at=0,
                     )
@@ -971,8 +1028,12 @@ class Aria2PikpakDownloads:
                         reason_code=f"ARIA2_ERROR_{error_code}" if error_code else "ARIA2_ERROR",
                         reason_message=(
                             "Unduhan TeraBox terhenti karena error."
-                            if task.get("provider") == "terabox"
-                            else "Unduhan PikPak terhenti karena error."
+                            if provider == "terabox"
+                            else (
+                                "Unduhan Yandex Disk terhenti karena error."
+                                if provider == "yandex"
+                                else "Unduhan PikPak terhenti karena error."
+                            )
                         ),
                     )
 
@@ -980,14 +1041,19 @@ class Aria2PikpakDownloads:
     def _is_expired_link_error(error_code: str, error_message: str) -> bool:
         return error_code == "24" or bool(_EXPIRED_LINK_ERR.search(error_message or ""))
 
+    def _has_link_provider(self, provider: str) -> bool:
+        if provider == "terabox":
+            return self.terabox_link_provider is not None
+        if provider == "yandex":
+            return self.yandex_link_provider is not None
+        return self.link_provider is not None
+
     def _process_refreshing_tasks(self) -> None:
         now = self.clock()
         for task in self.store.list_by_status(("refreshing",)):
             if task["next_refresh_at"] > now:
                 continue
-            if task.get("provider") == "terabox" and self.terabox_link_provider is None:
-                continue
-            if task.get("provider") != "terabox" and self.link_provider is None:
+            if not self._has_link_provider(str(task.get("provider") or "pikpak")):
                 continue
             self._mint_and_start(task, is_refresh=True)
 
@@ -997,9 +1063,7 @@ class Aria2PikpakDownloads:
         for task in pending:
             if task["next_refresh_at"] > now:
                 continue
-            if task.get("provider") == "terabox" and self.terabox_link_provider is None:
-                continue
-            if task.get("provider") != "terabox" and self.link_provider is None:
+            if not self._has_link_provider(str(task.get("provider") or "pikpak")):
                 continue
             if self.store.count_in_flight(task["account_id"]) >= self.max_active_per_account:
                 continue
@@ -1144,11 +1208,16 @@ class Aria2PikpakDownloads:
 
     def _mint_and_start(self, task: dict[str, Any], *, is_refresh: bool) -> None:
         is_terabox = task.get("provider") == "terabox"
+        is_yandex = task.get("provider") == "yandex"
         try:
             if is_terabox:
                 if self.terabox_link_provider is None:
                     raise PikpakLinkTransientError("Gateway TeraBox belum dapat membuat link unduh.")
                 link_info = self.terabox_link_provider(task["batch_id"], task["file_id"])
+            elif is_yandex:
+                if self.yandex_link_provider is None:
+                    raise PikpakLinkTransientError("Gateway Yandex Disk belum dapat membuat link unduh.")
+                link_info = self.yandex_link_provider(task["batch_id"], task["file_id"])
             else:
                 if self.link_provider is None:
                     raise PikpakLinkTransientError("Gateway PikPak belum dapat membuat link unduh.")
@@ -1192,7 +1261,12 @@ class Aria2PikpakDownloads:
                 is_refresh=is_refresh,
                 message=str(exc) or (
                     "Gagal sementara meminta link TeraBox; mencoba ulang…"
-                    if is_terabox else "Gagal sementara meminta link PikPak; mencoba ulang…"
+                    if is_terabox
+                    else (
+                        "Gagal sementara meminta link Yandex Disk; mencoba ulang…"
+                        if is_yandex
+                        else "Gagal sementara meminta link PikPak; mencoba ulang…"
+                    )
                 ),
             )
             return
@@ -1202,20 +1276,51 @@ class Aria2PikpakDownloads:
                 is_refresh=is_refresh,
                 message=(
                     "Gagal sementara menghubungi Gateway untuk link TeraBox."
-                    if is_terabox else "Gagal sementara menghubungi Gateway untuk link PikPak."
+                    if is_terabox
+                    else (
+                        "Gagal sementara menghubungi Gateway untuk link Yandex Disk."
+                        if is_yandex
+                        else "Gagal sementara menghubungi Gateway untuk link PikPak."
+                    )
                 ),
             )
             return
+
+        if is_yandex:
+            self._yandex_hls_meta[task["task_key"]] = {
+                "share_url": str(link_info.get("share_url") or ""),
+                "file_path": str(link_info.get("file_path") or ""),
+                "is_video": bool(link_info.get("is_video")),
+                "optional_cookie": str(link_info.get("optional_cookie") or ""),
+            }
+            if str(link_info.get("mode") or "") == "hls_fallback":
+                self._get_yandex_hls_runner().enqueue(
+                    task_key=task["task_key"],
+                    share_url=str(link_info.get("share_url") or ""),
+                    file_path=str(link_info.get("file_path") or ""),
+                    destination=Path(task["destination"]),
+                    optional_cookie=str(link_info.get("optional_cookie") or ""),
+                )
+                return
 
         signed_url = str(link_info.get("url") or "").strip()
         if not signed_url:
             self.store.update(
                 task["task_key"],
                 status="error",
-                reason_code="TERABOX_LINK_UNAVAILABLE" if is_terabox else "PIKPAK_LINK_UNAVAILABLE",
+                reason_code=(
+                    "TERABOX_LINK_UNAVAILABLE"
+                    if is_terabox
+                    else ("YANDEX_LINK_UNAVAILABLE" if is_yandex else "PIKPAK_LINK_UNAVAILABLE")
+                ),
                 reason_message=(
                     "Gateway tidak mengembalikan link unduh TeraBox."
-                    if is_terabox else "Gateway tidak mengembalikan link unduh PikPak."
+                    if is_terabox
+                    else (
+                        "Gateway tidak mengembalikan link unduh Yandex Disk."
+                        if is_yandex
+                        else "Gateway tidak mengembalikan link unduh PikPak."
+                    )
                 ),
                 download_speed=0,
             )
@@ -1616,6 +1721,9 @@ class Aria2PikpakDownloads:
 
         if status in {"complete", "skipped", "cancelled"}:
             return self._public_task(task)
+        if self._yandex_hls_runner is not None:
+            self._yandex_hls_runner.cancel(task["task_key"])
+        self._yandex_hls_meta.pop(task["task_key"], None)
         if gid:
             try:
                 self.rpc("forceRemove", gid)

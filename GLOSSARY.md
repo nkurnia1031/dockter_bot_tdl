@@ -270,6 +270,20 @@ _Avoid_: input cookie terpisah untuk `[terabox]`, penyuntingan SSH manual di tia
 Penelusuran isi tautan berbagi TeraBox, pemilihan file atau folder, lalu pengunduhan item terpilih ke folder Workspace pada Worker.
 _Avoid_: remote TeraBox via Rclone, link unduhan publik.
 
+## Yandex Disk
+
+**Import Share Yandex Disk**:
+Penelusuran isi tautan berbagi publik Yandex Disk (`disk.yandex.*`, `disk.360.yandex.*`, `yadi.sk`) tanpa login melalui REST API publik Yandex, pemilihan file atau folder, lalu pengunduhan item terpilih ke folder Workspace pada Worker via `aria2c`.
+_Avoid_: login OAuth Yandex pribadi, remote Yandex via Rclone, link unduhan publik.
+
+**Fallback HLS Yandex Disk**:
+Jalur cadangan otomatis khusus file video ketika unduhan langsung Yandex Disk gagal (misalnya karena batas trafik publik): Worker mengambil stream HLS (`.m3u8`) dengan urutan tanpa login → Tor proxy → **Cookie Yandex Opsional**, memilih varian 720p (atau terdekat), lalu mengonversinya serial (maksimal 1 proses per Worker) ke `.mp4` `libx265` CRF 23 max 720p mode hemat RAM/CPU.
+_Avoid_: remux tanpa batas concurrency, re-encode pada unduhan langsung yang berhasil, fallback untuk file non-video.
+
+**Cookie Yandex Opsional**:
+Kredensial cookie sesi browser Yandex yang disimpan terenkripsi dan opsional di Gateway (dapat diunggah manual atau disimpan setelah operator menyelesaikan SmartCaptcha lewat panel proxy captcha). Default sistem tetap berjalan tanpa login; cookie hanya dipakai sebagai lapis terakhir saat ekstraksi stream HLS terkena SmartCaptcha.
+_Avoid_: sesi wajib untuk semua tautan Yandex, penyelesaian captcha otomatis.
+
 ## Storage
 
 **Unduhan Storage**:

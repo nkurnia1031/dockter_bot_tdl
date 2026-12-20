@@ -89,6 +89,7 @@ class Aria2Runtime:
         cookie_relay_url: str | None = None,
         pikpak_link_provider: Any = None,
         terabox_link_provider: Any = None,
+        yandex_link_provider: Any = None,
         pikpak_trash_provider: Any = None,
     ) -> None:
         self.state_root = Path(state_root)
@@ -126,7 +127,9 @@ class Aria2Runtime:
             rpc=self._managed_rpc,
             link_provider=pikpak_link_provider,
             terabox_link_provider=terabox_link_provider,
+            yandex_link_provider=yandex_link_provider,
             terabox_cookie_add=self._terabox_cookie_add,
+            tor_proxy_url=self._tor_proxy_url,
             trash_provider=pikpak_trash_provider,
         )
         self._settings_lock = threading.Lock()

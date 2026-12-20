@@ -35,6 +35,14 @@
       file_names: string[];
       total_files: number;
     } | null;
+    yandex_download?: {
+      downloaded: boolean;
+      status?: 'processing' | 'failed' | 'cancelled' | 'succeeded';
+      label?: string;
+      job_id?: string;
+      file_names: string[];
+      total_files: number;
+    } | null;
   }
   interface SafelinkFormatter {
     stringify(params: CryptoJS.lib.CipherParams): string;
@@ -166,6 +174,40 @@
     }
   }
 
+  const YANDEX_SHARE_HOST_RE =
+    /^(?:yadi\.sk|disk\.(?:360\.)?yandex\.(?:az|by|co(?:m(?:\.(?:am|ge|tr))?|\.il)|ee|fr|k[gz]|l[tv]|md|t[jm]|u[az]|ru))$/i;
+
+  function isYandexShareUrl(value: string | null | undefined): boolean {
+    const clean = httpLink(String(value || ''));
+    if (!clean) return false;
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== 'https:') return false;
+      if (!YANDEX_SHARE_HOST_RE.test(parsed.hostname.toLowerCase())) return false;
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (segments.length >= 2 && (segments[0] === 'd' || segments[0] === 'i') && Boolean(segments[1])) {
+        return true;
+      }
+      return segments[0] === 'public' && Boolean(parsed.searchParams.get('hash'));
+    } catch {
+      return false;
+    }
+  }
+
+  function openYandexDownload(url: string) {
+    const clean = httpLink(url);
+    if (!clean) return;
+    quickDownload.open({
+      url: clean,
+      provider: 'yandex',
+      autoInspect: true,
+      onQueued: (result) => {
+        teraboxQueuedNotice = result;
+        void loadGetlinkHistory(getlinkHistoryPage);
+      },
+    });
+  }
+
   function openTeraBoxDownload(url: string) {
     const clean = httpLink(url);
     if (!clean) return;
@@ -220,7 +262,9 @@
   function scheduleTeraboxStatusPoll() {
     clearTeraboxStatusPoll();
     if (unmounted) return;
-    const hasProcessing = getlinkHistory.some((item) => item.terabox_download?.status === 'processing');
+    const hasProcessing = getlinkHistory.some(
+      (item) => item.terabox_download?.status === 'processing' || item.yandex_download?.status === 'processing'
+    );
     if (!hasProcessing) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     teraboxStatusTimer = setTimeout(() => {
@@ -849,7 +893,8 @@
     {#if getlinkHistory.length}
       <div class="mt-3 space-y-2.5">
         {#each getlinkHistory as item (item.id)}
-          {@const tbBadge = teraboxStatusInfo(item.terabox_download)}
+          {@const shareDownload = item.terabox_download || item.yandex_download}
+          {@const tbBadge = teraboxStatusInfo(shareDownload)}
           <article class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
@@ -867,6 +912,14 @@
                     onclick={() => openTeraBoxDownload(item.final_url || '')}
                   >
                     <Download size={13}/>{item.terabox_download?.downloaded ? 'Download ulang' : 'Download'}
+                  </button>
+                {:else if item.status === 'succeeded' && item.final_url && isYandexShareUrl(item.final_url)}
+                  <button
+                    class="button !px-2.5 !py-1 text-xs"
+                    type="button"
+                    onclick={() => openYandexDownload(item.final_url || '')}
+                  >
+                    <Download size={13}/>{item.yandex_download?.downloaded ? 'Download ulang' : 'Download'}
                   </button>
                 {/if}
                 {#if item.status === 'succeeded' && item.final_url}
@@ -898,10 +951,10 @@
                 target="_blank"
                 rel="noopener noreferrer"
               >{httpLink(item.final_url)}</a>
-              {#if item.terabox_download?.downloaded && item.terabox_download.file_names?.length}
-                {@const names = item.terabox_download.file_names}
+              {#if shareDownload?.downloaded && shareDownload.file_names?.length}
+                {@const names = shareDownload.file_names}
                 {@const preview = names.slice(0, 2).join(', ')}
-                {@const remaining = Math.max(0, (item.terabox_download.total_files || names.length) - 2)}
+                {@const remaining = Math.max(0, (shareDownload.total_files || names.length) - 2)}
                 <p
                   class="muted mt-1.5 truncate text-xs"
                   title={names.join('\n')}

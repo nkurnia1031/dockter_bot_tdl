@@ -28,7 +28,7 @@
     title?: string;
     confirmLabel?: string;
     summaryText?: string;
-    provider?: 'pikpak' | 'terabox';
+    provider?: 'pikpak' | 'terabox' | 'yandex';
     workers: WorkerOption[];
     submitting?: boolean;
     error?: string;
@@ -204,6 +204,10 @@
         <div class="rounded-xl border border-sky-300 bg-sky-50/90 p-3 text-xs text-sky-950 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-100">
           File dari share TeraBox diunduh langsung ke Workspace worker. Konten sumber di TeraBox tidak diubah.
         </div>
+      {:else if provider === 'yandex'}
+        <div class="rounded-xl border border-sky-300 bg-sky-50/90 p-3 text-xs text-sky-950 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-100">
+          File Yandex Disk diunduh langsung ke Workspace worker tanpa login. Jika unduhan langsung video gagal (limit publik), worker otomatis fallback ke stream HLS (<code>x265 720p CRF 23 .mp4</code>, serial 1/worker).
+        </div>
       {:else}
         <div class="rounded-xl border border-amber-300 bg-amber-50/90 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-100">
           <div class="flex items-start gap-2">
@@ -270,7 +274,7 @@
         />
       </label>
 
-      {#if provider === 'terabox'}
+      {#if provider === 'terabox' || provider === 'yandex'}
         <label class="flex items-start gap-2 rounded-xl border border-[var(--line)] bg-[var(--panel-strong)] p-3 text-xs">
           <input
             type="checkbox"
@@ -279,7 +283,9 @@
             disabled={submitting}
           />
           <span>
-            <span class="block font-bold">Sertakan folder root share TeraBox</span>
+            <span class="block font-bold">
+              Sertakan folder root share {provider === 'yandex' ? 'Yandex Disk' : 'TeraBox'}
+            </span>
             <span class="muted block text-[11px]">
               Default: nama folder paling atas share dihilangkan dan subfolder di bawahnya tetap dipertahankan.
             </span>

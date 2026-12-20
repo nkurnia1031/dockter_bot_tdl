@@ -26,7 +26,13 @@ from tme3bot.infrastructure.getlink_job_store import SqliteGetlinkJobStore
 from tme3bot.infrastructure.pikpak_store import SqlitePikpakAccountStore
 from tme3bot.pikpak import PIKPAK_DRIVE_BASE_URL, PikpakAccountService, PikpakClient
 from tme3bot.infrastructure.terabox_store import SqliteTeraBoxSessionStore
+from tme3bot.infrastructure.yandex_store import SqliteYandexSessionStore
 from tme3bot.terabox import TeraBoxClient, TeraBoxShareService
+from tme3bot.yandex_disk import (
+    YandexCaptchaProxyManager,
+    YandexDiskClient,
+    YandexShareService,
+)
 from tme3bot.infrastructure.device_auth import DeviceAuthService
 from tme3bot.infrastructure.http_client import WorkerHttpDispatcher
 from tme3bot.infrastructure.job_store import SqliteJobRepository
@@ -117,6 +123,14 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         ),
         TeraBoxClient(),
     )
+    yandex_share_service = YandexShareService(
+        SqliteYandexSessionStore(
+            config.storage_db_file,
+            config.state_file.parent / "yandex" / "yandex.key",
+        ),
+        YandexDiskClient(),
+    )
+    yandex_captcha_proxy = YandexCaptchaProxyManager(yandex_share_service)
     runtime_settings_store.seed_once(
         "backend-runtime-json-env-v1",
         legacy_runtime_values,
@@ -428,6 +442,8 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         getlink_runner=getlink_runner,
         pikpak_service=pikpak_service,
         terabox_share_service=terabox_share_service,
+        yandex_share_service=yandex_share_service,
+        yandex_captcha_proxy=yandex_captcha_proxy,
         rclone_config_manager=rclone_config_manager,
     )
     return context, scheduler

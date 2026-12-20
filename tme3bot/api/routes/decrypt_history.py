@@ -25,10 +25,15 @@ def _sanitize_getlink_chunk(text: str) -> str:
 def _enrich_getlink_terabox_downloads(context: Any, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not items:
         return items
-    from tme3bot.application.pikpak_jobs import terabox_share_download_summaries
+    from tme3bot.application.pikpak_jobs import (
+        terabox_share_download_summaries,
+        yandex_share_download_summaries,
+    )
     from tme3bot.terabox import detect_share_provider, parse_terabox_share_url
+    from tme3bot.yandex_disk import parse_yandex_share_url
 
-    share_ids_by_index: dict[int, str] = {}
+    terabox_ids_by_index: dict[int, str] = {}
+    yandex_ids_by_index: dict[int, str] = {}
     for index, item in enumerate(items):
         if item.get("status") != "succeeded":
             continue
@@ -36,24 +41,39 @@ def _enrich_getlink_terabox_downloads(context: Any, items: list[dict[str, Any]])
         if not final_url:
             continue
         try:
-            if detect_share_provider(final_url) != "terabox":
-                continue
-            share_id = parse_terabox_share_url(final_url).share_id
+            provider = detect_share_provider(final_url)
+            if provider == "terabox":
+                share_id = parse_terabox_share_url(final_url).share_id
+                if share_id:
+                    terabox_ids_by_index[index] = share_id
+            elif provider == "yandex":
+                share_id = parse_yandex_share_url(final_url).share_id
+                if share_id:
+                    yandex_ids_by_index[index] = share_id
         except DomainError:
             continue
-        if share_id:
-            share_ids_by_index[index] = share_id
 
-    summaries = (
-        terabox_share_download_summaries(context, set(share_ids_by_index.values()))
-        if share_ids_by_index
+    terabox_summaries = (
+        terabox_share_download_summaries(context, set(terabox_ids_by_index.values()))
+        if terabox_ids_by_index
+        else {}
+    )
+    yandex_summaries = (
+        yandex_share_download_summaries(context, set(yandex_ids_by_index.values()))
+        if yandex_ids_by_index
         else {}
     )
     enriched: list[dict[str, Any]] = []
     for index, item in enumerate(items):
-        share_id = share_ids_by_index.get(index)
-        summary = summaries.get(share_id) if share_id else None
-        enriched.append({**item, "terabox_download": summary})
+        tb_id = terabox_ids_by_index.get(index)
+        yd_id = yandex_ids_by_index.get(index)
+        enriched.append(
+            {
+                **item,
+                "terabox_download": terabox_summaries.get(tb_id) if tb_id else None,
+                "yandex_download": yandex_summaries.get(yd_id) if yd_id else None,
+            }
+        )
     return enriched
 
 

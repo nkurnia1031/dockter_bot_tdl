@@ -13,6 +13,7 @@
   import ExplorerSelectionToolbar from '$lib/components/ExplorerSelectionToolbar.svelte';
   import PikpakWorkerDownloadModal from '$lib/components/PikpakWorkerDownloadModal.svelte';
   import TeraBoxSessionManager from '$lib/components/TeraBoxSessionManager.svelte';
+  import YandexSessionManager from '$lib/components/YandexSessionManager.svelte';
   import { createExplorerSelection } from '$lib/explorer-selection.svelte';
   import {
     canPikpakManage,
@@ -40,7 +41,7 @@
   };
 
   type QueuedShareImport = {
-    provider?: 'pikpak' | 'terabox';
+    provider?: 'pikpak' | 'terabox' | 'yandex';
     job_id?: string;
     batch_id?: string;
     worker: string;
@@ -49,7 +50,7 @@
   };
 
   type ShareInspectResponse = {
-    provider?: 'pikpak' | 'terabox';
+    provider?: 'pikpak' | 'terabox' | 'yandex';
     share_id: string;
     url: string;
     title: string;
@@ -76,7 +77,7 @@
   } = $props();
 
   let shareUrlInput = $state('');
-  let shareProvider = $state<'pikpak' | 'terabox'>('pikpak');
+  let shareProvider = $state<'pikpak' | 'terabox' | 'yandex'>('pikpak');
   let passCodeInput = $state('');
   let showUrlForm = $state(true);
   let loadingShare = $state(false);
@@ -111,9 +112,9 @@
   let hasManageAccess = $derived(
     Boolean(activeAccount && activeAccount.status === 'valid' && canPikpakManage(activeAccount.scope))
   );
-  let canImportSelection = $derived(shareProvider === 'terabox' || hasManageAccess);
+  let canImportSelection = $derived(shareProvider === 'terabox' || shareProvider === 'yandex' || hasManageAccess);
   let importDisabledReason = $derived.by(() => {
-    if (shareProvider === 'terabox') return '';
+    if (shareProvider === 'terabox' || shareProvider === 'yandex') return '';
     if (!activeAccount) return 'Pilih akun PikPak aktif terlebih dahulu untuk mengimpor & mengunduh.';
     if (activeAccount.status !== 'valid') return 'Akun PikPak aktif memerlukan token baru.';
     if (!canPikpakManage(activeAccount.scope)) {
@@ -207,7 +208,11 @@
         breadcrumbs = [{ id: '', name: res.title || 'Root Share' }];
       }
       entries = res.items || [];
-      if (shareProvider === 'terabox' && entries.length === 1 && entries[0].kind !== 'drive#folder') {
+      if (
+        (shareProvider === 'terabox' || shareProvider === 'yandex') &&
+        entries.length === 1 &&
+        entries[0].kind !== 'drive#folder'
+      ) {
         selection.setSelectedIds([entries[0].id]);
       }
       const currentParentKey = parentId || '__root__';
@@ -349,7 +354,8 @@
 
   async function openShareFolder(folder: DriveEntry) {
     if (!loadedUrl) return;
-    const parentId = shareProvider === 'terabox' ? folder.path || folder.id : folder.id;
+    const parentId =
+      shareProvider === 'terabox' || shareProvider === 'yandex' ? folder.path || folder.id : folder.id;
     breadcrumbs = [...breadcrumbs, { id: parentId, name: folder.name }];
     selection.resetForFolderChange({ clearQuery: true });
     await fetchShareFolder(loadedUrl, parentId);
@@ -384,38 +390,54 @@
     shareError = '';
     lastQueuedImport = null;
     try {
-      const res = shareProvider === 'terabox'
-        ? await post<QueuedShareImport>('/pikpak/shares/terabox/downloads', {
-            share_id: shareId,
-            share_url: loadedUrl || shareUrlInput.trim(),
-            pass_code: passCodeInput.trim(),
-            selections: importTargets.map((item) => ({
-              id: item.id,
-              kind: item.kind,
-              name: item.name,
-              size: item.size || 0,
-              path: item.path || '',
-            })),
-            worker: target.worker,
-            directory: target.directory,
-            include_share_root: Boolean(target.includeShareRoot),
-          })
-        : await post<
-            QueuedShareImport & {
-              file_ids?: string[];
-              selected_names?: string[];
-            }
-          >(
-            `/pikpak/accounts/${encodeURIComponent(activeAccount!.id)}/shares/import`,
-            {
+      const res =
+        shareProvider === 'terabox'
+          ? await post<QueuedShareImport>('/pikpak/shares/terabox/downloads', {
               share_id: shareId,
-              pass_code_token: passCodeToken,
-              file_ids: importTargets.map((item) => item.id),
-              selected_names: importTargets.map((item) => item.name),
+              share_url: loadedUrl || shareUrlInput.trim(),
+              pass_code: passCodeInput.trim(),
+              selections: importTargets.map((item) => ({
+                id: item.id,
+                kind: item.kind,
+                name: item.name,
+                size: item.size || 0,
+                path: item.path || '',
+              })),
               worker: target.worker,
               directory: target.directory,
-            }
-          );
+              include_share_root: Boolean(target.includeShareRoot),
+            })
+          : shareProvider === 'yandex'
+            ? await post<QueuedShareImport>('/pikpak/shares/yandex/downloads', {
+                share_id: shareId,
+                share_url: loadedUrl || shareUrlInput.trim(),
+                selections: importTargets.map((item) => ({
+                  id: item.id,
+                  kind: item.kind,
+                  name: item.name,
+                  size: item.size || 0,
+                  path: item.path || '',
+                })),
+                worker: target.worker,
+                directory: target.directory,
+                include_share_root: Boolean(target.includeShareRoot),
+              })
+            : await post<
+                QueuedShareImport & {
+                  file_ids?: string[];
+                  selected_names?: string[];
+                }
+              >(
+                `/pikpak/accounts/${encodeURIComponent(activeAccount!.id)}/shares/import`,
+                {
+                  share_id: shareId,
+                  pass_code_token: passCodeToken,
+                  file_ids: importTargets.map((item) => item.id),
+                  selected_names: importTargets.map((item) => item.name),
+                  worker: target.worker,
+                  directory: target.directory,
+                }
+              );
       if (shareProvider === 'pikpak') {
         const resRecord = res as QueuedShareImport & {
           file_ids?: string[];
@@ -464,6 +486,7 @@
   class="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-3.5 sm:p-4"
 >
   <TeraBoxSessionManager />
+  <YandexSessionManager activeShareUrl={loadedUrl || shareUrlInput} />
 
   {#if isShareOpen}
     <div class="flex flex-wrap items-center justify-between gap-2">

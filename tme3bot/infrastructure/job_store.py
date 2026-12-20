@@ -2164,7 +2164,7 @@ class SqliteJobRepository:
                   AND json_valid(payload)
                   AND trim(json_extract(payload, '$.share_id')) = ?
                   AND json_extract(payload, '$.source') = 'share_import'
-                  AND lower(trim(coalesce(json_extract(payload, '$.provider'), ''))) != 'terabox'
+                  AND lower(trim(coalesce(json_extract(payload, '$.provider'), ''))) NOT IN ('terabox', 'yandex')
                 ORDER BY updated_at DESC, id DESC
                 """,
                 (share_id,),

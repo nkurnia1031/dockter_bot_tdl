@@ -394,7 +394,7 @@
         body.pass_code_token = passCodeToken;
       }
       const res = await post<{
-        provider?: 'pikpak' | 'terabox';
+        provider?: 'pikpak' | 'terabox' | 'yandex';
         share_id?: string;
         title?: string;
         pass_code_token?: string;
@@ -404,7 +404,14 @@
       }>('/pikpak/shares/inspect', body);
       if (!quickDownload.isOpen || quickDownload.requestSeq !== openedSeq || seq !== inspectSeq) return;
       shareId = String(res.share_id || '');
-      shareTitle = String(res.title || (activeProvider === 'terabox' ? 'Share TeraBox' : 'Share PikPak'));
+      shareTitle = String(
+        res.title ||
+          (activeProvider === 'terabox'
+            ? 'Share TeraBox'
+            : activeProvider === 'yandex'
+              ? 'Share Yandex Disk'
+              : 'Share PikPak')
+      );
       if (res.pass_code_token) passCodeToken = String(res.pass_code_token);
       if (res.needs_pass_code) {
         needsPassCode = true;
@@ -419,7 +426,11 @@
         breadcrumbs = [{ id: '', name: shareTitle || 'Root Share' }];
       }
       shareEntries = Array.isArray(res.items) ? res.items : [];
-      if (activeProvider === 'terabox' && shareEntries.length === 1 && shareEntries[0].kind !== 'drive#folder') {
+      if (
+        (activeProvider === 'terabox' || activeProvider === 'yandex') &&
+        shareEntries.length === 1 &&
+        shareEntries[0].kind !== 'drive#folder'
+      ) {
         shareSelection.setSelectedIds([shareEntries[0].id]);
       }
       step = 'select';
@@ -433,7 +444,8 @@
 
   function openShareFolder(entry: ShareEntry) {
     if (entry.kind !== 'drive#folder') return;
-    const nextParentId = activeProvider === 'terabox' ? (entry.path || entry.id) : entry.id;
+    const nextParentId =
+      activeProvider === 'terabox' || activeProvider === 'yandex' ? (entry.path || entry.id) : entry.id;
     breadcrumbs = [...breadcrumbs, { id: nextParentId, name: entry.name }];
     shareSelection.resetForFolderChange({ clearQuery: true });
     void inspectCloudShare(urlInput.trim(), nextParentId);
@@ -512,6 +524,35 @@
         );
         result = {
           provider: 'pikpak',
+          job_id: res.job_id,
+          batch_id: res.batch_id,
+          worker: res.worker || destWorker,
+          directory: res.directory || workspaceTarget.path,
+          count: Number(res.count || selectedShareEntries.length),
+        };
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('tme3:jobs-changed'));
+        }
+      } else if (activeProvider === 'yandex') {
+        const res = await post<{ job_id?: string; batch_id?: string; worker?: string; directory?: string; count?: number }>(
+          '/pikpak/shares/yandex/downloads',
+          {
+            share_id: shareId,
+            share_url: urlInput.trim(),
+            selections: selectedShareEntries.map((e) => ({
+              id: e.id,
+              kind: e.kind,
+              name: e.name,
+              size: e.size || 0,
+              path: e.path || '',
+            })),
+            worker: destWorker,
+            directory: workspaceTarget.path,
+            include_share_root: includeShareRoot,
+          }
+        );
+        result = {
+          provider: 'yandex',
           job_id: res.job_id,
           batch_id: res.batch_id,
           worker: res.worker || destWorker,
@@ -626,7 +667,7 @@
             <input
               type="url"
               class="field w-full text-xs"
-              placeholder="https://mypikpak.com/s/... · https://1024terabox.com/s/... · https://bunkr... · https://..."
+              placeholder="https://mypikpak.com/s/... · https://1024terabox.com/s/... · https://disk.yandex.ru/d/... · https://..."
               aria-label="URL sumber unduhan cepat"
               bind:value={urlInput}
             />
@@ -645,6 +686,7 @@
                 <option value="bunkr">Bunkr (Aria2 Links)</option>
                 <option value="pikpak">PikPak Share</option>
                 <option value="terabox">TeraBox Share</option>
+                <option value="yandex">Yandex Disk Share</option>
                 <option value="getlink">GetLink (tautan perantara)</option>
               </select>
             </label>
@@ -979,7 +1021,7 @@
               <p class="muted font-mono text-[11px]">
                 Path akhir: <b>{workspaceTarget.error ? workspaceTarget.error : workspaceTarget.path}</b>
               </p>
-              {#if activeProvider === 'terabox'}
+              {#if activeProvider === 'terabox' || activeProvider === 'yandex'}
                 <label class="flex items-start gap-2 rounded-xl border border-[var(--line)] bg-[var(--panel)] p-2.5 text-xs">
                   <input
                     type="checkbox"
@@ -988,7 +1030,9 @@
                     disabled={submitting}
                   />
                   <span>
-                    <span class="block font-bold">Sertakan folder root share TeraBox</span>
+                    <span class="block font-bold">
+                      Sertakan folder root share {activeProvider === 'yandex' ? 'Yandex Disk' : 'TeraBox'}
+                    </span>
                     <span class="muted block text-[11px]">
                       Default: folder root share dihilangkan dan subfolder di bawahnya tetap dipertahankan.
                     </span>

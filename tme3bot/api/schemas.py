@@ -753,6 +753,36 @@ class TeraBoxShareDownloadRequest(BaseModel):
     include_share_root: bool = False
 
 
+class YandexSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Unconstrained so validation errors can never echo the cookie secret.
+    cookie: Any
+
+
+class YandexShareSelectionRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=4096)
+    kind: Literal["drive#file", "drive#folder"]
+    name: str = Field(min_length=1, max_length=300)
+    size: int = Field(default=0, ge=0)
+    path: str = Field(default="", max_length=4096)
+    mime_type: str = Field(default="", max_length=256)
+    media_type: str = Field(default="", max_length=64)
+    is_video: bool = False
+
+
+class YandexShareDownloadRequest(BaseModel):
+    share_id: str = Field(min_length=1, max_length=512)
+    share_url: str = Field(min_length=1, max_length=8192)
+    worker: str = Field(min_length=1, max_length=120)
+    directory: str = Field(min_length=1, max_length=500)
+    selections: list[YandexShareSelectionRequest] = Field(min_length=1, max_length=500)
+    include_share_root: bool = False
+
+
+class YandexCaptchaStartRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=8192)
+
+
 class WorkerEventRequest(BaseModel):
     sequence: int
     status: str

@@ -1,4 +1,4 @@
-export type QuickDownloadProvider = 'auto' | 'direct' | 'bunkr' | 'pikpak' | 'terabox' | 'getlink';
+export type QuickDownloadProvider = 'auto' | 'direct' | 'bunkr' | 'pikpak' | 'terabox' | 'yandex' | 'getlink';
 export type ResolvedProvider = Exclude<QuickDownloadProvider, 'auto'>;
 
 export type QuickDownloadResult = {
@@ -40,7 +40,13 @@ const TERABOX_HOSTS = new Set([
 ]);
 
 const PIKPAK_HOSTS = new Set(['mypikpak.com', 'www.mypikpak.com']);
+const YANDEX_HOST_RE =
+  /^(?:yadi\.sk|disk\.(?:360\.)?yandex\.(?:az|by|co(?:m(?:\.(?:am|ge|tr))?|\.il)|ee|fr|k[gz]|l[tv]|md|t[jm]|u[az]|ru))$/i;
 const BUNKR_HOST_RE = /(?:^|\.)(?:bunkr|bunkrr|bunkr-albums)\.[a-z0-9-]+$/i;
+
+export function isYandexShareHost(host: string): boolean {
+  return YANDEX_HOST_RE.test(host.trim().toLowerCase());
+}
 
 export function isGetlinkIntermediateHost(host: string): boolean {
   const clean = host.trim().toLowerCase();
@@ -66,6 +72,7 @@ export function detectQuickDownloadProvider(rawUrl: string): ResolvedProvider | 
   if (isGetlinkIntermediateHost(host)) return 'getlink';
   if (PIKPAK_HOSTS.has(host)) return 'pikpak';
   if (TERABOX_HOSTS.has(host)) return 'terabox';
+  if (isYandexShareHost(host)) return 'yandex';
   if (BUNKR_HOST_RE.test(host)) return 'bunkr';
   return 'direct';
 }
@@ -80,6 +87,8 @@ export function providerDisplayLabel(provider: ResolvedProvider): string {
       return 'PikPak Share';
     case 'terabox':
       return 'TeraBox Share';
+    case 'yandex':
+      return 'Yandex Disk Share';
     case 'direct':
       return 'Direct URL (Aria2 Links)';
   }

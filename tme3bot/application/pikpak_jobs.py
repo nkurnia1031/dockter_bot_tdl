@@ -1036,6 +1036,194 @@ def submit_terabox_share_download_job(
     }
 
 
+def submit_yandex_share_download_job(
+    context: Any,
+    *,
+    actor: Any,
+    share_id: str,
+    share_url: str,
+    selections: list[dict[str, Any]],
+    worker_name: str,
+    directory: str,
+    include_share_root: bool = False,
+    dispatch_fn: Callable[..., dict[str, Any]],
+    service: Any,
+    run_inline: bool = False,
+    retried_from_job_id: str = "",
+) -> dict[str, Any]:
+    """Queue a no-login Yandex Disk share download directly to a worker without blocking HTTP."""
+    clean_dir = _normalize_workspace_dir(directory)
+    clean_share_id = str(share_id or "").strip()
+    clean_share_url = str(share_url or "").strip()
+    if not clean_share_id or not clean_share_url:
+        raise DomainError("YANDEX_URL_INVALID", "Share ID dan URL Yandex Disk wajib diisi.", status_code=422)
+    if not isinstance(selections, list) or not selections:
+        raise DomainError("YANDEX_SELECTION_EMPTY", "Pilih minimal satu file atau folder Yandex Disk.", status_code=422)
+
+    batch_id = uuid.uuid4().hex
+    job_id = uuid.uuid4().hex
+    store = _job_store(context)
+    selected_names = [
+        str(sel.get("name") or "").strip()
+        for sel in selections
+        if isinstance(sel, dict) and str(sel.get("name") or "").strip()
+    ]
+    initial_progress = {
+        "phase": "preparing",
+        "message": f"Menyiapkan {len(selections)} item share Yandex Disk...",
+        "percent": 0.0,
+        "pikpak": {
+            "batch_id": batch_id,
+            "account_id": "yandex",
+            "account_label": "Yandex Disk",
+            "directory": clean_dir,
+            "preparing": True,
+            "total_files": len(selections),
+            "done_tasks": 0,
+            "active_count": 0,
+            "pending_count": len(selections),
+            "paused_count": 0,
+            "error_count": 0,
+            "cancelled_count": 0,
+            "completed_bytes": 0,
+            "total_bytes": 0,
+            "download_speed": 0,
+        },
+    }
+    job_payload: dict[str, Any] = {
+        "source": "share_import",
+        "provider": "yandex",
+        "batch_id": batch_id,
+        "account_id": "yandex",
+        "account_label": "Yandex Disk",
+        "directory": clean_dir,
+        "share_id": clean_share_id,
+        "share_url": clean_share_url,
+        "selections": selections,
+        "include_share_root": bool(include_share_root),
+        "selected_names": selected_names[:10],
+        "selected_count": len(selections),
+    }
+    if retried_from_job_id:
+        job_payload["retried_from_job_id"] = retried_from_job_id
+    if store is not None:
+        store.create(
+            Job(
+                id=job_id,
+                kind="pikpak_download",
+                profile=getattr(actor, "profile", "default") or "default",
+                worker=worker_name,
+                status=JobStatus.QUEUED,
+                payload=job_payload,
+                progress=initial_progress,
+            )
+        )
+
+    def _is_cancelled() -> bool:
+        if store is None:
+            return False
+        current = store.get(job_id)
+        return current is not None and current.status == JobStatus.CANCELLED
+
+    def _prepare_and_enqueue() -> None:
+        context_saved = False
+        dispatch_attempted = False
+        dispatch_rejected = False
+        try:
+            if _is_cancelled():
+                return
+            if store is not None:
+                _append_state(store, job_id, JobStatus.RUNNING, "yandex.preparing", progress=initial_progress)
+            prepared = service.prepare_download_manifest(
+                share_id=clean_share_id,
+                share_url=clean_share_url,
+                selections=selections,
+                include_share_root=bool(include_share_root),
+            )
+            manifest = {
+                "account_id": "yandex",
+                "items": prepared["items"],
+                "empty_dirs": prepared["empty_dirs"],
+            }
+            if not manifest["items"] and not manifest["empty_dirs"]:
+                raise DomainError("YANDEX_SELECTION_EMPTY", "Pilihan share Yandex Disk tidak berisi file.", status_code=422)
+            service.store.save_download_context(batch_id, prepared["context"])
+            context_saved = True
+            if _is_cancelled():
+                service.store.delete_download_context(batch_id)
+                return
+            dispatch_attempted = True
+            try:
+                worker_result = dispatch_fn(
+                    context,
+                    worker_name,
+                    "aria2_pikpak_enqueue",
+                    {
+                        "provider": "yandex",
+                        "batch_id": batch_id,
+                        "account_id": "yandex",
+                        "directory": clean_dir,
+                        "items": manifest["items"],
+                        "empty_dirs": manifest["empty_dirs"],
+                        "cleanup_mode": "none",
+                    },
+                    require_enabled=True,
+                )
+            except DomainError as exc:
+                dispatch_rejected = (
+                    400 <= exc.status_code < 500
+                    or bool(getattr(exc, "dispatch_rejected", False))
+                )
+                raise
+            _finalize_enqueued_job(
+                store=store,
+                job_id=job_id,
+                batch_id=batch_id,
+                clean_dir=clean_dir,
+                account_id="yandex",
+                account_label="Yandex Disk",
+                manifest=manifest,
+                worker_result=worker_result,
+                cleanup_folder_ids=[],
+            )
+            current_job = store.get(job_id) if store is not None else None
+            if current_job is not None and current_job.status.terminal:
+                service.store.delete_download_context(batch_id)
+        except Exception as exc:
+            if context_saved and (not dispatch_attempted or dispatch_rejected):
+                service.store.delete_download_context(batch_id)
+            LOGGER.warning(
+                "Async Yandex Disk share download failed (job=%s, error=%s)",
+                job_id,
+                getattr(exc, "code", type(exc).__name__),
+            )
+            _mark_prepare_failed(
+                store=store,
+                job_id=job_id,
+                initial_progress=initial_progress,
+                exc=exc,
+            )
+
+    if run_inline:
+        _prepare_and_enqueue()
+    else:
+        threading.Thread(
+            target=_prepare_and_enqueue,
+            daemon=True,
+            name=f"yandex-download-{batch_id[:8]}",
+        ).start()
+    return {
+        "accepted": True,
+        "job_id": job_id,
+        "worker": worker_name,
+        "directory": clean_dir,
+        "account_id": "yandex",
+        "account_label": "Yandex Disk",
+        "batch_id": batch_id,
+        "count": len(selections),
+    }
+
+
 def retry_pikpak_download_job(
     context: Any,
     *,
@@ -1043,9 +1231,10 @@ def retry_pikpak_download_job(
     actor: Any,
     dispatch_fn: Callable[..., dict[str, Any]],
     terabox_service: Any,
+    yandex_service: Any = None,
     run_inline: bool = False,
 ) -> dict[str, Any]:
-    """Retry a failed PikPak/TeraBox prepare job using its saved selection metadata."""
+    """Retry a failed TeraBox/Yandex prepare job using its saved selection metadata."""
     store = _job_store(context)
     if store is None:
         raise DomainError("JOB_STORE_UNAVAILABLE", "Penyimpanan job tidak tersedia.", status_code=503)
@@ -1064,11 +1253,29 @@ def retry_pikpak_download_job(
     selections = payload.get("selections")
     directory = str(payload.get("directory") or "").strip()
     worker_name = str(job.worker or "").strip()
-    if provider != "terabox" or not share_id or not isinstance(selections, list) or not selections or not worker_name:
+    if provider not in {"terabox", "yandex"} or not share_id or not isinstance(selections, list) or not selections or not worker_name:
         raise DomainError(
             "JOB_NOT_RETRYABLE",
             "Job gagal lama ini tidak menyimpan detail sumber share untuk diulang otomatis. Silakan inspect ulang link share.",
             status_code=409,
+        )
+    if provider == "yandex":
+        svc = yandex_service or getattr(context, "yandex_share_service", None)
+        if svc is None:
+            raise DomainError("YANDEX_UNAVAILABLE", "Layanan Yandex Disk tidak tersedia.", status_code=503)
+        return submit_yandex_share_download_job(
+            context,
+            actor=actor,
+            share_id=share_id,
+            share_url=share_url,
+            selections=selections,
+            worker_name=worker_name,
+            directory=directory,
+            include_share_root=bool(payload.get("include_share_root", False)),
+            dispatch_fn=dispatch_fn,
+            service=svc,
+            run_inline=run_inline,
+            retried_from_job_id=job.id,
         )
     pass_code = ""
     saved_share_url = ""
@@ -1129,7 +1336,7 @@ def _is_retryable_failed_job(job: Job) -> bool:
         return False
     payload = job.payload or {}
     return (
-        str(payload.get("provider") or "").strip().lower() == "terabox"
+        str(payload.get("provider") or "").strip().lower() in {"terabox", "yandex"}
         and bool(str(payload.get("share_id") or "").strip())
         and isinstance(payload.get("selections"), list)
         and len(payload.get("selections") or []) > 0
@@ -1192,10 +1399,12 @@ def share_import_status(context: Any, share_id: str) -> dict[str, Any]:
     }
 
 
-def terabox_share_download_summaries(
-    context: Any, share_ids: set[str] | list[str] | tuple[str, ...]
+def _provider_share_download_summaries(
+    context: Any,
+    provider_name: str,
+    share_ids: set[str] | list[str] | tuple[str, ...],
 ) -> dict[str, dict[str, Any]]:
-    """Return latest TeraBox download status and succeeded file summaries keyed by share_id."""
+    """Return latest share download status and succeeded file summaries keyed by share_id."""
     wanted = {str(item or "").strip() for item in share_ids if str(item or "").strip()}
     store = _job_store(context)
     if not wanted or store is None:
@@ -1247,7 +1456,7 @@ def terabox_share_download_summaries(
                 continue
             if payload.get("source") != "share_import":
                 continue
-            if str(payload.get("provider") or "").strip().lower() != "terabox":
+            if str(payload.get("provider") or "").strip().lower() != provider_name:
                 continue
             share_id = str(payload.get("share_id") or "").strip()
             if not share_id or share_id not in wanted:
@@ -1293,6 +1502,18 @@ def terabox_share_download_summaries(
     return out
 
 
+def terabox_share_download_summaries(
+    context: Any, share_ids: set[str] | list[str] | tuple[str, ...]
+) -> dict[str, dict[str, Any]]:
+    return _provider_share_download_summaries(context, "terabox", share_ids)
+
+
+def yandex_share_download_summaries(
+    context: Any, share_ids: set[str] | list[str] | tuple[str, ...]
+) -> dict[str, dict[str, Any]]:
+    return _provider_share_download_summaries(context, "yandex", share_ids)
+
+
 def sync_pikpak_worker_batches(
     context: Any,
     worker_name: str,
@@ -1325,7 +1546,13 @@ def sync_pikpak_worker_batches(
         linked_job = jobs_by_batch.get(bid)
         payload_label = str((linked_job.payload or {}).get("account_label") or "").strip() if linked_job else ""
         is_terabox = bool(linked_job and (linked_job.payload or {}).get("provider") == "terabox")
-        acc_label = "TeraBox" if is_terabox else (labels.get(acc_id) or payload_label or acc_id)
+        is_yandex = bool(linked_job and (linked_job.payload or {}).get("provider") == "yandex") or acc_id == "yandex"
+        if is_terabox:
+            acc_label = "TeraBox"
+        elif is_yandex:
+            acc_label = "Yandex Disk"
+        else:
+            acc_label = labels.get(acc_id) or payload_label or acc_id
         batch["account_label"] = acc_label
         batch["preparing"] = False
         batch["error"] = ""
@@ -1405,6 +1632,10 @@ def sync_pikpak_worker_batches(
                     terabox_service = getattr(context, "terabox_share_service", None)
                     if terabox_service is not None:
                         terabox_service.store.delete_download_context(bid)
+                if is_yandex and synced_job is not None and synced_job.status.terminal:
+                    yandex_service = getattr(context, "yandex_share_service", None)
+                    if yandex_service is not None:
+                        yandex_service.store.delete_download_context(bid)
         enriched.append(batch)
 
     cutoff = utc_now() - timedelta(hours=24)
@@ -1548,6 +1779,7 @@ def control_pikpak_job(
     store = _job_store(context)
     batch_id = str((job.payload or {}).get("batch_id") or "").strip()
     is_terabox = (job.payload or {}).get("provider") == "terabox"
+    is_yandex = (job.payload or {}).get("provider") == "yandex"
     preparing = bool(((job.progress or {}).get("pikpak") or {}).get("preparing"))
     if action == "cancel" and preparing:
         updated = _append_state(
@@ -1561,6 +1793,10 @@ def control_pikpak_job(
             terabox_service = getattr(context, "terabox_share_service", None)
             if terabox_service is not None:
                 terabox_service.store.delete_download_context(batch_id)
+        if is_yandex and batch_id:
+            yandex_service = getattr(context, "yandex_share_service", None)
+            if yandex_service is not None:
+                yandex_service.store.delete_download_context(batch_id)
         return updated or job
     if not batch_id:
         raise DomainError("PIKPAK_BATCH_MISSING", "Batch ID PikPak tidak ditemukan pada job.", status_code=409)
@@ -1588,4 +1824,8 @@ def control_pikpak_job(
         terabox_service = getattr(context, "terabox_share_service", None)
         if terabox_service is not None:
             terabox_service.store.delete_download_context(batch_id)
+    if is_yandex and action == "cancel" and batch_id:
+        yandex_service = getattr(context, "yandex_share_service", None)
+        if yandex_service is not None:
+            yandex_service.store.delete_download_context(batch_id)
     return updated or job

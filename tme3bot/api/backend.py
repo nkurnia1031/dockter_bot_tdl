@@ -129,6 +129,8 @@ class BackendContext:
     getlink_runner: Any = None
     pikpak_service: Any = None
     terabox_share_service: Any = None
+    yandex_share_service: Any = None
+    yandex_captcha_proxy: Any = None
     rclone_config_manager: Any = None
 
 

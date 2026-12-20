@@ -498,9 +498,13 @@ def detect_share_provider(raw_url: str) -> str:
         return "terabox"
     if host in {"mypikpak.com", "www.mypikpak.com"}:
         return "pikpak"
+    from tme3bot.yandex_disk import is_yandex_share_host
+
+    if is_yandex_share_host(host):
+        return "yandex"
     raise DomainError(
         "SHARE_URL_UNSUPPORTED",
-        "Host link share tidak didukung. Gunakan link PikPak atau TeraBox.",
+        "Host link share tidak didukung. Gunakan link PikPak, TeraBox, atau Yandex Disk.",
         status_code=422,
     )
 

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import Body, Depends
+from fastapi import Body, Depends, Request
+from fastapi.responses import Response
 
 from tme3bot.api.schemas import (
     InternalPikpakTrashRequest,
@@ -18,6 +19,9 @@ from tme3bot.api.schemas import (
     PikpakShareInspectRequest,
     TeraBoxSessionRequest,
     TeraBoxShareDownloadRequest,
+    YandexCaptchaStartRequest,
+    YandexSessionRequest,
+    YandexShareDownloadRequest,
 )
 from tme3bot.application.pikpak_jobs import (
     control_pikpak_job,
@@ -26,6 +30,7 @@ from tme3bot.application.pikpak_jobs import (
     submit_pikpak_download_job,
     submit_pikpak_share_import_download_job,
     submit_terabox_share_download_job,
+    submit_yandex_share_download_job,
     sync_pikpak_worker_batches,
 )
 from tme3bot.domain.models import DomainError
@@ -54,6 +59,28 @@ def _terabox_service(context):
             status_code=503,
         )
     return service
+
+
+def _yandex_service(context):
+    service = getattr(context, "yandex_share_service", None)
+    if service is None:
+        raise DomainError(
+            "YANDEX_UNAVAILABLE",
+            "Layanan Yandex Disk belum tersedia.",
+            status_code=503,
+        )
+    return service
+
+
+def _yandex_captcha_proxy(context):
+    proxy = getattr(context, "yandex_captcha_proxy", None)
+    if proxy is None:
+        raise DomainError(
+            "YANDEX_UNAVAILABLE",
+            "Proxy captcha Yandex Disk belum tersedia.",
+            status_code=503,
+        )
+    return proxy
 
 
 def _require_worker(context, worker: str, *, require_enabled: bool = True) -> dict:
@@ -273,6 +300,11 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
                 pass_code=body.pass_code,
                 parent_id=body.parent_id,
             )
+        if provider == "yandex":
+            return _yandex_service(context).inspect_share(
+                body.url,
+                parent_id=body.parent_id,
+            )
         result = _service(context).inspect_share(
             body.url,
             pass_code=body.pass_code,
@@ -280,6 +312,58 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
             pass_code_token=body.pass_code_token,
         )
         return {**result, "provider": "pikpak"}
+
+    @app.get("/api/v1/pikpak/yandex/session")
+    def get_yandex_session(actor=Depends(current_actor)):
+        del actor
+        return _yandex_service(context).session_status()
+
+    @app.put("/api/v1/pikpak/yandex/session")
+    def save_yandex_session(
+        body: YandexSessionRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        return _yandex_service(context).save_session(str(body.cookie or ""))
+
+    @app.delete("/api/v1/pikpak/yandex/session")
+    def delete_yandex_session(actor=Depends(current_actor)):
+        del actor
+        return _yandex_service(context).remove_session()
+
+    @app.post("/api/v1/pikpak/yandex/captcha/sessions")
+    def start_yandex_captcha_session(
+        body: YandexCaptchaStartRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        return _yandex_captcha_proxy(context).create_session(body.url)
+
+    @app.api_route("/api/v1/pikpak/yandex/captcha/sessions/{session_id}/view", methods=["GET", "POST"])
+    async def view_yandex_captcha_session(
+        session_id: str,
+        request: Request,
+        target: str | None = None,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        raw_body = await request.body() if request.method == "POST" else None
+        status_code, content_type, body_bytes = _yandex_captcha_proxy(context).proxy_request(
+            session_id,
+            method=request.method,
+            target_url=target,
+            body=raw_body,
+            content_type=request.headers.get("content-type"),
+        )
+        return Response(content=body_bytes, status_code=status_code, media_type=content_type)
+
+    @app.post("/api/v1/pikpak/yandex/captcha/sessions/{session_id}/save")
+    def save_yandex_captcha_session(
+        session_id: str,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        return _yandex_captcha_proxy(context).save_session_cookies(session_id)
 
     @app.post("/api/v1/pikpak/accounts/{account_id}/shares/import", status_code=202)
     def import_pikpak_share(
@@ -324,6 +408,26 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
             service=_terabox_service(context),
         )
 
+    @app.post("/api/v1/pikpak/shares/yandex/downloads", status_code=202)
+    def start_yandex_share_download(
+        body: YandexShareDownloadRequest,
+        actor=Depends(current_actor),
+    ):
+        worker_name = str(body.worker).strip()
+        _require_worker(context, worker_name, require_enabled=True)
+        return submit_yandex_share_download_job(
+            context,
+            actor=actor,
+            share_id=body.share_id,
+            share_url=body.share_url,
+            selections=[item.model_dump() for item in body.selections],
+            worker_name=worker_name,
+            directory=str(body.directory).strip(),
+            include_share_root=bool(body.include_share_root),
+            dispatch_fn=_dispatch_worker_pikpak,
+            service=_yandex_service(context),
+        )
+
     @app.post("/api/v1/pikpak/jobs/{job_id}/retry", status_code=202)
     def retry_pikpak_job_route(
         job_id: str,
@@ -338,7 +442,8 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
             job_id=job_id,
             actor=actor,
             dispatch_fn=_dispatch_worker_pikpak,
-            terabox_service=_terabox_service(context),
+            terabox_service=getattr(context, "terabox_share_service", None),
+            yandex_service=getattr(context, "yandex_share_service", None),
         )
 
     @app.get("/api/v1/pikpak/shares/{share_id}/import-status")
@@ -482,6 +587,18 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         )
         def internal_mint_terabox_download_link(batch_id: str, file_id: str):
             return _terabox_service(context).resolve_download_link(batch_id, file_id)
+
+        @app.post(
+            "/internal/v1/pikpak/yandex/batches/{batch_id}/link",
+            include_in_schema=False,
+            dependencies=[Depends(require_internal)],
+        )
+        def internal_mint_yandex_download_link(
+            batch_id: str,
+            body: dict[str, Any] = Body(...),
+        ):
+            file_id = str((body or {}).get("file_id") or "").strip()
+            return _yandex_service(context).resolve_download_link(batch_id, file_id)
 
         @app.post(
             "/internal/v1/pikpak/accounts/{account_id}/files/{file_id}/link",
