@@ -39,6 +39,26 @@ class StorageCatalogTests(unittest.TestCase):
             self.assertEqual(len(catalog.search("javascript")), 1)
             self.assertEqual(len(catalog.search("2021jsa")), 1)
 
+    def test_insert_with_same_telegram_message_keeps_canonical_item(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            catalog = StorageCatalog(Path(temp_dir) / "storage.db")
+            first = catalog.insert_item(**item_values())
+            replay_values = item_values("different-upload-id")
+            replay_values.update(
+                original_name="replacement.mp4",
+                display_name="replacement.mp4",
+                file_size=9876,
+            )
+
+            replay = catalog.insert_item(**replay_values)
+
+            self.assertEqual(replay.id, first.id)
+            self.assertEqual(replay.upload_id, first.upload_id)
+            self.assertEqual(replay.original_name, first.original_name)
+            self.assertEqual(replay.display_name, first.display_name)
+            self.assertEqual(replay.file_size, first.file_size)
+            self.assertEqual(len(catalog.search("replacement")), 0)
+
     def test_caption_override_is_preserved_for_quick_mode(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             catalog = StorageCatalog(Path(temp_dir) / "storage.db")

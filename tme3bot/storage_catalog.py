@@ -850,6 +850,15 @@ class StorageCatalog:
             existing = db.execute("SELECT * FROM storage_items WHERE upload_id = ?", (upload_id,)).fetchone()
             if existing is not None:
                 return self._item(existing)  # type: ignore[return-value]
+            existing = db.execute(
+                "SELECT * FROM storage_items WHERE channel_id = ? AND channel_message_id = ?",
+                (values["channel_id"], values["channel_message_id"]),
+            ).fetchone()
+            if existing is not None:
+                # Telegram message identity is unique even when a retried upload
+                # callback arrives with a different local upload_id. Keep the
+                # canonical row and its metadata; never rewrite it from a replay.
+                return self._item(existing)  # type: ignore[return-value]
             now = values.get("uploaded_at") or utc_now()
             values["uploaded_at"] = now
             values.setdefault("updated_at", now)
@@ -889,19 +898,36 @@ class StorageCatalog:
                 values["caption"] = expected_caption
                 if caption_needs_sync:
                     values["caption_sync_status"] = "pending"
-            db.execute(
-                """INSERT INTO storage_items
-                (upload_id, owner_user_id, owner_profile, channel_id, channel_message_id,
-                 original_name, display_name, folder, keywords, caption, file_size,
-                 mime_type, sha256, uploaded_at, updated_at, status, folder_id,
-                 trashed_at, trashed_by, caption_sync_status, purge_error)
-                VALUES (:upload_id, :owner_user_id, :owner_profile, :channel_id,
-                 :channel_message_id, :original_name, :display_name, :folder, :keywords,
-                 :caption, :file_size, :mime_type, :sha256, :uploaded_at, :updated_at,
-                 :status, :folder_id, :trashed_at, :trashed_by, :caption_sync_status,
-                 :purge_error)""",
-                values,
-            )
+            try:
+                db.execute(
+                    """INSERT INTO storage_items
+                    (upload_id, owner_user_id, owner_profile, channel_id, channel_message_id,
+                     original_name, display_name, folder, keywords, caption, file_size,
+                     mime_type, sha256, uploaded_at, updated_at, status, folder_id,
+                     trashed_at, trashed_by, caption_sync_status, purge_error)
+                    VALUES (:upload_id, :owner_user_id, :owner_profile, :channel_id,
+                     :channel_message_id, :original_name, :display_name, :folder, :keywords,
+                     :caption, :file_size, :mime_type, :sha256, :uploaded_at, :updated_at,
+                     :status, :folder_id, :trashed_at, :trashed_by, :caption_sync_status,
+                     :purge_error)""",
+                    values,
+                )
+            except sqlite3.IntegrityError:
+                # The preflight lookup can race with another process using this
+                # SQLite file. Treat only the two idempotency keys as a replay;
+                # surface unrelated integrity failures as before.
+                existing = db.execute(
+                    "SELECT * FROM storage_items WHERE upload_id = ?",
+                    (upload_id,),
+                ).fetchone()
+                if existing is None:
+                    existing = db.execute(
+                        "SELECT * FROM storage_items WHERE channel_id = ? AND channel_message_id = ?",
+                        (values["channel_id"], values["channel_message_id"]),
+                    ).fetchone()
+                if existing is None:
+                    raise
+                return self._item(existing)  # type: ignore[return-value]
             item_id = int(db.execute("SELECT last_insert_rowid()").fetchone()[0])
             if caption_needs_sync:
                 self._enqueue_caption_locked(db, item_id, expected_caption)
