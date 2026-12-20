@@ -7321,7 +7321,18 @@ class ControlPlane:
                             parent_id=int(parent) if parent is not None else None,
                         )
                         values["folder_id"] = folder.id if folder else parent
-                    self.storage_catalog.insert_item(**values)
+                    _item, conflict = self.storage_catalog.insert_item_with_outcome(**values)
+                    if conflict is not None:
+                        logging.getLogger(__name__).warning(
+                            "Handled storage event replay conflict for job_id=%s event_type=%s "
+                            "canonical_item_id=%s matched_by=%s owner_mismatch=%s mismatched_fields=%s",
+                            event.job_id,
+                            event.event_type,
+                            conflict["canonical_item_id"],
+                            conflict["matched_by"],
+                            conflict["owner_mismatch"],
+                            ",".join(conflict["mismatched_fields"]),
+                        )
         if event.event_type == "artifact.discovered" and self.export_catalog is not None:
             artifact = result.get("artifact")
             if isinstance(artifact, dict):

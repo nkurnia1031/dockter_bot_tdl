@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import json
+import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -86,6 +87,20 @@ class StorageFolder:
     trashed_at: str | None
     trashed_by: int | None
     purge_error: str | None
+
+
+LOGGER = logging.getLogger(__name__)
+
+_REPLAY_COMPARE_FIELDS = (
+    "upload_id",
+    "owner_user_id",
+    "owner_profile",
+    "original_name",
+    "display_name",
+    "file_size",
+    "mime_type",
+    "sha256",
+)
 
 
 class StorageCatalog:
@@ -842,14 +857,68 @@ class StorageCatalog:
             )
             return summary
 
+    @staticmethod
+    def _replay_conflict_info(
+        existing: sqlite3.Row,
+        values: dict[str, Any],
+        *,
+        matched_by: str,
+    ) -> dict[str, Any] | None:
+        mismatched: list[str] = []
+        for field in _REPLAY_COMPARE_FIELDS:
+            if field not in values:
+                continue
+            incoming = values[field]
+            canonical = existing[field]
+            if field == "owner_user_id":
+                try:
+                    same = int(incoming) == int(canonical)
+                except (TypeError, ValueError):
+                    same = incoming == canonical
+            elif field == "file_size":
+                same = incoming == canonical
+            else:
+                same = str(incoming or "") == str(canonical or "")
+            if not same:
+                mismatched.append(field)
+        if not mismatched:
+            return None
+        owner_mismatch = "owner_user_id" in mismatched or "owner_profile" in mismatched
+        info: dict[str, Any] = {
+            "outcome": "kept_canonical_conflict",
+            "matched_by": matched_by,
+            "canonical_item_id": int(existing["id"]),
+            "channel_id": int(existing["channel_id"]),
+            "channel_message_id": int(existing["channel_message_id"]),
+            "mismatched_fields": mismatched,
+            "owner_mismatch": owner_mismatch,
+        }
+        LOGGER.warning(
+            "storage_item_replay_conflict matched_by=%s canonical_item_id=%s channel_id=%s "
+            "channel_message_id=%s owner_mismatch=%s mismatched_fields=%s",
+            info["matched_by"],
+            info["canonical_item_id"],
+            info["channel_id"],
+            info["channel_message_id"],
+            info["owner_mismatch"],
+            ",".join(mismatched),
+        )
+        return info
+
     def insert_item(self, **values) -> StorageItem:
         """Insert a callback result, returning the existing item on retry."""
+        item, _conflict = self.insert_item_with_outcome(**values)
+        return item
+
+    def insert_item_with_outcome(self, **values) -> tuple[StorageItem, dict[str, Any] | None]:
+        """Insert a callback result and return (item, conflict_diagnostics_or_none)."""
         upload_id = str(values["upload_id"])
         caption_override = bool(values.pop("caption_override", False))
         with self._lock, self._db() as db:
             existing = db.execute("SELECT * FROM storage_items WHERE upload_id = ?", (upload_id,)).fetchone()
             if existing is not None:
-                return self._item(existing)  # type: ignore[return-value]
+                conflict = self._replay_conflict_info(existing, values, matched_by="upload_id")
+                return self._item(existing), conflict  # type: ignore[return-value]
             existing = db.execute(
                 "SELECT * FROM storage_items WHERE channel_id = ? AND channel_message_id = ?",
                 (values["channel_id"], values["channel_message_id"]),
@@ -858,7 +927,8 @@ class StorageCatalog:
                 # Telegram message identity is unique even when a retried upload
                 # callback arrives with a different local upload_id. Keep the
                 # canonical row and its metadata; never rewrite it from a replay.
-                return self._item(existing)  # type: ignore[return-value]
+                conflict = self._replay_conflict_info(existing, values, matched_by="telegram_message_id")
+                return self._item(existing), conflict  # type: ignore[return-value]
             now = values.get("uploaded_at") or utc_now()
             values["uploaded_at"] = now
             values.setdefault("updated_at", now)
@@ -916,23 +986,26 @@ class StorageCatalog:
                 # The preflight lookup can race with another process using this
                 # SQLite file. Treat only the two idempotency keys as a replay;
                 # surface unrelated integrity failures as before.
+                matched_by = "upload_id"
                 existing = db.execute(
                     "SELECT * FROM storage_items WHERE upload_id = ?",
                     (upload_id,),
                 ).fetchone()
                 if existing is None:
+                    matched_by = "telegram_message_id"
                     existing = db.execute(
                         "SELECT * FROM storage_items WHERE channel_id = ? AND channel_message_id = ?",
                         (values["channel_id"], values["channel_message_id"]),
                     ).fetchone()
                 if existing is None:
                     raise
-                return self._item(existing)  # type: ignore[return-value]
+                conflict = self._replay_conflict_info(existing, values, matched_by=matched_by)
+                return self._item(existing), conflict  # type: ignore[return-value]
             item_id = int(db.execute("SELECT last_insert_rowid()").fetchone()[0])
             if caption_needs_sync:
                 self._enqueue_caption_locked(db, item_id, expected_caption)
             self._sync_fts_locked(db, item_id)
-            return self._item(db.execute("SELECT * FROM storage_items WHERE id = ?", (item_id,)).fetchone())  # type: ignore[return-value]
+            return self._item(db.execute("SELECT * FROM storage_items WHERE id = ?", (item_id,)).fetchone()), None  # type: ignore[return-value]
 
     def _sync_fts_locked(self, db: sqlite3.Connection, item_id: int) -> None:
         db.execute("DELETE FROM storage_items_fts WHERE item_id = ?", (item_id,))

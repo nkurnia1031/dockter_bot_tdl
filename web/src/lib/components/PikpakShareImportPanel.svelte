@@ -528,7 +528,7 @@
     <div>
       <h2 class="text-lg font-extrabold">Import dari Link Share</h2>
       <p class="muted mt-1 text-xs">
-        Tempel tautan berbagi PikPak atau TeraBox untuk menjelajahi isi folder dan memilih item.
+        Tempel tautan berbagi PikPak, TeraBox, atau Yandex Disk untuk menjelajahi isi folder dan memilih item.
         Tautan TeraBox memerlukan sesi TeraBox yang tersimpan di atas.
       </p>
     </div>
@@ -543,12 +543,12 @@
       }}
     >
       <div class="min-w-0">
-        <label class="block text-xs font-bold" for="pikpak-share-url">Link Share PikPak atau TeraBox</label>
+        <label class="block text-xs font-bold" for="pikpak-share-url">Link Share PikPak, TeraBox, atau Yandex Disk</label>
         <input
           id="pikpak-share-url"
           class="field mt-1 text-sm"
           type="url"
-          placeholder="https://mypikpak.com/s/... atau https://terabox.com/s/..."
+          placeholder="https://mypikpak.com/s/..., https://terabox.com/s/..., atau https://disk.yandex.ru/d/..."
           bind:value={shareUrlInput}
           disabled={loadingShare}
           required
@@ -793,12 +793,12 @@
               <button
                 type="button"
                 class="button shrink-0 px-2.5 py-1 text-xs"
-                aria-label={shareProvider === 'terabox' ? `Unduh ${entry.name} dari TeraBox` : `Import & Unduh ${entry.name}`}
+                aria-label={shareProvider === 'terabox' ? `Unduh ${entry.name} dari TeraBox` : shareProvider === 'yandex' ? `Unduh ${entry.name} dari Yandex Disk` : `Import & Unduh ${entry.name}`}
                 disabled={!canImportSelection}
                 title={importDisabledReason || `Unduh ${entry.name} ke Worker`}
                 onclick={() => openImportDialog([entry])}
               >
-                <Import size={13} /> {shareProvider === 'terabox' ? 'Unduh' : 'Import & Unduh'}
+                <Import size={13} /> {shareProvider === 'terabox' || shareProvider === 'yandex' ? 'Unduh' : 'Import & Unduh'}
               </button>
             </li>
           {/each}
@@ -818,7 +818,7 @@
             title={importDisabledReason || 'Unduh item terpilih ke Worker'}
             onclick={() => openImportDialog(selectedEntries)}
           >
-            <Import size={13} /> {shareProvider === 'terabox' ? 'Unduh' : 'Import & Unduh'} terpilih ({selectedEntries.length})
+            <Import size={13} /> {shareProvider === 'terabox' || shareProvider === 'yandex' ? 'Unduh' : 'Import & Unduh'} terpilih ({selectedEntries.length})
           </button>
         {/snippet}
       </ExplorerSelectionBar>
@@ -826,10 +826,10 @@
   {/if}
 </section>
 
-{#if (activeAccount && shareProvider === 'pikpak') || shareProvider === 'terabox'}
+{#if (activeAccount && shareProvider === 'pikpak') || shareProvider === 'terabox' || shareProvider === 'yandex'}
   <PikpakWorkerDownloadModal
     open={importDialogOpen}
-    title={shareProvider === 'terabox' ? 'Unduh TeraBox ke Worker' : 'Import & Unduh ke Worker'}
+    title={shareProvider === 'terabox' ? 'Unduh TeraBox ke Worker' : shareProvider === 'yandex' ? 'Unduh Yandex Disk ke Worker' : 'Import & Unduh ke Worker'}
     confirmLabel="Import & Unduh ke Worker"
     summaryText={importSubtitle}
     provider={shareProvider}

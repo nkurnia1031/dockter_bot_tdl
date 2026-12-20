@@ -111,7 +111,7 @@ describe('PikpakShareImportPanel split-screen UX', () => {
     render(PikpakShareImportPanel, {
       props: { activeAccount: accountOverride, workers, ...extraProps },
     });
-    await fireEvent.input(screen.getByLabelText('Link Share PikPak atau TeraBox'), {
+    await fireEvent.input(screen.getByLabelText('Link Share PikPak, TeraBox, atau Yandex Disk'), {
       target: { value: 'https://mypikpak.com/s/SH_MANY' },
     });
     await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/ }));
@@ -121,12 +121,12 @@ describe('PikpakShareImportPanel split-screen UX', () => {
   it('collapses URL form into a thin header with Ganti link button once share loads', async () => {
     await openSampleShare();
 
-    expect(screen.queryByLabelText('Link Share PikPak atau TeraBox')).toBeNull();
+    expect(screen.queryByLabelText('Link Share PikPak, TeraBox, atau Yandex Disk')).toBeNull();
     const changeBtn = screen.getByRole('button', { name: /Ganti link/i });
     expect(changeBtn).toBeTruthy();
 
     await fireEvent.click(changeBtn);
-    expect(screen.getByLabelText('Link Share PikPak atau TeraBox')).toBeTruthy();
+    expect(screen.getByLabelText('Link Share PikPak, TeraBox, atau Yandex Disk')).toBeTruthy();
   });
 
   it('detects a TeraBox share, browses a nested folder, and supports multi-select', async () => {
@@ -168,7 +168,7 @@ describe('PikpakShareImportPanel split-screen UX', () => {
     });
 
     render(PikpakShareImportPanel, { props: { activeAccount, workers } });
-    await fireEvent.input(screen.getByLabelText('Link Share PikPak atau TeraBox'), {
+    await fireEvent.input(screen.getByLabelText('Link Share PikPak, TeraBox, atau Yandex Disk'), {
       target: { value: 'https://terabox.com/s/1TB_SHARE' },
     });
     await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/ }));
@@ -210,7 +210,7 @@ describe('PikpakShareImportPanel split-screen UX', () => {
       })
     );
     render(PikpakShareImportPanel, { props: { activeAccount, workers } });
-    await fireEvent.input(screen.getByLabelText('Link Share PikPak atau TeraBox'), {
+    await fireEvent.input(screen.getByLabelText('Link Share PikPak, TeraBox, atau Yandex Disk'), {
       target: { value: 'https://terabox.com/s/1TB_SHARE' },
     });
     await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/ }));
@@ -619,7 +619,7 @@ describe('PikpakShareImportPanel split-screen UX', () => {
     });
 
     render(PikpakShareImportPanel, { props: { activeAccount, workers } });
-    await fireEvent.input(screen.getByLabelText('Link Share PikPak atau TeraBox'), {
+    await fireEvent.input(screen.getByLabelText('Link Share PikPak, TeraBox, atau Yandex Disk'), {
       target: { value: 'https://mypikpak.com/s/SH_PARTIAL' },
     });
     await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/ }));

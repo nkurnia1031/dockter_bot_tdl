@@ -157,7 +157,7 @@
     await onconfirm({
       worker: selectedWorker,
       directory: target.path,
-      includeShareRoot: provider === 'terabox' ? includeShareRoot : undefined,
+      includeShareRoot: provider === 'terabox' || provider === 'yandex' ? includeShareRoot : undefined,
     });
   }
 

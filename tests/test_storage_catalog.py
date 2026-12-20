@@ -59,6 +59,37 @@ class StorageCatalogTests(unittest.TestCase):
             self.assertEqual(replay.file_size, first.file_size)
             self.assertEqual(len(catalog.search("replacement")), 0)
 
+    def test_insert_with_outcome_reports_conflict_and_owner_mismatch_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            catalog = StorageCatalog(Path(temp_dir) / "storage.db")
+            first, first_conflict = catalog.insert_item_with_outcome(**item_values())
+            self.assertIsNone(first_conflict)
+
+            exact_replay, exact_conflict = catalog.insert_item_with_outcome(**item_values())
+            self.assertEqual(exact_replay.id, first.id)
+            self.assertIsNone(exact_conflict)
+
+            conflict_values = item_values("different-upload-id")
+            conflict_values.update(
+                owner_user_id=999999,
+                owner_profile="other-profile",
+                original_name="replacement.mp4",
+                display_name="replacement.mp4",
+                file_size=9876,
+            )
+            replay, conflict = catalog.insert_item_with_outcome(**conflict_values)
+            self.assertEqual(replay.id, first.id)
+            self.assertEqual(replay.upload_id, first.upload_id)
+            self.assertEqual(replay.owner_user_id, first.owner_user_id)
+            self.assertEqual(replay.owner_profile, first.owner_profile)
+            self.assertIsNotNone(conflict)
+            self.assertEqual(conflict["outcome"], "kept_canonical_conflict")
+            self.assertEqual(conflict["matched_by"], "telegram_message_id")
+            self.assertTrue(conflict["owner_mismatch"])
+            self.assertIn("upload_id", conflict["mismatched_fields"])
+            self.assertIn("owner_user_id", conflict["mismatched_fields"])
+            self.assertIn("owner_profile", conflict["mismatched_fields"])
+
     def test_caption_override_is_preserved_for_quick_mode(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             catalog = StorageCatalog(Path(temp_dir) / "storage.db")
