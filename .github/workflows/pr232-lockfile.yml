@@ -1,0 +1,34 @@
+name: PR 232 lockfile refresh
+
+on:
+  push:
+    branches:
+      - dependabot/npm_and_yarn/web/sveltejs/kit-3.1.1
+
+permissions:
+  contents: read
+
+jobs:
+  refresh-web-lockfile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.20.0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Regenerate web lockfile
+        working-directory: web
+        run: pnpm install --lockfile-only --ignore-scripts --no-frozen-lockfile
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr232-web-lockfile
+          path: web/pnpm-lock.yaml
+          if-no-files-found: error
+          retention-days: 1
