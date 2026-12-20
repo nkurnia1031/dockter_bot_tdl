@@ -103,7 +103,7 @@ describe('ExportDownloadWorkspace', () => {
     // Keyboard ArrowRight switches to Download tab
     await fireEvent.keyDown(exportTab, { key: 'ArrowRight' });
     await waitFor(() => {
-      expect(navState.goto).toHaveBeenCalledWith('/export-download/?tab=download', expect.objectContaining({ keepFocus: true }));
+      expect(navState.goto).toHaveBeenCalledWith('/export-download/?tab=download', expect.objectContaining({ reset: false }));
     });
     expect(downloadTab.getAttribute('aria-selected')).toBe('true');
 
@@ -127,7 +127,7 @@ describe('ExportDownloadWorkspace', () => {
     navState.url = new URL('https://ui.test/downloads/?export_job_id=exp-123');
     render(ExportDownloadWorkspace, { initialTab: 'download', legacyRoute: true });
     expect(navState.goto).toHaveBeenCalledWith('/export-download/?export_job_id=exp-123&tab=download',
-      expect.objectContaining({ replaceState: true }));
+      expect.objectContaining({ replace: true, reset: false }));
     cleanup();
     render(ExportDownloadWorkspace);
     await screen.findByText('from-exp-123.json');
@@ -162,6 +162,6 @@ describe('ExportDownloadWorkspace', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Hapus filter' }));
 
     expect(await screen.findByText('other-general.json')).toBeTruthy();
-    expect(navState.goto).toHaveBeenCalledWith('/export-download/?tab=download', expect.objectContaining({ replaceState: true }));
+    expect(navState.goto).toHaveBeenCalledWith('/export-download/?tab=download', expect.objectContaining({ replace: true, reset: false }));
   });
 });
