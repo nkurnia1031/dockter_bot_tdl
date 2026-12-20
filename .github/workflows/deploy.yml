@@ -1,4 +1,4 @@
-name: Deploy to production
+name: Deploy Web and Docker
 
 on:
   workflow_run:
@@ -32,47 +32,39 @@ permissions:
   contents: read
 
 jobs:
-  deploy:
+  deploy-web:
+    name: Deploy Web to production
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
+      (github.event_name == 'workflow_dispatch' &&
+       (inputs.target == 'web' || inputs.target == 'both')) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.name == 'Publish static web' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main')
     environment: production
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Resolve deploy target and SHA
+      - name: Resolve Web release SHA
         id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
-          WF_NAME: ${{ github.event.workflow_run.name }}
           WF_SHA: ${{ github.event.workflow_run.head_sha }}
-          INPUT_TARGET: ${{ inputs.target }}
           INPUT_SHA: ${{ inputs.sha }}
           GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            target="${INPUT_TARGET:-both}"
             sha="${INPUT_SHA:-$GITHUB_SHA}"
-          elif [ "$WF_NAME" = "Publish static web" ]; then
-            target="web"
-            sha="$WF_SHA"
-          elif [ "$WF_NAME" = "Build and publish Docker images" ]; then
-            target="gateway"
-            sha="$WF_SHA"
           else
-            echo "Unhandled workflow_run: $WF_NAME" >&2
-            exit 1
+            sha="$WF_SHA"
           fi
           if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Invalid commit SHA: $sha" >&2
             exit 1
           fi
-          short_sha="${sha:0:12}"
-          echo "target=$target" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
-          echo "Deploying target=$target sha=$short_sha"
+          echo "Deploying Web sha=${sha:0:12}"
 
       - name: Configure SSH
         env:
@@ -88,7 +80,6 @@ jobs:
           chmod 644 ~/.ssh/known_hosts
 
       - name: Deploy static Web UI
-        if: steps.plan.outputs.target == 'web' || steps.plan.outputs.target == 'both'
         env:
           DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
@@ -101,8 +92,58 @@ jobs:
             "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             "web ${FULL_SHA}"
 
+  deploy-docker:
+    name: Deploy Docker to production
+    needs: deploy-web
+    if: >-
+      always() &&
+      ((github.event_name == 'workflow_dispatch' &&
+        (inputs.target == 'gateway' ||
+         (inputs.target == 'both' && needs.deploy-web.result == 'success'))) ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.name == 'Build and publish Docker images' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main'))
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Resolve Docker release SHA
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WF_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_SHA: ${{ inputs.sha }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            sha="${INPUT_SHA:-$GITHUB_SHA}"
+          else
+            sha="$WF_SHA"
+          fi
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit SHA: $sha" >&2
+            exit 1
+          fi
+          short_sha="${sha:0:12}"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "Deploying Docker sha=$short_sha"
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
       - name: Deploy Gateway and worker-local
-        if: steps.plan.outputs.target == 'gateway' || steps.plan.outputs.target == 'both'
         env:
           DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
