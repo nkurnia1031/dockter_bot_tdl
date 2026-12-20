@@ -12,6 +12,19 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class ContainerBuildTests(unittest.TestCase):
+    def test_leave_helper_builder_matches_module_go_version(self) -> None:
+        basefile = (PROJECT_ROOT / "Dockerfile.base").read_text(encoding="utf-8")
+        go_mod = (PROJECT_ROOT / "leave-helper/go.mod").read_text(encoding="utf-8")
+        module_version = next(
+            line.split()[1] for line in go_mod.splitlines() if line.startswith("go ")
+        )
+        builder_version = ".".join(module_version.split(".")[:2])
+
+        self.assertIn(
+            f"FROM --platform=${{BUILDPLATFORM}} golang:{builder_version} AS leave-builder",
+            basefile,
+        )
+
     def test_worker_image_installs_the_7z_rar_module_without_unrar(self) -> None:
         dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
         worker_stage = dockerfile.split("FROM runtime-base AS worker", 1)[1]

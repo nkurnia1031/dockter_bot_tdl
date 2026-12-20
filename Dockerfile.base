@@ -2,7 +2,7 @@
 # leaves it empty. Keep a valid default so `docker build --platform ...` also
 # works on older Docker installations.
 ARG BUILDPLATFORM=linux/amd64
-FROM --platform=${BUILDPLATFORM} golang:1.25 AS leave-builder
+FROM --platform=${BUILDPLATFORM} golang:1.26 AS leave-builder
 WORKDIR /src
 ARG TARGETARCH
 COPY leave-helper/go.mod /src/go.mod
