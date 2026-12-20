@@ -1606,6 +1606,8 @@ snapshots:
 
   '@popperjs/core@2.11.8': {}
 
+  '@rolldown/pluginutils@1.1.2': {}
+
   '@rollup/plugin-node-resolve@15.3.1(rollup@4.71.1)':
     dependencies:
       '@rollup/pluginutils': 5.4.0(rollup@4.71.1)
