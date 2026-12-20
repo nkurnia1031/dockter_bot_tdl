@@ -1191,7 +1191,7 @@ describe('PikpakPage', () => {
     await openTab(/Import Share/);
 
     // Open locked share -> shows passcode alert
-    await fireEvent.input(screen.getByLabelText('Link Share PikPak atau TeraBox'), {
+    await fireEvent.input(screen.getByLabelText('Link Share PikPak, TeraBox, atau Yandex Disk'), {
       target: { value: 'https://mypikpak.com/s/SH_LOCKED' },
     });
     await fireEvent.click(screen.getByRole('button', { name: /Buka Link Share/ }));
