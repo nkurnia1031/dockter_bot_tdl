@@ -18,6 +18,29 @@ from tme3bot.domain.models import DomainError
 TRANSFER_STAGING_DIRNAME = ".tme3bot_transfer_staging"
 _REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
+
+def validate_telegram_transfer_source(plan: dict[str, Any]) -> None:
+    """Restrict Telegram source operations to exact-file copies."""
+    source = plan.get("source")
+    if not isinstance(source, dict) or str(source.get("kind") or "").lower() != "telegram":
+        return
+    mode = str(plan.get("mode") or "copy").lower()
+    if mode in {"move", "sync"}:
+        raise DomainError(
+            "TELEGRAM_SOURCE_MODE_UNSUPPORTED",
+            "Telegram sebagai sumber hanya mendukung Copy; Move dan Sync memerlukan penghapusan yang tidak aman atau inventori sumber lengkap.",
+            status_code=422,
+        )
+    items = plan.get("items")
+    if isinstance(items, list) and any(
+        isinstance(item, dict) and item.get("is_dir") for item in items
+    ):
+        raise DomainError(
+            "TELEGRAM_SOURCE_FOLDER_UNSUPPORTED",
+            "Transfer folder sumber Telegram belum dapat memastikan seluruh pesan terbaca. Pilih file saja.",
+            status_code=422,
+        )
+
 # Backends known to support server-side copy within the same remote.
 SERVER_SIDE_COPY_BACKENDS = frozenset(
     {
@@ -281,6 +304,13 @@ def _normalize_source_items(
                 "display_name": name,
                 "is_dir": is_dir,
                 "size": size,
+                "size_known": (
+                    raw.get("size_known")
+                    if isinstance(raw.get("size_known"), bool)
+                    else isinstance(size_val, (int, float))
+                    and not isinstance(size_val, bool)
+                    and size_val > 0
+                ),
                 "item_id": clean_item_id,
                 "folder_id": clean_folder_id,
                 "folder_path": folder_path,

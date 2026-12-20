@@ -380,6 +380,7 @@ class StorageTransferExecutor:
                                 metadata={
                                     "item_id": entry.get("item_id"),
                                     "message_id": entry.get("message_id"),
+                                    "size": entry.get("size", entry.get("file_size")),
                                     "chat_id": entry.get("chat_id"),
                                     "folder_id": entry.get("folder_id"),
                                     "folder_path": entry_folder,
@@ -389,24 +390,30 @@ class StorageTransferExecutor:
                             )
                         )
                 else:
-                    display_name = str(item.get("display_name") or item.get("name") or f"item-{item.get('item_id')}").strip()
-                    folder_path = normalize_relative_path(item.get("folder_path"))
+                    resolved_item = item
+                    resolve_item_size = getattr(self.telegram, "resolve_item_size", None)
+                    if callable(resolve_item_size):
+                        resolved_item = resolve_item_size(item)
+                    display_name = str(resolved_item.get("display_name") or resolved_item.get("name") or f"item-{resolved_item.get('item_id')}").strip()
+                    folder_path = normalize_relative_path(resolved_item.get("folder_path"))
                     expanded.append(
                         _ExpandedFile(
-                            source_key=f"telegram:{item.get('item_id')}",
+                            source_key=f"telegram:{resolved_item.get('item_id')}",
                             source_kind="telegram",
                             source_path=normalize_relative_path(f"{folder_path}/{display_name}" if folder_path else display_name),
                             relative_path=normalize_relative_path(display_name),
                             name=display_name,
-                            size=int(item.get("size") or 0),
+                            size=int(resolved_item.get("size") or 0),
                             metadata={
-                                "item_id": item.get("item_id"),
-                                "message_id": item.get("message_id"),
-                                "chat_id": item.get("chat_id"),
-                                "folder_id": item.get("folder_id"),
+                                "item_id": resolved_item.get("item_id"),
+                                "message_id": resolved_item.get("message_id"),
+                                "size": resolved_item.get("size", resolved_item.get("file_size")),
+                                "size_known": resolved_item.get("size_known", True),
+                                "chat_id": resolved_item.get("chat_id"),
+                                "folder_id": resolved_item.get("folder_id"),
                                 "folder_path": folder_path,
                                 "display_name": display_name,
-                                "keywords": str(item.get("keywords") or "").strip(),
+                                "keywords": str(resolved_item.get("keywords") or "").strip(),
                             },
                         )
                     )

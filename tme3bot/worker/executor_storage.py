@@ -6191,9 +6191,18 @@ class StorageExecutorMixin:
             isinstance(dest, dict) and str(dest.get("kind") or "").strip().lower() == "telegram"
             for dest in (payload.get("destinations") or [])
         )
-        if telegram_adapter is None and has_telegram_dest:
+        source = payload.get("source")
+        has_telegram_source = (
+            isinstance(source, dict)
+            and str(source.get("kind") or "").strip().lower() == "telegram"
+        )
+        if telegram_adapter is None and (has_telegram_dest or has_telegram_source):
             import mimetypes as _mimetypes
             import uuid as _uuid
+            from tme3bot.worker.telegram_transfer_reader import (
+                LiveTelegramTransferReader,
+                TelegramTransferReaderAdapter,
+            )
 
             local_profiles = {
                 str(item).strip().lower()
@@ -6233,100 +6242,34 @@ class StorageExecutorMixin:
                 raise ValueError(
                     "TDL_ACCESS_TARGET_UNAVAILABLE: tujuan TDL Storage tidak tersedia."
                 )
-            raw_inventories = payload.get("_telegram_target_inventories")
-            raw_inventories = raw_inventories if isinstance(raw_inventories, dict) else {}
+            try:
+                expected_channel_id = int(
+                    getattr(first_runtime.config, "storage_channel_id", 0) or 0
+                )
+            except (AttributeError, TypeError, ValueError):
+                expected_channel_id = 0
+            if expected_channel_id == 0:
+                raise ValueError(
+                    "TDL_ACCESS_TARGET_UNAVAILABLE: ID channel Storage tidak tersedia."
+                )
+            telegram_reader = LiveTelegramTransferReader(
+                runtimes=sender_runtimes,
+                profiles=sender_profiles,
+                target_chat=target_chat,
+                expected_channel_id=expected_channel_id,
+                command_callback=JobOwnerCommandCallback(job_id),
+                cancel_check=cancel_fn,
+            )
             owner_user_id = int(payload.get("owner_user_id") or 0)
             owner_profile = str(payload.get("owner_profile") or sender_profiles[0])
-            inv_lock = threading.RLock()
             rotation_lock = threading.RLock()
             rotation_cursor = {"idx": 0}
-            # Normalize inventory snapshot items keyed by (folder_path, display_name)
-            inv_items: list[dict[str, Any]] = []
-            inv_errors: dict[str, str] = {}
-            for _dest_id, snap in raw_inventories.items():
-                if not isinstance(snap, dict):
-                    continue
-                base_fp = normalize_relative_path(str(snap.get("folder_path") or ""))
-                if not bool(snap.get("complete", False)):
-                    inv_errors[base_fp] = str(
-                        snap.get("error") or "Inventori tujuan Telegram tidak lengkap."
-                    )
-                    continue
-                for entry in snap.get("items") or []:
-                    if not isinstance(entry, dict):
-                        continue
-                    ef = normalize_relative_path(str(entry.get("folder_path") or ""))
-                    name = str(entry.get("display_name") or entry.get("name") or "").strip()
-                    if not name:
-                        continue
-                    raw_size = entry.get("size", entry.get("file_size"))
-                    size = (
-                        int(raw_size)
-                        if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0
-                        else None
-                    )
-                    inv_items.append(
-                        {
-                            "folder_path": ef,
-                            "display_name": name,
-                            "name": name,
-                            "size": size,
-                        }
-                    )
 
             owner_self = self
 
-            class _LiveTelegramTransferAdapter:
-                def list_folder_items(
-                    self,
-                    *,
-                    folder_id: int | None = None,
-                    folder_path: str = "",
-                    recursive: bool = True,
-                ) -> list[dict[str, Any]]:
-                    norm_fp = normalize_relative_path(folder_path)
-                    with inv_lock:
-                        if norm_fp in inv_errors:
-                            raise RuntimeError(inv_errors[norm_fp])
-                        if not raw_inventories:
-                            raise RuntimeError(
-                                "Inventori tujuan Telegram belum tersedia dari gateway."
-                            )
-                        results: list[dict[str, Any]] = []
-                        for item in inv_items:
-                            item_fp = item["folder_path"]
-                            if not norm_fp:
-                                if recursive or not item_fp:
-                                    results.append(dict(item))
-                            elif item_fp == norm_fp:
-                                results.append(dict(item))
-                            elif recursive and item_fp.startswith(f"{norm_fp}/"):
-                                results.append(dict(item))
-                        return results
-
-                def find_existing_item(
-                    self, *, folder_path: str, display_name: str
-                ) -> dict[str, Any] | None:
-                    norm_fp = normalize_relative_path(folder_path)
-                    target_name = str(display_name or "").strip()
-                    with inv_lock:
-                        for item in inv_items:
-                            if (
-                                item["folder_path"] == norm_fp
-                                and item["display_name"] == target_name
-                            ):
-                                return dict(item)
-                        return None
-
-                def download_item(self, item: dict[str, Any], local_path: Path) -> None:
-                    raise NotImplementedError(
-                        "Transfer dari sumber Telegram belum didukung pada adapter transfer worker."
-                    )
-
-                def delete_item(self, item: dict[str, Any]) -> None:
-                    raise NotImplementedError(
-                        "Penghapusan item sumber Telegram belum didukung pada adapter transfer worker."
-                    )
+            class _LiveTelegramTransferAdapter(TelegramTransferReaderAdapter):
+                def __init__(self) -> None:
+                    super().__init__(telegram_reader)
 
                 def upload_item(
                     self,
@@ -6360,11 +6303,12 @@ class StorageExecutorMixin:
                             f"(rotasi {slot}/{len(sender_profiles)}): {display_name}"
                         )
                         try:
-                            upload_result = used_runtime.upload_tdl_client.upload(
-                                local_path,
-                                target_chat,
-                                caption,
-                            )
+                            with used_runtime.upload_operation_lock:
+                                upload_result = used_runtime.upload_tdl_client.upload(
+                                    local_path,
+                                    target_chat,
+                                    caption,
+                                )
                             break
                         except Exception as exc:
                             last_err = exc
@@ -6423,10 +6367,11 @@ class StorageExecutorMixin:
                         "name": display_name,
                         "size": size,
                         "item_id": upload_id,
+                        "message_id": message_id,
+                        "channel_message_id": message_id,
                         "sender_profile": used_profile,
                     }
-                    with inv_lock:
-                        inv_items.append(record)
+                    telegram_reader.record_uploaded(record)
                     return record
 
             telegram_adapter = _LiveTelegramTransferAdapter()
