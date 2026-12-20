@@ -147,8 +147,8 @@ class YandexDiskCoreTests(unittest.TestCase):
         }
         html = f'<html><script id="store-prefetch">{json.dumps(store_payload)}</script></html>'
 
-        def fake_fetch(url: str, *, method: str = "GET", headers=None, body=None, proxy_url=None):
-            del url, method, headers, body, proxy_url
+        def fake_fetch(url: str, *, method: str = "GET", headers=None, body=None, proxy_url=None, cookie_jar=None):
+            del url, method, headers, body, proxy_url, cookie_jar
             return 200, html, {}
 
         client._http_text = fake_fetch  # type: ignore[method-assign]
@@ -156,8 +156,8 @@ class YandexDiskCoreTests(unittest.TestCase):
         self.assertEqual(stream["url"], "https://streaming.disk.yandex.net/hls/720.m3u8")
         self.assertEqual(stream["dimension"], "720p")
 
-        def fake_captcha(url: str, *, method: str = "GET", headers=None, body=None, proxy_url=None):
-            del method, headers, body, proxy_url
+        def fake_captcha(url: str, *, method: str = "GET", headers=None, body=None, proxy_url=None, cookie_jar=None):
+            del method, headers, body, proxy_url, cookie_jar
             return 200, "<html><title>SmartCaptcha</title><form action='/checkcaptcha'></form></html>", {"X-Final-Url": url}
 
         client._http_text = fake_captcha  # type: ignore[method-assign]

@@ -293,8 +293,11 @@ class YandexDiskClient:
         headers: dict[str, str] | None = None,
         body: bytes | None = None,
         proxy_url: str | None = None,
+        cookie_jar: http.cookiejar.CookieJar | None = None,
     ) -> tuple[int, str, dict[str, str]]:
         handlers: list[Any] = [_RestrictedYandexRedirect()]
+        if cookie_jar is not None:
+            handlers.insert(0, urllib.request.HTTPCookieProcessor(cookie_jar))
         if proxy_url:
             handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
         opener = urllib.request.build_opener(*handlers)
@@ -451,10 +454,16 @@ class YandexDiskClient:
     ) -> dict[str, Any]:
         """Extract best 720p-targeted HLS stream URL from Yandex Disk public page."""
         web_url = self._build_public_web_url(share_url, path)
+        jar = http.cookiejar.CookieJar()
         headers: dict[str, str] = {"Accept": "text/html,application/xhtml+xml"}
         if cookie:
             headers["Cookie"] = cookie
-        status, html, resp_headers = self._http_text(web_url, headers=headers, proxy_url=proxy_url)
+        status, html, resp_headers = self._http_text(
+            web_url,
+            headers=headers,
+            proxy_url=proxy_url,
+            cookie_jar=jar,
+        )
         final_url = resp_headers.get("x-final-url", web_url)
         if _looks_like_smartcaptcha(status, html, final_url):
             raise YandexUpstreamError("captcha_required", captcha_url=final_url)
@@ -505,30 +514,69 @@ class YandexDiskClient:
             yandexuid = str(env.get("yandexuid") or "").strip()
             video_hash = str(resource.get("hash") or "").strip() or share_url
             if sk and yandexuid:
+                parsed_final = urllib.parse.urlparse(final_url)
+                if not any(c.name == "yandexuid" for c in jar):
+                    jar.set_cookie(
+                        http.cookiejar.Cookie(
+                            version=0,
+                            name="yandexuid",
+                            value=yandexuid,
+                            port=None,
+                            port_specified=False,
+                            domain=parsed_final.hostname or "",
+                            domain_specified=True,
+                            domain_initial_dot=False,
+                            path="/",
+                            path_specified=True,
+                            secure=True,
+                            expires=None,
+                            discard=True,
+                            comment=None,
+                            comment_url=None,
+                            rest={},
+                            rfc2109=False,
+                        )
+                    )
                 api_url = urllib.parse.urljoin(final_url, "/public/api/get-video-streams")
-                merged_cookie = f"yandexuid={yandexuid}"
+                origin = f"{parsed_final.scheme}://{parsed_final.hostname}"
+                post_headers: dict[str, str] = {
+                    "Content-Type": "text/plain",
+                    "Referer": final_url,
+                    "Origin": origin,
+                }
                 if cookie:
-                    merged_cookie = f"{cookie}; {merged_cookie}"
-                api_status, api_text, api_headers = self._http_text(
-                    api_url,
-                    method="POST",
-                    headers={
-                        "Content-Type": "text/plain",
-                        "Cookie": merged_cookie,
-                        "Referer": final_url,
-                    },
-                    body=json.dumps({"hash": video_hash, "sk": sk}).encode("utf-8"),
-                    proxy_url=proxy_url,
-                )
-                if _looks_like_smartcaptcha(api_status, api_text, api_headers.get("x-final-url", api_url)):
-                    raise YandexUpstreamError("captcha_required", captcha_url=final_url)
-                if api_status < 400:
+                    post_headers["Cookie"] = cookie
+                current_sk = sk
+                for attempt in range(2):
+                    api_status, api_text, api_headers = self._http_text(
+                        api_url,
+                        method="POST",
+                        headers=post_headers,
+                        body=json.dumps({"hash": video_hash, "sk": current_sk}).encode("utf-8"),
+                        proxy_url=proxy_url,
+                        cookie_jar=jar,
+                    )
+                    if api_status in {403, 429} or _looks_like_smartcaptcha(
+                        api_status, api_text, api_headers.get("x-final-url", api_url)
+                    ):
+                        raise YandexUpstreamError("captcha_required", captcha_url=final_url)
                     try:
-                        api_data = (json.loads(api_text) or {}).get("data") or {}
+                        parsed_api = json.loads(api_text)
+                    except json.JSONDecodeError:
+                        break
+                    if (
+                        attempt == 0
+                        and isinstance(parsed_api, dict)
+                        and parsed_api.get("wrongSk")
+                        and parsed_api.get("newSk")
+                    ):
+                        current_sk = str(parsed_api["newSk"]).strip()
+                        continue
+                    if api_status < 400 and isinstance(parsed_api, dict):
+                        api_data = parsed_api.get("data") or {}
                         if isinstance(api_data, dict) and isinstance(api_data.get("videos"), list):
                             videos = api_data["videos"]
-                    except json.JSONDecodeError:
-                        pass
+                    break
 
         picked = select_hls_variant_720p(videos)
         if not picked:
