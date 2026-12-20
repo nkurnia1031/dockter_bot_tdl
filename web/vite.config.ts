@@ -8,7 +8,7 @@ export default defineConfig({
     tailwindcss(),
     sveltekit({
       adapter: adapter({ pages: 'build', assets: 'build', fallback: '200.html', precompress: true }),
-      paths: { relative: false }
+      alias: { $lib: 'src/lib' }
     })
   ],
   resolve: { conditions: ['browser'] },
