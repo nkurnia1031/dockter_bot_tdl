@@ -34,23 +34,23 @@
 
   onMount(() => {
     if (!legacyRoute) return;
-    const url = new URL(page.url);
+    const url = new URL(page.url.href);
     url.pathname = '/export-download/';
     url.searchParams.set('tab', initialTab);
-    void goto(`${url.pathname}${url.search}${url.hash}`, { replaceState: true, keepFocus: true, noScroll: true });
+    void goto(`${url.pathname}${url.search}${url.hash}`, { replace: true, reset: false });
   });
 
   async function selectTab(next: WorkspaceTab) {
     if (activeTab === next) return;
-    const url = new URL(page.url);
+    const url = new URL(page.url.href);
     url.searchParams.set('tab', next);
-    await goto(`${url.pathname}${url.search}`, { keepFocus: true, noScroll: true });
+    await goto(`${url.pathname}${url.search}`, { reset: false });
   }
 
   async function clearExportJobId() {
-    const url = new URL(page.url);
+    const url = new URL(page.url.href);
     url.searchParams.delete('export_job_id');
-    await goto(`${url.pathname}${url.search}`, { replaceState: true, keepFocus: true, noScroll: true });
+    await goto(`${url.pathname}${url.search}`, { replace: true, reset: false });
   }
 
   async function handleTabKeydown(event: KeyboardEvent, current: WorkspaceTab) {
