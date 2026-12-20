@@ -50,7 +50,7 @@ class YandexHlsWorkerTests(unittest.TestCase):
         self.assertIn("libx265", cmd)
         self.assertIn("-crf", cmd)
         self.assertIn("23", cmd)
-        self.assertIn("scale=-2:min(720,ih)", cmd)
+        self.assertIn(r"scale=-2:min(720\,ih)", cmd)
         self.assertIn("pools=1:frame-threads=1:log-level=error", cmd)
         self.assertIn("-threads", cmd)
         self.assertIn("-http_proxy", cmd)

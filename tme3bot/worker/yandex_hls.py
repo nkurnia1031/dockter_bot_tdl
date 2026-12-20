@@ -94,7 +94,7 @@ def build_hls_x265_ffmpeg_command(
             "-preset",
             "faster",
             "-vf",
-            "scale=-2:min(720,ih)",
+            r"scale=-2:min(720\,ih)",
             "-crf",
             "23",
             "-x265-params",
