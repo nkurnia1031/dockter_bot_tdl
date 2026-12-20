@@ -539,13 +539,19 @@
           {
             share_id: shareId,
             share_url: urlInput.trim(),
-            selections: selectedShareEntries.map((e) => ({
-              id: e.id,
-              kind: e.kind,
-              name: e.name,
-              size: e.size || 0,
-              path: e.path || '',
-            })),
+            selections: selectedShareEntries.map((e) => {
+              const meta = e as ShareEntry & { mime_type?: string; media_type?: string; is_video?: boolean };
+              return {
+                id: e.id,
+                kind: e.kind,
+                name: e.name,
+                size: e.size || 0,
+                path: e.path || '',
+                mime_type: meta.mime_type || '',
+                media_type: meta.media_type || '',
+                is_video: Boolean(meta.is_video),
+              };
+            }),
             worker: destWorker,
             directory: workspaceTarget.path,
             include_share_root: includeShareRoot,

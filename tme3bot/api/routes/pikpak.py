@@ -344,18 +344,45 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         session_id: str,
         request: Request,
         target: str | None = None,
-        actor=Depends(current_actor),
     ):
-        del actor
-        raw_body = await request.body() if request.method == "POST" else None
+        # The iframe runs with sandbox="allow-forms allow-scripts" (no allow-same-origin),
+        # so the opaque origin cannot send Gateway cookies or access window.parent;
+        # the short-lived 128-bit session_id created by authenticated POST /sessions
+        # serves as the single-purpose capability token for this captcha frame.
+        raw_body: bytes | None = None
+        if request.method == "POST":
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > 262_144:
+                    raise DomainError("YANDEX_CAPTCHA_BODY_TOO_LARGE", "Payload captcha terlalu besar.", status_code=413)
+                chunks.append(chunk)
+            raw_body = b"".join(chunks)
+        resolved_target = target
+        if request.method == "GET" and resolved_target:
+            extra_params = [(k, v) for k, v in request.query_params.multi_items() if k != "target"]
+            if extra_params:
+                from urllib.parse import urlencode
+                sep = "&" if "?" in resolved_target else "?"
+                resolved_target = f"{resolved_target}{sep}{urlencode(extra_params)}"
         status_code, content_type, body_bytes = _yandex_captcha_proxy(context).proxy_request(
             session_id,
             method=request.method,
-            target_url=target,
+            target_url=resolved_target,
             body=raw_body,
             content_type=request.headers.get("content-type"),
         )
-        return Response(content=body_bytes, status_code=status_code, media_type=content_type)
+        return Response(
+            content=body_bytes,
+            status_code=status_code,
+            media_type=content_type,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy": "frame-ancestors 'self'",
+            },
+        )
 
     @app.post("/api/v1/pikpak/yandex/captcha/sessions/{session_id}/save")
     def save_yandex_captcha_session(

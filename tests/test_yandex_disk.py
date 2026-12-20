@@ -272,6 +272,32 @@ class YandexDiskCoreTests(unittest.TestCase):
             self.assertIn("yandexuid=777888", store.get_cookie() or "")
             self.assertIn("_yasc=solvedToken", store.get_cookie() or "")
 
+    def test_nested_folder_hls_lookup_and_regional_domain_allowlist(self):
+        client = YandexDiskClient()
+        store_payload = {
+            "rootResourceId": "root-folder",
+            "environment": {"sk": "sk-2", "yandexuid": "uid-2"},
+            "resources": {
+                "root-folder": {"type": "dir", "name": "Album", "path": "/"},
+                "nested-video": {
+                    "type": "file",
+                    "name": "ep1.mkv",
+                    "path": "/Season1/ep1.mkv",
+                    "hash": "hash-ep1",
+                    "videoStreams": {
+                        "videos": [
+                            {"dimension": "720p", "size": {"height": 720}, "url": "https://streaming.disk.yandex.kz/hls/ep1.m3u8"},
+                        ]
+                    },
+                },
+            },
+        }
+        html = f'<html><script id="store-prefetch">{json.dumps(store_payload)}</script></html>'
+
+        client._http_text = lambda *a, **kw: (200, html, {})  # type: ignore[method-assign]
+        stream = client.resolve_hls_stream("https://disk.yandex.kz/d/AlbumKZ", path="/Season1/ep1.mkv")
+        self.assertEqual(stream["url"], "https://streaming.disk.yandex.kz/hls/ep1.m3u8")
+
 
 if __name__ == "__main__":
     unittest.main()

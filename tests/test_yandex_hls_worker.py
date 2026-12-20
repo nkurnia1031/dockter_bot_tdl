@@ -298,6 +298,89 @@ class YandexHlsWorkerTests(unittest.TestCase):
             self.assertTrue((workspace / "clip.mp4").exists())
             self.assertTrue(any(m == "addUri" for m, _ in rpc_calls))
 
+    def test_review_hardening_captcha_preservation_non_overwrite_and_restart_recovery(self):
+        from tme3bot.worker.aria2_pikpak import Aria2PikpakDownloads, TeraBoxLinkRejectedError
+
+        # 1. YANDEX_* rejection codes are preserved (not rewritten to TERABOX_*)
+        err = TeraBoxLinkRejectedError("YANDEX_DOWNLOAD_LIMIT", "Limit tercapai")
+        self.assertEqual(err.code, "YANDEX_DOWNLOAD_LIMIT")
+
+        # 2. CRLF stripped & non-Yandex URL rejected in ffmpeg command builder
+        with self.assertRaises(ValueError):
+            build_hls_x265_ffmpeg_command(
+                hls_url="file:///etc/passwd",
+                output_part_path=Path("/tmp/x.part.mp4"),
+            )
+        cmd = build_hls_x265_ffmpeg_command(
+            hls_url="https://streaming.disk.yandex.net/hls/720.m3u8",
+            output_part_path=Path("/tmp/x.part.mp4"),
+            cookie="a=1\r\nX-Injected: yes",
+            referer="https://disk.yandex.ru/i/abc\nEvil: 1",
+        )
+        headers_arg = cmd[cmd.index("-headers") + 1]
+        self.assertNotIn("X-Injected", headers_arg.split("\r\n")[1:])
+        self.assertIn("-protocol_whitelist", cmd)
+        self.assertIn("-rw_timeout", cmd)
+
+        # 3. Captcha error is preserved even if Tor tier fails with upstream_error
+        client = _FakeHlsClient(
+            [
+                YandexUpstreamError("captcha_required", captcha_url="https://disk.yandex.ru/showcaptcha"),
+                YandexUpstreamError("upstream_error"),
+            ]
+        )
+        final_fields: dict[str, Any] = {}
+        done = threading.Event()
+
+        def on_update(task_key: str, fields: dict[str, Any]) -> None:
+            del task_key
+            if fields.get("status") == "error":
+                final_fields.update(fields)
+                done.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = YandexHlsFallbackRunner(
+                client=client,  # type: ignore[arg-type]
+                tor_proxy_url=lambda: "http://aria2:tok@tts-1:8118",
+                on_update=on_update,
+            )
+            try:
+                runner.enqueue(task_key="t-cap2", share_url="https://disk.yandex.ru/i/cap", file_path="", destination=Path(tmp) / "cap.mp4")
+                self.assertTrue(done.wait(timeout=5))
+            finally:
+                runner.close()
+        self.assertEqual(final_fields.get("reason_code"), "YANDEX_HLS_CAPTCHA_REQUIRED")
+
+        # 4. Stranded active Yandex HLS task (gid="") recovers to pending on restart
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "w"
+            state = Path(tmp) / "s"
+            workspace.mkdir()
+            state.mkdir()
+            mgr = Aria2PikpakDownloads(
+                workspace_root=workspace,
+                state_root=state,
+                rpc=lambda *a: "OK",
+                yandex_link_provider=None,
+            )
+            batch_id = "c" * 32
+            res = mgr.enqueue(
+                {
+                    "provider": "yandex",
+                    "batch_id": batch_id,
+                    "account_id": "yandex",
+                    "directory": "/workspace",
+                    "items": [{"file_id": "/v.mkv", "file_name": "v.mkv", "relative_dir": "", "size": 50}],
+                    "empty_dirs": [],
+                    "cleanup_mode": "none",
+                }
+            )
+            task_key = res["items"][0]["task_key"]
+            mgr.store.update(task_key, status="active", gid="")
+            mgr.tick()
+            recovered = mgr.store.get(task_key)
+            self.assertEqual(recovered["status"], "pending")
+
 
 if __name__ == "__main__":
     unittest.main()

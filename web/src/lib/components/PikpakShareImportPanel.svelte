@@ -411,13 +411,19 @@
             ? await post<QueuedShareImport>('/pikpak/shares/yandex/downloads', {
                 share_id: shareId,
                 share_url: loadedUrl || shareUrlInput.trim(),
-                selections: importTargets.map((item) => ({
-                  id: item.id,
-                  kind: item.kind,
-                  name: item.name,
-                  size: item.size || 0,
-                  path: item.path || '',
-                })),
+                selections: importTargets.map((item) => {
+                  const meta = item as DriveEntry & { mime_type?: string; media_type?: string; is_video?: boolean };
+                  return {
+                    id: item.id,
+                    kind: item.kind,
+                    name: item.name,
+                    size: item.size || 0,
+                    path: item.path || '',
+                    mime_type: meta.mime_type || '',
+                    media_type: meta.media_type || '',
+                    is_video: Boolean(meta.is_video),
+                  };
+                }),
                 worker: target.worker,
                 directory: target.directory,
                 include_share_root: Boolean(target.includeShareRoot),

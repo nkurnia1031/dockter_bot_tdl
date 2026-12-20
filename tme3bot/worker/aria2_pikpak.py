@@ -72,8 +72,12 @@ class TeraBoxLinkRejectedError(RuntimeError):
             "TERABOX_SESSION_REQUIRED", "TERABOX_SHARE_PASSCODE_REQUIRED",
             "TERABOX_SHARE_PASSCODE_INVALID", "TERABOX_VERIFICATION_REQUIRED",
             "TERABOX_DOWNLOAD_CONTEXT_NOT_FOUND", "TERABOX_UPSTREAM_UNAVAILABLE",
-        } else "TERABOX_UPSTREAM_UNAVAILABLE"
-        self.safe_message = str(message or "TeraBox menolak permintaan unduhan.")[:240]
+            "YANDEX_DOWNLOAD_LIMIT", "YANDEX_SHARE_NOT_FOUND",
+            "YANDEX_CONTEXT_NOT_FOUND", "YANDEX_FILE_NOT_FOUND",
+            "YANDEX_HLS_CAPTCHA_REQUIRED", "YANDEX_HLS_UNAVAILABLE",
+            "YANDEX_URL_INVALID", "YANDEX_UPSTREAM_ERROR",
+        } else ("YANDEX_UPSTREAM_ERROR" if str(code or "").startswith("YANDEX_") else "TERABOX_UPSTREAM_UNAVAILABLE")
+        self.safe_message = str(message or "Provider menolak permintaan unduhan.")[:240]
         super().__init__(self.safe_message)
 
 
@@ -918,6 +922,21 @@ class Aria2PikpakDownloads:
         for task in live:
             gid = task["gid"]
             if not gid:
+                # Recover Yandex HLS tasks stranded in 'active' after a worker restart.
+                if (
+                    task.get("provider") == "yandex"
+                    and task.get("status") == "active"
+                    and (
+                        self._yandex_hls_runner is None
+                        or not self._yandex_hls_runner.is_managed(task["task_key"])
+                    )
+                ):
+                    self.store.update(
+                        task["task_key"],
+                        status="pending",
+                        download_speed=0,
+                        next_refresh_at=0,
+                    )
                 continue
             try:
                 info = self.rpc("tellStatus", gid)
@@ -930,6 +949,7 @@ class Aria2PikpakDownloads:
             total = _as_nonnegative_int(info.get("totalLength")) or task["expected_size"]
             speed = _as_nonnegative_int(info.get("downloadSpeed"))
             if aria_status == "complete":
+                self._yandex_hls_meta.pop(task["task_key"], None)
                 fields: dict[str, Any] = {
                     "status": "complete",
                     "completed_length": total or completed,
@@ -966,6 +986,7 @@ class Aria2PikpakDownloads:
                     download_speed=0,
                 )
             elif aria_status == "removed":
+                self._yandex_hls_meta.pop(task["task_key"], None)
                 self.store.update(
                     task["task_key"],
                     status="cancelled",
@@ -977,6 +998,18 @@ class Aria2PikpakDownloads:
                 provider = str(task.get("provider") or "pikpak")
                 if provider == "yandex":
                     hls_meta = self._yandex_hls_meta.get(task["task_key"])
+                    if hls_meta is None and self.yandex_link_provider is not None:
+                        try:
+                            refreshed_link = self.yandex_link_provider(task["batch_id"], task["file_id"])
+                            if isinstance(refreshed_link, dict):
+                                hls_meta = {
+                                    "share_url": str(refreshed_link.get("share_url") or ""),
+                                    "file_path": str(refreshed_link.get("file_path") or ""),
+                                    "is_video": bool(refreshed_link.get("is_video")),
+                                    "optional_cookie": str(refreshed_link.get("optional_cookie") or ""),
+                                }
+                        except Exception:
+                            hls_meta = None
                     if hls_meta and hls_meta.get("is_video"):
                         try:
                             self.rpc("forceRemove", gid)
@@ -986,12 +1019,19 @@ class Aria2PikpakDownloads:
                             self.rpc("removeDownloadResult", gid)
                         except Exception:
                             pass
+                        dest_path = Path(task["destination"])
+                        try:
+                            dest_path.unlink(missing_ok=True)
+                            Path(f"{dest_path}.aria2").unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        self._yandex_hls_meta.pop(task["task_key"], None)
                         self.store.update(task["task_key"], gid="", download_speed=0)
                         self._get_yandex_hls_runner().enqueue(
                             task_key=task["task_key"],
                             share_url=str(hls_meta.get("share_url") or ""),
                             file_path=str(hls_meta.get("file_path") or ""),
-                            destination=Path(task["destination"]),
+                            destination=dest_path,
                             optional_cookie=str(hls_meta.get("optional_cookie") or ""),
                         )
                         continue
@@ -1019,6 +1059,7 @@ class Aria2PikpakDownloads:
                         next_refresh_at=0,
                     )
                 else:
+                    self._yandex_hls_meta.pop(task["task_key"], None)
                     self.store.update(
                         task["task_key"],
                         status="error",
@@ -1357,7 +1398,12 @@ class Aria2PikpakDownloads:
                 reason_code="ARIA2_ADD_FAILED",
                 reason_message=(
                     "Gagal menambahkan tugas TeraBox ke relay Aria2."
-                    if is_terabox else "Gagal menambahkan tugas PikPak ke Aria2."
+                    if is_terabox
+                    else (
+                        "Gagal menambahkan tugas Yandex Disk ke Aria2."
+                        if is_yandex
+                        else "Gagal menambahkan tugas PikPak ke Aria2."
+                    )
                 ),
                 download_speed=0,
             )
@@ -1656,6 +1702,8 @@ class Aria2PikpakDownloads:
         if clean_action == "pause":
             if status in {"complete", "skipped", "cancelled"}:
                 raise PikpakDownloadError("Tugas sudah selesai dan tidak dapat dijeda.")
+            if self._yandex_hls_runner is not None and self._yandex_hls_runner.is_managed(task["task_key"]):
+                self._yandex_hls_runner.cancel(task["task_key"], paused=True)
             if gid and status in {"active", "queued"}:
                 try:
                     self.rpc("forcePause", gid)

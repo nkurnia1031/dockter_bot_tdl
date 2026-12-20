@@ -8,6 +8,8 @@ extracts public HLS streams (`store-prefetch` / `/public/api/get-video-streams`)
 
 from __future__ import annotations
 
+import html as html_lib
+import http.cookiejar
 import json
 import posixpath
 import re
@@ -25,22 +27,16 @@ from tme3bot.domain.models import DomainError
 
 
 YANDEX_PUBLIC_API_BASE = "https://cloud-api.yandex.net/v1/disk/public/resources"
+_YANDEX_REGIONAL_TLDS = (
+    r"(?:az|by|co(?:m(?:\.(?:am|ge|tr))?|\.il)|ee|fr|k[gz]|l[tv]|md|t[jm]|u[az]|ru|net)"
+)
 _YANDEX_HOST_RE = re.compile(
-    r"^(?:yadi\.sk|disk\.(?:360\.)?yandex\.(?:az|by|co(?:m(?:\.(?:am|ge|tr))?|\.il)|ee|fr|k[gz]|l[tv]|md|t[jm]|u[az]|ru))$",
+    rf"^(?:yadi\.sk|disk\.(?:360\.)?yandex\.{_YANDEX_REGIONAL_TLDS})$",
     re.IGNORECASE,
 )
-_YANDEX_ALLOWED_DOWNLOAD_SUFFIXES = (
-    ".yandex.ru",
-    ".yandex.net",
-    ".yandex.com",
-    ".yadi.sk",
-)
-_YANDEX_PROXY_ALLOWED_SUFFIXES = (
-    "yandex.ru",
-    "yandex.com",
-    "yandex.net",
-    "yadi.sk",
-    "ya.ru",
+_YANDEX_ANY_DOMAIN_RE = re.compile(
+    rf"^(?:(?:[a-z0-9-]+\.)*(?:yandex\.{_YANDEX_REGIONAL_TLDS}|yadi\.sk|ya\.ru))$",
+    re.IGNORECASE,
 )
 _VIDEO_EXTENSIONS = frozenset(
     {
@@ -114,13 +110,11 @@ def is_allowed_yandex_url(raw_url: str) -> bool:
         return False
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         return False
-    host = parsed.hostname.lower()
-    return any(host == suffix.lstrip(".") or host.endswith(suffix) for suffix in _YANDEX_ALLOWED_DOWNLOAD_SUFFIXES)
+    return bool(_YANDEX_ANY_DOMAIN_RE.match(parsed.hostname.lower()))
 
 
 def _is_allowed_proxy_host(host: str) -> bool:
-    clean = str(host or "").strip().lower()
-    return any(clean == suffix or clean.endswith(f".{suffix}") for suffix in _YANDEX_PROXY_ALLOWED_SUFFIXES)
+    return bool(_YANDEX_ANY_DOMAIN_RE.match(str(host or "").strip().lower()))
 
 
 def parse_yandex_share_url(raw_url: str) -> YandexShareLink:
@@ -480,15 +474,25 @@ class YandexDiskClient:
             raise YandexUpstreamError("hls_unavailable")
 
         resources = store.get("resources") if isinstance(store.get("resources"), dict) else {}
-        root_id = str(store.get("rootResourceId") or "")
-        resource = resources.get(root_id) if root_id in resources else None
-        if not isinstance(resource, dict):
-            # Try matching by path inside resources dict
-            norm_target = _normalize_yandex_path(path)
+        norm_target = _normalize_yandex_path(path)
+        resource: dict[str, Any] | None = None
+        if norm_target:
+            target_basename = posixpath.basename(norm_target)
             for candidate in resources.values():
-                if isinstance(candidate, dict) and _normalize_yandex_path(str(candidate.get("path") or "")) == norm_target:
+                if not isinstance(candidate, dict):
+                    continue
+                cand_path = _normalize_yandex_path(str(candidate.get("path") or ""))
+                if cand_path == norm_target or (
+                    str(candidate.get("type") or "").lower() == "file"
+                    and (cand_path.endswith(norm_target) or str(candidate.get("name") or "") == target_basename)
+                ):
                     resource = candidate
                     break
+        if resource is None:
+            root_id = str(store.get("rootResourceId") or "")
+            candidate_root = resources.get(root_id) if root_id in resources else None
+            if isinstance(candidate_root, dict):
+                resource = candidate_root
         if not isinstance(resource, dict):
             raise YandexUpstreamError("hls_unavailable")
 
@@ -894,17 +898,39 @@ class YandexCaptchaProxyManager:
 
     def _rewrite_html_for_proxy(self, body: bytes, session_id: str, base_url: str) -> bytes:
         text = body.decode("utf-8", errors="replace")
-        proxy_prefix = f"/api/v1/pikpak/yandex/captcha/sessions/{session_id}/view?target="
+        proxy_base = f"/api/v1/pikpak/yandex/captcha/sessions/{session_id}/view"
+        proxy_prefix = f"{proxy_base}?target="
 
-        def _rewrite_action(match: re.Match[str]) -> str:
-            raw_action = match.group(2)
-            resolved = urllib.parse.urljoin(base_url, raw_action)
+        def _rewrite_form(match: re.Match[str]) -> str:
+            open_tag = match.group(0)
+            action_match = re.search(r'\baction=(["\'])([^"\']+)\1', open_tag, flags=re.IGNORECASE)
+            raw_action = action_match.group(2) if action_match else base_url
+            resolved = urllib.parse.urljoin(base_url, html_lib.unescape(raw_action))
             if not _is_allowed_proxy_host(urllib.parse.urlparse(resolved).hostname or ""):
-                return match.group(0)
-            return f'{match.group(1)}{proxy_prefix}{urllib.parse.quote(resolved, safe="")}{match.group(3)}'
+                return open_tag
+            method_match = re.search(r'\bmethod=(["\'])([^"\']+)\1', open_tag, flags=re.IGNORECASE)
+            is_get = (method_match.group(2).strip().upper() if method_match else "GET") == "GET"
+            if is_get:
+                new_action = proxy_base
+                hidden = f'<input type="hidden" name="target" value="{html_lib.escape(resolved, quote=True)}">'
+            else:
+                new_action = f'{proxy_prefix}{urllib.parse.quote(resolved, safe="")}'
+                hidden = ""
+            if action_match:
+                rewritten = re.sub(
+                    r'\baction=(["\'])([^"\']+)\1',
+                    f'action="{html_lib.escape(new_action, quote=True)}"',
+                    open_tag,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+            else:
+                rewritten = open_tag[:-1] + f' action="{html_lib.escape(new_action, quote=True)}">'
+            return rewritten + hidden
 
-        text = re.sub(r'(<form\b[^>]*\baction=["\'])([^"\']+)(["\'])', _rewrite_action, text, flags=re.IGNORECASE)
-        base_tag = f'<base href="{base_url}">'
+        text = re.sub(r"<form\b[^>]*>", _rewrite_form, text, flags=re.IGNORECASE)
+        safe_base = html_lib.escape(base_url, quote=True)
+        base_tag = f'<base href="{safe_base}">'
         if re.search(r"<head\b[^>]*>", text, flags=re.IGNORECASE):
             text = re.sub(r"(<head\b[^>]*>)", rf"\1{base_tag}", text, count=1, flags=re.IGNORECASE)
         else:
@@ -918,15 +944,32 @@ class YandexCaptchaProxyManager:
         headers: dict[str, str],
         body: bytes | None,
     ) -> tuple[int, bytes, list[tuple[str, str]], str]:
-        opener = urllib.request.build_opener(_RestrictedYandexRedirect())
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar),
+            _RestrictedYandexRedirect(),
+        )
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
+
+        def _merge_jar_headers(raw_hdrs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+            merged = list(raw_hdrs)
+            for c in jar:
+                if _is_allowed_proxy_host(str(c.domain or "").lstrip(".")):
+                    merged.append(("Set-Cookie", f"{c.name}={c.value}"))
+            return merged
+
         try:
             with opener.open(req, timeout=25) as resp:
-                return int(resp.status), resp.read(4_000_000), list(resp.headers.items()), str(resp.geturl() or url)
+                return (
+                    int(resp.status),
+                    resp.read(4_000_000),
+                    _merge_jar_headers(list(resp.headers.items())),
+                    str(resp.geturl() or url),
+                )
         except urllib.error.HTTPError as exc:
             raw = exc.read(1_000_000) if exc.fp else b""
             hdrs = list(exc.headers.items()) if exc.headers else []
-            return int(exc.code), raw, hdrs, str(getattr(exc, "url", None) or url)
+            return int(exc.code), raw, _merge_jar_headers(hdrs), str(getattr(exc, "url", None) or url)
         except Exception as exc:
             raise DomainError("YANDEX_UPSTREAM_ERROR", "Gagal membuka halaman captcha Yandex.", status_code=502) from exc
 

@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { ExternalLink, KeyRound, Save, ShieldCheck, Trash2, Upload, X } from '@lucide/svelte';
   import { api, post, put, remove } from '$lib/api';
+  import { isYandexShareHost } from '$lib/quick-download.svelte';
 
   type SessionStatus = {
     configured: boolean;
@@ -23,6 +24,7 @@
   let session = $state<SessionStatus>({ configured: false, needs_replacement: false });
   let cookieInput = $state('');
   let captchaUrlInput = $state('');
+  let captchaUrlEdited = $state(false);
   let captchaSession = $state<CaptchaSession | null>(null);
   let loading = $state(true);
   let saving = $state(false);
@@ -32,17 +34,34 @@
   let error = $state('');
   let notice = $state('');
 
+  function safeYandexHttpsUrl(raw: string): string {
+    const clean = String(raw || '').trim();
+    if (!clean) return '';
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== 'https:' || !isYandexShareHost(parsed.hostname)) return '';
+      return parsed.toString();
+    } catch {
+      return '';
+    }
+  }
+
+  let safeExternalUrl = $derived(safeYandexHttpsUrl(captchaUrlInput || activeShareUrl));
+
   $effect(() => {
-    if (activeShareUrl && !captchaUrlInput) {
-      captchaUrlInput = activeShareUrl;
+    const validActive = safeYandexHttpsUrl(activeShareUrl);
+    if (validActive && !captchaUrlEdited) {
+      captchaUrlInput = validActive;
     }
   });
 
   onMount(() => {
     const onCaptchaRequired = (event: Event) => {
       const detail = (event as CustomEvent<{ url?: string }>).detail;
-      if (detail?.url) {
-        captchaUrlInput = detail.url;
+      const safeUrl = safeYandexHttpsUrl(detail?.url || '');
+      if (safeUrl) {
+        captchaUrlInput = safeUrl;
+        captchaUrlEdited = false;
       }
       notice = 'Yandex meminta SmartCaptcha untuk HLS. Selesaikan di iframe di bawah lalu klik Simpan Cookie.';
     };
@@ -110,7 +129,7 @@
   }
 
   async function startCaptchaFrame() {
-    const url = (captchaUrlInput || activeShareUrl || '').trim();
+    const url = safeExternalUrl;
     if (!url || openingCaptcha) return;
     openingCaptcha = true;
     error = '';
@@ -214,19 +233,22 @@
       type="url"
       placeholder="URL share Yandex untuk solve SmartCaptcha di iframe (opsional)"
       bind:value={captchaUrlInput}
+      oninput={() => {
+        captchaUrlEdited = Boolean(captchaUrlInput.trim());
+      }}
       disabled={openingCaptcha}
     />
     <button
       type="button"
       class="button shrink-0 text-xs"
-      disabled={openingCaptcha || !(captchaUrlInput || activeShareUrl).trim()}
+      disabled={openingCaptcha || !safeExternalUrl}
       onclick={() => void startCaptchaFrame()}
     >
       <ShieldCheck size={14} /> {openingCaptcha ? 'Membuka…' : 'Buka Captcha (Iframe)'}
     </button>
-    {#if (captchaUrlInput || activeShareUrl).trim()}
+    {#if safeExternalUrl}
       <a
-        href={(captchaUrlInput || activeShareUrl).trim()}
+        href={safeExternalUrl}
         target="_blank"
         rel="noopener noreferrer"
         class="button shrink-0 text-xs"
@@ -265,7 +287,7 @@
         title="Yandex SmartCaptcha"
         src={captchaSession.frame_url}
         class="h-80 w-full rounded-lg border border-[var(--line)] bg-white"
-        sandbox="allow-forms allow-scripts allow-same-origin"
+        sandbox="allow-forms allow-scripts"
       ></iframe>
     </div>
   {/if}
