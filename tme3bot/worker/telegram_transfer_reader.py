@@ -60,10 +60,12 @@ class TelegramTransferReaderAdapter:
 class LiveTelegramTransferReader:
     """Read and download Storage entries through a worker's authenticated TDL lanes.
 
-    The Gateway catalog is not used as the source of truth here. Only a
-    complete TDL export supplies enough evidence to treat a missing exact-path
-    result as absent. Known matches remain useful when export coverage is
-    incomplete, while unknown results fail closed.
+    The Gateway catalog is not used as the source of truth here. A TDL export
+    with matching, non-negative high-water marks supplies enough evidence to
+    treat a missing exact-path result as absent for non-destructive transfers
+    (while pagination_verified and history_complete remain strictly enforced
+    for destructive storage_sync pruning). Known matches remain useful when
+    export coverage is incomplete, while unknown results fail closed.
     """
 
     def __init__(
@@ -192,6 +194,7 @@ class LiveTelegramTransferReader:
                     and type(before) is int
                     and type(after) is int
                     and type(range_max) is int
+                    and before >= 0
                     and before == after == range_max
                 )
                 self._inventory_complete = bool(stable)

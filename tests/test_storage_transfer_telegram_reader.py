@@ -313,6 +313,8 @@ class LiveTelegramTransferReaderTests(unittest.TestCase):
         self.assertEqual(result["legs"][0]["error_code"], "PREFLIGHT_TARGET_UNVERIFIED")
         error_text = result["legs"][0]["error"]
         self.assertIn("Inventori Telegram tidak lengkap", error_text)
+        self.assertIn("export_succeeded=True", error_text)
+        self.assertIn("iterator_completed=True", error_text)
         self.assertIn("latest_before_id=71", error_text)
         self.assertIn("latest_after_id=72", error_text)
         self.assertIn("range_max_id=71", error_text)
