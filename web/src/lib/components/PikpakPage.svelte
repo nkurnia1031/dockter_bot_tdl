@@ -8,6 +8,7 @@
     Cloud,
     Download,
     FileText,
+    Film,
     Folder,
     FolderInput,
     FolderPlus,
@@ -210,6 +211,8 @@
   let busyGroupId = $state('');
   let busyBatchKey = $state('');
   let tasksError = $state('');
+  let tasksNotice = $state('');
+  let convertedBatchKeys = $state<Record<string, boolean>>({});
   let taskPollTimer: ReturnType<typeof setInterval> | null = null;
   let expandedTaskNodes = $state<Record<string, boolean>>({});
   let taskBatches = $derived(buildPikpakTaskBatches(tasks));
@@ -549,6 +552,36 @@
     } catch (cause) {
       tasksError =
         cause instanceof Error ? cause.message : 'Gagal mengulang batch unduhan.';
+    } finally {
+      busyBatchKey = '';
+    }
+  }
+
+  async function queueBatchVideoConvert(batch: PikpakBatchSummary) {
+    const targetDir = String(batch.target_dir || '').trim();
+    if (!targetDir || !batch.worker || busyBatchKey) return;
+    const key = `${batch.worker}:${batch.batch_id}`;
+    busyBatchKey = key;
+    tasksError = '';
+    tasksNotice = '';
+    try {
+      await post('/utility/jobs', {
+        utility: 'video_convert',
+        folders: [targetDir],
+        worker: batch.worker,
+        video_options: {
+          codec: 'h265',
+          resolution: '720p',
+          crf: 23,
+          speed: 'veryfast',
+          cpu_mode: 'safe',
+        },
+      });
+      convertedBatchKeys = { ...convertedBatchKeys, [key]: true };
+      tasksNotice = `Job convert x265 720p CRF 23 masuk antrean untuk ${targetDir} (${batch.worker}).`;
+    } catch (cause) {
+      tasksError =
+        cause instanceof Error ? cause.message : 'Gagal membuat job convert video.';
     } finally {
       busyBatchKey = '';
     }
@@ -1883,6 +1916,14 @@
         {tasksError}
       </p>
     {/if}
+    {#if tasksNotice}
+      <p
+        role="status"
+        class="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"
+      >
+        {tasksNotice}
+      </p>
+    {/if}
 
     {#if !selectedDetailBatch}
       {#if loadingBatches}
@@ -2003,6 +2044,17 @@
                       onclick={() => void controlBatchSummary(batch, 'cancel')}
                     >
                       <X size={13} /> Batalkan
+                    </button>
+                  {/if}
+                  {#if batch.all_terminal && batch.done_tasks > 0 && !batch.preparing && !batch.error && batch.target_dir}
+                    <button
+                      type="button"
+                      class="button text-xs"
+                      aria-label="Convert video batch {batch.worker} {batch.target_dir}"
+                      disabled={Boolean(busyBatchKey) || Boolean(convertedBatchKeys[batchKey])}
+                      onclick={() => void queueBatchVideoConvert(batch)}
+                    >
+                      <Film size={13} /> {convertedBatchKeys[batchKey] ? 'Convert dikirim' : 'Convert x265'}
                     </button>
                   {/if}
                   <button

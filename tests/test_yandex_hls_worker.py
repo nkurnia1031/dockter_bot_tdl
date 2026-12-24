@@ -47,12 +47,13 @@ class YandexHlsWorkerTests(unittest.TestCase):
             cookie="yandexuid=123",
             referer="https://disk.yandex.ru/i/abc",
         )
-        self.assertIn("libx265", cmd)
-        self.assertIn("-crf", cmd)
-        self.assertIn("23", cmd)
-        self.assertIn(r"scale=-2:min(720\,ih)", cmd)
-        self.assertIn("pools=1:frame-threads=1:log-level=error", cmd)
-        self.assertIn("-threads", cmd)
+        self.assertIn("-c", cmd)
+        self.assertIn("copy", cmd)
+        self.assertIn("-bsf:a", cmd)
+        self.assertIn("aac_adtstoasc", cmd)
+        self.assertIn("-movflags", cmd)
+        self.assertIn("+faststart", cmd)
+        self.assertNotIn("libx265", cmd)
         self.assertIn("-http_proxy", cmd)
         self.assertIn("http://aria2:tok@tts-1:8118", cmd)
 

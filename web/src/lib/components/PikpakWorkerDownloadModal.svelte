@@ -206,7 +206,7 @@
         </div>
       {:else if provider === 'yandex'}
         <div class="rounded-xl border border-sky-300 bg-sky-50/90 p-3 text-xs text-sky-950 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-100">
-          File Yandex Disk diunduh langsung ke Workspace worker tanpa login. Jika unduhan langsung video gagal (limit publik), worker otomatis fallback ke stream HLS (<code>x265 720p CRF 23 .mp4</code>, serial 1/worker).
+          File Yandex Disk diunduh langsung ke Workspace worker tanpa login. Jika unduhan langsung video gagal (limit publik), worker otomatis fallback ke stream HLS (remux <code>.mp4</code> cepat, serial 1/worker).
         </div>
       {:else}
         <div class="rounded-xl border border-amber-300 bg-amber-50/90 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-100">

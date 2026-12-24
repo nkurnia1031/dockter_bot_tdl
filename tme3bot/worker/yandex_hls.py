@@ -87,26 +87,19 @@ def build_hls_x265_ffmpeg_command(
         [
             "-i",
             clean_url,
-            "-threads",
-            "1",
-            "-c:v",
-            "libx265",
-            "-preset",
-            "faster",
-            "-vf",
-            r"scale=-2:min(720\,ih)",
-            "-crf",
-            "23",
-            "-x265-params",
-            "pools=1:frame-threads=1:log-level=error",
-            "-c:a",
-            "aac",
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
             "-movflags",
             "+faststart",
             str(output_part_path),
         ]
     )
     return cmd
+
+
+build_hls_remux_ffmpeg_command = build_hls_x265_ffmpeg_command
 
 
 @dataclass
@@ -223,7 +216,7 @@ class YandexHlsFallbackRunner:
             {
                 "status": "active",
                 "reason_code": "YANDEX_HLS_FALLBACK",
-                "reason_message": "Antre fallback HLS x265 720p CRF 23 (1/worker)",
+                "reason_message": "Antre fallback HLS remux MP4 (1/worker)",
             },
         )
         self._queue.put(
@@ -425,7 +418,7 @@ class YandexHlsFallbackRunner:
                 "destination": str(final_path),
                 "file_name": final_path.name,
                 "reason_code": "YANDEX_HLS_FALLBACK",
-                "reason_message": f"HLS {dimension} → x265 720p CRF 23",
+                "reason_message": f"HLS {dimension} → remux MP4",
             },
         )
         cmd = build_hls_x265_ffmpeg_command(
@@ -485,6 +478,6 @@ class YandexHlsFallbackRunner:
                 "total_length": final_size,
                 "download_speed": 0,
                 "reason_code": "YANDEX_HLS_FALLBACK",
-                "reason_message": f"Selesai via HLS {dimension} → x265 720p CRF 23",
+                "reason_message": f"Selesai via HLS {dimension} → remux MP4",
             },
         )
