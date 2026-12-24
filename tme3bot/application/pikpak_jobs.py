@@ -1052,7 +1052,7 @@ def submit_yandex_share_download_job(
     retried_from_job_id: str = "",
 ) -> dict[str, Any]:
     """Queue a no-login Yandex Disk share download directly to a worker without blocking HTTP."""
-    clean_dir = _normalize_workspace_dir(directory)
+    clean_dir = validate_pikpak_workspace_directory(directory)
     clean_share_id = str(share_id or "").strip()
     clean_share_url = str(share_url or "").strip()
     if not clean_share_id or not clean_share_url:

@@ -298,6 +298,54 @@ class YandexDiskCoreTests(unittest.TestCase):
         stream = client.resolve_hls_stream("https://disk.yandex.kz/d/AlbumKZ", path="/Season1/ep1.mkv")
         self.assertEqual(stream["url"], "https://streaming.disk.yandex.kz/hls/ep1.m3u8")
 
+class SubmitYandexShareDownloadJobTests(unittest.TestCase):
+    def test_submit_yandex_share_download_job_validates_directory_and_enqueues(self) -> None:
+        from types import SimpleNamespace
+        from tme3bot.application.pikpak_jobs import submit_yandex_share_download_job
+
+        dispatched = []
+        saved_ctx = {}
+
+        class _FakeStore:
+            def save_download_context(self, batch_id, ctx):
+                saved_ctx[batch_id] = ctx
+
+            def delete_download_context(self, batch_id):
+                saved_ctx.pop(batch_id, None)
+
+        class _FakeService:
+            store = _FakeStore()
+
+            def prepare_download_manifest(self, **kwargs):
+                return {
+                    "items": [{"file_id": "/a.mp4", "file_name": "a.mp4", "name": "a.mp4", "relative_dir": "root", "size": 10}],
+                    "empty_dirs": [],
+                    "context": {"share_id": kwargs["share_id"], "share_url": kwargs["share_url"]},
+                }
+
+        def _dispatch(context, worker, action, payload, require_enabled=True):
+            dispatched.append((worker, action, payload))
+            return {"ok": True, "tasks": [{"file_id": "/a.mp4"}]}
+
+        res = submit_yandex_share_download_job(
+            SimpleNamespace(control_plane=None),
+            actor=SimpleNamespace(profile="default"),
+            share_id="d:LtyYRGKho761fg",
+            share_url="https://disk.yandex.com/d/LtyYRGKho761fg",
+            selections=[{"id": "/a.mp4", "kind": "drive#file", "name": "a.mp4", "path": "/a.mp4", "size": 10}],
+            worker_name="bot.utama.naufix.space",
+            directory="/workspace/aria2",
+            include_share_root=True,
+            dispatch_fn=_dispatch,
+            service=_FakeService(),
+            run_inline=True,
+        )
+        self.assertTrue(res["accepted"])
+        self.assertEqual(res["directory"], "/workspace/aria2")
+        self.assertEqual(len(dispatched), 1)
+        self.assertEqual(dispatched[0][2]["provider"], "yandex")
+        self.assertEqual(dispatched[0][2]["directory"], "/workspace/aria2")
+
 
 if __name__ == "__main__":
     unittest.main()
