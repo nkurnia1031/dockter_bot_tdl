@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ExternalLink, KeyRound, Save, ShieldCheck, Trash2, Upload, X } from '@lucide/svelte';
+  import { ExternalLink, KeyRound, RotateCcw, Save, ShieldCheck, Trash2, Upload, X, ZoomIn, ZoomOut } from '@lucide/svelte';
   import { api, post, put, remove } from '$lib/api';
   import { isYandexShareHost } from '$lib/quick-download.svelte';
 
@@ -26,6 +26,14 @@
   let captchaUrlInput = $state('');
   let captchaUrlEdited = $state(false);
   let captchaSession = $state<CaptchaSession | null>(null);
+  let captchaZoom = $state(0.75);
+  const MIN_CAPTCHA_ZOOM = 0.4;
+  const MAX_CAPTCHA_ZOOM = 1.2;
+
+  function adjustCaptchaZoom(delta: number) {
+    const next = Math.round((captchaZoom + delta) * 100) / 100;
+    captchaZoom = Math.min(MAX_CAPTCHA_ZOOM, Math.max(MIN_CAPTCHA_ZOOM, next));
+  }
   let loading = $state(true);
   let saving = $state(false);
   let removing = $state(false);
@@ -264,7 +272,42 @@
         <p class="text-xs font-semibold">
           Selesaikan SmartCaptcha di bawah, lalu klik <b>Simpan Cookie dari Sesi Captcha</b>.
         </p>
-        <div class="flex items-center gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <div class="flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--panel)] px-1 py-0.5">
+            <button
+              type="button"
+              class="button !px-1.5 !py-0.5 text-xs"
+              onclick={() => adjustCaptchaZoom(-0.1)}
+              disabled={captchaZoom <= MIN_CAPTCHA_ZOOM}
+              aria-label="Zoom out iframe captcha"
+              title="Zoom out"
+            >
+              <ZoomOut size={13} />
+            </button>
+            <span class="min-w-[3rem] text-center font-mono text-[11px] font-semibold">
+              {Math.round(captchaZoom * 100)}%
+            </span>
+            <button
+              type="button"
+              class="button !px-1.5 !py-0.5 text-xs"
+              onclick={() => adjustCaptchaZoom(0.1)}
+              disabled={captchaZoom >= MAX_CAPTCHA_ZOOM}
+              aria-label="Zoom in iframe captcha"
+              title="Zoom in"
+            >
+              <ZoomIn size={13} />
+            </button>
+            <button
+              type="button"
+              class="button !px-1.5 !py-0.5 text-xs"
+              onclick={() => (captchaZoom = 1)}
+              disabled={captchaZoom === 1}
+              aria-label="Reset zoom iframe captcha"
+              title="Reset 100%"
+            >
+              <RotateCcw size={12} />
+            </button>
+          </div>
           <button
             type="button"
             class="button primary text-xs"
@@ -283,12 +326,15 @@
           </button>
         </div>
       </div>
-      <iframe
-        title="Yandex SmartCaptcha"
-        src={captchaSession.frame_url}
-        class="h-80 w-full rounded-lg border border-[var(--line)] bg-white"
-        sandbox="allow-forms allow-scripts"
-      ></iframe>
+      <div class="h-96 w-full overflow-auto rounded-lg border border-[var(--line)] bg-white">
+        <iframe
+          title="Yandex SmartCaptcha"
+          src={captchaSession.frame_url}
+          class="block border-0 bg-white"
+          style={`width: ${(100 / captchaZoom).toFixed(2)}%; height: ${(100 / captchaZoom).toFixed(2)}%; transform: scale(${captchaZoom}); transform-origin: top left;`}
+          sandbox="allow-forms allow-scripts"
+        ></iframe>
+      </div>
     </div>
   {/if}
 

@@ -327,9 +327,39 @@ class SubmitYandexShareDownloadJobTests(unittest.TestCase):
             dispatched.append((worker, action, payload))
             return {"ok": True, "tasks": [{"file_id": "/a.mp4"}]}
 
+        created_jobs = {}
+
+        class _FakeJobStore:
+            def __init__(self):
+                self._events = {}
+
+            def create(self, job):
+                created_jobs[job.id] = job
+                self._events[job.id] = []
+                return job
+
+            def get(self, job_id):
+                return created_jobs.get(job_id)
+
+            def list_events(self, job_id):
+                return list(self._events.get(job_id, []))
+
+            def append_event(self, event):
+                from dataclasses import replace
+
+                job = created_jobs[event.job_id]
+                job = replace(
+                    job,
+                    status=event.status,
+                    progress=event.progress if event.progress is not None else job.progress,
+                )
+                created_jobs[event.job_id] = job
+                self._events[event.job_id].append(event)
+                return job, event
+
         res = submit_yandex_share_download_job(
-            SimpleNamespace(control_plane=None),
-            actor=SimpleNamespace(profile="default"),
+            SimpleNamespace(control_plane=SimpleNamespace(jobs=_FakeJobStore())),
+            actor=SimpleNamespace(profile="default", telegram_user_id=12345),
             share_id="d:LtyYRGKho761fg",
             share_url="https://disk.yandex.com/d/LtyYRGKho761fg",
             selections=[{"id": "/a.mp4", "kind": "drive#file", "name": "a.mp4", "path": "/a.mp4", "size": 10}],
@@ -345,6 +375,8 @@ class SubmitYandexShareDownloadJobTests(unittest.TestCase):
         self.assertEqual(len(dispatched), 1)
         self.assertEqual(dispatched[0][2]["provider"], "yandex")
         self.assertEqual(dispatched[0][2]["directory"], "/workspace/aria2")
+        self.assertIn(res["job_id"], created_jobs)
+        self.assertEqual(created_jobs[res["job_id"]].actor_user_id, 12345)
 
 
 if __name__ == "__main__":

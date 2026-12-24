@@ -1111,7 +1111,8 @@ def submit_yandex_share_download_job(
             Job(
                 id=job_id,
                 kind="pikpak_download",
-                profile=getattr(actor, "profile", "default") or "default",
+                profile=str(getattr(actor, "profile", "default") or "default"),
+                actor_user_id=int(getattr(actor, "telegram_user_id", 0) or 0),
                 worker=worker_name,
                 status=JobStatus.QUEUED,
                 payload=job_payload,
