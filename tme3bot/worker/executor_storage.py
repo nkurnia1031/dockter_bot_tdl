@@ -5830,26 +5830,119 @@ class StorageExecutorMixin:
             getattr(self.config, "rclone_config_path", "/data/.config/rclone.conf")
         ).resolve()
 
+        import os as _os
+        from contextlib import contextmanager as _contextmanager
+        from tme3bot.tdl import SubprocessRunner as _SubprocessRunner, TDLTransferStalledError as _TDLTransferStalledError
+
+        try:
+            transfer_stall_timeout = max(
+                30,
+                int(
+                    _os.environ.get("RCLONE_TRANSFER_STALL_TIMEOUT_SECONDS")
+                    or getattr(self.config, "rclone_transfer_stall_timeout_seconds", 180)
+                    or 180
+                ),
+            )
+        except (TypeError, ValueError):
+            transfer_stall_timeout = 180
+
         runner = RcloneRunner(
             log_callback=self._append_job_log,
             command_callback=self._command_callback(runtime="rclone_storage"),
             stall_timeout_seconds=getattr(self.config, "job_stall_timeout_seconds", 600),
             cancel_check=lambda: self._storage_download_cancelled(job_id),
         )
+
+        class _ParallelRcloneRunnerController:
+            def __init__(self, primary: RcloneRunner) -> None:
+                self.primary = primary
+                self._ctrl_lock = threading.Lock()
+                self._active_runners: dict[int, Any] = {}
+                self._paused_owner: str | None = None
+                self._is_paused = False
+
+            @_contextmanager
+            def acquire_sub_runner(self):
+                # Reuse mocked runners in unit tests; create isolated SubprocessRunner
+                # instances in production so parallel destination clouds never collide.
+                if type(self.primary.runner) is _SubprocessRunner:
+                    sub = _SubprocessRunner()
+                else:
+                    sub = self.primary.runner
+                with self._ctrl_lock:
+                    self._active_runners[id(sub)] = sub
+                    if self._is_paused:
+                        try:
+                            sub.pause_current(owner_job_id=self._paused_owner)
+                        except Exception:
+                            pass
+                try:
+                    yield sub
+                finally:
+                    with self._ctrl_lock:
+                        self._active_runners.pop(id(sub), None)
+
+            def cancel_current(self, owner_job_id: str | None = None) -> bool:
+                with self._ctrl_lock:
+                    targets = list(self._active_runners.values())
+                cancelled = self.primary.cancel_current(owner_job_id=owner_job_id)
+                for sub in targets:
+                    if sub is self.primary.runner:
+                        continue
+                    try:
+                        cancelled = bool(sub.cancel_current(owner_job_id=owner_job_id)) or cancelled
+                    except Exception:
+                        pass
+                return cancelled
+
+            def pause_current(self, owner_job_id: str | None = None) -> bool:
+                with self._ctrl_lock:
+                    self._is_paused = True
+                    self._paused_owner = owner_job_id
+                    targets = list(self._active_runners.values())
+                paused = self.primary.pause_current(owner_job_id=owner_job_id)
+                for sub in targets:
+                    if sub is self.primary.runner:
+                        continue
+                    try:
+                        paused = bool(sub.pause_current(owner_job_id=owner_job_id)) or paused
+                    except Exception:
+                        pass
+                return paused
+
+            def resume_current(self, owner_job_id: str | None = None) -> bool:
+                with self._ctrl_lock:
+                    self._is_paused = False
+                    self._paused_owner = None
+                    targets = list(self._active_runners.values())
+                resumed = self.primary.resume_current(owner_job_id=owner_job_id)
+                for sub in targets:
+                    if sub is self.primary.runner:
+                        continue
+                    try:
+                        resumed = bool(sub.resume_current(owner_job_id=owner_job_id)) or resumed
+                    except Exception:
+                        pass
+                return resumed
+
+        runner_controller = _ParallelRcloneRunnerController(runner)
         with self._lock:
-            self._rclone_runners[job_id] = runner
+            self._rclone_runners[job_id] = runner_controller
 
         cancel_fn = lambda: self._storage_download_cancelled(job_id)
         append_log_fn = self._append_job_log
 
         class _LiveRcloneAdapter:
             def __init__(self) -> None:
-                self._progress_callback: Callable[[dict[str, Any]], None] | None = None
+                self._progress_local = threading.local()
                 self._storage_download_cancelled_fn = cancel_fn
                 self._append_log_fn = append_log_fn
 
             def set_progress_callback(self, cb: Callable[[dict[str, Any]], None] | None) -> None:
-                self._progress_callback = cb
+                self._progress_local.callback = cb
+
+            def _get_progress_callback(self) -> Callable[[dict[str, Any]], None] | None:
+                return getattr(self._progress_local, "callback", None)
 
             @staticmethod
             def _extract_error_detail(res_or_exc: Any, secrets: tuple[str, ...] = ()) -> str:
@@ -5903,7 +5996,7 @@ class StorageExecutorMixin:
             def _is_tor_fallback_eligible(detail: str, code: str) -> bool:
                 import re as _re
 
-                if code == RCLONE_RATE_LIMITED_CODE:
+                if code in {RCLONE_RATE_LIMITED_CODE, "RCLONE_TRANSFER_STALLED"}:
                     return True
                 lowered = detail.lower()
                 if _re.search(r"\b(?:http\s+429|429\s+too\s+many|unexpected\s+eof|\beof)\b", lowered):
@@ -5920,6 +6013,11 @@ class StorageExecutorMixin:
                     "timed out",
                     "temporary failure",
                     "tls handshake",
+                    "stalled",
+                    "macet",
+                    "0 b/s",
+                    "kecepatan 0",
+                    "no byte progress",
                 )
                 return any(m in lowered for m in markers)
 
@@ -5951,7 +6049,7 @@ class StorageExecutorMixin:
                         effective_log = None
                     if with_transfer_progress:
                         output_cb = RcloneRunner._transfer_log_callback(
-                            self._progress_callback,
+                            self._get_progress_callback(),
                             file_name=file_name,
                             file_size=file_size,
                             log_callback=effective_log,
@@ -5967,13 +6065,23 @@ class StorageExecutorMixin:
                     if env is not None:
                         run_kwargs["env"] = env
                     try:
-                        res = runner.runner.run(cmd, **run_kwargs)
+                        with runner_controller.acquire_sub_runner() as active_sub_runner:
+                            if with_transfer_progress and transfer_stall_timeout > 0 and isinstance(active_sub_runner, _SubprocessRunner):
+                                run_kwargs["transfer_stall_timeout_seconds"] = transfer_stall_timeout
+                            res = active_sub_runner.run(cmd, **run_kwargs)
+                    except _TDLTransferStalledError as exc:
+                        stall_detail = (
+                            f"Transfer rclone macet (kecepatan 0 B/s tanpa progres selama "
+                            f"{transfer_stall_timeout} detik)"
+                        )
+                        return None, False, stall_detail, "RCLONE_TRANSFER_STALLED", exc
                     except TDLCommandError as exc:
                         err_code = runner._upload_error_code(exc, default="RCLONE_ACCESS_FAILED")
                         return None, False, self._extract_error_detail(exc, secrets), err_code, exc
                     except (TDLStalledError, OSError) as exc:
                         fallback_detail = self._extract_error_detail(exc, secrets) or sanitize_text(str(exc), secrets)[:200]
-                        return None, False, fallback_detail, "RCLONE_ACCESS_FAILED", exc
+                        err_code = "RCLONE_TRANSFER_STALLED" if isinstance(exc, TDLStalledError) else "RCLONE_ACCESS_FAILED"
+                        return None, False, fallback_detail, err_code, exc
                     if res.returncode == 0:
                         return str(getattr(res, "stdout", "") or ""), False, "", "", None
                     if allow_not_found:
@@ -6051,9 +6159,15 @@ class StorageExecutorMixin:
                 return out or ""
 
             def _run_transfer(self, subargs: list[str], *, file_name: str, file_size: int | None = None) -> str:
+                extra_timeout_args: list[str] = []
+                if "--contimeout" not in subargs:
+                    extra_timeout_args.extend(["--contimeout", "60s"])
+                if "--timeout" not in subargs:
+                    extra_timeout_args.extend(["--timeout", "3m"])
                 cmd = [
                     "rclone",
                     *subargs,
+                    *extra_timeout_args,
                     "--stats",
                     "2s",
                     "--stats-log-level",
@@ -6388,5 +6502,5 @@ class StorageExecutorMixin:
             return executor.execute(job_id, payload)
         finally:
             with self._lock:
-                if self._rclone_runners.get(job_id) is runner:
+                if self._rclone_runners.get(job_id) is runner_controller:
                     self._rclone_runners.pop(job_id, None)

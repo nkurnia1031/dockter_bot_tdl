@@ -1410,6 +1410,165 @@ class StorageTransferTests(unittest.TestCase):
             resumed = [l for l in res_retry["legs"] if l.get("resumed_skipped")]
             self.assertEqual(len(resumed), len(completed_keys))
 
+    def test_rclone_json_zero_speed_stall_detection_in_subprocess_runner(self) -> None:
+        from tme3bot.tdl import CommandProgress, SubprocessRunner
+
+        class _FakeClock:
+            def __init__(self) -> None:
+                self.now = 100.0
+
+            def monotonic(self) -> float:
+                return self.now
+
+            def sleep(self, seconds: float) -> None:
+                self.now += seconds
+
+        clock = _FakeClock()
+        runner = SubprocessRunner(clock=clock)
+        runner._reset_transfer_tracking(started_monotonic=clock.monotonic())
+
+        clock.now = 110.0
+        line_progress = (
+            '{"level":"notice","stats":{"bytes":1048576,"speed":50000,'
+            '"transferring":[{"bytes":1048576,"name":"clip.7z.002","size":2097152,"speed":50000}]}}'
+        )
+        runner._record_transfer_progress(CommandProgress(line=line_progress, stream_name="stdout", updated_at=clock.now))
+        self.assertFalse(runner._is_transfer_stalled(180))
+
+        clock.now = 120.0
+        line_done_bytes = (
+            '{"level":"notice","stats":{"bytes":2097152,"speed":1e-166,'
+            '"transferring":[{"bytes":2097152,"name":"clip.7z.002","size":2097152,"speed":0}]}}'
+        )
+        runner._record_transfer_progress(CommandProgress(line=line_done_bytes, stream_name="stdout", updated_at=clock.now))
+        clock.now = 305.0
+        runner._record_transfer_progress(CommandProgress(line=line_done_bytes, stream_name="stdout", updated_at=clock.now))
+        self.assertTrue(runner._is_transfer_stalled(180))
+
+    def test_rclone_transfer_zero_speed_stall_falls_back_to_tts_tor(self) -> None:
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tme3bot.tdl import TDLTransferStalledError
+        from tme3bot.worker.executor_storage import StorageExecutorMixin
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            cfg = ws / "rclone.conf"
+            cfg.write_text("[gdrive1]\ntype = drive\n[terabox]\ntype = terabox\n", encoding="utf-8")
+            seen_calls: list[tuple[list[str], dict[str, object]]] = []
+            logged: list[str] = []
+
+            def fake_run(self_runner, cmd, **kwargs):
+                if cmd[1:3] == ["lsjson", "--stat"]:
+                    return SimpleNamespace(returncode=3, stdout="", stderr="directory not found")
+                if cmd[1] == "lsjson":
+                    return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+                if cmd[1] == "copyto":
+                    seen_calls.append((list(cmd), dict(kwargs)))
+                    if kwargs.get("env") is None:
+                        raise TDLTransferStalledError(cmd, 1, "", "", 180, 487800011)
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            dummy = SimpleNamespace(
+                config=SimpleNamespace(
+                    utility_workspace_root=str(ws),
+                    rclone_config_path=str(cfg),
+                    job_stall_timeout_seconds=600,
+                ),
+                _lock=threading.RLock(),
+                _rclone_runners={},
+                _append_job_log=lambda line: logged.append(str(line)),
+                _command_callback=lambda **kw: None,
+                _storage_download_cancelled=lambda jid: False,
+                publisher=SimpleNamespace(emit=lambda *a, **kw: None),
+                profile_manager=SimpleNamespace(list_profiles=lambda: []),
+            )
+            tor_target = SimpleNamespace(host="tts-1", proxy_port=8118, token="tok123")
+            payload = {
+                "mode": "copy",
+                "source": {"kind": "rclone", "remote": "gdrive1", "path": "src", "label": "gdrive1:/src"},
+                "items": [{"path": "src/file.7z.002", "name": "file.7z.002", "size": 100, "is_dir": False}],
+                "destinations": [{"kind": "rclone", "remote": "terabox", "path": "dst", "label": "terabox:/dst"}],
+                "routes": [
+                    {
+                        "destination_id": "dest-tb",
+                        "method": "worker_relay",
+                        "destination": {"kind": "rclone", "remote": "terabox", "path": "dst", "label": "terabox:/dst"},
+                    }
+                ],
+            }
+            with (
+                patch("tme3bot.tdl.SubprocessRunner.run", new=fake_run),
+                patch("tme3bot.worker.executor_storage.RcloneRunner._ready_tor_proxy_targets", return_value=([tor_target], ["tts-1"])),
+                patch(
+                    "tme3bot.worker.executor_storage.RcloneRunner._build_tor_proxy_env",
+                    return_value={"HTTP_PROXY": "http://aria2:tok123@tts-1:8118", "HTTPS_PROXY": "http://aria2:tok123@tts-1:8118"},
+                ),
+            ):
+                result = StorageExecutorMixin._storage_transfer(dummy, {"job_id": "job-stall-tor", "payload": payload})
+
+            self.assertEqual(result["outcome"], "succeeded")
+            self.assertEqual(len(seen_calls), 2)
+            direct_cmd, direct_kwargs = seen_calls[0]
+            tor_cmd, tor_kwargs = seen_calls[1]
+            self.assertIn("--contimeout", direct_cmd)
+            self.assertIn("--timeout", direct_cmd)
+            self.assertGreaterEqual(int(direct_kwargs.get("transfer_stall_timeout_seconds") or 0), 30)
+            self.assertIsNone(direct_kwargs.get("env"))
+            self.assertIsNotNone(tor_kwargs.get("env"))
+            self.assertTrue(any("Fallback via Tor tts-1:8118 berhasil" in line for line in logged))
+
+    def test_multi_service_destinations_execute_in_parallel(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            barrier = threading.Barrier(2, timeout=3.0)
+            started_remotes: list[str] = []
+            lock = threading.Lock()
+
+            class _ParallelFakeRclone:
+                def list_files(self, remote, path, *, recursive=True, allow_missing=False):
+                    return []
+
+                def stat_file(self, remote, path):
+                    if remote == "src_cloud":
+                        return {"path": path, "name": "demo.bin", "size": 100, "is_dir": False}
+                    return None
+
+                def copy_relay(self, src_remote, src_path, dst_remote, dst_path):
+                    with lock:
+                        started_remotes.append(dst_remote)
+                    barrier.wait()
+
+            executor = StorageTransferExecutor(
+                workspace_root=ws,
+                rclone=_ParallelFakeRclone(),
+            )
+            payload = {
+                "mode": "copy",
+                "source": {"kind": "rclone", "remote": "src_cloud", "path": "in", "label": "src_cloud:/in"},
+                "items": [{"path": "in/demo.bin", "name": "demo.bin", "size": 100, "is_dir": False}],
+                "routes": [
+                    {
+                        "destination_id": "d1",
+                        "method": "worker_relay",
+                        "destination": {"kind": "rclone", "remote": "gdrive", "path": "out", "label": "gdrive:/out"},
+                    },
+                    {
+                        "destination_id": "d2",
+                        "method": "worker_relay",
+                        "destination": {"kind": "rclone", "remote": "terabox", "path": "out", "label": "terabox:/out"},
+                    },
+                ],
+            }
+            res = executor.execute("job-par-1", payload)
+            self.assertEqual(res["outcome"], "succeeded")
+            self.assertEqual(len(res["legs"]), 2)
+            self.assertEqual(set(started_remotes), {"gdrive", "terabox"})
+
 
 if __name__ == "__main__":
     unittest.main()

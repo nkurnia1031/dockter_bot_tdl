@@ -350,6 +350,29 @@ class SubprocessRunner:
             else (f"file:{progress.file_name}" if progress.file_name else "__default__")
         )
         transferred_bytes = progress.transferred_bytes
+        if transferred_bytes is None and progress.line.startswith("{"):
+            try:
+                raw_obj = json.loads(progress.line)
+            except (TypeError, ValueError):
+                raw_obj = None
+            if isinstance(raw_obj, dict) and isinstance(raw_obj.get("stats"), dict):
+                stats = raw_obj["stats"]
+                raw_bytes = stats.get("bytes")
+                active_list = stats.get("transferring")
+                if (
+                    isinstance(active_list, list)
+                    and active_list
+                    and isinstance(active_list[0], dict)
+                ):
+                    active_name = str(active_list[0].get("name") or "").strip()
+                    if active_name:
+                        item_key = f"rclone:{active_name}"
+                    if active_list[0].get("bytes") is not None:
+                        raw_bytes = active_list[0].get("bytes")
+                elif item_key == "__default__":
+                    item_key = "rclone:__global__"
+                if isinstance(raw_bytes, (int, float)) and not isinstance(raw_bytes, bool):
+                    transferred_bytes = max(0, int(raw_bytes))
         with self._lock:
             if is_terminal:
                 if transferred_bytes is not None:
