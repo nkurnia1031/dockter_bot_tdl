@@ -1423,8 +1423,11 @@ class StorageTransferTests(unittest.TestCase):
             def sleep(self, seconds: float) -> None:
                 self.now += seconds
 
+        from tme3bot.rclone import RcloneRunner
+
         clock = _FakeClock()
         runner = SubprocessRunner(clock=clock)
+        runner._transfer_bytes_parser = RcloneRunner._parse_json_transfer_bytes
         runner._reset_transfer_tracking(started_monotonic=clock.monotonic())
 
         clock.now = 110.0
@@ -1515,7 +1518,9 @@ class StorageTransferTests(unittest.TestCase):
             tor_cmd, tor_kwargs = seen_calls[1]
             self.assertIn("--contimeout", direct_cmd)
             self.assertIn("--timeout", direct_cmd)
+            self.assertIn("180s", direct_cmd)
             self.assertGreaterEqual(int(direct_kwargs.get("transfer_stall_timeout_seconds") or 0), 30)
+            self.assertIsNotNone(direct_kwargs.get("transfer_bytes_parser"))
             self.assertIsNone(direct_kwargs.get("env"))
             self.assertIsNotNone(tor_kwargs.get("env"))
             self.assertTrue(any("Fallback via Tor tts-1:8118 berhasil" in line for line in logged))
@@ -1568,6 +1573,66 @@ class StorageTransferTests(unittest.TestCase):
             self.assertEqual(res["outcome"], "succeeded")
             self.assertEqual(len(res["legs"]), 2)
             self.assertEqual(set(started_remotes), {"gdrive", "terabox"})
+
+    def test_provider_side_copy_skips_zero_speed_watchdog(self) -> None:
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tme3bot.worker.executor_storage import StorageExecutorMixin
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            cfg = ws / "rclone.conf"
+            cfg.write_text("[gdrive1]\ntype = drive\n[gdrive2]\ntype = drive\n", encoding="utf-8")
+            seen_calls: list[tuple[list[str], dict[str, object]]] = []
+
+            def fake_run(self_runner, cmd, **kwargs):
+                if cmd[1:3] == ["lsjson", "--stat"]:
+                    return SimpleNamespace(returncode=3, stdout="", stderr="directory not found")
+                if cmd[1] == "lsjson":
+                    return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+                if cmd[1] == "copyto":
+                    seen_calls.append((list(cmd), dict(kwargs)))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            dummy = SimpleNamespace(
+                config=SimpleNamespace(
+                    utility_workspace_root=str(ws),
+                    rclone_config_path=str(cfg),
+                    job_stall_timeout_seconds=600,
+                ),
+                _lock=threading.RLock(),
+                _rclone_runners={},
+                _append_job_log=lambda _line: None,
+                _command_callback=lambda **_kw: None,
+                _storage_download_cancelled=lambda _jid: False,
+                publisher=SimpleNamespace(emit=lambda *a, **kw: None),
+                profile_manager=SimpleNamespace(list_profiles=lambda: []),
+            )
+            payload = {
+                "mode": "copy",
+                "source": {"kind": "rclone", "remote": "gdrive1", "path": "src", "label": "gdrive1:/src"},
+                "items": [{"path": "src/big.7z", "name": "big.7z", "size": 500, "is_dir": False}],
+                "destinations": [{"kind": "rclone", "remote": "gdrive2", "path": "dst", "label": "gdrive2:/dst"}],
+                "routes": [
+                    {
+                        "destination_id": "dest-gd2",
+                        "method": "provider_side",
+                        "server_side_across_configs": True,
+                        "destination": {"kind": "rclone", "remote": "gdrive2", "path": "dst", "label": "gdrive2:/dst"},
+                    }
+                ],
+            }
+            with patch("tme3bot.tdl.SubprocessRunner.run", new=fake_run):
+                result = StorageExecutorMixin._storage_transfer(dummy, {"job_id": "job-server-side", "payload": payload})
+
+            self.assertEqual(result["outcome"], "succeeded")
+            self.assertEqual(len(seen_calls), 1)
+            cmd, kwargs = seen_calls[0]
+            self.assertNotIn("--timeout", cmd)
+            self.assertNotIn("transfer_stall_timeout_seconds", kwargs)
+            self.assertNotIn("transfer_bytes_parser", kwargs)
 
 
 if __name__ == "__main__":

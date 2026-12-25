@@ -333,6 +333,7 @@ class SubprocessRunner:
         self._last_transfer_progress_at: float | None = None
         self._last_transferred_bytes = 0
         self._transferred_by_item: dict[str, int] = {}
+        self._transfer_bytes_parser: Callable[[str], tuple[str, int] | None] | None = None
 
     def _reset_transfer_tracking(self, started_monotonic: float | None = None) -> None:
         now = self._clock.monotonic() if started_monotonic is None else started_monotonic
@@ -350,29 +351,17 @@ class SubprocessRunner:
             else (f"file:{progress.file_name}" if progress.file_name else "__default__")
         )
         transferred_bytes = progress.transferred_bytes
-        if transferred_bytes is None and progress.line.startswith("{"):
+        parser = self._transfer_bytes_parser
+        if transferred_bytes is None and callable(parser):
             try:
-                raw_obj = json.loads(progress.line)
-            except (TypeError, ValueError):
-                raw_obj = None
-            if isinstance(raw_obj, dict) and isinstance(raw_obj.get("stats"), dict):
-                stats = raw_obj["stats"]
-                raw_bytes = stats.get("bytes")
-                active_list = stats.get("transferring")
-                if (
-                    isinstance(active_list, list)
-                    and active_list
-                    and isinstance(active_list[0], dict)
-                ):
-                    active_name = str(active_list[0].get("name") or "").strip()
-                    if active_name:
-                        item_key = f"rclone:{active_name}"
-                    if active_list[0].get("bytes") is not None:
-                        raw_bytes = active_list[0].get("bytes")
-                elif item_key == "__default__":
-                    item_key = "rclone:__global__"
-                if isinstance(raw_bytes, (int, float)) and not isinstance(raw_bytes, bool):
-                    transferred_bytes = max(0, int(raw_bytes))
+                parsed = parser(progress.line)
+            except Exception:
+                parsed = None
+            if parsed is not None:
+                parsed_key, parsed_bytes = parsed
+                if parsed_key:
+                    item_key = str(parsed_key)
+                transferred_bytes = max(0, int(parsed_bytes))
         with self._lock:
             if is_terminal:
                 if transferred_bytes is not None:
@@ -421,6 +410,7 @@ class SubprocessRunner:
         quiet_output: bool = False,
         output_filter: OutputFilter | None = None,
         transfer_stall_timeout_seconds: int = 0,
+        transfer_bytes_parser: Callable[[str], tuple[str, int] | None] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         command_owner = str(getattr(command_callback, "job_id", "") or "") or None
         with self._pause_condition:
@@ -481,6 +471,7 @@ class SubprocessRunner:
                 self._current_owner = command_owner
                 self._last_output_at = started_at
                 self._last_progress_signature = None
+                self._transfer_bytes_parser = transfer_bytes_parser
                 self._reset_transfer_tracking(started_monotonic)
         except OSError as exc:
             self._emit_raw_output(
@@ -591,6 +582,7 @@ class SubprocessRunner:
                     self._last_transfer_progress_at = None
                     self._last_transferred_bytes = 0
                     self._transferred_by_item = {}
+                    self._transfer_bytes_parser = None
                     self._paused = False
                     self._pause_requested = False
                     self._pause_owner = None

@@ -622,6 +622,24 @@ class RcloneRunner:
         }
 
     @staticmethod
+    def _parse_json_transfer_bytes(line: str) -> tuple[str, int] | None:
+        if not line or not line.startswith("{"):
+            return None
+        try:
+            raw_obj = json.loads(line)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(raw_obj, dict):
+            return None
+        stats = raw_obj.get("stats")
+        if not isinstance(stats, dict):
+            return None
+        raw_bytes = stats.get("bytes")
+        if isinstance(raw_bytes, (int, float)) and not isinstance(raw_bytes, bool):
+            return ("rclone:__total__", max(0, int(raw_bytes)))
+        return None
+
+    @staticmethod
     def _transfer_log_callback(
         callback: Callable[[dict[str, object]], None] | None,
         *,

@@ -5853,29 +5853,40 @@ class StorageExecutorMixin:
             cancel_check=lambda: self._storage_download_cancelled(job_id),
         )
 
+        RCLONE_TRANSFER_STALLED_CODE = "RCLONE_TRANSFER_STALLED"
+
         class _ParallelRcloneRunnerController:
-            def __init__(self, primary: RcloneRunner) -> None:
+            def __init__(self, primary: RcloneRunner, cancel_check: Callable[[], bool]) -> None:
                 self.primary = primary
+                self._cancel_check = cancel_check
                 self._ctrl_lock = threading.Lock()
+                self._pause_cond = threading.Condition(self._ctrl_lock)
                 self._active_runners: dict[int, Any] = {}
-                self._paused_owner: str | None = None
                 self._is_paused = False
+
+            def _broadcast(self, method_name: str, owner_job_id: str | None) -> bool:
+                with self._ctrl_lock:
+                    targets = list(self._active_runners.values())
+                result = bool(getattr(self.primary, method_name)(owner_job_id=owner_job_id))
+                for sub in targets:
+                    if sub is self.primary.runner:
+                        continue
+                    try:
+                        result = bool(getattr(sub, method_name)(owner_job_id=owner_job_id)) or result
+                    except Exception:
+                        pass
+                return result
 
             @_contextmanager
             def acquire_sub_runner(self):
-                # Reuse mocked runners in unit tests; create isolated SubprocessRunner
-                # instances in production so parallel destination clouds never collide.
-                if type(self.primary.runner) is _SubprocessRunner:
-                    sub = _SubprocessRunner()
-                else:
-                    sub = self.primary.runner
-                with self._ctrl_lock:
+                # Block newly starting legs while paused so they don't bypass pause state.
+                with self._pause_cond:
+                    while self._is_paused and not self._cancel_check():
+                        self._pause_cond.wait(timeout=0.5)
+                    # Reuse mocked runners in unit tests; create isolated SubprocessRunner
+                    # instances in production so parallel destination clouds never collide.
+                    sub = _SubprocessRunner() if type(self.primary.runner) is _SubprocessRunner else self.primary.runner
                     self._active_runners[id(sub)] = sub
-                    if self._is_paused:
-                        try:
-                            sub.pause_current(owner_job_id=self._paused_owner)
-                        except Exception:
-                            pass
                 try:
                     yield sub
                 finally:
@@ -5883,49 +5894,23 @@ class StorageExecutorMixin:
                         self._active_runners.pop(id(sub), None)
 
             def cancel_current(self, owner_job_id: str | None = None) -> bool:
-                with self._ctrl_lock:
-                    targets = list(self._active_runners.values())
-                cancelled = self.primary.cancel_current(owner_job_id=owner_job_id)
-                for sub in targets:
-                    if sub is self.primary.runner:
-                        continue
-                    try:
-                        cancelled = bool(sub.cancel_current(owner_job_id=owner_job_id)) or cancelled
-                    except Exception:
-                        pass
-                return cancelled
+                with self._pause_cond:
+                    self._is_paused = False
+                    self._pause_cond.notify_all()
+                return self._broadcast("cancel_current", owner_job_id)
 
             def pause_current(self, owner_job_id: str | None = None) -> bool:
-                with self._ctrl_lock:
+                with self._pause_cond:
                     self._is_paused = True
-                    self._paused_owner = owner_job_id
-                    targets = list(self._active_runners.values())
-                paused = self.primary.pause_current(owner_job_id=owner_job_id)
-                for sub in targets:
-                    if sub is self.primary.runner:
-                        continue
-                    try:
-                        paused = bool(sub.pause_current(owner_job_id=owner_job_id)) or paused
-                    except Exception:
-                        pass
-                return paused
+                return self._broadcast("pause_current", owner_job_id)
 
             def resume_current(self, owner_job_id: str | None = None) -> bool:
-                with self._ctrl_lock:
+                with self._pause_cond:
                     self._is_paused = False
-                    self._paused_owner = None
-                    targets = list(self._active_runners.values())
-                resumed = self.primary.resume_current(owner_job_id=owner_job_id)
-                for sub in targets:
-                    if sub is self.primary.runner:
-                        continue
-                    try:
-                        resumed = bool(sub.resume_current(owner_job_id=owner_job_id)) or resumed
-                    except Exception:
-                        pass
-                return resumed
+                    self._pause_cond.notify_all()
+                return self._broadcast("resume_current", owner_job_id)
 
-        runner_controller = _ParallelRcloneRunnerController(runner)
+        runner_controller = _ParallelRcloneRunnerController(runner, lambda: self._storage_download_cancelled(job_id))
         with self._lock:
             self._rclone_runners[job_id] = runner_controller
 
@@ -5996,7 +5981,7 @@ class StorageExecutorMixin:
             def _is_tor_fallback_eligible(detail: str, code: str) -> bool:
                 import re as _re
 
-                if code in {RCLONE_RATE_LIMITED_CODE, "RCLONE_TRANSFER_STALLED"}:
+                if code in {RCLONE_RATE_LIMITED_CODE, RCLONE_TRANSFER_STALLED_CODE}:
                     return True
                 lowered = detail.lower()
                 if _re.search(r"\b(?:http\s+429|429\s+too\s+many|unexpected\s+eof|\beof)\b", lowered):
@@ -6028,6 +6013,7 @@ class StorageExecutorMixin:
                 label: str,
                 allow_not_found: bool = False,
                 with_transfer_progress: bool = False,
+                enable_zero_speed_watchdog: bool = False,
                 file_name: str = "",
                 file_size: int | None = None,
             ) -> str | None:
@@ -6066,21 +6052,26 @@ class StorageExecutorMixin:
                         run_kwargs["env"] = env
                     try:
                         with runner_controller.acquire_sub_runner() as active_sub_runner:
-                            if with_transfer_progress and transfer_stall_timeout > 0 and isinstance(active_sub_runner, _SubprocessRunner):
+                            if (
+                                enable_zero_speed_watchdog
+                                and transfer_stall_timeout > 0
+                                and isinstance(active_sub_runner, _SubprocessRunner)
+                            ):
                                 run_kwargs["transfer_stall_timeout_seconds"] = transfer_stall_timeout
+                                run_kwargs["transfer_bytes_parser"] = RcloneRunner._parse_json_transfer_bytes
                             res = active_sub_runner.run(cmd, **run_kwargs)
                     except _TDLTransferStalledError as exc:
                         stall_detail = (
                             f"Transfer rclone macet (kecepatan 0 B/s tanpa progres selama "
                             f"{transfer_stall_timeout} detik)"
                         )
-                        return None, False, stall_detail, "RCLONE_TRANSFER_STALLED", exc
+                        return None, False, stall_detail, RCLONE_TRANSFER_STALLED_CODE, exc
                     except TDLCommandError as exc:
                         err_code = runner._upload_error_code(exc, default="RCLONE_ACCESS_FAILED")
                         return None, False, self._extract_error_detail(exc, secrets), err_code, exc
                     except (TDLStalledError, OSError) as exc:
                         fallback_detail = self._extract_error_detail(exc, secrets) or sanitize_text(str(exc), secrets)[:200]
-                        err_code = "RCLONE_TRANSFER_STALLED" if isinstance(exc, TDLStalledError) else "RCLONE_ACCESS_FAILED"
+                        err_code = RCLONE_TRANSFER_STALLED_CODE if isinstance(exc, TDLStalledError) else "RCLONE_ACCESS_FAILED"
                         return None, False, fallback_detail, err_code, exc
                     if res.returncode == 0:
                         return str(getattr(res, "stdout", "") or ""), False, "", "", None
@@ -6158,12 +6149,19 @@ class StorageExecutorMixin:
                 out = self._run_with_tor_fallback(cmd, label=subargs[0] if subargs else "rclone")
                 return out or ""
 
-            def _run_transfer(self, subargs: list[str], *, file_name: str, file_size: int | None = None) -> str:
+            def _run_transfer(
+                self,
+                subargs: list[str],
+                *,
+                file_name: str,
+                file_size: int | None = None,
+                enable_zero_speed_watchdog: bool = True,
+            ) -> str:
                 extra_timeout_args: list[str] = []
                 if "--contimeout" not in subargs:
                     extra_timeout_args.extend(["--contimeout", "60s"])
-                if "--timeout" not in subargs:
-                    extra_timeout_args.extend(["--timeout", "3m"])
+                if enable_zero_speed_watchdog and "--timeout" not in subargs:
+                    extra_timeout_args.extend(["--timeout", f"{transfer_stall_timeout}s"])
                 cmd = [
                     "rclone",
                     *subargs,
@@ -6180,6 +6178,7 @@ class StorageExecutorMixin:
                     cmd,
                     label=file_name or "transfer",
                     with_transfer_progress=True,
+                    enable_zero_speed_watchdog=enable_zero_speed_watchdog,
                     file_name=file_name,
                     file_size=file_size,
                 )
@@ -6261,7 +6260,7 @@ class StorageExecutorMixin:
                 args = ["copyto", f"{src_remote}:{src_path}", f"{dst_remote}:{dst_path}"]
                 if across_configs:
                     args.append("--server-side-across-configs")
-                self._run_transfer(args, file_name=Path(src_path).name)
+                self._run_transfer(args, file_name=Path(src_path).name, enable_zero_speed_watchdog=False)
 
             def copy_relay(
                 self,

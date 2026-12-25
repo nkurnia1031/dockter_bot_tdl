@@ -1059,28 +1059,59 @@ class StorageTransferExecutor:
         service_groups = list(service_groups_map.values())
         use_parallel = len(service_groups) > 1 and len(files) > 0
         max_parallel_workers = min(len(service_groups), 4) if use_parallel else 1
+        source_kind = str((payload.get("source") or {}).get("kind") or "").strip().lower()
+        needs_staging = source_kind == "telegram" or (
+            source_kind == "rclone"
+            and any(str(r["destination"].get("kind") or "").lower() == "telegram" for r in routes)
+        )
         if use_parallel:
+            mode_note = "per-file (staging aman disk)" if needs_staging else "lintas file"
             self._log(
                 f"[TRANSFER] Multi-layanan ({len(service_groups)} cloud/layanan tujuan): "
-                f"menjalankan paralel (maks {max_parallel_workers} bersamaan)."
+                f"menjalankan paralel {mode_note} (maks {max_parallel_workers} bersamaan)."
             )
 
-        state_lock = threading.RLock()
-        leg_counter = [0]
-        completed_bytes_box = [completed_bytes]
-        interrupted_box = [interrupted]
-        in_flight_bytes: dict[str, int] = {}
-        file_legs_by_source: dict[str, list[dict[str, Any]]] = {f.source_key: [] for f in files}
-        file_remaining_routes: dict[str, int] = {f.source_key: len(routes) for f in files}
+        class _TransferRunState:
+            def __init__(self) -> None:
+                self.lock = threading.RLock()
+                self.leg_counter = 0
+                self.completed_bytes = completed_bytes
+                self.interrupted = interrupted
+                self.in_flight_bytes: dict[str, int] = {}
+                self.file_legs: dict[str, list[dict[str, Any]]] = {f.source_key: [] for f in files}
+                self.file_remaining: dict[str, int] = {f.source_key: len(routes) for f in files}
+
+            def aggregate_bytes(self) -> int:
+                return self.completed_bytes + sum(self.in_flight_bytes.values())
+
+        state = _TransferRunState()
+
+        def _make_cancelled_leg(file: _ExpandedFile, route: dict[str, Any]) -> dict[str, Any]:
+            dest_id = route["destination_id"]
+            return {
+                "leg_key": f"{file.source_key}::{dest_id}",
+                "source_key": file.source_key,
+                "source_name": file.name,
+                "relative_path": file.relative_path,
+                "size": file.size,
+                "destination_id": dest_id,
+                "destination_label": route["destination"]["label"],
+                "method": route["method"],
+                "fallback_used": False,
+                "collision": "none",
+                "resolved_path": "",
+                "status": "pending",
+                "error": "Dibatalkan sebelum selesai.",
+            }
 
         def _finalize_file_if_ready(file: _ExpandedFile) -> None:
-            with state_lock:
-                remaining = file_remaining_routes.get(file.source_key, 0) - 1
-                file_remaining_routes[file.source_key] = remaining
+            with state.lock:
+                remaining = state.file_remaining.get(file.source_key, 0) - 1
+                state.file_remaining[file.source_key] = remaining
                 if remaining != 0:
                     return
-                f_legs = list(file_legs_by_source.get(file.source_key, []))
-                is_interrupted = interrupted_box[0]
+                f_legs = list(state.file_legs.get(file.source_key, []))
+                is_interrupted = state.interrupted
 
             staged_file = staged_cache.pop(file.source_key, None)
             if staged_file is not None and staged_file.exists():
@@ -1108,7 +1139,7 @@ class StorageTransferExecutor:
                         "error": "Sumber dipertahankan karena sebagian tujuan gagal atau ambigu.",
                     }
                     self._log(f"[MOVE] Sumber dipertahankan: {file.relative_path} (sebagian tujuan gagal)")
-                with state_lock:
+                with state.lock:
                     source_cleanup.append(cleanup_rec)
                     self._emit(
                         files,
@@ -1118,38 +1149,24 @@ class StorageTransferExecutor:
                         phase="cleanup",
                         message=f"[MOVE] Membersihkan sumber {file.name} ({cleanup_rec['status']})",
                         total_bytes=total_bytes,
-                        completed_bytes=completed_bytes_box[0],
+                        completed_bytes=state.completed_bytes,
                     )
 
         def _run_single_leg(file: _ExpandedFile, route: dict[str, Any]) -> None:
             dest_id = route["destination_id"]
             dest_label = str(route["destination"]["label"])
             leg_key = f"{file.source_key}::{dest_id}"
-            with state_lock:
-                leg_counter[0] += 1
-                my_idx = leg_counter[0]
+            with state.lock:
+                state.leg_counter += 1
+                my_idx = state.leg_counter
 
             if self.is_cancelled():
-                with state_lock:
-                    interrupted_box[0] = True
+                with state.lock:
+                    state.interrupted = True
                     if leg_key not in completed_leg_keys:
-                        leg = {
-                            "leg_key": leg_key,
-                            "source_key": file.source_key,
-                            "source_name": file.name,
-                            "relative_path": file.relative_path,
-                            "size": file.size,
-                            "destination_id": dest_id,
-                            "destination_label": dest_label,
-                            "method": route["method"],
-                            "fallback_used": False,
-                            "collision": "none",
-                            "resolved_path": "",
-                            "status": "pending",
-                            "error": "Dibatalkan sebelum selesai.",
-                        }
+                        leg = _make_cancelled_leg(file, route)
                         legs.append(leg)
-                        file_legs_by_source[file.source_key].append(leg)
+                        state.file_legs[file.source_key].append(leg)
                 _finalize_file_if_ready(file)
                 return
 
@@ -1190,8 +1207,7 @@ class StorageTransferExecutor:
                     f"[{my_idx}/{total_legs}] MULAI ({method_label}) "
                     f"{file.relative_path} ({_fmt_bytes(file.size)}) -> {dest_label}"
                 )
-                with state_lock:
-                    agg_bytes = completed_bytes_box[0] + sum(in_flight_bytes.values())
+                with state.lock:
                     self._emit(
                         files,
                         routes,
@@ -1208,7 +1224,7 @@ class StorageTransferExecutor:
                             "percent": 0.0,
                         },
                         total_bytes=total_bytes,
-                        completed_bytes=agg_bytes,
+                        completed_bytes=state.aggregate_bytes(),
                     )
                 last_emit = [0.0]
 
@@ -1233,9 +1249,9 @@ class StorageTransferExecutor:
                     eta = stats.get("eta_seconds")
                     if eta is None:
                         eta = stats.get("batch_eta_seconds")
-                    with state_lock:
-                        in_flight_bytes[_lkey] = min(cur_b, _fsize) if _fsize > 0 else cur_b
-                        agg = completed_bytes_box[0] + sum(in_flight_bytes.values())
+                    with state.lock:
+                        state.in_flight_bytes[_lkey] = min(cur_b, _fsize) if _fsize > 0 else cur_b
+                        agg = state.aggregate_bytes()
                         self._emit(
                             files,
                             routes,
@@ -1269,8 +1285,8 @@ class StorageTransferExecutor:
                 finally:
                     if callable(set_rclone_cb):
                         set_rclone_cb(None)
-                    with state_lock:
-                        in_flight_bytes.pop(leg_key, None)
+                    with state.lock:
+                        state.in_flight_bytes.pop(leg_key, None)
                 elapsed = time.monotonic() - leg_started
                 st = leg["status"]
                 if st == "skipped_duplicate":
@@ -1300,11 +1316,10 @@ class StorageTransferExecutor:
                         f"{leg.get('error') or 'transfer gagal'}"
                     )
 
-            with state_lock:
-                completed_bytes_box[0] += max(0, int(file.size))
+            with state.lock:
+                state.completed_bytes += max(0, int(file.size))
                 legs.append(leg)
-                file_legs_by_source[file.source_key].append(leg)
-                agg = completed_bytes_box[0] + sum(in_flight_bytes.values())
+                state.file_legs[file.source_key].append(leg)
                 self._emit(
                     files,
                     routes,
@@ -1321,47 +1336,49 @@ class StorageTransferExecutor:
                         "percent": 100.0 if leg["status"] in {"succeeded", "skipped_duplicate"} else None,
                     },
                     total_bytes=total_bytes,
-                    completed_bytes=agg,
+                    completed_bytes=state.aggregate_bytes(),
                 )
             _finalize_file_if_ready(file)
 
         def _mark_group_file_cancelled(file: _ExpandedFile, group_routes: list[dict[str, Any]]) -> None:
-            with state_lock:
-                interrupted_box[0] = True
+            with state.lock:
+                state.interrupted = True
                 for route in group_routes:
-                    dest_id = route["destination_id"]
-                    leg_key = f"{file.source_key}::{dest_id}"
+                    leg_key = f"{file.source_key}::{route['destination_id']}"
                     if leg_key not in completed_leg_keys:
-                        leg = {
-                            "leg_key": leg_key,
-                            "source_key": file.source_key,
-                            "source_name": file.name,
-                            "relative_path": file.relative_path,
-                            "size": file.size,
-                            "destination_id": dest_id,
-                            "destination_label": route["destination"]["label"],
-                            "method": route["method"],
-                            "fallback_used": False,
-                            "collision": "none",
-                            "resolved_path": "",
-                            "status": "pending",
-                            "error": "Dibatalkan sebelum selesai.",
-                        }
+                        leg = _make_cancelled_leg(file, route)
                         legs.append(leg)
-                        file_legs_by_source[file.source_key].append(leg)
+                        state.file_legs[file.source_key].append(leg)
             for _ in group_routes:
                 _finalize_file_if_ready(file)
 
+        def _run_group_for_file(file: _ExpandedFile, group_routes: list[dict[str, Any]]) -> None:
+            if self.is_cancelled():
+                _mark_group_file_cancelled(file, group_routes)
+                return
+            for route in group_routes:
+                _run_single_leg(file, route)
+
         def _run_service_group(group_routes: list[dict[str, Any]]) -> None:
             for file in files:
-                if self.is_cancelled():
-                    _mark_group_file_cancelled(file, group_routes)
-                    continue
-                for route in group_routes:
-                    _run_single_leg(file, route)
+                _run_group_for_file(file, group_routes)
 
         try:
-            if use_parallel:
+            if use_parallel and needs_staging:
+                # Bound staging disk usage to 1 file at a time while still fanning out
+                # across distinct destination services in parallel.
+                with ThreadPoolExecutor(
+                    max_workers=max_parallel_workers,
+                    thread_name_prefix=f"storage-xfer-{job_id[:8]}",
+                ) as pool:
+                    for file in files:
+                        if self.is_cancelled():
+                            _mark_group_file_cancelled(file, routes)
+                            continue
+                        futures = [pool.submit(_run_group_for_file, file, grp) for grp in service_groups]
+                        for fut in futures:
+                            fut.result()
+            elif use_parallel:
                 with ThreadPoolExecutor(
                     max_workers=max_parallel_workers,
                     thread_name_prefix=f"storage-xfer-{job_id[:8]}",
@@ -1370,15 +1387,10 @@ class StorageTransferExecutor:
                     for fut in futures:
                         fut.result()
             else:
-                for file in files:
-                    if self.is_cancelled():
-                        _mark_group_file_cancelled(file, routes)
-                        continue
-                    for route in routes:
-                        _run_single_leg(file, route)
+                _run_service_group(routes)
         finally:
-            completed_bytes = completed_bytes_box[0]
-            interrupted = interrupted_box[0]
+            completed_bytes = state.completed_bytes
+            interrupted = state.interrupted
             if callable(set_rclone_cb):
                 set_rclone_cb(None)
             if staging_dir.exists():
