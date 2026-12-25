@@ -26,6 +26,34 @@
   const downloadFileItems = $derived(
     job.kind === 'download' ? progress.activeItems : []
   );
+  const transferLegItems = $derived(
+    job.kind === 'storage_transfer' ? progress.activeItems : []
+  );
+  const transferInFlightCount = $derived(
+    transferLegItems.filter((item) =>
+      ['transferring', 'uploading', 'staging'].includes(String(item.status || ''))
+    ).length
+  );
+
+  function transferLegStatusLabel(item: Record<string, any>): string {
+    const status = String(item.status || 'transferring');
+    if (status === 'uploading') return 'Mengunggah';
+    if (status === 'staging') return 'Staging';
+    if (status === 'done') return 'Selesai';
+    if (status === 'skipped') return 'Dilewati';
+    if (status === 'ambiguous') return 'Ambigu';
+    if (status === 'failed') return 'Gagal';
+    return 'Mentransfer';
+  }
+
+  function transferLegBadgeClass(status: unknown): string {
+    const normalized = String(status || 'transferring');
+    if (normalized === 'failed') return 'border-rose-500/30 bg-rose-500/15 text-rose-700 dark:text-rose-200';
+    if (normalized === 'ambiguous') return 'border-amber-500/30 bg-amber-500/15 text-amber-800 dark:text-amber-200';
+    if (normalized === 'done') return 'border-emerald-500/30 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200';
+    if (normalized === 'skipped') return 'border-slate-400/30 bg-slate-500/15 text-slate-600 dark:text-slate-300';
+    return 'border-sky-500/30 bg-sky-500/15 text-sky-700 dark:text-sky-200';
+  }
   const downloadStalledCount = $derived(
     downloadFileItems.filter((item) => item.status === 'stalled').length
   );
@@ -73,12 +101,23 @@
       ? `/pikpak/?worker=${encodeURIComponent(String(job.worker))}&batch=${encodeURIComponent(String(pikpakMeta?.batch_id || job.payload?.batch_id))}`
       : ''
   );
+  const transferHeadline = $derived.by(() => {
+    if (job.kind !== 'storage_transfer') return '';
+    const srcLabel = String(job.payload?.source?.label || '').trim();
+    const destLabels = Array.isArray(job.payload?.destinations)
+      ? job.payload.destinations.map((d: any) => String(d?.label || '').trim()).filter(Boolean)
+      : [];
+    if (srcLabel && destLabels.length) return `${srcLabel} → ${destLabels.join(', ')}`;
+    return 'Transfer Storage';
+  });
   const headline = $derived(
     job.kind === 'tts'
       ? job.payload?.title || progress.message
       : job.kind === 'pikpak_download'
         ? `Unduhan PikPak · ${pikpakMeta?.target_dir || job.payload?.directory || '/workspace/aria2'}`
-        : progress.batch.name || progress.item.name || progress.message
+        : job.kind === 'storage_transfer' && transferLegItems.length > 0
+          ? transferHeadline
+          : progress.batch.name || progress.item.name || progress.message
   );
   const elapsed = $derived(formatDuration(progress.elapsedSeconds ?? ((Date.now() - new Date(job.created_at).getTime()) / 1000)));
   const timing = $derived(job.progress?.timing || {});
@@ -230,6 +269,9 @@
           {#if job.kind === 'storage_upload' && progress.activeItems.length > 1}
             <span class="rounded bg-violet-100 px-1.5 py-0.5 text-xs font-bold text-violet-800 dark:bg-violet-950 dark:text-violet-200">{progress.activeItems.length} file aktif</span>
           {/if}
+          {#if job.kind === 'storage_transfer' && transferInFlightCount > 0}
+            <span class="rounded bg-violet-100 px-1.5 py-0.5 text-xs font-bold text-violet-800 dark:bg-violet-950 dark:text-violet-200">{transferInFlightCount} aktif</span>
+          {/if}
           {#if pikpakAccountLabel}
             <span class="rounded bg-violet-100 px-1.5 py-0.5 text-xs font-bold text-violet-800 dark:bg-violet-950 dark:text-violet-200" title="Akun PikPak">{pikpakAccountLabel}</span>
           {/if}
@@ -300,7 +342,7 @@
             {/if}
           </div>
         {/if}
-        {#if progress.item.name && progress.transfer.bytes_current !== undefined}
+        {#if progress.item.name && progress.transfer.bytes_current !== undefined && !(job.kind === 'storage_transfer' && transferLegItems.length > 0)}
           <div class="mt-1 flex flex-wrap justify-between gap-2 text-[11px] font-mono text-[var(--muted)]">
             <span class="min-w-0 truncate">{progress.item.name}</span>
             <span>{formatBytes(progress.transfer.bytes_current)}{progress.transfer.bytes_total !== undefined ? ` / ${formatBytes(progress.transfer.bytes_total)}` : ''}</span>
@@ -366,6 +408,61 @@
                 </div>
               </div>
             {/each}
+          </div>
+        {/if}
+        {#if job.kind === 'storage_transfer' && transferLegItems.length}
+          <div class="mt-2.5 grid gap-2 sm:grid-cols-2" aria-label="Status transfer aktif per tujuan">
+            {#each transferLegItems.slice(0, 4) as leg (`${leg.destination_id ?? leg.destination_label ?? ''}:${leg.leg_key ?? leg.name ?? ''}`)}
+              <div class={`min-w-0 rounded-lg border p-2 ${leg.status === 'failed' ? 'border-rose-500/40 bg-rose-500/5' : 'border-[var(--line)] bg-[var(--panel-strong)]'}`}>
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0">
+                    <small class="block truncate text-[10px] font-semibold text-[var(--muted)]" title={leg.destination_label || ''}>
+                      {leg.destination_label || 'Tujuan'}{#if leg.profile} · Profil {leg.profile}{/if}
+                    </small>
+                    <b class="block truncate text-[11px] font-semibold text-[var(--ink)]" title={leg.name || ''}>
+                      {leg.name || 'File'}
+                    </b>
+                  </div>
+                  <span class={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${transferLegBadgeClass(leg.status)}`}>
+                    {transferLegStatusLabel(leg)}
+                  </span>
+                </div>
+                <div class={`progress-track mt-1.5 !h-1.5 ${leg.indeterminate ? 'indeterminate' : ''}`}>
+                  <div class="progress-fill" style={`width:${leg.indeterminate ? 45 : (leg.percent ?? (leg.status === 'done' || leg.status === 'skipped' ? 100 : 0))}%`}></div>
+                </div>
+                <div class="mt-1 flex justify-between gap-2 font-mono text-[10px] text-[var(--muted)]">
+                  {#if leg.indeterminate}
+                    <span class="font-sans truncate">Progres byte TDL belum tersedia; unggahan berjalan.</span>
+                    <span>...</span>
+                  {:else}
+                    <span class="truncate">
+                      {formatBytes(leg.bytes_current || 0)}{#if leg.bytes_total} / {formatBytes(leg.bytes_total)}{/if}
+                      {#if leg.speed_bps && (leg.status === 'transferring' || leg.status === 'uploading')}
+                        · {formatBytes(leg.speed_bps)}/dtk
+                      {/if}
+                    </span>
+                    <span>{leg.percent !== undefined ? `${Number(leg.percent).toFixed(1)}%` : (leg.status === 'done' ? '100.0%' : '...')}</span>
+                  {/if}
+                </div>
+                {#if leg.error}
+                  <p class="mt-1 break-words text-[10px] font-medium text-rose-700 dark:text-rose-300">{leg.error}</p>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+        {#if progress.recentErrors.length}
+          <div class="mt-2.5 rounded-lg border border-rose-500/35 bg-rose-500/5 p-2 text-[11px]" aria-label="Error berjalan">
+            <div class="font-bold text-rose-700 dark:text-rose-300">
+              Error terbaru ({progress.recentErrors.length})
+            </div>
+            <ul class="mt-1 space-y-1">
+              {#each progress.recentErrors.slice(-5).reverse() as err, i (`${err.leg_key ?? err.name ?? i}:${i}`)}
+                <li class="break-words text-rose-800 dark:text-rose-200">
+                  <b>{err.name || 'Item'}</b>{#if err.destination_label} <span class="opacity-75">→ {err.destination_label}</span>{/if}: {err.error}
+                </li>
+              {/each}
+            </ul>
           </div>
         {/if}
         <div class="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-semibold text-[var(--muted)]">

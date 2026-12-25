@@ -1728,5 +1728,304 @@ class StorageTransferTests(unittest.TestCase):
             self.assertEqual(uploaded_events[0]["item"]["channel_id"], -1001588718424)
             self.assertEqual(uploaded_events[0]["item"]["channel_message_id"], 4242)
 
+    def test_parallel_transfer_emits_active_items_and_aggregates_speed_and_eta(self) -> None:
+        import threading, time
+        from tme3bot.worker.storage_transfer_executor import StorageTransferExecutor
+
+        barrier = threading.Barrier(2, timeout=5.0)
+        emitted: list[dict] = []
+
+        class _ParallelStatsRclone:
+            def __init__(self) -> None:
+                self._local = threading.local()
+
+            def set_progress_callback(self, cb) -> None:
+                self._local.cb = cb
+
+            def list_files(self, remote, path, *, recursive=True, allow_missing=False):
+                return []
+
+            def stat_file(self, remote, path):
+                return None
+
+            def copy_server_side(self, *a, **kw):
+                raise AssertionError("not used")
+
+            def download_to_local(self, remote, remote_path, local_path):
+                local_path.parent.mkdir(parents=True, exist_ok=True)
+                local_path.write_bytes(b"x" * 1000)
+
+            def upload_from_local(self, local_path, remote, remote_path):
+                cb = getattr(self._local, "cb", None)
+                speed = 2_000_000 if remote == "gdrive" else 3_000_000
+                cur = 400_000 if remote == "gdrive" else 600_000
+                if callable(cb):
+                    cb({
+                        "bytes_current": cur,
+                        "bytes_total": 1_000_000,
+                        "percent": cur * 100.0 / 1_000_000,
+                        "speed_bps": speed,
+                        "eta_seconds": 1,
+                    })
+                barrier.wait()
+                # Emit once more after both threads have registered in-flight speed
+                time.sleep(0.05)
+                if callable(cb):
+                    cb({
+                        "bytes_current": cur,
+                        "bytes_total": 1_000_000,
+                        "percent": cur * 100.0 / 1_000_000,
+                        "speed_bps": speed,
+                        "eta_seconds": 1,
+                    })
+
+            def delete_file(self, remote, remote_path):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            src = ws / "src"
+            src.mkdir()
+            (src / "movie.mkv").write_bytes(b"a" * 1000)
+
+            executor = StorageTransferExecutor(
+                workspace_root=ws,
+                rclone=_ParallelStatsRclone(),
+                telegram=None,
+                emit_progress=lambda p: emitted.append(dict(p)),
+            )
+            payload = {
+                "mode": "copy",
+                "source": {"kind": "workspace", "path": "src", "label": "Workspace:/src"},
+                "items": [{"path": "src/movie.mkv", "name": "movie.mkv", "size": 1_000_000, "is_dir": False}],
+                "destinations": [
+                    {"kind": "rclone", "remote": "gdrive", "path": "out", "label": "gdrive:/out"},
+                    {"kind": "rclone", "remote": "terabox", "path": "out", "label": "terabox:/out"},
+                ],
+                "routes": [
+                    {
+                        "destination_id": "d1",
+                        "method": "worker_relay",
+                        "destination": {"kind": "rclone", "remote": "gdrive", "path": "out", "label": "gdrive:/out"},
+                    },
+                    {
+                        "destination_id": "d2",
+                        "method": "worker_relay",
+                        "destination": {"kind": "rclone", "remote": "terabox", "path": "out", "label": "terabox:/out"},
+                    },
+                ],
+            }
+            res = executor.execute("job-par-active", payload)
+            self.assertEqual(res["outcome"], "succeeded")
+
+            both_active = [
+                p for p in emitted
+                if isinstance(p.get("active_items"), list)
+                and len(p["active_items"]) == 2
+                and all(item.get("status") == "transferring" for item in p["active_items"])
+                and (p.get("transfer") or {}).get("speed_bps") == 5_000_000
+            ]
+            self.assertTrue(both_active, f"Expected parallel active_items with aggregated 5_000_000 B/s; got {emitted[-3:]}")
+            sample = both_active[0]
+            dest_labels = {item["destination_label"] for item in sample["active_items"]}
+            self.assertEqual(dest_labels, {"gdrive:/out", "terabox:/out"})
+            # Total bytes = 2_000_000, in-flight = 1_000_000, remaining = 1_000_000, speed = 5_000_000 -> eta = 0 or 1
+            self.assertIsNotNone(sample["transfer"].get("eta_seconds"))
+
+    def test_parallel_transfer_holds_done_card_until_next_file_and_shows_telegram_uploading_card(self) -> None:
+        import threading, time
+        from tme3bot.worker.storage_transfer_executor import StorageTransferExecutor
+
+        terabox_done = threading.Event()
+        allow_tg_finish = threading.Event()
+        emitted: list[dict] = []
+
+        class _FastRclone:
+            def set_progress_callback(self, cb) -> None:
+                pass
+
+            def list_files(self, remote, path, *, recursive=True, allow_missing=False):
+                return []
+
+            def stat_file(self, remote, path):
+                return None
+
+            def copy_server_side(self, *a, **kw):
+                raise AssertionError("not used")
+
+            def download_to_local(self, remote, remote_path, local_path):
+                local_path.parent.mkdir(parents=True, exist_ok=True)
+                local_path.write_bytes(b"x" * 500)
+
+            def upload_from_local(self, local_path, remote, remote_path):
+                terabox_done.set()
+
+            def delete_file(self, remote, remote_path):
+                pass
+
+        class _SlowTelegram:
+            def list_folder_items(self, **kw):
+                return []
+
+            def find_existing_item(self, **kw):
+                return None
+
+            def upload_item(self, local_path, *, folder_id, folder_path, display_name, keywords=""):
+                terabox_done.wait(timeout=5.0)
+                time.sleep(0.05)
+                allow_tg_finish.set()
+                return {"item_id": "tg-1", "message_id": 101}
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            src = ws / "src"
+            src.mkdir()
+            (src / "a.7z").write_bytes(b"a" * 500)
+
+            executor = StorageTransferExecutor(
+                workspace_root=ws,
+                rclone=_FastRclone(),
+                telegram=_SlowTelegram(),
+                emit_progress=lambda p: emitted.append(dict(p)),
+            )
+            payload = {
+                "mode": "copy",
+                "_tdl_sender_profile": "default",
+                "owner_profile": "default",
+                "source": {"kind": "workspace", "path": "src", "label": "Workspace:/src"},
+                "items": [{"path": "src/a.7z", "name": "a.7z", "size": 500, "is_dir": False}],
+                "destinations": [
+                    {"kind": "rclone", "remote": "terabox", "path": "bm", "label": "terabox:/bm"},
+                    {"kind": "telegram", "folder_id": 80, "folder_path": "bm", "label": "Telegram:/bm"},
+                ],
+                "routes": [
+                    {
+                        "destination_id": "d-tb",
+                        "method": "worker_relay",
+                        "destination": {"kind": "rclone", "remote": "terabox", "path": "bm", "label": "terabox:/bm"},
+                    },
+                    {
+                        "destination_id": "d-tg",
+                        "method": "worker_relay",
+                        "destination": {"kind": "telegram", "folder_id": 80, "folder_path": "bm", "label": "Telegram:/bm"},
+                    },
+                ],
+            }
+            res = executor.execute("job-par-tg", payload)
+            self.assertEqual(res["outcome"], "succeeded")
+
+            held_snapshots = [
+                p for p in emitted
+                if isinstance(p.get("active_items"), list)
+                and len(p["active_items"]) == 2
+                and any(
+                    i.get("destination_label") == "terabox:/bm" and i.get("status") == "done"
+                    for i in p["active_items"]
+                )
+                and any(
+                    i.get("destination_label") == "Telegram:/bm"
+                    and i.get("status") == "uploading"
+                    and i.get("indeterminate") is True
+                    and i.get("profile") == "default"
+                    for i in p["active_items"]
+                )
+            ]
+            self.assertTrue(held_snapshots, f"Expected terabox=done held alongside Telegram=uploading; got {emitted[-4:]}")
+
+    def test_failed_leg_emits_live_error_in_active_items_and_recent_errors_before_job_finishes(self) -> None:
+        from tme3bot.worker.storage_transfer_executor import StorageTransferExecutor
+
+        emitted: list[dict] = []
+
+        class _FailFirstRclone:
+            def set_progress_callback(self, cb) -> None:
+                pass
+
+            def list_files(self, remote, path, *, recursive=True, allow_missing=False):
+                return []
+
+            def stat_file(self, remote, path):
+                return None
+
+            def upload_from_local(self, local_path, remote, remote_path):
+                if local_path.name == "bad.bin":
+                    raise RuntimeError("403 Quota exceeded on terabox")
+
+            def delete_file(self, remote, remote_path):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            src = ws / "src"
+            src.mkdir()
+            (src / "bad.bin").write_bytes(b"123")
+            (src / "good.bin").write_bytes(b"456")
+
+            executor = StorageTransferExecutor(
+                workspace_root=ws,
+                rclone=_FailFirstRclone(),
+                telegram=None,
+                emit_progress=lambda p: emitted.append(dict(p)),
+            )
+            payload = {
+                "mode": "copy",
+                "source": {"kind": "workspace", "path": "src", "label": "Workspace:/src"},
+                "items": [
+                    {"path": "src/bad.bin", "name": "bad.bin", "size": 3, "is_dir": False},
+                    {"path": "src/good.bin", "name": "good.bin", "size": 3, "is_dir": False},
+                ],
+                "destinations": [{"kind": "rclone", "remote": "terabox", "path": "out", "label": "terabox:/out"}],
+                "routes": [
+                    {
+                        "destination_id": "d-tb",
+                        "method": "worker_relay",
+                        "destination": {"kind": "rclone", "remote": "terabox", "path": "out", "label": "terabox:/out"},
+                    }
+                ],
+            }
+            res = executor.execute("job-err-live", payload)
+            self.assertEqual(res["outcome"], "partial_failure")
+
+            during_good = [
+                p for p in emitted
+                if p.get("phase") == "transferring"
+                and any(
+                    item.get("name") == "good.bin" and item.get("status") == "transferring"
+                    for item in (p.get("active_items") or [])
+                )
+            ]
+            self.assertTrue(during_good, "Expected progress event while transferring good.bin")
+            recent = (during_good[0].get("storage_transfer") or {}).get("recent_errors") or []
+            self.assertEqual(len(recent), 1)
+            self.assertEqual(recent[0]["name"], "bad.bin")
+            self.assertIn("Quota exceeded", recent[0]["error"])
+
+    def test_progress_reporter_attaches_recent_errors_to_milestones_and_subsequent_snapshots(self) -> None:
+        from tme3bot.progress_reporter import ProgressReporter
+
+        events: list[tuple[str, dict]] = []
+
+        class _FakePublisher:
+            def emit(self, job_id, status, event_type, progress=None, result=None, error=None, transient=False):
+                events.append((event_type, dict(progress or {})))
+
+        reporter = ProgressReporter(_FakePublisher(), "job-batch-1", min_interval_seconds=0.0)
+        snap1 = reporter.report(phase="extracting", message="Ekstrak a.zip", item={"name": "a.zip"}, force=True)
+        self.assertNotIn("recent_errors", snap1)
+
+        reporter.milestone(
+            "archive_failed",
+            progress=snap1,
+            error={"item": "a.zip", "message": "Wrong password", "code": "BAD_PASSWORD"},
+        )
+        snap2 = reporter.report(phase="extracting", message="Ekstrak b.zip", item={"name": "b.zip"}, force=True)
+
+        milestone_events = [p for (ev, p) in events if ev == "archive_failed"]
+        self.assertEqual(len(milestone_events), 1)
+        self.assertEqual(milestone_events[0]["recent_errors"][0]["name"], "a.zip")
+        self.assertEqual(milestone_events[0]["recent_errors"][0]["error"], "Wrong password")
+        self.assertEqual(snap2["recent_errors"][0]["name"], "a.zip")
+        self.assertEqual(snap2["recent_errors"][0]["code"], "BAD_PASSWORD")
+
 if __name__ == "__main__":
     unittest.main()

@@ -1071,6 +1071,11 @@ class StorageTransferExecutor:
                 f"menjalankan paralel {mode_note} (maks {max_parallel_workers} bersamaan)."
             )
 
+        slot_order = list(service_groups_map.keys())
+        default_tg_profile = str(
+            payload.get("_tdl_sender_profile") or payload.get("owner_profile") or ""
+        ).strip()
+
         class _TransferRunState:
             def __init__(self) -> None:
                 self.lock = threading.RLock()
@@ -1078,11 +1083,42 @@ class StorageTransferExecutor:
                 self.completed_bytes = completed_bytes
                 self.interrupted = interrupted
                 self.in_flight_bytes: dict[str, int] = {}
+                self.active_slots: dict[str, dict[str, Any]] = {}
+                self.recent_errors: list[dict[str, Any]] = []
                 self.file_legs: dict[str, list[dict[str, Any]]] = {f.source_key: [] for f in files}
                 self.file_remaining: dict[str, int] = {f.source_key: len(routes) for f in files}
 
             def aggregate_bytes(self) -> int:
                 return self.completed_bytes + sum(self.in_flight_bytes.values())
+
+            def active_items_snapshot(self) -> list[dict[str, Any]]:
+                ordered = [dict(self.active_slots[k]) for k in slot_order if k in self.active_slots]
+                for k, slot in self.active_slots.items():
+                    if k not in slot_order:
+                        ordered.append(dict(slot))
+                return ordered
+
+            def aggregate_transfer(self, total_b: int) -> dict[str, Any]:
+                agg = self.aggregate_bytes()
+                active_speeds = [
+                    int(slot["speed_bps"])
+                    for slot in self.active_slots.values()
+                    if slot.get("status") in {"transferring", "uploading"}
+                    and isinstance(slot.get("speed_bps"), (int, float))
+                    and slot["speed_bps"] > 0
+                ]
+                total_speed = sum(active_speeds) if active_speeds else None
+                eta = (
+                    int(max(0, total_b - agg) / total_speed)
+                    if total_speed and total_b > 0
+                    else None
+                )
+                return {
+                    "bytes_current": agg,
+                    "bytes_total": total_b,
+                    "speed_bps": total_speed,
+                    "eta_seconds": eta,
+                }
 
         state = _TransferRunState()
 
@@ -1203,11 +1239,30 @@ class StorageTransferExecutor:
             else:
                 method_label = "langsung" if route["method"] == "provider_side" else "relay"
                 item_display = f"{file.name} → {dest_label}"
+                svc_key = self._destination_service_key(route)
+                is_telegram_dest = (
+                    str(route["destination"].get("kind") or "").strip().lower() == "telegram"
+                )
                 self._log(
                     f"[{my_idx}/{total_legs}] MULAI ({method_label}) "
                     f"{file.relative_path} ({_fmt_bytes(file.size)}) -> {dest_label}"
                 )
                 with state.lock:
+                    state.active_slots[svc_key] = {
+                        "leg_key": leg_key,
+                        "destination_id": dest_id,
+                        "destination_label": dest_label,
+                        "name": file.name,
+                        "status": "uploading" if is_telegram_dest else "transferring",
+                        "bytes_current": 0,
+                        "bytes_total": max(0, int(file.size)),
+                        "percent": None if is_telegram_dest else 0.0,
+                        "speed_bps": None,
+                        "eta_seconds": None,
+                        "indeterminate": bool(is_telegram_dest),
+                        "profile": default_tg_profile if (is_telegram_dest and default_tg_profile) else None,
+                        "error": None,
+                    }
                     self._emit(
                         files,
                         routes,
@@ -1223,6 +1278,9 @@ class StorageTransferExecutor:
                             "bytes_total": max(0, int(file.size)),
                             "percent": 0.0,
                         },
+                        transfer=state.aggregate_transfer(total_bytes),
+                        active_items=state.active_items_snapshot(),
+                        recent_errors=list(state.recent_errors),
                         total_bytes=total_bytes,
                         completed_bytes=state.aggregate_bytes(),
                     )
@@ -1235,6 +1293,7 @@ class StorageTransferExecutor:
                     _display: str = item_display,
                     _fsize: int = max(0, int(file.size)),
                     _lkey: str = leg_key,
+                    _skey: str = svc_key,
                 ) -> None:
                     now = time.monotonic()
                     if now - last_emit[0] < 1.0:
@@ -1251,6 +1310,14 @@ class StorageTransferExecutor:
                         eta = stats.get("batch_eta_seconds")
                     with state.lock:
                         state.in_flight_bytes[_lkey] = min(cur_b, _fsize) if _fsize > 0 else cur_b
+                        slot = state.active_slots.get(_skey)
+                        if slot is not None and slot.get("leg_key") == _lkey:
+                            slot["bytes_current"] = cur_b
+                            slot["bytes_total"] = tot_b
+                            slot["percent"] = round(float(pct), 1) if pct is not None else None
+                            slot["speed_bps"] = int(spd) if spd else None
+                            slot["eta_seconds"] = int(eta) if eta is not None else None
+                            slot["indeterminate"] = False
                         agg = state.aggregate_bytes()
                         self._emit(
                             files,
@@ -1267,12 +1334,9 @@ class StorageTransferExecutor:
                                 "bytes_total": tot_b,
                                 "percent": round(float(pct), 1) if pct is not None else None,
                             },
-                            transfer={
-                                "speed_bps": int(spd) if spd else None,
-                                "eta_seconds": int(eta) if eta is not None else None,
-                                "bytes_current": agg,
-                                "bytes_total": total_bytes,
-                            },
+                            transfer=state.aggregate_transfer(total_bytes),
+                            active_items=state.active_items_snapshot(),
+                            recent_errors=list(state.recent_errors),
                             total_bytes=total_bytes,
                             completed_bytes=agg,
                         )
@@ -1320,6 +1384,47 @@ class StorageTransferExecutor:
                 state.completed_bytes += max(0, int(file.size))
                 legs.append(leg)
                 state.file_legs[file.source_key].append(leg)
+                svc_key = self._destination_service_key(route)
+                st_done = leg["status"]
+                slot_status = (
+                    "done"
+                    if st_done == "succeeded"
+                    else "skipped"
+                    if st_done == "skipped_duplicate"
+                    else "ambiguous"
+                    if st_done == "ambiguous"
+                    else "failed"
+                )
+                err_text = str(leg.get("error") or "").strip() or None
+                is_ok = st_done in {"succeeded", "skipped_duplicate"}
+                prev_slot = state.active_slots.get(svc_key) or {}
+                state.active_slots[svc_key] = {
+                    "leg_key": leg_key,
+                    "destination_id": dest_id,
+                    "destination_label": dest_label,
+                    "name": file.name,
+                    "status": slot_status,
+                    "bytes_current": max(0, int(file.size)) if is_ok else int(prev_slot.get("bytes_current") or 0),
+                    "bytes_total": max(0, int(file.size)),
+                    "percent": 100.0 if is_ok else prev_slot.get("percent"),
+                    "speed_bps": None,
+                    "eta_seconds": None,
+                    "indeterminate": False,
+                    "profile": prev_slot.get("profile"),
+                    "error": err_text if not is_ok else None,
+                }
+                if st_done in {"failed", "ambiguous"}:
+                    state.recent_errors.append(
+                        {
+                            "leg_key": leg_key,
+                            "name": file.name,
+                            "destination_label": dest_label,
+                            "status": st_done,
+                            "error": err_text or "Transfer gagal.",
+                        }
+                    )
+                    if len(state.recent_errors) > 10:
+                        state.recent_errors = state.recent_errors[-10:]
                 self._emit(
                     files,
                     routes,
@@ -1333,8 +1438,11 @@ class StorageTransferExecutor:
                         "total": total_legs,
                         "bytes_current": max(0, int(file.size)),
                         "bytes_total": max(0, int(file.size)),
-                        "percent": 100.0 if leg["status"] in {"succeeded", "skipped_duplicate"} else None,
+                        "percent": 100.0 if is_ok else None,
                     },
+                    transfer=state.aggregate_transfer(total_bytes),
+                    active_items=state.active_items_snapshot(),
+                    recent_errors=list(state.recent_errors),
                     total_bytes=total_bytes,
                     completed_bytes=state.aggregate_bytes(),
                 )
@@ -1714,6 +1822,8 @@ class StorageTransferExecutor:
         message: str = "",
         current_item: dict[str, Any] | None = None,
         transfer: dict[str, Any] | None = None,
+        active_items: list[dict[str, Any]] | None = None,
+        recent_errors: list[dict[str, Any]] | None = None,
         total_bytes: int = 0,
         completed_bytes: int = 0,
     ) -> None:
@@ -1766,4 +1876,9 @@ class StorageTransferExecutor:
         }
         if current_item:
             payload["item"] = current_item
+        if active_items is not None:
+            payload["active_items"] = active_items
+        if recent_errors:
+            payload["recent_errors"] = recent_errors
+            payload["storage_transfer"]["recent_errors"] = recent_errors
         self.emit_progress(payload)

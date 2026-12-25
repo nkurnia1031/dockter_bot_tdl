@@ -49,6 +49,7 @@ export type NormalizedProgress = {
   overall: Record<string, any>;
   item: Record<string, any>;
   activeItems: Record<string, any>[];
+  recentErrors: Record<string, any>[];
   transfer: Record<string, any>;
   counters: { succeeded: number; failed: number; skipped: number; ambiguous: number };
   media?: MediaProgress;
@@ -98,9 +99,22 @@ export function clampPercent(value: unknown): number | undefined {
   return parsed === undefined ? undefined : Math.min(100, Math.max(0, parsed));
 }
 
+function extractRecentErrors(raw: Record<string, any>): Record<string, any>[] {
+  const list = Array.isArray(raw.recent_errors)
+    ? raw.recent_errors
+    : Array.isArray(raw.storage_transfer?.recent_errors)
+      ? raw.storage_transfer.recent_errors
+      : [];
+  return list.filter(
+    (entry: unknown): entry is Record<string, any> =>
+      Boolean(entry && typeof entry === 'object' && !Array.isArray(entry) && (entry as Record<string, any>).error)
+  );
+}
+
 export function normalizeJobProgress(job: JobLike): NormalizedProgress {
   const raw = job.progress || {};
-  if (raw.phase && (raw.overall || raw.item || raw.transfer || raw.counters || raw.active_items)) {
+  const recentErrors = extractRecentErrors(raw);
+  if (raw.phase && (raw.overall || raw.item || raw.transfer || raw.counters || raw.active_items || recentErrors.length)) {
     return {
       phase: String(raw.phase),
       message: String(raw.message || `${job.kind} sedang diproses`),
@@ -112,6 +126,7 @@ export function normalizeJobProgress(job: JobLike): NormalizedProgress {
             .filter((active: unknown): active is Record<string, any> => Boolean(active && typeof active === 'object' && !Array.isArray(active)))
             .map((active: Record<string, any>) => ({ ...active, percent: clampPercent(active.percent) }))
         : [],
+      recentErrors,
       transfer: raw.transfer || {},
       counters: {
         succeeded: number(raw.counters?.succeeded) || 0,
@@ -145,6 +160,7 @@ export function normalizeJobProgress(job: JobLike): NormalizedProgress {
       percent: clampPercent(raw.tdl_percent)
     },
     activeItems: [],
+    recentErrors,
     transfer: {
       speed_bps: number(raw.tdl_speed_bps),
       speed_text: raw.tdl_speed,

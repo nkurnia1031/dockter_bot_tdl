@@ -316,4 +316,135 @@ describe('JobProgressCard', () => {
       'menunggu konfirmasi worker',
     );
   });
+  it('renders parallel storage_transfer active_items cards, Telegram indeterminate card, and live errors while running', () => {
+    render(JobProgressCard, {
+      job: {
+        id: 'xfer-par-1',
+        kind: 'storage_transfer',
+        status: 'running',
+        profile: 'default',
+        worker: 'bot.utama.naufix.space',
+        created_at: new Date().toISOString(),
+        progress: {
+          phase: 'transferring',
+          message: '[COPY] 1/4 · movie.mkv → terabox:/blackmail',
+          overall: { current: 1, total: 4, percent: 40, unit: 'file' },
+          counters: { succeeded: 1, failed: 1, skipped: 0, ambiguous: 0 },
+          item: {
+            name: 'movie.mkv → terabox:/blackmail',
+            index: 2,
+            total: 4,
+            bytes_current: 400000,
+            bytes_total: 1000000,
+            percent: 40,
+          },
+          transfer: {
+            bytes_current: 1400000,
+            bytes_total: 4000000,
+            speed_bps: 3000000,
+            eta_seconds: 1,
+          },
+          active_items: [
+            {
+              leg_key: 'f1::d-tb',
+              destination_id: 'd-tb',
+              destination_label: 'terabox:/blackmail',
+              name: 'movie.mkv',
+              status: 'done',
+              bytes_current: 1000000,
+              bytes_total: 1000000,
+              percent: 100,
+              speed_bps: null,
+              indeterminate: false,
+            },
+            {
+              leg_key: 'f1::d-tg',
+              destination_id: 'd-tg',
+              destination_label: 'Telegram:/blackmail',
+              name: 'movie.mkv',
+              status: 'uploading',
+              bytes_current: 0,
+              bytes_total: 1000000,
+              percent: null,
+              speed_bps: null,
+              indeterminate: true,
+              profile: 'default',
+            },
+          ],
+          storage_transfer: {
+            total_files: 2,
+            total_destinations: 2,
+            total_legs: 4,
+            completed_legs: 1,
+            failed_legs: 1,
+            ambiguous_legs: 0,
+            recent_errors: [
+              {
+                leg_key: 'f0::d-tb',
+                name: 'broken.7z',
+                destination_label: 'terabox:/blackmail',
+                status: 'failed',
+                error: '403 Quota exceeded on terabox',
+              },
+            ],
+          },
+        },
+      },
+      onReport: vi.fn(),
+      onLog: vi.fn(),
+      onTerminate: vi.fn(),
+    });
+
+    // Header badge counts in-flight legs (1 uploading)
+    expect(screen.getByText('1 aktif')).toBeTruthy();
+    // Both parallel leg cards rendered in the grid
+    const grid = screen.getByLabelText('Status transfer aktif per tujuan');
+    expect(grid.textContent).toContain('terabox:/blackmail');
+    expect(grid.textContent).toContain('Selesai');
+    expect(grid.textContent).toContain('Telegram:/blackmail');
+    expect(grid.textContent).toContain('Mengunggah');
+    expect(grid.textContent).toContain('Profil default');
+    // Single-line progress.item duplicate is hidden when grid is visible
+    expect(screen.queryByText('movie.mkv → terabox:/blackmail')).toBeNull();
+    // Live error from batch is shown immediately while running
+    const errBox = screen.getByLabelText('Error berjalan');
+    expect(errBox.textContent).toContain('broken.7z');
+    expect(errBox.textContent).toContain('403 Quota exceeded on terabox');
+  });
+
+  it('shows live batch recent_errors on non-storage jobs while still running', () => {
+    render(JobProgressCard, {
+      job: {
+        id: 'extract-err-1',
+        kind: 'utility',
+        status: 'running',
+        profile: 'default',
+        worker: 'local',
+        created_at: new Date().toISOString(),
+        payload: { utility: 'extract' },
+        progress: {
+          phase: 'extracting',
+          message: 'Mengekstrak b.zip',
+          overall: { current: 1, total: 3, percent: 33, unit: 'file' },
+          counters: { succeeded: 0, failed: 1, skipped: 0, ambiguous: 0 },
+          recent_errors: [
+            {
+              name: 'a.zip',
+              status: 'failed',
+              code: 'BAD_PASSWORD',
+              error: 'Wrong password',
+            },
+          ],
+        },
+      },
+      onReport: vi.fn(),
+      onLog: vi.fn(),
+      onTerminate: vi.fn(),
+    });
+
+    const errBox = screen.getByLabelText('Error berjalan');
+    expect(errBox.textContent).toContain('a.zip');
+    expect(errBox.textContent).toContain('Wrong password');
+  });
+
 });

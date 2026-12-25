@@ -33,6 +33,7 @@ class ProgressReporter:
         self._last_emit_at = 0.0
         self._last_percent: float | None = None
         self._speed_ewma: float | None = None
+        self._recent_errors: list[dict[str, Any]] = []
         self.latest: dict[str, Any] = {}
 
     def reset_transfer(self) -> None:
@@ -116,6 +117,8 @@ class ProgressReporter:
             "updated_at": utc_timestamp(),
             **_without_none(extra or {}),
         }
+        if self._recent_errors and "recent_errors" not in payload:
+            payload["recent_errors"] = list(self._recent_errors)
         self.latest = payload
         now = time.monotonic()
         percent = _progress_percent(payload)
@@ -149,6 +152,31 @@ class ProgressReporter:
             self._last_percent = percent
         return payload
 
+    def record_error(
+        self,
+        *,
+        name: str,
+        error: str,
+        target: str = "",
+        code: str | None = None,
+        status: str = "failed",
+    ) -> None:
+        msg = str(error or "").strip()
+        if not msg:
+            return
+        entry: dict[str, Any] = {
+            "name": str(name or "").strip() or "Item",
+            "error": msg[:500],
+            "status": status,
+        }
+        if target:
+            entry["destination_label"] = str(target).strip()
+        if code:
+            entry["code"] = str(code).strip()
+        self._recent_errors.append(entry)
+        if len(self._recent_errors) > 10:
+            self._recent_errors = self._recent_errors[-10:]
+
     def milestone(
         self,
         event_type: str,
@@ -157,7 +185,26 @@ class ProgressReporter:
         result: dict[str, Any] | None = None,
         error: dict[str, Any] | None = None,
     ) -> None:
-        payload = progress or self.latest
+        payload = dict(progress or self.latest)
+        if isinstance(error, dict) and (error.get("message") or error.get("error")):
+            item_name = str(
+                error.get("item")
+                or error.get("name")
+                or (payload.get("item") or {}).get("name")
+                or (payload.get("batch") or {}).get("name")
+                or event_type
+            ).strip()
+            self.record_error(
+                name=item_name,
+                error=str(error.get("message") or error.get("error") or ""),
+                target=str(error.get("destination_label") or error.get("target") or ""),
+                code=str(error.get("code") or "") or None,
+                status="ambiguous" if "ambiguous" in str(event_type).lower() else "failed",
+            )
+        if self._recent_errors and "recent_errors" not in payload:
+            payload["recent_errors"] = list(self._recent_errors)
+        if payload:
+            self.latest = payload
         try:
             self.publisher.emit(
                 self.job_id,
