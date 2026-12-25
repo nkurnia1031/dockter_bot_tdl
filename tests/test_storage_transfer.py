@@ -1635,5 +1635,98 @@ class StorageTransferTests(unittest.TestCase):
             self.assertNotIn("transfer_bytes_parser", kwargs)
 
 
+    def test_telegram_transfer_derives_channel_id_from_tdl_access_target_when_worker_env_empty(self) -> None:
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tme3bot.worker.executor_storage import StorageExecutorMixin
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            src_dir = ws / "src"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            sample = src_dir / "sample.bin"
+            sample.write_bytes(b"hello-telegram-transfer")
+
+            emitted: list[tuple[str, str, str, dict]] = []
+            reader_init_kwargs: list[dict] = []
+
+            class FakeTelegramReader:
+                def __init__(self, **kwargs):
+                    reader_init_kwargs.append(kwargs)
+
+                def list_folder_items(self, **kwargs):
+                    return []
+
+                def find_existing_item(self, **kwargs):
+                    return None
+
+                def record_uploaded(self, item):
+                    return None
+
+            fake_runtime = SimpleNamespace(
+                config=SimpleNamespace(
+                    storage_channel_ref="",
+                    storage_channel_id=0,
+                ),
+                upload_operation_lock=threading.RLock(),
+                upload_tdl_client=SimpleNamespace(
+                    upload=lambda local_path, target_chat, caption: SimpleNamespace(message_id=4242)
+                ),
+            )
+
+            dummy = SimpleNamespace(
+                config=SimpleNamespace(
+                    utility_workspace_root=str(ws),
+                    rclone_config_path=str(ws / "rclone.conf"),
+                    job_stall_timeout_seconds=600,
+                ),
+                _lock=threading.RLock(),
+                _rclone_runners={},
+                _append_job_log=lambda _line: None,
+                _command_callback=lambda **_kw: None,
+                _storage_download_cancelled=lambda _jid: False,
+                publisher=SimpleNamespace(
+                    emit=lambda jid, status, event_type, result=None, **kw: emitted.append(
+                        (jid, status, event_type, dict(result or {}))
+                    )
+                ),
+                profile_manager=SimpleNamespace(
+                    list_profiles=lambda: ["default"],
+                    runtime=lambda profile: fake_runtime,
+                ),
+            )
+            payload = {
+                "mode": "copy",
+                "tdl_access_target": "1588718424",
+                "_tdl_sender_profile": "default",
+                "_tdl_sender_profiles": ["default"],
+                "owner_user_id": 1,
+                "owner_profile": "default",
+                "source": {"kind": "workspace", "path": "src", "label": "Workspace:/src"},
+                "items": [{"path": "src/sample.bin", "name": "sample.bin", "size": 23, "is_dir": False}],
+                "destinations": [{"kind": "telegram", "folder_id": 80, "folder_path": "blackmail", "label": "Telegram:/blackmail"}],
+                "routes": [
+                    {
+                        "destination_id": "dest-tg",
+                        "method": "worker_relay",
+                        "destination": {"kind": "telegram", "folder_id": 80, "folder_path": "blackmail", "label": "Telegram:/blackmail"},
+                    }
+                ],
+            }
+            with patch("tme3bot.worker.telegram_transfer_reader.LiveTelegramTransferReader", new=FakeTelegramReader):
+                result = StorageExecutorMixin._storage_transfer(
+                    dummy, {"job_id": "job-tg-fallback", "payload": payload}
+                )
+
+            self.assertEqual(result["outcome"], "succeeded")
+            self.assertEqual(len(reader_init_kwargs), 1)
+            self.assertEqual(reader_init_kwargs[0]["target_chat"], "1588718424")
+            self.assertEqual(reader_init_kwargs[0]["expected_channel_id"], -1001588718424)
+            uploaded_events = [r for (_j, _s, ev, r) in emitted if ev == "storage.item_uploaded"]
+            self.assertEqual(len(uploaded_events), 1)
+            self.assertEqual(uploaded_events[0]["item"]["channel_id"], -1001588718424)
+            self.assertEqual(uploaded_events[0]["item"]["channel_message_id"], 4242)
+
 if __name__ == "__main__":
     unittest.main()

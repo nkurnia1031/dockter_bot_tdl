@@ -33,6 +33,7 @@ from tme3bot.rclone import (
     RcloneRunner,
     list_rclone_remotes,
 )
+from tme3bot.channel_ref import channel_chat_id
 from tme3bot.storage_catalog import (
     build_storage_caption,
 )
@@ -6362,6 +6363,8 @@ class StorageExecutorMixin:
             except (AttributeError, TypeError, ValueError):
                 expected_channel_id = 0
             if expected_channel_id == 0:
+                expected_channel_id = channel_chat_id(target_chat)
+            if expected_channel_id == 0:
                 raise ValueError(
                     "TDL_ACCESS_TARGET_UNAVAILABLE: ID channel Storage tidak tersedia."
                 )
@@ -6453,7 +6456,10 @@ class StorageExecutorMixin:
                         "upload_id": upload_id,
                         "owner_user_id": owner_user_id,
                         "owner_profile": owner_profile,
-                        "channel_id": used_runtime.config.storage_channel_id,
+                        "channel_id": (
+                            int(getattr(used_runtime.config, "storage_channel_id", 0) or 0)
+                            or expected_channel_id
+                        ),
                         "channel_message_id": message_id,
                         "original_name": local_path.name,
                         "display_name": display_name,
