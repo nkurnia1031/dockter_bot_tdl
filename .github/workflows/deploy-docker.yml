@@ -16,7 +16,7 @@ on:
 
 concurrency:
   group: deploy-tme3bot-docker-prod
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: read
