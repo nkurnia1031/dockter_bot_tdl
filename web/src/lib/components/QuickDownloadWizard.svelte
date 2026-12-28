@@ -47,6 +47,8 @@
     size_bytes?: number | null;
     size?: number | null;
     thumbnail_url?: string;
+    direct_url?: string;
+    headers?: Record<string, string>;
   };
   type AriaPreviewItem = {
     source_index: number;
@@ -62,6 +64,8 @@
     itemId: string;
     fileName: string;
     size: number | null;
+    directUrl?: string;
+    headers?: Record<string, string>;
   };
   type ShareEntry = {
     id: string;
@@ -142,6 +146,8 @@
           itemId: f.item_id,
           fileName: f.file_name || f.item_id,
           size: sizeNum,
+          directUrl: f.direct_url,
+          headers: f.headers,
         });
       }
     }
@@ -165,6 +171,11 @@
   });
   const isSingleDirectFile = $derived(
     activeProvider === 'direct' && flatAriaFiles.length === 1
+  );
+  const isResolvedSingleDirect = $derived(
+    isSingleDirectFile &&
+      flatAriaFiles[0]?.kind === 'resolved_direct' &&
+      Boolean(flatAriaFiles[0]?.directUrl)
   );
   const ariaHasKnownSizes = $derived(flatAriaFiles.some((f) => f.size !== null));
   const selectedAriaFiles = $derived(ariaSelection.selectedEntries.map((e) => e.raw!));
@@ -365,7 +376,13 @@
       ariaSelection.setSizeFilter('all');
       ariaSelection.setSortMode('name_asc');
       ariaSelection.setSelectedIds(allKeys);
-      step = 'select';
+      const singleResolved =
+        provider === 'direct' &&
+        items.length === 1 &&
+        items[0].kind === 'resolved_direct' &&
+        allKeys.length === 1 &&
+        Boolean(items[0].files?.[0]?.direct_url);
+      step = singleResolved ? 'destination' : 'select';
     } catch (cause) {
       if (!quickDownload.isOpen || quickDownload.requestSeq !== openedSeq || seq !== inspectSeq) return;
       inspectError = cause instanceof Error ? cause.message : 'Gagal memeriksa URL.';
@@ -471,7 +488,7 @@
 
   function goBackToSelect() {
     submitError = '';
-    step = 'select';
+    step = isResolvedSingleDirect ? 'input' : 'select';
   }
 
   async function submitDownload() {
@@ -488,18 +505,34 @@
       let result: QuickDownloadResult;
       if (activeProvider === 'direct' || activeProvider === 'bunkr') {
         const selections: Record<string, string[]> = {};
+        const resolvedItems: Record<
+          string,
+          { direct_url: string; file_name: string; item_id: string; headers?: Record<string, string> }
+        > = {};
         for (const f of selectedAriaFiles) {
           const key = String(f.sourceIndex);
           selections[key] = [...(selections[key] || []), f.itemId];
+          if (f.directUrl) {
+            resolvedItems[key] = {
+              direct_url: f.directUrl,
+              file_name: f.fileName,
+              item_id: f.itemId,
+              ...(f.headers && Object.keys(f.headers).length ? { headers: f.headers } : {}),
+            };
+          }
+        }
+        const enqueueBody: Record<string, unknown> = {
+          sources: [urlInput.trim()],
+          selections,
+          directory: workspaceTarget.path,
+          route: ariaRoute,
+        };
+        if (Object.keys(resolvedItems).length > 0) {
+          enqueueBody.resolved_items = resolvedItems;
         }
         await api(`/workers/${encodeURIComponent(destWorker)}/aria2/links/enqueue`, {
           method: 'POST',
-          body: JSON.stringify({
-            sources: [urlInput.trim()],
-            selections,
-            directory: workspaceTarget.path,
-            route: ariaRoute,
-          }),
+          body: JSON.stringify(enqueueBody),
         });
         result = {
           provider: activeProvider,
@@ -959,10 +992,18 @@
           {/if}
         {:else}
           <!-- Step 2: Destination selection -->
-          <div class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/50 p-2.5 text-[11px]">
-            <b>{selectedCount} item</b> siap diunduh ({activeProvider ? providerDisplayLabel(activeProvider) : ''})
-            {#if activeSelectionSummary.sizeLabel}
-              · Total {activeSelectionSummary.sizeLabel}
+          <div class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/50 p-2.5 text-[11px] space-y-1">
+            <div>
+              <b>{selectedCount} item</b> siap diunduh ({activeProvider ? providerDisplayLabel(activeProvider) : ''})
+              {#if activeSelectionSummary.sizeLabel}
+                · Total {activeSelectionSummary.sizeLabel}
+              {/if}
+            </div>
+            {#if isResolvedSingleDirect && flatAriaFiles[0]}
+              <div class="flex flex-wrap items-center gap-2 text-[11px]">
+                <span class="truncate font-semibold">{flatAriaFiles[0].fileName}</span>
+                <span class="badge queued shrink-0">Direct link &amp; header siap</span>
+              </div>
             {/if}
           </div>
 

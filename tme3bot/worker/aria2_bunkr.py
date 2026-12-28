@@ -26,6 +26,24 @@ from tme3bot.database_paths import ensure_private_directory
 
 
 _BUNKR_HOST = re.compile(r"^(?:[a-z0-9-]+\.)*bunkrr?\.[a-z]{2,}(?:\.[a-z]{2,})?$", re.I)
+_VIDOY_EMBED_HOST = re.compile(
+    r"^(?:www\.)?(?:tribunvideo\.com|twgd\.online|vidoy\.(?:com|net|asia))$",
+    re.I,
+)
+_VIDOY_META_REFRESH = re.compile(r'url\s*=\s*["\']?(https?://[^"\'\s>]+)', re.I)
+_VIDOY_LOCATION_REPLACE = re.compile(r'location\.replace\(\s*["\'](https?://[^"\']+)["\']\s*\)', re.I)
+_VIDOY_SRC_VAR = re.compile(r'\bvar\s+SRC\s*=\s*["\']([^"\']+)["\']')
+_VIDOY_PLAYER_PATH = re.compile(r'\bplayerPath\s*=\s*["\']([^"\']+)["\']')
+_VIDOY_PREFETCH_LINK = re.compile(
+    r'<link[^>]+rel=["\']prefetch["\'][^>]+href=["\']([^"\']+)["\']',
+    re.I,
+)
+_ALLOWED_ARIA2_HEADERS = {
+    "referer": "Referer",
+    "user-agent": "User-Agent",
+    "origin": "Origin",
+    "accept": "Accept",
+}
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 _GID = re.compile(r"^[0-9a-fA-F]{16}$")
 _JS_VAR = re.compile(r"var\s+(\w+)\s*=\s*(\".*?\"|'.*?'|[^;]+);", re.S)
@@ -96,6 +114,192 @@ class RemoteFileMetadata:
     range_supported: bool
     etag: str = ""
     last_modified: str = ""
+
+
+@dataclass(frozen=True)
+class ResolvedDirectFile:
+    item_id: str
+    source_url: str
+    file_name: str
+    direct_url: str
+    headers: dict[str, str]
+    size_bytes: int | None = None
+    thumbnail_url: str = ""
+
+
+class VidoyEmbedResolver:
+    """Resolve tribunvideo.com / twgd.online / vidoy embed links to direct MP4 + headers."""
+
+    def __init__(self, *, client_factory: Callable[..., Any] = httpx.Client):
+        self.client_factory = client_factory
+
+    @staticmethod
+    def is_supported_url(value: object) -> bool:
+        try:
+            VidoyEmbedResolver.normalize_source(value)
+            return True
+        except BunkrLinkError:
+            return False
+
+    @staticmethod
+    def normalize_source(value: object) -> str:
+        raw = str(value or "").strip()
+        if len(raw) > 4096:
+            raise BunkrLinkError("URL terlalu panjang.")
+        try:
+            parsed = urlsplit(raw)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            port = parsed.port
+        except ValueError as exc:
+            raise BunkrLinkError("URL embed tidak valid.") from exc
+        if (
+            parsed.scheme.lower() != "https"
+            or not host
+            or not _VIDOY_EMBED_HOST.fullmatch(host)
+            or parsed.username
+            or parsed.password
+            or port not in (None, 443)
+        ):
+            raise BunkrLinkError("Host embed video tidak didukung.")
+        parts = [part for part in parsed.path.split("/") if part]
+        if len(parts) < 2 or parts[-2].lower() != "e" or not _ID.fullmatch(parts[-1]):
+            raise BunkrLinkError("Format URL embed harus /e/<id>.")
+        return urlunsplit(("https", parsed.netloc.lower(), f"/e/{parts[-1]}", "", ""))
+
+    def _client(self, *, timeout: float = 20.0):
+        return self.client_factory(
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+            headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/128 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            },
+        )
+
+    @staticmethod
+    def _origin(url: str) -> str:
+        parsed = urlsplit(url)
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+    @staticmethod
+    def _unescape_js_url(raw: str) -> str:
+        unescaped = _JS_UNICODE.sub(lambda m: chr(int(m.group(1), 16)), raw)
+        return html.unescape(unescaped).replace("\\/", "/").strip()
+
+    def _get_text(self, client: Any, url: str, *, referer: str = "") -> tuple[str, str]:
+        current = url
+        req_headers = {"Referer": referer} if referer else {}
+        for _ in range(5):
+            try:
+                response = client.get(current, headers=req_headers)
+            except Exception as exc:
+                raise BunkrLinkError("Gagal menghubungi halaman video embed.") from exc
+            if response.status_code in {301, 302, 303, 307, 308}:
+                location = str(response.headers.get("location") or "").strip()
+                if not location:
+                    raise BunkrLinkError("Redirect halaman video embed tidak valid.")
+                next_url = urljoin(current, location)
+                parsed = urlsplit(next_url)
+                host = (parsed.hostname or "").lower().rstrip(".")
+                if parsed.scheme.lower() != "https" or not _VIDOY_EMBED_HOST.fullmatch(host):
+                    raise BunkrLinkError("Redirect halaman video embed mengarah ke host tidak diizinkan.")
+                req_headers = {"Referer": f"{self._origin(current)}/"}
+                current = next_url
+                continue
+            if response.status_code >= 400:
+                raise BunkrLinkError(f"Halaman video embed mengembalikan HTTP {response.status_code}.")
+            return current, str(response.text or "")
+        raise BunkrLinkError("Terlalu banyak redirect pada halaman video embed.")
+
+    def _probe_size(self, client: Any, direct_url: str, headers: dict[str, str]) -> int | None:
+        try:
+            probe_headers = dict(headers)
+            probe_headers["Range"] = "bytes=0-0"
+            response = client.get(direct_url, headers=probe_headers, timeout=10.0)
+            if response.status_code == 206:
+                content_range = str(response.headers.get("content-range") or "")
+                match = re.search(r"/(\d+)\s*$", content_range)
+                if match:
+                    return int(match.group(1))
+            if response.status_code == 200:
+                raw_len = str(response.headers.get("content-length") or "").strip()
+                if raw_len.isdigit():
+                    return int(raw_len)
+        except Exception:
+            pass
+        return None
+
+    def resolve(self, source: object) -> ResolvedDirectFile:
+        clean = self.normalize_source(source)
+        item_id = [part for part in urlsplit(clean).path.split("/") if part][-1]
+        with self._client() as client:
+            embed_url, embed_html = self._get_text(client, clean)
+            # Step 1: follow client-side meta-refresh / location.replace if present (e.g. tribunvideo -> twgd.online)
+            redirect_match = _VIDOY_LOCATION_REPLACE.search(embed_html) or _VIDOY_META_REFRESH.search(embed_html)
+            if redirect_match and not _VIDOY_SRC_VAR.search(embed_html):
+                next_url = urljoin(embed_url, html.unescape(redirect_match.group(1).strip()))
+                parsed_next = urlsplit(next_url)
+                next_host = (parsed_next.hostname or "").lower().rstrip(".")
+                if parsed_next.scheme.lower() == "https" and _VIDOY_EMBED_HOST.fullmatch(next_host):
+                    embed_url, embed_html = self._get_text(
+                        client, next_url, referer=f"{self._origin(embed_url)}/"
+                    )
+
+            embed_origin = self._origin(embed_url)
+            soup_embed = BeautifulSoup(embed_html, "html.parser")
+            thumb_tag = soup_embed.select_one("img.thumbnail[src]")
+            thumbnail_url = str(thumb_tag.get("src") or "").strip() if thumb_tag else ""
+
+            # Step 2: fetch intermediate player loader (/ip129jk?...)
+            src_match = _VIDOY_SRC_VAR.search(embed_html)
+            if src_match:
+                inter_url = urljoin(embed_url, self._unescape_js_url(src_match.group(1)))
+                parsed_inter = urlsplit(inter_url)
+                inter_host = (parsed_inter.hostname or "").lower().rstrip(".")
+                if parsed_inter.scheme.lower() != "https" or not _VIDOY_EMBED_HOST.fullmatch(inter_host):
+                    raise BunkrLinkError("URL pemuat player tidak valid.")
+                inter_url, inter_html = self._get_text(client, inter_url, referer=embed_url)
+
+                # Step 3: extract stream.php playerPath
+                player_match = _VIDOY_PLAYER_PATH.search(inter_html) or _VIDOY_PREFETCH_LINK.search(inter_html)
+                if not player_match:
+                    raise BunkrLinkError("Tidak menemukan URL stream player dari tautan embed.")
+                stream_url = urljoin(inter_url, self._unescape_js_url(player_match.group(1)))
+                parsed_stream = urlsplit(stream_url)
+                stream_host = (parsed_stream.hostname or "").lower().rstrip(".")
+                if parsed_stream.scheme.lower() != "https" or not _VIDOY_EMBED_HOST.fullmatch(stream_host):
+                    raise BunkrLinkError("URL stream player tidak valid.")
+                _, stream_html = self._get_text(client, stream_url, referer=f"{embed_origin}/")
+            else:
+                stream_html = embed_html
+
+            # Step 4: parse final <source src="..."> and <title>
+            soup = BeautifulSoup(stream_html, "html.parser")
+            source_tag = soup.select_one('video source[type*="mp4"][src]') or soup.select_one("source[src]")
+            raw_direct = str(source_tag.get("src") or "").strip() if source_tag else ""
+            if not raw_direct:
+                raise BunkrLinkError("Direct link MP4 tidak ditemukan pada halaman player.")
+            direct_url = Aria2BunkrLinks._validate_direct_url(raw_direct)
+            if urlsplit(direct_url).scheme.lower() not in {"http", "https"}:
+                raise BunkrLinkError("Direct link video harus memakai HTTP atau HTTPS.")
+
+            title_text = soup.title.get_text(" ", strip=True) if soup.title else ""
+            file_name = BunkrResolver._safe_name(title_text, f"{item_id}.mp4")
+            if "." not in Path(file_name).name:
+                file_name = f"{file_name}.mp4"
+
+            headers = {"Referer": f"{embed_origin}/"}
+            size_bytes = self._probe_size(client, direct_url, headers)
+            return ResolvedDirectFile(
+                item_id=item_id,
+                source_url=clean,
+                file_name=file_name,
+                direct_url=direct_url,
+                headers=headers,
+                size_bytes=size_bytes,
+                thumbnail_url=thumbnail_url,
+            )
 
 
 class BunkrResolver:
@@ -565,6 +769,7 @@ class Aria2BunkrLinks:
         tor_ready: Callable[[], bool] | None = None,
         tor_proxy_url: Callable[[], str] | None = None,
         resolver: BunkrResolver | None = None,
+        vidoy_resolver: VidoyEmbedResolver | None = None,
         clock: Callable[[], float] = time.time,
     ):
         self.workspace_root = Path(workspace_root)
@@ -573,6 +778,7 @@ class Aria2BunkrLinks:
         self.tor_ready = tor_ready or self._probe_tor
         self.tor_proxy_url = tor_proxy_url or self._tor_proxy
         self.resolver = resolver or BunkrResolver()
+        self.vidoy_resolver = vidoy_resolver or VidoyEmbedResolver()
         self.clock = clock
         self.store = BunkrTaskStore(self.state_root / "aria2-link-tasks.sqlite3")
         self._lock = threading.RLock()
@@ -635,6 +841,23 @@ class Aria2BunkrLinks:
                         "files": result["files"],
                         "error": "",
                     })
+                elif self.vidoy_resolver.is_supported_url(source):
+                    resolved = self.vidoy_resolver.resolve(source)
+                    items.append({
+                        "source_index": index,
+                        "kind": "resolved_direct",
+                        "title": resolved.file_name,
+                        "files": [{
+                            "item_id": resolved.item_id,
+                            "source_url": resolved.source_url,
+                            "file_name": resolved.file_name,
+                            "size_bytes": resolved.size_bytes,
+                            "thumbnail_url": resolved.thumbnail_url,
+                            "direct_url": resolved.direct_url,
+                            "headers": dict(resolved.headers),
+                        }],
+                        "error": "",
+                    })
                 else:
                     clean = self._validate_direct_url(source)
                     name = Path(urlsplit(clean).path).name or "download"
@@ -651,12 +874,22 @@ class Aria2BunkrLinks:
         return {"items": items}
 
     def enqueue(self, payload: object) -> dict[str, Any]:
-        if not isinstance(payload, dict) or set(payload) != {"sources", "selections", "directory", "route"}:
+        required_keys = {"sources", "selections", "directory", "route"}
+        allowed_keys = required_keys | {"resolved_items"}
+        if (
+            not isinstance(payload, dict)
+            or not required_keys.issubset(payload)
+            or not set(payload).issubset(allowed_keys)
+        ):
             raise BunkrLinkError("Format permintaan Links tidak valid.")
         sources = self._sources({"sources": payload.get("sources")})
         selections = payload.get("selections")
         if not isinstance(selections, dict):
             raise BunkrLinkError("Pilihan item album tidak valid.")
+        raw_resolved_items = payload.get("resolved_items")
+        if raw_resolved_items is not None and not isinstance(raw_resolved_items, dict):
+            raise BunkrLinkError("Data item terpecahkan tidak valid.")
+        resolved_items = raw_resolved_items or {}
         route = str(payload.get("route") or "non").lower()
         if route not in {"non", "tor"}:
             raise BunkrLinkError("Mode jaringan tidak valid.")
@@ -705,6 +938,37 @@ class Aria2BunkrLinks:
                             results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": "FILE_CONFLICT"})
                         except Exception as exc:
                             results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": self._reason(exc)})
+                elif str(index) in resolved_items:
+                    pre = resolved_items[str(index)]
+                    if not isinstance(pre, dict):
+                        raise BunkrLinkError("Data item terpecahkan tidak valid.")
+                    direct_url = self._validate_direct_url(pre.get("direct_url"))
+                    clean_headers = self._sanitize_headers(pre.get("headers"))
+                    name = self._safe_component(
+                        pre.get("file_name") or Path(urlsplit(direct_url).path).name or "download"
+                    )
+                    item_id = str(pre.get("item_id") or "")
+                    try:
+                        results.append(self._enqueue_one(
+                            direct_url=direct_url, file_name=name, source_url="", item_id=item_id,
+                            album_name="", directory=base_dir, kind="direct", route=route,
+                            tor_available=tor_available,
+                            source_index=index,
+                            headers=clean_headers,
+                        ))
+                    except FileExistsError:
+                        results.append({"source_index": index, "file_name": name, "status": "failed", "reason_code": "FILE_CONFLICT"})
+                elif self.vidoy_resolver.is_supported_url(source):
+                    resolved = self.vidoy_resolver.resolve(source)
+                    try:
+                        results.append(self._enqueue_one(
+                            direct_url=resolved.direct_url, file_name=resolved.file_name, source_url="",
+                            item_id=resolved.item_id, album_name="", directory=base_dir, kind="direct",
+                            route=route, tor_available=tor_available, source_index=index,
+                            headers=resolved.headers,
+                        ))
+                    except FileExistsError:
+                        results.append({"source_index": index, "file_name": resolved.file_name, "status": "failed", "reason_code": "FILE_CONFLICT"})
                 else:
                     clean = self._validate_direct_url(source)
                     name = Path(urlsplit(clean).path).name or "download"
@@ -726,9 +990,11 @@ class Aria2BunkrLinks:
         album_name: str, directory: Path, kind: str, route: str,
         tor_available: bool = True,
         source_index: int = -1,
+        headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         file_name = self._safe_component(file_name)
         destination = directory / file_name
+        clean_headers = self._sanitize_headers(headers) if headers else {}
         metadata = self._probe_metadata(direct_url) if kind == "bunkr" else RemoteFileMetadata(None, False)
         parsed_url = urlsplit(direct_url)
         source_scheme = parsed_url.scheme.lower()
@@ -752,13 +1018,17 @@ class Aria2BunkrLinks:
             "source_scheme": source_scheme,
             "source_port": source_port,
         }, destination_exists=destination.exists() or destination.is_symlink())
-        options = {
+        options: dict[str, Any] = {
             "dir": str(directory),
             "out": file_name,
             "allow-overwrite": "false",
             "auto-file-renaming": "false",
             "max-tries": "0",
         }
+        if clean_headers:
+            options["header"] = [f"{key}: {val}" for key, val in clean_headers.items()]
+            if "Referer" in clean_headers:
+                options["referer"] = clean_headers["Referer"]
         options.update(self.route_options_for(route, require_ready=False))
         if held_for_tor:
             # Keep the task visible and persistent in aria2 without starting
@@ -842,6 +1112,32 @@ class Aria2BunkrLinks:
         if name in {"", ".", ".."}:
             name = "download"
         return name[:240]
+
+    @staticmethod
+    def _sanitize_headers(raw_headers: object) -> dict[str, str]:
+        if raw_headers is None:
+            return {}
+        if not isinstance(raw_headers, dict) or len(raw_headers) > 8:
+            raise BunkrLinkError("Header unduhan tidak valid.")
+        cleaned: dict[str, str] = {}
+        for raw_key, raw_val in raw_headers.items():
+            canonical = _ALLOWED_ARIA2_HEADERS.get(str(raw_key or "").strip().lower())
+            if not canonical:
+                raise BunkrLinkError("Header unduhan tidak diizinkan.")
+            if not isinstance(raw_val, str):
+                raise BunkrLinkError("Nilai header unduhan tidak valid.")
+            val = raw_val.strip()
+            if not val or len(val) > 2048 or any(ch in val for ch in ("\r", "\n", "\x00")):
+                raise BunkrLinkError("Nilai header unduhan tidak valid.")
+            if canonical in {"Referer", "Origin"}:
+                try:
+                    parsed = urlsplit(val)
+                except ValueError as exc:
+                    raise BunkrLinkError("Header Referer/Origin tidak valid.") from exc
+                if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+                    raise BunkrLinkError("Header Referer/Origin harus memakai HTTP atau HTTPS.")
+            cleaned[canonical] = val
+        return cleaned
 
     @staticmethod
     def _validate_direct_url(value: object) -> str:

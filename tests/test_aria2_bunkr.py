@@ -14,6 +14,7 @@ from tme3bot.worker.aria2_bunkr import (
     BunkrLinkError,
     BunkrResolver,
     BunkrTaskStore,
+    VidoyEmbedResolver,
     redact_aria2_response,
 )
 
@@ -828,6 +829,203 @@ class BunkrResolverTests(unittest.TestCase):
                 ("GET", "glb-apisign.cdn.cr"),
             ],
         )
+
+
+class VidoyEmbedResolverTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.rpc = FakeRpc()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _build_resolver(self, requests_log: list[httpx.Request]) -> VidoyEmbedResolver:
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests_log.append(request)
+            host = request.url.host
+            path = request.url.path
+            if host == "tribunvideo.com" and path == "/e/syw9founo976":
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<html><head><noscript><meta http-equiv="refresh" '
+                        'content="1;url=https://twgd.online/e/syw9founo976"></noscript>'
+                        '<script>location.replace("https://twgd.online/e/syw9founo976");</script>'
+                        "</head><body></body></html>"
+                    ),
+                )
+            if host == "twgd.online" and path == "/e/syw9founo976":
+                self.assertEqual(request.headers.get("referer"), "https://tribunvideo.com/")
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<html><body><img class="thumbnail" src="https://i.twgd.online/image/demo.jpg">'
+                        "<script>var SRC = '/ip129jk?id=syw9founo976&t=abc123';</script>"
+                        "</body></html>"
+                    ),
+                )
+            if host == "twgd.online" and path == "/ip129jk":
+                self.assertEqual(request.headers.get("referer"), "https://twgd.online/e/syw9founo976")
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<html><head><link rel="prefetch" '
+                        'href="https://twgd.online/stream.php?bucket=vidoycdn&amp;id=syw9founo976&amp;t=xyz"></head>'
+                        '<body><script>const playerPath = '
+                        '"https://twgd.online/stream.php?bucket=vidoycdn\\u0026id=syw9founo976\\u0026t=xyz";'
+                        "</script></body></html>"
+                    ),
+                )
+            if host == "twgd.online" and path == "/stream.php":
+                self.assertEqual(request.headers.get("referer"), "https://twgd.online/")
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<html><head><title>demo-clip.mp4</title></head><body>"
+                        '<video><source src="https://mp4-01.overfetch.video/s/sig/1798493556/i/file123" '
+                        'type="video/mp4"/></video></body></html>'
+                    ),
+                )
+            if host == "mp4-01.overfetch.video":
+                self.assertEqual(request.headers.get("referer"), "https://twgd.online/")
+                self.assertEqual(request.headers.get("range"), "bytes=0-0")
+                return httpx.Response(
+                    206,
+                    content=b"\x00",
+                    headers={"Content-Range": "bytes 0-0/30642683"},
+                )
+            self.fail(f"unexpected request: {request.url}")
+
+        return VidoyEmbedResolver(
+            client_factory=lambda **kwargs: httpx.Client(
+                transport=httpx.MockTransport(handler), **kwargs
+            )
+        )
+
+    def test_resolves_tribunvideo_to_twgd_mp4_with_referer_and_size(self):
+        requests_log: list[httpx.Request] = []
+        resolver = self._build_resolver(requests_log)
+        resolved = resolver.resolve("https://tribunvideo.com/e/syw9founo976")
+        self.assertEqual(resolved.item_id, "syw9founo976")
+        self.assertEqual(resolved.file_name, "demo-clip.mp4")
+        self.assertEqual(
+            resolved.direct_url,
+            "https://mp4-01.overfetch.video/s/sig/1798493556/i/file123",
+        )
+        self.assertEqual(resolved.headers, {"Referer": "https://twgd.online/"})
+        self.assertEqual(resolved.size_bytes, 30642683)
+        self.assertEqual(resolved.thumbnail_url, "https://i.twgd.online/image/demo.jpg")
+        self.assertEqual(len(requests_log), 5)
+
+    def test_preview_and_enqueue_forward_direct_url_and_referer_to_aria2(self):
+        requests_log: list[httpx.Request] = []
+        vidoy_resolver = self._build_resolver(requests_log)
+        links = Aria2BunkrLinks(
+            workspace_root=self.workspace,
+            state_root=self.root / "database",
+            rpc=self.rpc,
+            resolver=FakeResolver(),
+            vidoy_resolver=vidoy_resolver,
+            tor_ready=lambda: True,
+            clock=lambda: 1000.0,
+        )
+
+        preview = links.preview({"sources": ["https://tribunvideo.com/e/syw9founo976"]})
+        self.assertEqual(len(preview["items"]), 1)
+        item = preview["items"][0]
+        self.assertEqual(item["kind"], "resolved_direct")
+        self.assertEqual(item["title"], "demo-clip.mp4")
+        file_entry = item["files"][0]
+        self.assertEqual(
+            file_entry["direct_url"],
+            "https://mp4-01.overfetch.video/s/sig/1798493556/i/file123",
+        )
+        self.assertEqual(file_entry["headers"], {"Referer": "https://twgd.online/"})
+        self.assertEqual(file_entry["size_bytes"], 30642683)
+        calls_after_preview = len(requests_log)
+
+        enqueued = links.enqueue({
+            "sources": ["https://tribunvideo.com/e/syw9founo976"],
+            "selections": {"0": ["syw9founo976"]},
+            "directory": str(self.workspace),
+            "route": "non",
+            "resolved_items": {
+                "0": {
+                    "direct_url": file_entry["direct_url"],
+                    "file_name": file_entry["file_name"],
+                    "item_id": file_entry["item_id"],
+                    "headers": file_entry["headers"],
+                }
+            },
+        })
+        self.assertEqual(enqueued["items"][0]["status"], "queued")
+        self.assertEqual(len(requests_log), calls_after_preview)
+        add_calls = [call for call in self.rpc.calls if call[0] == "addUri"]
+        self.assertEqual(len(add_calls), 1)
+        uris, options = add_calls[0][1]
+        self.assertEqual(uris, ["https://mp4-01.overfetch.video/s/sig/1798493556/i/file123"])
+        self.assertEqual(options["out"], "demo-clip.mp4")
+        self.assertEqual(options["referer"], "https://twgd.online/")
+        self.assertEqual(options["header"], ["Referer: https://twgd.online/"])
+
+    def test_enqueue_resolves_vidoy_url_fallback_and_rejects_disallowed_headers(self):
+        requests_log: list[httpx.Request] = []
+        vidoy_resolver = self._build_resolver(requests_log)
+        links = Aria2BunkrLinks(
+            workspace_root=self.workspace,
+            state_root=self.root / "database",
+            rpc=self.rpc,
+            resolver=FakeResolver(),
+            vidoy_resolver=vidoy_resolver,
+            tor_ready=lambda: True,
+            clock=lambda: 1000.0,
+        )
+
+        # Fallback resolve when resolved_items is omitted
+        enqueued = links.enqueue({
+            "sources": ["https://tribunvideo.com/e/syw9founo976"],
+            "selections": {"0": ["syw9founo976"]},
+            "directory": str(self.workspace),
+            "route": "non",
+        })
+        self.assertEqual(enqueued["items"][0]["status"], "queued")
+        add_calls = [call for call in self.rpc.calls if call[0] == "addUri"]
+        self.assertEqual(len(add_calls), 1)
+        self.assertEqual(add_calls[0][1][1]["header"], ["Referer: https://twgd.online/"])
+
+        # Reject disallowed header & CRLF injection in resolved_items
+        bad_header = links.enqueue({
+            "sources": ["https://tribunvideo.com/e/syw9founo976"],
+            "selections": {"0": ["syw9founo976"]},
+            "directory": str(self.workspace),
+            "route": "non",
+            "resolved_items": {
+                "0": {
+                    "direct_url": "https://mp4-01.overfetch.video/s/sig/1798493556/i/file123",
+                    "file_name": "other.mp4",
+                    "headers": {"Authorization": "Bearer secret"},
+                }
+            },
+        })
+        self.assertEqual(bad_header["items"][0]["status"], "failed")
+
+        bad_crlf = links.enqueue({
+            "sources": ["https://tribunvideo.com/e/syw9founo976"],
+            "selections": {"0": ["syw9founo976"]},
+            "directory": str(self.workspace),
+            "route": "non",
+            "resolved_items": {
+                "0": {
+                    "direct_url": "https://mp4-01.overfetch.video/s/sig/1798493556/i/file123",
+                    "file_name": "other2.mp4",
+                    "headers": {"Referer": "https://twgd.online/\r\nX-Injected: 1"},
+                }
+            },
+        })
+        self.assertEqual(bad_crlf["items"][0]["status"], "failed")
 
 
 if __name__ == "__main__":

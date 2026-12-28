@@ -97,6 +97,83 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
     })));
   });
 
+  it('resolves tribunvideo/twgd embed on preview, skips straight to destination, and forwards direct_url + headers to target worker', async () => {
+    let enqueuePayload: Record<string, unknown> | null = null;
+    mockApi.mockImplementation(async (path: string, init?: { body?: string }) => {
+      if (path === '/workers') {
+        return {
+          items: [
+            { name: 'bot.utama.naufix.space', enabled: true },
+            { name: 'bot.worker2.naufix.space', enabled: true },
+          ],
+        };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/preview') {
+        return {
+          items: [
+            {
+              source_index: 0,
+              kind: 'resolved_direct',
+              title: 'clip-demo.mp4',
+              files: [
+                {
+                  item_id: 'syw9founo976',
+                  source_url: 'https://tribunvideo.com/e/syw9founo976',
+                  file_name: 'clip-demo.mp4',
+                  size_bytes: 30642683,
+                  direct_url: 'https://mp4-01.overfetch.video/s/sig/1798493556/i/file123',
+                  headers: { Referer: 'https://twgd.online/' },
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (path === '/workers/bot.worker2.naufix.space/aria2/links/enqueue') {
+        enqueuePayload = init?.body ? JSON.parse(init.body) : null;
+        return { items: [{ status: 'queued', file_name: 'clip-demo.mp4' }] };
+      }
+      return { items: [] };
+    });
+
+    const onQueued = vi.fn();
+    render(QuickDownloadWizard);
+    quickDownload.open({ onQueued });
+
+    await fireEvent.input(await screen.findByLabelText('URL sumber unduhan cepat'), {
+      target: { value: 'https://tribunvideo.com/e/syw9founo976' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Periksa & Pilih/ }));
+
+    // Skips directly to destination step after resolve succeeds
+    const workerSelect = await screen.findByLabelText('Worker tujuan unduhan');
+    expect(screen.getByText('clip-demo.mp4')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Lanjut/ })).toBeNull();
+
+    await fireEvent.change(workerSelect, { target: { value: 'bot.worker2.naufix.space' } });
+    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
+
+    await waitFor(() => expect(onQueued).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'direct',
+      worker: 'bot.worker2.naufix.space',
+      count: 1,
+    })));
+    expect(enqueuePayload).toEqual({
+      sources: ['https://tribunvideo.com/e/syw9founo976'],
+      selections: { '0': ['syw9founo976'] },
+      directory: '/workspace',
+      route: 'non',
+      resolved_items: {
+        '0': {
+          direct_url: 'https://mp4-01.overfetch.video/s/sig/1798493556/i/file123',
+          file_name: 'clip-demo.mp4',
+          item_id: 'syw9founo976',
+          headers: { Referer: 'https://twgd.online/' },
+        },
+      },
+    });
+  });
+
   it('supports Bunkr Shift-click, partial size indicator, Back preserving selection, and Aria2 enqueue (#210, #220)', async () => {
     mockApi.mockImplementation(async (path: string) => {
       if (path === '/workers') {
