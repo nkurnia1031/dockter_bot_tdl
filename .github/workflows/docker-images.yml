@@ -8,6 +8,8 @@ on:
       - 'docs/**'
       - '*.md'
       - '.github/workflows/web-static.yml'
+      - '.github/workflows/deploy-web.yml'
+      - '.github/workflows/deploy-docker.yml'
   workflow_dispatch:
 
 permissions:
