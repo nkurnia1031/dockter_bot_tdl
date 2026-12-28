@@ -1083,6 +1083,7 @@ class Aria2BunkrLinks:
                 ) if stored_status == "refreshing" else 0,
                 "route": str(row["route"]),
                 "route_change_allowed": str(status.get("status") or "") == "paused",
+                "updated_at": float(row.get("updated_at") or 0),
             })
         return {"items": result}
 

@@ -205,4 +205,57 @@ describe('Decrypt page shortlink resolver', () => {
     expect(await screen.findByText('Sudah diunduh')).toBeTruthy();
     expect(await screen.findByText(/File diunduh: pack\.rar/)).toBeTruthy();
   });
+
+  it('shows Retry button next to Download when a Getlink share download failed and retries via /pikpak/jobs/{id}/retry', async () => {
+    const requests: { path: string; method: string }[] = [];
+    let retried = false;
+    const tbUrl = 'https://1024terabox.com/s/1failedShare';
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://ui.test');
+      const path = `${url.pathname}${url.search}`;
+      const method = (init?.method || 'GET').toUpperCase();
+      requests.push({ path, method });
+      if (path.includes('/decrypt/history') || path.includes('/decrypt/getlink/jobs?scope=active')) {
+        return new Response(JSON.stringify({ items: [], total: 0, active_count: 0, next_offset: null }), { status: 200 });
+      }
+      if (path === '/api/v1/pikpak/jobs/tb-job-fail-1/retry' && method === 'POST') {
+        retried = true;
+        return new Response(JSON.stringify({ job_id: 'tb-job-retry-2', status: 'queued' }), { status: 202 });
+      }
+      if (path.includes('/decrypt/getlink/jobs?scope=history')) {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'gl-tb-fail',
+              status: 'succeeded',
+              target_url: 'https://droplink.co/OONOCdoW',
+              final_url: tbUrl,
+              created_at: '2026-12-28T17:15:00Z',
+              updated_at: '2026-12-28T17:15:02Z',
+              finished_at: '2026-12-28T17:15:02Z',
+              terabox_download: retried
+                ? { downloaded: false, status: 'processing', label: 'Memproses', job_id: 'tb-job-retry-2', file_names: [], total_files: 0 }
+                : { downloaded: false, status: 'failed', label: 'Gagal', job_id: 'tb-job-fail-1', file_names: [], total_files: 0 },
+            },
+          ],
+          total: 1,
+          active_count: 0,
+          next_offset: null,
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    render(DecryptPage);
+    expect(await screen.findByText('Gagal')).toBeTruthy();
+    const retryBtn = await screen.findByRole('button', { name: 'Retry' });
+    await fireEvent.click(retryBtn);
+
+    await waitFor(() =>
+      expect(requests.some((r) => r.path === '/api/v1/pikpak/jobs/tb-job-fail-1/retry' && r.method === 'POST')).toBe(true)
+    );
+    expect(await screen.findByText('Memproses')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
 });

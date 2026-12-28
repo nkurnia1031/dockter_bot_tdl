@@ -601,6 +601,25 @@
     }
   }
 
+  async function retryShareDownloadJob(getlinkItemId: string, downloadJobId: string) {
+    if (!downloadJobId || getlinkBusyJobIds.includes(getlinkItemId)) return;
+    getlinkBusyJobIds = [...getlinkBusyJobIds, getlinkItemId];
+    getlinkError = '';
+    getlinkNotice = '';
+    try {
+      await api(`/pikpak/jobs/${encodeURIComponent(downloadJobId)}/retry`, { method: 'POST' });
+      getlinkNotice = 'Job unduhan dimasukkan kembali ke antrean.';
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('tme3:jobs-changed'));
+      }
+      await loadGetlinkHistory(getlinkHistoryPage);
+    } catch (cause) {
+      getlinkError = cause instanceof Error ? cause.message : 'Gagal mencoba ulang job unduhan.';
+    } finally {
+      getlinkBusyJobIds = getlinkBusyJobIds.filter((id) => id !== getlinkItemId);
+    }
+  }
+
   async function copyGetlinkFinalUrl(jobId: string, url: string) {
     if (!url) return;
     try {
@@ -920,6 +939,16 @@
                     onclick={() => openYandexDownload(item.final_url || '')}
                   >
                     <Download size={13}/>{item.yandex_download?.downloaded ? 'Download ulang' : 'Download'}
+                  </button>
+                {/if}
+                {#if item.status === 'succeeded' && shareDownload?.status === 'failed' && shareDownload.job_id}
+                  <button
+                    class="button secondary !px-2.5 !py-1 text-xs"
+                    type="button"
+                    onclick={() => void retryShareDownloadJob(item.id, shareDownload.job_id || '')}
+                    disabled={getlinkBusyJobIds.includes(item.id)}
+                  >
+                    <RotateCcw size={13}/>Retry
                   </button>
                 {/if}
                 {#if item.status === 'succeeded' && item.final_url}

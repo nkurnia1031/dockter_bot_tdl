@@ -43,7 +43,7 @@
   };
 
   const ACTIVE_GATEWAY_STATUSES = 'queued,dispatched,running,paused';
-  const ACTIVE_ARIA2_STATUSES = new Set(['active', 'waiting', 'refreshing', 'paused', 'held']);
+  const ACTIVE_ARIA2_STATUSES = new Set(['active', 'waiting', 'queued', 'refreshing', 'paused', 'held']);
   const TERMINAL_GATEWAY_STATUSES = new Set(['succeeded', 'failed', 'cancelled']);
   const MAX_JOB_PAGES = 20;
   const JOB_PAGE_LIMIT = 100;
