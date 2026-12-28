@@ -14,9 +14,11 @@ from tme3bot.worker.aria2_bunkr import (
     BunkrLinkError,
     BunkrResolver,
     BunkrTaskStore,
+    SliceDriveResolver,
     VidoyEmbedResolver,
     redact_aria2_response,
 )
+from tme3bot.worker.slicedrive_embed import SliceDriveError
 
 
 class FakeResolver:
@@ -1097,6 +1099,104 @@ class VidoyEmbedResolverTests(unittest.TestCase):
             },
         })
         self.assertEqual(bad_crlf["items"][0]["status"], "failed")
+
+
+class SliceDriveResolverTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.rpc = FakeRpc()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _build_resolver(self, requests_log: list[httpx.Request]) -> SliceDriveResolver:
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests_log.append(request)
+            if request.url.host == "cdn.slicedrive.my.id" and request.url.path == "/videos.json":
+                return httpx.Response(
+                    200,
+                    json={
+                        "videos": [
+                            {"id": "other.mp4", "cdn": "https://cdn2.slicedrive.com/other.mp4"},
+                            {"id": "J1027Hi.mp4", "cdn": "https://cdn2.slicedrive.com/J1dQwdoq1.mp4"},
+                        ]
+                    },
+                )
+            if request.url.host == "cdn2.slicedrive.com" and request.url.path == "/J1dQwdoq1.mp4":
+                self.assertEqual(request.headers.get("range"), "bytes=0-0")
+                return httpx.Response(
+                    206,
+                    content=b"\x00",
+                    headers={"Content-Range": "bytes 0-0/41546496"},
+                )
+            self.fail(f"unexpected request: {request.url}")
+
+        return SliceDriveResolver(
+            client_factory=lambda **kwargs: httpx.Client(
+                transport=httpx.MockTransport(handler), **kwargs
+            )
+        )
+
+    def test_resolves_slicedrive_fragment_and_upgrades_http(self):
+        requests_log: list[httpx.Request] = []
+        resolver = self._build_resolver(requests_log)
+        resolved = resolver.resolve("http://cdn.slicedrive.my.id/#/J1027Hi.mp4")
+        self.assertEqual(resolved.item_id, "J1027Hi.mp4")
+        self.assertEqual(resolved.source_url, "https://cdn.slicedrive.my.id/#/J1027Hi.mp4")
+        self.assertEqual(resolved.file_name, "J1027Hi.mp4")
+        self.assertEqual(resolved.direct_url, "https://cdn2.slicedrive.com/J1dQwdoq1.mp4")
+        self.assertEqual(resolved.headers, {})
+        self.assertEqual(resolved.size_bytes, 41546496)
+        self.assertEqual(len(requests_log), 2)
+
+        with self.assertRaises(SliceDriveError):
+            resolver.resolve("https://cdn.slicedrive.my.id/#/missing.mp4")
+
+    def test_preview_and_enqueue_slicedrive_in_aria2_links(self):
+        requests_log: list[httpx.Request] = []
+        sd_resolver = self._build_resolver(requests_log)
+        links = Aria2BunkrLinks(
+            workspace_root=self.workspace,
+            state_root=self.root / "database",
+            rpc=self.rpc,
+            resolver=FakeResolver(),
+            slicedrive_resolver=sd_resolver,
+            tor_ready=lambda: True,
+            clock=lambda: 1000.0,
+        )
+
+        preview = links.preview({"sources": ["https://cdn.slicedrive.my.id/#/J1027Hi.mp4"]})
+        item = preview["items"][0]
+        self.assertEqual(item["kind"], "resolved_direct")
+        self.assertEqual(item["title"], "J1027Hi.mp4")
+        file_entry = item["files"][0]
+        self.assertEqual(file_entry["direct_url"], "https://cdn2.slicedrive.com/J1dQwdoq1.mp4")
+        self.assertEqual(file_entry["size_bytes"], 41546496)
+        calls_after_preview = len(requests_log)
+
+        enqueued = links.enqueue({
+            "sources": ["https://cdn.slicedrive.my.id/#/J1027Hi.mp4"],
+            "selections": {"0": ["J1027Hi.mp4"]},
+            "directory": str(self.workspace),
+            "route": "non",
+            "resolved_items": {
+                "0": {
+                    "direct_url": file_entry["direct_url"],
+                    "file_name": file_entry["file_name"],
+                    "item_id": file_entry["item_id"],
+                }
+            },
+        })
+        self.assertEqual(enqueued["items"][0]["status"], "queued")
+        self.assertEqual(len(requests_log), calls_after_preview)
+        add_calls = [call for call in self.rpc.calls if call[0] == "addUri"]
+        self.assertEqual(len(add_calls), 1)
+        uris, options = add_calls[0][1]
+        self.assertEqual(uris, ["https://cdn2.slicedrive.com/J1dQwdoq1.mp4"])
+        self.assertEqual(options["out"], "J1027Hi.mp4")
 
 
 if __name__ == "__main__":

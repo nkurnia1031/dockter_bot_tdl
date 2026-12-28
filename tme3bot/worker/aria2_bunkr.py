@@ -23,6 +23,10 @@ import httpx
 from bs4 import BeautifulSoup
 
 from tme3bot.database_paths import ensure_private_directory
+from tme3bot.worker.slicedrive_embed import (
+    SliceDriveError,
+    SliceDriveResolver,
+)
 from tme3bot.worker.vidoy_embed import (
     ResolvedDirectFile,
     VidoyEmbedError,
@@ -578,6 +582,7 @@ class Aria2BunkrLinks:
         tor_proxy_url: Callable[[], str] | None = None,
         resolver: BunkrResolver | None = None,
         vidoy_resolver: VidoyEmbedResolver | None = None,
+        slicedrive_resolver: SliceDriveResolver | None = None,
         clock: Callable[[], float] = time.time,
     ):
         self.workspace_root = Path(workspace_root)
@@ -587,6 +592,7 @@ class Aria2BunkrLinks:
         self.tor_proxy_url = tor_proxy_url or self._tor_proxy
         self.resolver = resolver or BunkrResolver()
         self.vidoy_resolver = vidoy_resolver or VidoyEmbedResolver()
+        self.slicedrive_resolver = slicedrive_resolver or SliceDriveResolver()
         self.clock = clock
         self.store = BunkrTaskStore(self.state_root / "aria2-link-tasks.sqlite3")
         self._lock = threading.RLock()
@@ -633,6 +639,12 @@ class Aria2BunkrLinks:
         except Exception:
             return False
 
+    def _match_embed_resolver(self, source: str) -> Any | None:
+        for candidate in (self.vidoy_resolver, self.slicedrive_resolver):
+            if candidate.is_supported_url(source):
+                return candidate
+        return None
+
     def preview(self, payload: object) -> dict[str, Any]:
         sources = self._sources(payload)
         items: list[dict[str, Any]] = []
@@ -640,6 +652,7 @@ class Aria2BunkrLinks:
             try:
                 parts = urlsplit(source)
                 host = (parts.hostname or "").lower()
+                embed_resolver = self._match_embed_resolver(source)
                 if _BUNKR_HOST.fullmatch(host):
                     result = self.resolver.preview(source)
                     items.append({
@@ -649,8 +662,8 @@ class Aria2BunkrLinks:
                         "files": result["files"],
                         "error": "",
                     })
-                elif self.vidoy_resolver.is_supported_url(source):
-                    resolved = self.vidoy_resolver.resolve(source)
+                elif embed_resolver is not None:
+                    resolved = embed_resolver.resolve(source)
                     items.append({
                         "source_index": index,
                         "kind": "resolved_direct",
@@ -679,7 +692,7 @@ class Aria2BunkrLinks:
             except Exception as exc:
                 message = (
                     str(exc)
-                    if isinstance(exc, (BunkrLinkError, VidoyEmbedError))
+                    if isinstance(exc, (BunkrLinkError, VidoyEmbedError, SliceDriveError))
                     else "Link tidak dapat diperiksa."
                 )
                 items.append({"source_index": index, "kind": "error", "title": "", "files": [], "error": message})
@@ -750,7 +763,7 @@ class Aria2BunkrLinks:
                             results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": "FILE_CONFLICT"})
                         except Exception as exc:
                             results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": self._reason(exc)})
-                elif self.vidoy_resolver.is_supported_url(source):
+                elif (embed_resolver := self._match_embed_resolver(source)) is not None:
                     selected_entry = selections.get(str(index))
                     if selected_entry is not None:
                         if not isinstance(selected_entry, list):
@@ -769,7 +782,7 @@ class Aria2BunkrLinks:
                         )
                         item_id = str(pre.get("item_id") or "")
                     else:
-                        resolved = self.vidoy_resolver.resolve(source)
+                        resolved = embed_resolver.resolve(source)
                         direct_url = resolved.direct_url
                         clean_headers = resolved.headers
                         name = resolved.file_name
@@ -1019,7 +1032,7 @@ class Aria2BunkrLinks:
 
     @staticmethod
     def _reason(exc: Exception) -> str:
-        if isinstance(exc, (BunkrLinkError, VidoyEmbedError)):
+        if isinstance(exc, (BunkrLinkError, VidoyEmbedError, SliceDriveError)):
             text = str(exc)
             if text.startswith("ARIA2_TOR_UNAVAILABLE"):
                 return "ARIA2_TOR_UNAVAILABLE"
