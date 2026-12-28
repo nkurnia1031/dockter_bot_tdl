@@ -908,8 +908,10 @@ class VidoyEmbedResolverTests(unittest.TestCase):
     def test_resolves_tribunvideo_to_twgd_mp4_with_referer_and_size(self):
         requests_log: list[httpx.Request] = []
         resolver = self._build_resolver(requests_log)
-        resolved = resolver.resolve("https://tribunvideo.com/e/syw9founo976")
+        # Accepts http:// input and upgrades to https://
+        resolved = resolver.resolve("http://tribunvideo.com/e/syw9founo976")
         self.assertEqual(resolved.item_id, "syw9founo976")
+        self.assertEqual(resolved.source_url, "https://tribunvideo.com/e/syw9founo976")
         self.assertEqual(resolved.file_name, "demo-clip.mp4")
         self.assertEqual(
             resolved.direct_url,
@@ -969,9 +971,10 @@ class VidoyEmbedResolverTests(unittest.TestCase):
         self.assertEqual(uris, ["https://mp4-01.overfetch.video/s/sig/1798493556/i/file123"])
         self.assertEqual(options["out"], "demo-clip.mp4")
         self.assertEqual(options["referer"], "https://twgd.online/")
-        self.assertEqual(options["header"], ["Referer: https://twgd.online/"])
+        # Referer must not be duplicated inside options["header"]
+        self.assertNotIn("header", options)
 
-    def test_enqueue_resolves_vidoy_url_fallback_and_rejects_disallowed_headers(self):
+    def test_enqueue_resolves_vidoy_url_fallback_and_enforces_selection_and_header_rules(self):
         requests_log: list[httpx.Request] = []
         vidoy_resolver = self._build_resolver(requests_log)
         links = Aria2BunkrLinks(
@@ -984,6 +987,19 @@ class VidoyEmbedResolverTests(unittest.TestCase):
             clock=lambda: 1000.0,
         )
 
+        # Empty explicit selection skips enqueue
+        skipped = links.enqueue({
+            "sources": ["https://tribunvideo.com/e/syw9founo976"],
+            "selections": {"0": []},
+            "directory": str(self.workspace),
+            "route": "non",
+        })
+        self.assertEqual(
+            skipped["items"],
+            [{"source_index": 0, "status": "skipped", "reason_code": "NO_ITEMS_SELECTED"}],
+        )
+        self.assertEqual(len([call for call in self.rpc.calls if call[0] == "addUri"]), 0)
+
         # Fallback resolve when resolved_items is omitted
         enqueued = links.enqueue({
             "sources": ["https://tribunvideo.com/e/syw9founo976"],
@@ -994,7 +1010,46 @@ class VidoyEmbedResolverTests(unittest.TestCase):
         self.assertEqual(enqueued["items"][0]["status"], "queued")
         add_calls = [call for call in self.rpc.calls if call[0] == "addUri"]
         self.assertEqual(len(add_calls), 1)
-        self.assertEqual(add_calls[0][1][1]["header"], ["Referer: https://twgd.online/"])
+        self.assertEqual(add_calls[0][1][1]["referer"], "https://twgd.online/")
+        self.assertNotIn("header", add_calls[0][1][1])
+
+        # Non-Referer allowlisted header goes to options["header"] without duplicating Referer
+        extra = links.enqueue({
+            "sources": ["https://tribunvideo.com/e/syw9founo976"],
+            "selections": {"0": ["syw9founo976"]},
+            "directory": str(self.workspace),
+            "route": "non",
+            "resolved_items": {
+                "0": {
+                    "direct_url": "https://mp4-01.overfetch.video/s/sig/1798493556/i/file123",
+                    "file_name": "with-ua.mp4",
+                    "headers": {
+                        "Referer": "https://twgd.online/",
+                        "User-Agent": "CustomAgent/1.0",
+                    },
+                }
+            },
+        })
+        self.assertEqual(extra["items"][0]["status"], "queued")
+        add_calls = [call for call in self.rpc.calls if call[0] == "addUri"]
+        self.assertEqual(add_calls[-1][1][1]["referer"], "https://twgd.online/")
+        self.assertEqual(add_calls[-1][1][1]["header"], ["User-Agent: CustomAgent/1.0"])
+
+        # Reject resolved_items for unsupported non-embed source
+        untrusted = links.enqueue({
+            "sources": ["https://example.invalid/direct.bin"],
+            "selections": {"0": ["x"]},
+            "directory": str(self.workspace),
+            "route": "non",
+            "resolved_items": {
+                "0": {
+                    "direct_url": "https://mp4-01.overfetch.video/s/sig/1798493556/i/file123",
+                    "file_name": "spoof.mp4",
+                    "headers": {"Referer": "https://twgd.online/"},
+                }
+            },
+        })
+        self.assertEqual(untrusted["items"][0]["status"], "failed")
 
         # Reject disallowed header & CRLF injection in resolved_items
         bad_header = links.enqueue({

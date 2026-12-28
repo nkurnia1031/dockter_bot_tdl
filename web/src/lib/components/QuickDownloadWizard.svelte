@@ -169,13 +169,25 @@
     initialSortMode: 'name_asc',
     foldersFirst: false,
   });
+  function isSingleResolvedDirectItems(
+    items: AriaPreviewItem[],
+    provider: ResolvedProvider | null
+  ): boolean {
+    if (provider !== 'direct' || items.length !== 1) return false;
+    const item = items[0];
+    return (
+      item.kind === 'resolved_direct' &&
+      Array.isArray(item.files) &&
+      item.files.length === 1 &&
+      Boolean(item.files[0]?.direct_url)
+    );
+  }
+
   const isSingleDirectFile = $derived(
     activeProvider === 'direct' && flatAriaFiles.length === 1
   );
   const isResolvedSingleDirect = $derived(
-    isSingleDirectFile &&
-      flatAriaFiles[0]?.kind === 'resolved_direct' &&
-      Boolean(flatAriaFiles[0]?.directUrl)
+    isSingleResolvedDirectItems(ariaPreviewItems, activeProvider)
   );
   const ariaHasKnownSizes = $derived(flatAriaFiles.some((f) => f.size !== null));
   const selectedAriaFiles = $derived(ariaSelection.selectedEntries.map((e) => e.raw!));
@@ -376,13 +388,7 @@
       ariaSelection.setSizeFilter('all');
       ariaSelection.setSortMode('name_asc');
       ariaSelection.setSelectedIds(allKeys);
-      const singleResolved =
-        provider === 'direct' &&
-        items.length === 1 &&
-        items[0].kind === 'resolved_direct' &&
-        allKeys.length === 1 &&
-        Boolean(items[0].files?.[0]?.direct_url);
-      step = singleResolved ? 'destination' : 'select';
+      step = isSingleResolvedDirectItems(items, provider) ? 'destination' : 'select';
     } catch (cause) {
       if (!quickDownload.isOpen || quickDownload.requestSeq !== openedSeq || seq !== inspectSeq) return;
       inspectError = cause instanceof Error ? cause.message : 'Gagal memeriksa URL.';
