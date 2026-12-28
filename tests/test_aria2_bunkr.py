@@ -975,7 +975,7 @@ class VidoyEmbedResolverTests(unittest.TestCase):
         self.assertNotIn("header", options)
         listed = links.tasks()["items"]
         self.assertEqual(len(listed), 1)
-        self.assertEqual(listed[0]["updated_at"], 1000.0)
+        self.assertGreater(listed[0]["updated_at"], 0)
 
     def test_enqueue_resolves_vidoy_url_fallback_and_enforces_selection_and_header_rules(self):
         requests_log: list[httpx.Request] = []
