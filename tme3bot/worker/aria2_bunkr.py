@@ -42,6 +42,7 @@ _GID = re.compile(r"^[0-9a-fA-F]{16}$")
 _JS_VAR = re.compile(r"var\s+(\w+)\s*=\s*(\".*?\"|'.*?'|[^;]+);", re.S)
 _JS_UNICODE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _HTTP_ERROR = re.compile(r"(?:HTTP\s*)?(?:status\s*)?(401|403)\b", re.I)
+_ARIA2_GID_NOT_FOUND = re.compile(r"\bgid#[0-9a-f]+\s+is\s+not\s+found\b", re.I)
 _URI = re.compile(r"(?:https?|ftp|sftp)://[^\s\"'<>]+", re.I)
 _DOWNLOAD_API = "https://dl.bunkr.cr/api/_001_v2"
 _SIGN_API = "https://glb-apisign.cdn.cr/sign"
@@ -1037,6 +1038,7 @@ class Aria2BunkrLinks:
             stored_status = str(row.get("status") or "")
             kind = str(row.get("kind") or "")
             status: dict[str, Any] = {}
+            gid_not_found = False
             if gid:
                 try:
                     value = self.rpc("tellStatus", gid, [
@@ -1045,21 +1047,58 @@ class Aria2BunkrLinks:
                     ])
                     if isinstance(value, dict):
                         status = value
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if _ARIA2_GID_NOT_FOUND.search(str(exc)):
+                        gid_not_found = True
+            live_status = str(status.get("status") or "").lower()
             refresh_pending = (
                 kind == "bunkr"
-                and str(status.get("status") or "") == "error"
+                and live_status == "error"
                 and (
                     bool(_HTTP_ERROR.search(str(status.get("errorMessage") or "")))
                     or str(status.get("errorCode") or "").strip() == "24"
                 )
             )
+            can_persist_terminal = (
+                live_status in {"complete", "error", "removed"}
+                and not refresh_pending
+                and stored_status != live_status
+                and (stored_status not in {"held", "refreshing"} or live_status == "complete")
+            )
+            if can_persist_terminal:
+                try:
+                    self.store.update(gid, status=live_status)
+                    stored_status = live_status
+                except Exception:
+                    pass
+            elif gid_not_found and stored_status in {"queued", "active", "waiting", "paused"}:
+                inferred = "removed"
+                dest_raw = str(row.get("destination") or "").strip()
+                if dest_raw:
+                    try:
+                        root = self.workspace_root.resolve(strict=True)
+                        dest = Path(dest_raw)
+                        if not dest.is_symlink():
+                            resolved_dest = dest.resolve(strict=True)
+                            resolved_dest.relative_to(root)
+                            if resolved_dest.is_file() and not Path(f"{dest}.aria2").exists():
+                                inferred = "complete"
+                    except (OSError, ValueError):
+                        inferred = "removed"
+                try:
+                    self.store.update(
+                        gid,
+                        status=inferred,
+                        updated_at=float(row.get("updated_at") or now),
+                    )
+                except Exception:
+                    pass
+                stored_status = inferred
             reported_status = (
                 stored_status
                 if stored_status in {"held", "refreshing"}
                 else "refreshing" if refresh_pending
-                else str(status.get("status") or row["status"])
+                else str(live_status or stored_status)
             )
             result.append({
                 "gid": gid,

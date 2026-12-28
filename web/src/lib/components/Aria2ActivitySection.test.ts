@@ -38,7 +38,7 @@ describe('Aria2ActivitySection', () => {
               gid: '0000000000000001',
               kind: 'direct',
               file_name: 'tribun-clip.mp4',
-              status: phase === 0 ? 'queued' : 'complete',
+              status: phase === 0 ? 'waiting' : 'complete',
               completed_bytes: phase === 0 ? 0 : 1024,
               total_bytes: 1024,
               speed_bytes_per_second: 0,

@@ -977,6 +977,19 @@ class VidoyEmbedResolverTests(unittest.TestCase):
         self.assertEqual(len(listed), 1)
         self.assertGreater(listed[0]["updated_at"], 0)
 
+        # Simulate aria2 restart where GID is no longer found:
+        # if destination file exists without .aria2 control file, status self-heals to 'complete'
+        (self.workspace / "demo-clip.mp4").write_bytes(b"done")
+        original_rpc = self.rpc
+        def missing_gid_rpc(method, *params):
+            if method == "tellStatus":
+                raise RuntimeError("GID#0000000000000001 is not found")
+            return original_rpc(method, *params)
+        links.rpc = missing_gid_rpc
+        healed = links.tasks()["items"]
+        self.assertEqual(healed[0]["status"], "complete")
+        self.assertEqual(links.store.get(healed[0]["gid"])["status"], "complete")
+
     def test_enqueue_resolves_vidoy_url_fallback_and_enforces_selection_and_header_rules(self):
         requests_log: list[httpx.Request] = []
         vidoy_resolver = self._build_resolver(requests_log)

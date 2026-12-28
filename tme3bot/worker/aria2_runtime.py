@@ -18,6 +18,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from pathlib import PurePosixPath
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -950,8 +951,15 @@ class Aria2Runtime:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with RPC_OPENER.open(request, timeout=3) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+        try:
+            with RPC_OPENER.open(request, timeout=3) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            try:
+                raw_err = exc.read().decode("utf-8", errors="replace")
+                payload = json.loads(raw_err)
+            except Exception:
+                raise exc from None
         if not isinstance(payload, dict) or "error" in payload:
             error = payload.get("error", {}) if isinstance(payload, dict) else {}
             raise RuntimeError(str(error.get("message") or "Aria2 RPC failed."))

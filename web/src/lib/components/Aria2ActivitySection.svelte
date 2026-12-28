@@ -22,7 +22,7 @@
     worker: string;
   };
 
-  const ACTIVE_STATUSES = new Set(['active', 'waiting', 'queued', 'refreshing', 'paused', 'held']);
+  const ACTIVE_STATUSES = new Set(['active', 'waiting', 'refreshing', 'paused', 'held']);
   const POLL_ACTIVE_MS = 3000;
   const STATUS_META: Record<string, { label: string; badgeClass: string }> = {
     complete: { label: 'selesai', badgeClass: 'badge succeeded' },
