@@ -1295,6 +1295,9 @@ class VidoyEmbedResolverTests(unittest.TestCase):
         self.assertEqual(add_calls[-1][1][1]["referer"], "https://vidoy-mirror-99.online/")
 
         # 4. Direct enqueue without resolved_items also auto-resolves generic Vidoy mirror
+        links.cancel(retried["gid"])
+        self.rpc.status[retried["gid"]]["status"] = "removed"
+        links.remove(retried["gid"])
         enqueued2 = links.enqueue({
             "sources": ["https://vidoy-mirror-99.online/e/abc12345"],
             "selections": {"0": ["abc12345"]},
