@@ -10,15 +10,19 @@ from __future__ import annotations
 
 import http.cookiejar
 import json
+import logging
 import posixpath
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from tme3bot.domain.models import DomainError
+
+logger = logging.getLogger(__name__)
 
 
 TERABOX_SHARE_HOSTS = frozenset(
@@ -108,9 +112,29 @@ class _RestrictedRedirectHandler(urllib.request.HTTPRedirectHandler):
 class TeraBoxClient:
     """Talk to the upstream share page and list endpoint over HTTPS."""
 
-    def __init__(self, *, timeout: float = 15.0, max_response_bytes: int = 5_000_000) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: float = 15.0,
+        max_response_bytes: int = 5_000_000,
+        tor_proxy_url: Callable[[], str | None] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        direct_retries: int = 2,
+    ) -> None:
         self.timeout = float(timeout)
         self.max_response_bytes = int(max_response_bytes)
+        self._tor_proxy_url = tor_proxy_url
+        self._sleep = sleep_fn
+        self._direct_retries = max(0, int(direct_retries))
+
+    def _resolve_tor_proxy_url(self) -> str | None:
+        if not callable(self._tor_proxy_url):
+            return None
+        try:
+            url = str(self._tor_proxy_url() or "").strip()
+        except Exception:
+            return None
+        return url or None
 
     def _fetch_share_page(
         self,
@@ -119,19 +143,20 @@ class TeraBoxClient:
         cookie: str,
         *,
         jar: http.cookiejar.CookieJar | None = None,
+        proxy_url: str | None = None,
     ) -> tuple[bytes, str]:
         try:
-            return self._request(share_url, cookie, jar=jar)
+            return self._request(share_url, cookie, jar=jar, proxy_url=proxy_url)
         except urllib.error.HTTPError as exc:
             parsed = urllib.parse.urlsplit(share_url)
             host = (parsed.hostname or "").lower()
             base = f"https://{host}" if host in TERABOX_SHARE_HOSTS else TERABOX_WEB_BASE_URL
             if exc.code == 404 and parsed.path.startswith("/s/") and _SHARE_ID_RE.fullmatch(share_id):
                 fallback_url = f"{base}/sharing/link?surl={share_id}"
-                return self._request(fallback_url, cookie, jar=jar)
+                return self._request(fallback_url, cookie, jar=jar, proxy_url=proxy_url)
             raise
 
-    def _fetch_share_listing(
+    def _fetch_share_listing_once(
         self,
         *,
         share_id: str,
@@ -139,12 +164,16 @@ class TeraBoxClient:
         parent_id: str,
         pass_code: str,
         cookie: str,
+        proxy_url: str | None = None,
     ) -> dict[str, Any]:
+        route = "tor" if proxy_url else "direct"
         payload: Any = None
         for attempt in range(2):
             jar = http.cookiejar.CookieJar()
             try:
-                page, final_url = self._fetch_share_page(share_url, share_id, cookie, jar=jar)
+                page, final_url = self._fetch_share_page(
+                    share_url, share_id, cookie, jar=jar, proxy_url=proxy_url
+                )
                 final = urllib.parse.urlsplit(final_url)
                 if (
                     final.scheme != "https"
@@ -177,11 +206,18 @@ class TeraBoxClient:
                     params["pwd"] = pass_code
                 api_base = f"https://{final.hostname}" if final.hostname else TERABOX_WEB_BASE_URL
                 api_url = f"{api_base}/share/list?{urllib.parse.urlencode(params)}"
-                raw, _ = self._request(api_url, cookie, jar=jar, referer=final_url)
+                raw, _ = self._request(
+                    api_url, cookie, jar=jar, referer=final_url, proxy_url=proxy_url
+                )
                 payload = json.loads(raw.decode("utf-8"))
             except TeraBoxUpstreamError:
                 raise
             except urllib.error.HTTPError as exc:
+                logger.warning(
+                    "TeraBox share listing HTTP error (route=%s, status=%s)",
+                    route,
+                    exc.code,
+                )
                 if exc.code == 401:
                     raise TeraBoxUpstreamError("session_invalid") from None
                 if exc.code == 403:
@@ -189,7 +225,12 @@ class TeraBoxClient:
                 if exc.code == 404:
                     raise TeraBoxUpstreamError("share_not_found") from None
                 raise TeraBoxUpstreamError("unavailable") from None
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "TeraBox share listing transport error (route=%s, type=%s)",
+                    route,
+                    type(exc).__name__,
+                )
                 raise TeraBoxUpstreamError("unavailable") from None
 
             if not isinstance(payload, dict):
@@ -200,10 +241,57 @@ class TeraBoxClient:
                 errno = -1
             if attempt == 0 and not js_token and errno == 4000020:
                 continue
+            if errno != 0:
+                logger.warning(
+                    "TeraBox share listing upstream errno (route=%s, errno=%s)",
+                    route,
+                    errno,
+                )
             self._raise_for_upstream_payload(payload, pass_code)
             return payload
 
         raise TeraBoxUpstreamError("unavailable")
+
+    def _fetch_share_listing(
+        self,
+        *,
+        share_id: str,
+        share_url: str,
+        parent_id: str,
+        pass_code: str,
+        cookie: str,
+    ) -> dict[str, Any]:
+        last_exc: TeraBoxUpstreamError | None = None
+        for attempt in range(self._direct_retries + 1):
+            try:
+                return self._fetch_share_listing_once(
+                    share_id=share_id,
+                    share_url=share_url,
+                    parent_id=parent_id,
+                    pass_code=pass_code,
+                    cookie=cookie,
+                    proxy_url=None,
+                )
+            except TeraBoxUpstreamError as exc:
+                if exc.outcome != "unavailable":
+                    raise
+                last_exc = exc
+                if attempt < self._direct_retries:
+                    self._sleep(0.8 * (attempt + 1))
+
+        tor_url = self._resolve_tor_proxy_url()
+        if tor_url:
+            logger.warning("TeraBox share listing direct unavailable; retrying via Tor proxy")
+            return self._fetch_share_listing_once(
+                share_id=share_id,
+                share_url=share_url,
+                parent_id=parent_id,
+                pass_code=pass_code,
+                cookie=cookie,
+                proxy_url=tor_url,
+            )
+
+        raise last_exc or TeraBoxUpstreamError("unavailable")
 
     def inspect_share(
         self,
@@ -315,6 +403,7 @@ class TeraBoxClient:
         *,
         jar: http.cookiejar.CookieJar | None = None,
         referer: str = "https://www.terabox.com/",
+        proxy_url: str | None = None,
     ) -> tuple[bytes, str]:
         parsed = urllib.parse.urlsplit(url)
         if (
@@ -353,7 +442,12 @@ class TeraBoxClient:
                 "User-Agent": _TERABOX_WEB_UA,
             },
         )
-        handlers: list[Any] = [_RestrictedRedirectHandler()]
+        handlers: list[Any] = [
+            urllib.request.ProxyHandler(
+                {"https": proxy_url, "http": proxy_url} if proxy_url else {}
+            ),
+            _RestrictedRedirectHandler(),
+        ]
         if jar is not None:
             handlers.append(urllib.request.HTTPCookieProcessor(jar))
         opener = urllib.request.build_opener(*handlers)
@@ -391,7 +485,7 @@ class TeraBoxClient:
             raise TeraBoxUpstreamError(
                 "verification_required" if pass_code else "passcode_required"
             )
-        if errno in {4000020, 450016} or any(
+        if errno in {4000020, 450016, 400210} or any(
             word in message for word in ("captcha", "verification", "verify")
         ):
             raise TeraBoxUpstreamError("verification_required")

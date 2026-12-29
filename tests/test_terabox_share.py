@@ -881,5 +881,65 @@ class TeraBoxClientTests(unittest.TestCase):
             self.assertEqual(dispatched[-1]["payload"]["items"][0]["relative_dir"], "RootFolder/SubA")
 
 
+class TeraBoxClientResilienceTests(unittest.TestCase):
+    def test_retries_direct_transient_unavailable_and_falls_back_to_tor_proxy(self):
+        calls: list[str | None] = []
+        sleeps: list[float] = []
+
+        class StubClient(TeraBoxClient):
+            def _fetch_share_listing_once(self, *, proxy_url=None, **_kwargs):
+                calls.append(proxy_url)
+                if proxy_url is None:
+                    raise TeraBoxUpstreamError("unavailable")
+                return {"errno": 0, "list": [{"fs_id": "1", "server_filename": "ok.mp4", "size": 10}]}
+
+        client = StubClient(
+            tor_proxy_url=lambda: "http://aria2:tok@tts-1:8118",
+            sleep_fn=sleeps.append,
+            direct_retries=2,
+        )
+        result = client.inspect_share(
+            share_id="1Demo",
+            share_url="https://www.terabox.com/s/1Demo",
+            parent_id="",
+            pass_code="",
+            cookie="ndus=abc",
+        )
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(calls, [None, None, None, "http://aria2:tok@tts-1:8118"])
+        self.assertEqual(sleeps, [0.8, 1.6])
+
+    def test_does_not_retry_or_use_tor_on_verification_required(self):
+        calls: list[str | None] = []
+        tor_probed = False
+
+        def tor_provider():
+            nonlocal tor_probed
+            tor_probed = True
+            return "http://aria2:tok@tts-1:8118"
+
+        class StubClient(TeraBoxClient):
+            def _fetch_share_listing_once(self, *, proxy_url=None, **_kwargs):
+                calls.append(proxy_url)
+                raise TeraBoxUpstreamError("verification_required")
+
+        client = StubClient(
+            tor_proxy_url=tor_provider,
+            sleep_fn=lambda _s: None,
+            direct_retries=2,
+        )
+        with self.assertRaises(TeraBoxUpstreamError) as ctx:
+            client.inspect_share(
+                share_id="1Demo",
+                share_url="https://www.terabox.com/s/1Demo",
+                parent_id="",
+                pass_code="",
+                cookie="ndus=abc",
+            )
+        self.assertEqual(ctx.exception.outcome, "verification_required")
+        self.assertEqual(calls, [None])
+        self.assertFalse(tor_probed)
+
+
 if __name__ == "__main__":
     unittest.main()

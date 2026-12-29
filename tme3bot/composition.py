@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
+from urllib.parse import quote
 
+import httpx
 import uvicorn
 
 from tme3bot.api.backend import BackendContext, create_backend_app
@@ -66,6 +69,39 @@ from tme3bot.worker_registry import WorkerRegistry, worker_local_urls
 LOGGER = logging.getLogger(__name__)
 
 
+def _gateway_tor_proxy_url(config: AppConfig) -> str | None:
+    """Resolve an available internal Tor HTTP proxy URL for transient upstream fallback."""
+    candidates: list[Path] = []
+    env_path = str(os.environ.get("ARIA2_TOR_PROXY_TOKEN_FILE") or "").strip()
+    if env_path:
+        candidates.append(Path(env_path))
+    candidates.extend([
+        config.database_root / "worker-local" / "aria2-proxy" / "token",
+        Path("/database/worker-local/aria2-proxy/token"),
+        Path("/aria2-proxy/token"),
+    ])
+    token = ""
+    for path in candidates:
+        try:
+            value = path.read_text(encoding="utf-8").strip()
+            if value:
+                token = value
+                break
+        except OSError:
+            continue
+    if not token:
+        return None
+    quoted_token = quote(token, safe="")
+    for host in ("tts-1", "tts-2", "tts-3"):
+        try:
+            with httpx.Client(timeout=2.0, trust_env=False) as client:
+                if client.get(f"http://{host}:8090/aria2-proxy-readyz").status_code == 200:
+                    return f"http://aria2:{quoted_token}@{host}:8118"
+        except Exception:
+            continue
+    return None
+
+
 def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupScheduler]:
     from telegram import Bot
 
@@ -121,7 +157,7 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
             config.storage_db_file,
             config.state_file.parent / "terabox" / "terabox.key",
         ),
-        TeraBoxClient(),
+        TeraBoxClient(tor_proxy_url=lambda: _gateway_tor_proxy_url(config)),
     )
     yandex_share_service = YandexShareService(
         SqliteYandexSessionStore(
