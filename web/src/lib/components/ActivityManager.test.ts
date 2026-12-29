@@ -1,0 +1,361 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+
+const mockApi = vi.hoisted(() => vi.fn());
+const mockApiConditional = vi.hoisted(() => vi.fn());
+const mockPost = vi.hoisted(() => vi.fn());
+const mockSession = vi.hoisted(() => ({
+  loading: false,
+  current: { authenticated: true, actor: { telegram_user_id: 42, profile: 'irang', worker_route: 'local' } },
+  profileCatalog: [{ name: 'irang' }, { name: 'utama' }],
+  selectedTargetProfile: 'irang',
+}));
+
+vi.mock('$lib/api', () => ({
+  api: mockApi,
+  apiConditional: mockApiConditional,
+  post: mockPost,
+}));
+vi.mock('$lib/session.svelte', () => ({ session: mockSession }));
+
+import ActivityManager from './ActivityManager.svelte';
+import { setGatewayMode } from '$lib/gateway-mode.svelte';
+import { jobMonitor } from '$lib/job-monitor.svelte';
+import { quickDownload } from '$lib/quick-download.svelte';
+
+function makeFixtures() {
+  const activeGatewayJobs = [
+    {
+      id: 'gw-pp-1',
+      kind: 'pikpak_download',
+      status: 'running',
+      worker: 'worker-1',
+      profile: 'irang',
+      created_at: '2026-12-28T10:00:00Z',
+      updated_at: '2026-12-28T10:05:00Z',
+      payload: {
+        provider: 'terabox',
+        batch_id: 'batch-tb-1',
+        share_id: '1demoShare',
+        selected_names: ['Episode_01.mp4'],
+        selections: [{ fs_id: '1', name: 'Episode_01.mp4' }],
+      },
+      progress: {
+        phase: 'downloading',
+        message: 'Mengunduh Episode_01.mp4',
+        overall: { percent: 55, current: 1, total: 2, unit: 'file' },
+        transfer: { speed_bps: 2_097_152, eta_seconds: 30 },
+        pikpak: { batch_id: 'batch-tb-1', pausable_count: 1, resumable_count: 0 },
+      },
+    },
+  ];
+
+  const terminalGatewayJobs = [
+    {
+      id: 'gw-st-fail',
+      kind: 'storage_transfer',
+      status: 'failed',
+      worker: 'worker-2',
+      profile: 'utama',
+      retryable: true,
+      created_at: '2026-12-28T09:00:00Z',
+      updated_at: '2026-12-28T09:10:00Z',
+      payload: { source_name: 'gdrive', destination_name: 'telegram' },
+      error: { code: 'TRANSFER_FAIL', message: 'Koneksi upstream terputus' },
+      progress: { phase: 'failed', message: 'Transfer gagal' },
+      result: { message: 'Gagal di leg telegram' },
+    },
+    {
+      id: 'gw-exp-arch',
+      kind: 'export',
+      status: 'succeeded',
+      worker: 'worker-1',
+      profile: 'irang',
+      archived_at: '2026-12-27T08:00:00Z',
+      created_at: '2026-12-27T07:00:00Z',
+      updated_at: '2026-12-27T07:30:00Z',
+      payload: { quick_mode: false },
+      progress: { phase: 'completed', message: 'Export selesai' },
+    },
+  ];
+
+  const aria2Tasks = [
+    {
+      gid: '1122334455667788',
+      kind: 'bunkr',
+      file_name: 'bunkr_clip.mp4',
+      status: 'paused',
+      completed_bytes: 500_000,
+      total_bytes: 1_000_000,
+      speed_bytes_per_second: 0,
+      error_code: '',
+      error_message: '',
+      reason_code: '',
+      refresh_attempts: 0,
+      retry_after_seconds: 0,
+      route: 'non',
+      route_change_allowed: true,
+      retryable: true,
+      path: '/workspace/bunkr',
+      updated_at: 1798452000,
+      worker: 'worker-1',
+    },
+    {
+      gid: 'aabbccddeeff0011',
+      kind: 'direct',
+      file_name: 'broken_embed.mp4',
+      status: 'error',
+      completed_bytes: 0,
+      total_bytes: 100_000,
+      speed_bytes_per_second: 0,
+      error_code: '22',
+      error_message: 'HTTP 403 Forbidden',
+      reason_code: 'UPSTREAM_403',
+      refresh_attempts: 0,
+      retry_after_seconds: 0,
+      route: 'non',
+      route_change_allowed: false,
+      retryable: true,
+      path: '/workspace/direct',
+      updated_at: 1798451000,
+      worker: 'worker-2',
+    },
+  ];
+
+  const getlinkHistory = [
+    {
+      id: 'gl-sd-1',
+      status: 'succeeded',
+      target_url: 'https://droplink.co/slice1',
+      final_url: 'https://cdn.slicedrive.my.id/#/J1027Hi.mp4',
+      created_at: '2026-12-28T08:00:00Z',
+      updated_at: '2026-12-28T08:00:05Z',
+      finished_at: '2026-12-28T08:00:05Z',
+    },
+    {
+      id: 'gl-fail-1',
+      status: 'failed',
+      target_url: 'https://droplink.co/broken',
+      final_url: null,
+      error_message: 'Timeout menunggu redirect',
+      error_log: 'line 1\nline 2 timeout',
+      created_at: '2026-12-28T07:50:00Z',
+      updated_at: '2026-12-28T07:50:10Z',
+      finished_at: '2026-12-28T07:50:10Z',
+    },
+  ];
+
+  return { activeGatewayJobs, terminalGatewayJobs, aria2Tasks, getlinkHistory };
+}
+
+function setupDefaultMocks() {
+  const fx = makeFixtures();
+
+  mockApiConditional.mockImplementation(async (path: string) => {
+    if (path.includes('status=queued,dispatched,running,paused')) {
+      return { notModified: false, etag: '"a"', data: { items: fx.activeGatewayJobs, next_offset: null } };
+    }
+    if (path.includes('archived=true')) {
+      return { notModified: false, etag: '"arch"', data: { items: fx.terminalGatewayJobs.filter((j) => j.archived_at), next_offset: null } };
+    }
+    if (path.includes('status=succeeded,failed,cancelled')) {
+      return { notModified: false, etag: '"t"', data: { items: fx.terminalGatewayJobs.filter((j) => !j.archived_at), next_offset: null } };
+    }
+    if (path.startsWith('/jobs/metrics')) {
+      return { notModified: false, etag: '"m"', data: { workers: [{ worker: 'worker-1', status: 'ok', active_jobs: 1 }] } };
+    }
+    return { notModified: false, etag: null, data: { items: [] } };
+  });
+
+  mockApi.mockImplementation(async (path: string, init?: RequestInit) => {
+    const method = (init?.method || 'GET').toUpperCase();
+    if (path === '/aria2/links/tasks' && method === 'GET') {
+      return { items: fx.aria2Tasks, unavailable: [] };
+    }
+    if (path === '/decrypt/getlink/jobs?scope=active' && method === 'GET') {
+      return { items: [] };
+    }
+    if (path.startsWith('/decrypt/getlink/jobs?scope=history') && method === 'GET') {
+      return { items: fx.getlinkHistory, total: fx.getlinkHistory.length };
+    }
+    if (path.startsWith('/pikpak/workers/worker-1/tasks?batch_id=batch-tb-1') && method === 'GET') {
+      return {
+        items: [
+          {
+            task_key: 'tk-1',
+            gid: 'g-pp-1',
+            account_id: 'acc-1',
+            file_id: 'f-1',
+            file_name: 'Episode_01.mp4',
+            relative_dir: 'Season 1',
+            destination: '/workspace/Season 1/Episode_01.mp4',
+            expected_size: 2048,
+            status: 'active',
+            reason_code: '',
+            reason_message: '',
+            completed_length: 1024,
+            total_length: 2048,
+            download_speed: 512,
+          },
+        ],
+      };
+    }
+    if (path === '/jobs/gw-st-fail' && method === 'GET') {
+      return fx.terminalGatewayJobs[0];
+    }
+    if (path === '/jobs/gw-st-fail/events' && method === 'GET') {
+      return {
+        items: [
+          { sequence: 1, event_type: 'failed', status: 'failed', error: { message: 'Koneksi upstream terputus' } },
+        ],
+      };
+    }
+    if (path === '/jobs/gw-st-fail/log-snapshot' && method === 'GET') {
+      return { log: { lines: ['[INFO] starting transfer', '[ERROR] upstream closed'] } };
+    }
+    return { ok: true };
+  });
+
+  mockPost.mockResolvedValue({ ok: true });
+  return fx;
+}
+
+describe('Unified ActivityManager (#245–#251)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+    jobMonitor.reset();
+    quickDownload.close();
+    setGatewayMode('full');
+    mockApi.mockReset();
+    mockApiConditional.mockReset();
+    mockPost.mockReset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    jobMonitor.reset();
+    quickDownload.close();
+    setGatewayMode('full');
+  });
+
+  it('merges Gateway, Aria2 Links, and Getlink items into one grid with 7 category tabs and counts', async () => {
+    setupDefaultMocks();
+    render(ActivityManager);
+
+    expect(await screen.findByText('Episode_01.mp4')).toBeTruthy();
+    expect(screen.getByText('bunkr_clip.mp4')).toBeTruthy();
+    expect(screen.getByText('gdrive → telegram')).toBeTruthy();
+    expect(screen.getByText('https://cdn.slicedrive.my.id/#/J1027Hi.mp4')).toBeTruthy();
+
+    // 7 horizontal tabs present
+    const tablist = screen.getByRole('tablist', { name: 'Kategori aktivitas' });
+    const tabs = within(tablist).getAllByRole('tab');
+    expect(tabs).toHaveLength(7);
+
+    // Filter by Resolver & Getlink tab
+    await fireEvent.click(screen.getByRole('tab', { name: /Resolver & Getlink/ }));
+    expect(screen.getByText('https://cdn.slicedrive.my.id/#/J1027Hi.mp4')).toBeTruthy();
+    expect(screen.queryByText('bunkr_clip.mp4')).toBeNull();
+
+    // Click Download on SliceDrive Getlink result -> opens quickDownload with autoInspect
+    await fireEvent.click(screen.getByRole('button', { name: 'Download https://cdn.slicedrive.my.id/#/J1027Hi.mp4' }));
+    expect(quickDownload.isOpen).toBe(true);
+    expect(quickDownload.initialUrl).toBe('https://cdn.slicedrive.my.id/#/J1027Hi.mp4');
+    expect(quickDownload.initialProvider).toBe('direct');
+    expect(quickDownload.autoInspect).toBe(true);
+  });
+
+  it('opens Quick Inspector on single-click with PikPak batch file tree controls, and XL Report & Live Log modals', async () => {
+    setupDefaultMocks();
+    render(ActivityManager);
+
+    // Single-click PikPak/TeraBox row -> opens Quick Inspector Drawer & fetches file tree
+    const ppRow = (await screen.findByText('Episode_01.mp4')).closest('tr')!;
+    await fireEvent.click(ppRow);
+    const inspector = await screen.findByTestId('activity-inspector-drawer');
+    expect(await within(inspector).findByText(/Pohon File Batch \(1\)/)).toBeTruthy();
+    expect(within(inspector).getByText('Season 1')).toBeTruthy();
+
+    // Pause individual file inside batch tree
+    await fireEvent.click(within(inspector).getByRole('button', { name: 'Jeda Episode_01.mp4' }));
+    await waitFor(() =>
+      expect(mockApi).toHaveBeenCalledWith(
+        '/pikpak/workers/worker-1/tasks/tk-1/pause',
+        expect.objectContaining({ method: 'POST' })
+      )
+    );
+
+    // Click Report button on failed storage_transfer row -> opens XL Detail Modal
+    await fireEvent.click(screen.getByRole('button', { name: 'Report gdrive → telegram' }));
+    const detailModal = await screen.findByTestId('activity-detail-modal');
+    expect(await within(detailModal).findByText('Raw JSON (payload & result)')).toBeTruthy();
+
+    // Open Live Log Modal from detail modal header -> fetches /log-snapshot with nested { log: { lines } }
+    await fireEvent.click(within(detailModal).getByRole('button', { name: /^Log$/ }));
+    const logModal = await screen.findByTestId('activity-log-modal');
+    expect(await within(logModal).findByText(/\[ERROR\] upstream closed/)).toBeTruthy();
+
+    // Escape closes Log Modal
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('activity-log-modal')).toBeNull());
+
+    // Keyboard shortcut '6' switches to Resolver & Getlink tab; ignored while typing in search input
+    await fireEvent.keyDown(window, { key: '6' });
+    expect(screen.getByRole('tab', { name: /Resolver & Getlink/ }).getAttribute('aria-selected')).toBe('true');
+    const searchInput = screen.getByLabelText('Cari aktivitas');
+    await fireEvent.keyDown(searchInput, { key: '1' });
+    expect(screen.getByRole('tab', { name: /Resolver & Getlink/ }).getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('supports bulk multi-select Retry & Stop with confirmation modal across Gateway, Aria2, and Getlink', async () => {
+    setupDefaultMocks();
+    render(ActivityManager);
+    await screen.findByText('Episode_01.mp4');
+
+    // Select failed storage transfer, errored Aria2 task, and failed Getlink job
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih gdrive → telegram' }));
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih broken_embed.mp4' }));
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih https://droplink.co/broken' }));
+
+    const bulkRetryBtn = await screen.findByRole('button', { name: /Retry \(3\)/ });
+    await fireEvent.click(bulkRetryBtn);
+
+    const confirmModal = await screen.findByTestId('activity-confirm-modal');
+    await fireEvent.click(within(confirmModal).getByRole('button', { name: 'Retry (3)' }));
+
+    await waitFor(() => {
+      expect(mockPost).toHaveBeenCalledWith('/storage/transfer/jobs/gw-st-fail/retry');
+      expect(mockApi).toHaveBeenCalledWith(
+        '/workers/worker-2/aria2/links/tasks/aabbccddeeff0011/retry',
+        expect.objectContaining({ method: 'POST' })
+      );
+      expect(mockApi).toHaveBeenCalledWith(
+        '/decrypt/getlink/jobs/gl-fail-1/retry',
+        expect.objectContaining({ method: 'POST' })
+      );
+    });
+  });
+
+  it('supports archive toggle and respects Gateway Lite ADR 0005 (hides Log & uses manual worker refresh)', async () => {
+    setupDefaultMocks();
+    setGatewayMode('lite');
+    render(ActivityManager);
+
+    expect(await screen.findByText('gdrive → telegram')).toBeTruthy();
+    // In Gateway Lite: no Live Log button, no + Unduh Baru button, no /aria2/links/tasks call
+    expect(screen.queryByRole('button', { name: /Log gdrive/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Unduh Baru/ })).toBeNull();
+    expect(mockApi).not.toHaveBeenCalledWith('/aria2/links/tasks', expect.anything());
+
+    // Manual worker refresh triggers POST /jobs/refresh-active
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh status worker' }));
+    await waitFor(() =>
+      expect(mockApi).toHaveBeenCalledWith('/jobs/refresh-active', expect.objectContaining({ method: 'POST' }))
+    );
+
+    // Toggle Arsip checkbox reveals archived job
+    await fireEvent.click(screen.getByLabelText('Arsip'));
+    expect(await screen.findByText(/Export selesai/)).toBeTruthy();
+  });
+});

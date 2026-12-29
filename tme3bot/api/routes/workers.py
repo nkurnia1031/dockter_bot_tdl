@@ -3231,6 +3231,69 @@ def register_workers(app, context, *, current_actor):
             raise DomainError("ARIA2_LINK_REQUEST_INVALID", "Permintaan Links tidak valid atau terlalu besar.", status_code=422)
         return aria2_links_dispatch(name, "aria2_links_enqueue", body)
 
+    @app.get("/api/v1/aria2/links/tasks")
+    def aria2_links_tasks_all(actor=Depends(current_actor)):
+        del actor
+        from concurrent.futures import ThreadPoolExecutor
+
+        call = getattr(context.worker_dispatcher, "aria2_links_tasks", None)
+        if not callable(call):
+            return {"items": [], "unavailable": []}
+        worker_names: list[str] = []
+        raw_registry = context.worker_registry.list()
+        entries = raw_registry.items() if isinstance(raw_registry, dict) else []
+        for registered_name, record in entries:
+            if not isinstance(record, dict) or not bool(record.get("enabled", True)):
+                continue
+            wname = str(record.get("name") or registered_name or "").strip()
+            if not wname:
+                continue
+            try:
+                wname = _require_worker_available_in_mode(wname)
+            except DomainError:
+                continue
+            worker_names.append(wname)
+        if not worker_names:
+            return {"items": [], "unavailable": []}
+
+        def _fetch_one(wname: str) -> tuple[str, list[dict[str, Any]] | None]:
+            try:
+                res = call(wname)
+                if not isinstance(res, dict) or not isinstance(res.get("items"), list):
+                    return wname, None
+                out: list[dict[str, Any]] = []
+                for entry in res["items"]:
+                    if isinstance(entry, dict) and entry.get("gid"):
+                        out.append({**entry, "worker": wname})
+                return wname, out
+            except Exception:
+                return wname, None
+
+        def _safe_float(value: Any) -> float:
+            try:
+                return float(value or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        merged: list[dict[str, Any]] = []
+        unavailable: list[str] = []
+        with ThreadPoolExecutor(max_workers=min(6, len(worker_names))) as pool:
+            for wname, items in pool.map(_fetch_one, worker_names):
+                if items is None:
+                    unavailable.append(wname)
+                else:
+                    merged.extend(items)
+        active_statuses = {"active", "waiting", "refreshing", "paused", "held"}
+        merged.sort(
+            key=lambda item: (
+                0 if str(item.get("status") or "").lower() in active_statuses else 1,
+                -_safe_float(item.get("updated_at")),
+                str(item.get("worker") or ""),
+                str(item.get("gid") or ""),
+            )
+        )
+        return {"items": merged, "unavailable": sorted(unavailable)}
+
     @app.get("/api/v1/workers/{name}/aria2/links/tasks")
     def aria2_links_tasks(name: str, actor=Depends(current_actor)):
         del actor
@@ -3241,7 +3304,7 @@ def register_workers(app, context, *, current_actor):
         del actor
         if not re.fullmatch(r"[0-9a-fA-F]{16}", str(gid or "")):
             raise DomainError("ARIA2_TASK_ID_INVALID", "ID task Aria2 tidak valid.", status_code=422)
-        if action not in {"pause", "route", "resume"}:
+        if action not in {"pause", "route", "resume", "cancel", "remove", "retry"}:
             raise DomainError("ARIA2_TASK_ACTION_INVALID", "Aksi task Aria2 tidak dikenal.", status_code=404)
         payload = body or {}
         if action == "route" and (set(payload) != {"route"} or payload.get("route") not in {"non", "tor"}):

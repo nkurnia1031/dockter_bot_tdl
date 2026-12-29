@@ -540,6 +540,13 @@ class BunkrTaskStore:
             ).fetchone()
         return dict(row) if row else None
 
+    def delete(self, gid: str) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM aria2_link_tasks WHERE gid=?", (gid,)
+            )
+            return cursor.rowcount > 0
+
     def tasks(self) -> list[dict[str, Any]]:
         with self._connect() as connection:
             rows = connection.execute(
@@ -787,9 +794,11 @@ class Aria2BunkrLinks:
                         clean_headers = resolved.headers
                         name = resolved.file_name
                         item_id = resolved.item_id
+                    safe_source = embed_resolver.normalize_source(source)
                     results.append(self._enqueue_direct_with_conflict(
                         direct_url=direct_url,
                         file_name=name,
+                        source_url=safe_source,
                         item_id=item_id,
                         directory=base_dir,
                         route=route,
@@ -801,10 +810,14 @@ class Aria2BunkrLinks:
                     if str(index) in resolved_items:
                         raise BunkrLinkError("Sumber tidak mendukung item terpecahkan.")
                     clean = self._validate_direct_url(source)
-                    name = Path(urlsplit(clean).path).name or "download"
+                    parsed_clean = urlsplit(clean)
+                    # Never persist query strings or fragments on direct URLs (may carry signed tokens).
+                    safe_source = "" if (parsed_clean.query or parsed_clean.fragment) else clean
+                    name = Path(parsed_clean.path).name or "download"
                     results.append(self._enqueue_direct_with_conflict(
                         direct_url=clean,
                         file_name=name,
+                        source_url=safe_source,
                         item_id="",
                         directory=base_dir,
                         route=route,
@@ -820,6 +833,7 @@ class Aria2BunkrLinks:
         *,
         direct_url: str,
         file_name: str,
+        source_url: str = "",
         item_id: str,
         directory: Path,
         route: str,
@@ -831,7 +845,7 @@ class Aria2BunkrLinks:
             return self._enqueue_one(
                 direct_url=direct_url,
                 file_name=file_name,
-                source_url="",
+                source_url=source_url,
                 item_id=item_id,
                 album_name="",
                 directory=directory,
@@ -1122,6 +1136,7 @@ class Aria2BunkrLinks:
                 "total_bytes": _as_nonnegative_int(status.get("totalLength")),
                 "speed_bytes_per_second": _as_nonnegative_int(status.get("downloadSpeed")),
                 "error_code": str(status.get("errorCode") or ""),
+                "error_message": redact_sensitive_urls_in_text(status.get("errorMessage") or "")[:300],
                 "path": str(row.get("destination") or ""),
                 "reason_code": (
                     "BUNKR_URL_REFRESH_PENDING"
@@ -1135,6 +1150,10 @@ class Aria2BunkrLinks:
                 ) if stored_status == "refreshing" else 0,
                 "route": str(row["route"]),
                 "route_change_allowed": str(status.get("status") or "") == "paused",
+                "retryable": bool(
+                    reported_status in {"error", "failed", "removed"}
+                    and str(row.get("source_url") or "").strip()
+                ),
                 "updated_at": float(row.get("updated_at") or 0),
             })
         return {"items": result}
@@ -1177,6 +1196,149 @@ class Aria2BunkrLinks:
         result = self.rpc("unpause", gid)
         self.store.update(gid, status="active", reason_code="")
         return {"gid": gid, "status": str(result or "active")}
+
+    def cancel(self, gid: str) -> dict[str, Any]:
+        row = self._require_managed_gid(gid)
+        stored_status = str(row.get("status") or "").lower()
+        live_status = ""
+        try:
+            status = self.rpc("tellStatus", gid, ["gid", "status"])
+            if isinstance(status, dict):
+                live_status = str(status.get("status") or "").lower()
+        except Exception as exc:
+            if not _ARIA2_GID_NOT_FOUND.search(str(exc)):
+                raise BunkrLinkError("Gagal memeriksa status task Aria2 sebelum pembatalan.") from exc
+        if live_status == "complete" or (not live_status and stored_status == "complete"):
+            raise BunkrLinkError("Task sudah selesai dan tidak dapat dibatalkan.")
+        if live_status in {"active", "waiting", "paused"}:
+            try:
+                self.rpc("forceRemove", gid)
+            except Exception as exc:
+                if not _ARIA2_GID_NOT_FOUND.search(str(exc)):
+                    raise BunkrLinkError("Gagal menghentikan task Aria2 di worker.") from exc
+        try:
+            self.rpc("removeDownloadResult", gid)
+        except Exception:
+            pass
+        self.store.update(gid, status="removed", reason_code="CANCELLED_BY_OPERATOR")
+        return {"gid": gid, "status": "removed"}
+
+    def remove(self, gid: str) -> dict[str, Any]:
+        row = self._require_managed_gid(gid)
+        stored_status = str(row.get("status") or "").lower()
+        if stored_status in {"resolving", "held", "refreshing"}:
+            raise BunkrLinkError("Hentikan task terlebih dahulu sebelum menghapus dari daftar.")
+        live_status = ""
+        try:
+            status = self.rpc("tellStatus", gid, ["gid", "status"])
+            if isinstance(status, dict):
+                live_status = str(status.get("status") or "").lower()
+        except Exception as exc:
+            if not _ARIA2_GID_NOT_FOUND.search(str(exc)):
+                if stored_status in {"queued", "active", "waiting", "paused"}:
+                    raise BunkrLinkError("Status task Aria2 belum dapat dipastikan; hentikan task terlebih dahulu.") from exc
+            live_status = ""
+        if live_status in {"active", "waiting", "paused"} or (
+            not live_status and stored_status in {"queued", "active", "waiting", "paused"}
+        ):
+            raise BunkrLinkError("Hentikan task terlebih dahulu sebelum menghapus dari daftar.")
+        try:
+            self.rpc("removeDownloadResult", gid)
+        except Exception:
+            pass
+        self.store.delete(gid)
+        return {"gid": gid, "removed": True, "file_name": str(row.get("file_name") or "")}
+
+    def retry(self, gid: str) -> dict[str, Any]:
+        row = self._require_managed_gid(gid)
+        stored_status = str(row.get("status") or "").lower()
+        if stored_status in {"resolving", "held", "refreshing"}:
+            raise BunkrLinkError("Task masih sedang diproses atau disegarkan otomatis.")
+        live_status = ""
+        try:
+            status = self.rpc("tellStatus", gid, ["gid", "status"])
+            if isinstance(status, dict):
+                live_status = str(status.get("status") or "").lower()
+        except Exception:
+            live_status = ""
+        effective_status = live_status or stored_status
+        if effective_status not in {"error", "failed", "removed"}:
+            raise BunkrLinkError("Hanya task yang gagal atau dibatalkan yang dapat dicoba ulang.")
+        source_url = str(row.get("source_url") or "").strip()
+        if not source_url:
+            raise BunkrLinkError("Task ini tidak menyimpan URL sumber aman untuk dicoba ulang otomatis.")
+        dest_raw = str(row.get("destination") or "").strip()
+        target_dir = self._workspace_directory(
+            str(Path(dest_raw).parent) if dest_raw else str(self.workspace_root),
+            create=True,
+        )
+        route = str(row.get("route") or "non").lower()
+        if route not in {"non", "tor"}:
+            route = "non"
+        tor_available = route != "tor" or self._tor_available(force=True)
+        kind = str(row.get("kind") or "direct")
+        item_id = str(row.get("item_id") or "")
+        album_name = str(row.get("album_name") or "")
+        file_name = str(row.get("file_name") or "download")
+        headers: dict[str, str] | None = None
+
+        if kind == "bunkr":
+            resolved = self.resolver.resolve_file(source_url, item_id or None)
+            direct_url = resolved.direct_url
+            file_name = resolved.file_name or file_name
+            item_id = resolved.item_id or item_id
+        elif (embed_resolver := self._match_embed_resolver(source_url)) is not None:
+            resolved = embed_resolver.resolve(source_url)
+            direct_url = resolved.direct_url
+            file_name = resolved.file_name or file_name
+            item_id = resolved.item_id or item_id
+            headers = resolved.headers
+        else:
+            direct_url = self._validate_direct_url(source_url)
+
+        # Clean up stale aria2 control file + partial failed artifact only if .aria2 exists
+        if dest_raw:
+            try:
+                root = self.workspace_root.resolve(strict=True)
+                dest = Path(dest_raw)
+                control_file = Path(f"{dest_raw}.aria2")
+                if control_file.exists() and not control_file.is_symlink():
+                    resolved_ctrl = control_file.resolve(strict=True)
+                    resolved_ctrl.relative_to(root)
+                    resolved_ctrl.unlink(missing_ok=True)
+                    if dest.exists() and not dest.is_symlink():
+                        resolved_dest = dest.resolve(strict=True)
+                        resolved_dest.relative_to(root)
+                        if resolved_dest.is_file():
+                            resolved_dest.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
+        # Ensure stored status is terminal before reserving the new row so a failed enqueue never loses history
+        if stored_status != effective_status:
+            self.store.update(gid, status=effective_status)
+        try:
+            enqueued = self._enqueue_one(
+                direct_url=direct_url,
+                file_name=file_name,
+                source_url=source_url,
+                item_id=item_id,
+                album_name=album_name,
+                directory=target_dir,
+                kind=kind,
+                route=route,
+                tor_available=tor_available,
+                headers=headers,
+            )
+        except FileExistsError as exc:
+            raise BunkrLinkError(str(exc) or "File tujuan sudah ada di workspace.") from exc
+        new_gid = str(enqueued.get("gid") or "")
+        if new_gid and new_gid != gid:
+            try:
+                self.rpc("removeDownloadResult", gid)
+            except Exception:
+                pass
+            self.store.delete(gid)
+        return enqueued
 
     def _require_managed_gid(self, gid: str) -> dict[str, Any]:
         if not _GID.fullmatch(str(gid or "")):

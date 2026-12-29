@@ -187,6 +187,31 @@ a { color: inherit; }
 .mobile-menu { display: none; }
 .page-content { width: 100%; max-width: 1600px; margin-inline: auto; padding: 1.15rem clamp(1rem, 3vw, 2.2rem) 2rem; }
 .route-transition { min-height: 1px; animation: route-enter .22s cubic-bezier(.2, .8, .2, 1) backwards; }
+@media (min-width: 1024px) {
+  .main-column:has(.activity-viewport-shell) {
+    display: flex;
+    height: 100dvh;
+    min-height: 0;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .page-content:has(.activity-viewport-shell) {
+    display: flex;
+    min-height: 0;
+    max-width: none;
+    flex: 1 1 auto;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 0.6rem 0.9rem;
+  }
+  .route-transition:has(.activity-viewport-shell) {
+    display: flex;
+    min-height: 0;
+    flex: 1 1 auto;
+    flex-direction: column;
+    overflow: hidden;
+  }
+}
 .skip-link { position: fixed; z-index: 100; top: .5rem; left: .5rem; transform: translateY(-160%); padding: .65rem .9rem; border-radius: 8px; background: var(--brand); color: #042027; font-weight: 700; }
 .skip-link:focus { transform: translateY(0); }
 

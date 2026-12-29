@@ -1231,7 +1231,7 @@ class WorkerHttpDispatcher:
     def aria2_link_task_control(
         self, worker: str, gid: str, action: str, payload: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        if action not in {"pause", "route", "resume"}:
+        if action not in {"pause", "route", "resume", "cancel", "remove", "retry"}:
             raise ValueError("Aksi task Aria2 tidak valid.")
         record = self.worker_registry.get(worker)
         if not record:

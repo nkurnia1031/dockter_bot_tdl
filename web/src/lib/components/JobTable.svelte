@@ -4,6 +4,7 @@
   import { modalMotion } from '$lib/motion';
   import { AlertTriangle, ClipboardList, Copy, Download, FileText, RefreshCw, SquareTerminal, XCircle } from '@lucide/svelte';
   import { api, post, type ApiError } from '$lib/api';
+  import { retryGatewayJob } from '$lib/job-actions';
   import { gatewayMode } from '$lib/gateway-mode.svelte';
   import { computePollDelayMs, jobMonitor } from '$lib/job-monitor.svelte';
   import { formatBytes, formatDate, jobMessage, textValue } from '$lib/presentation';
@@ -623,11 +624,7 @@
     if ((storage || storageTransfer || chatSend || job.status === 'succeeded') && !window.confirm(confirmation)) return;
     retrying = { ...retrying, [job.id]: true };
     try {
-      await post(storageTransfer
-        ? `/storage/transfer/jobs/${encodeURIComponent(job.id)}/retry`
-        : chatSend
-        ? `/chat-send/jobs/${encodeURIComponent(job.id)}/retry`
-        : tts ? `/tts/jobs/${encodeURIComponent(job.id)}/retry` : `/jobs/${encodeURIComponent(job.id)}/retry`);
+      await retryGatewayJob(job);
       toastMessage = storageTransfer
         ? 'Retry transfer Storage masuk antrean.'
         : job.status === 'succeeded'

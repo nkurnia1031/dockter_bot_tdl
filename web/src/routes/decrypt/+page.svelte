@@ -4,6 +4,7 @@
   import { page } from '$app/state';
   import { Check, ChevronLeft, ChevronRight, Clipboard, Download, KeyRound, RotateCcw, ShieldCheck, Trash2, Link, RefreshCw, XCircle } from '@lucide/svelte';
   import { api } from '$lib/api';
+  import { getlinkQuickDownloadTarget, type GetlinkQuickDownloadTarget } from '$lib/job-actions';
   import { quickDownload, type QuickDownloadResult } from '$lib/quick-download.svelte';
 
   const PASSPHRASE = 'root';
@@ -102,25 +103,6 @@
     getlinkUrl = clean;
   });
 
-  const TERABOX_SHARE_HOSTS = new Set([
-    'terabox.com',
-    'www.terabox.com',
-    'terabox.app',
-    'www.terabox.app',
-    '1024terabox.com',
-    'www.1024terabox.com',
-    '1024tera.com',
-    'www.1024tera.com',
-    'freeterabox.com',
-    'www.freeterabox.com',
-    'teraboxapp.com',
-    'www.teraboxapp.com',
-    'dm.terabox.com',
-    'dm.1024tera.com',
-    'nephobox.com',
-    'www.nephobox.com',
-  ]);
-
   const plaintextLink = $derived(httpLink(plaintext));
   const decryptHistoryPageCount = $derived(
     Math.max(1, Math.ceil(decryptHistoryTotal / DECRYPT_HISTORY_PAGE_SIZE))
@@ -150,70 +132,10 @@
     }
   }
 
-  function isTeraBoxShareUrl(value: string | null | undefined): boolean {
-    const clean = httpLink(String(value || ''));
-    if (!clean) return false;
-    try {
-      const parsed = new URL(clean);
-      if (!TERABOX_SHARE_HOSTS.has(parsed.hostname.toLowerCase())) return false;
-      const segments = parsed.pathname.split('/').filter(Boolean);
-      if (segments.length === 2 && segments[0].toLowerCase() === 's' && Boolean(segments[1])) {
-        return true;
-      }
-      if (
-        segments.length === 2 &&
-        segments[0].toLowerCase() === 'sharing' &&
-        segments[1].toLowerCase() === 'link' &&
-        Boolean(parsed.searchParams.get('surl'))
-      ) {
-        return true;
-      }
-      return false;
-    } catch {
-      return false;
-    }
-  }
-
-  const YANDEX_SHARE_HOST_RE =
-    /^(?:yadi\.sk|disk\.(?:360\.)?yandex\.(?:az|by|co(?:m(?:\.(?:am|ge|tr))?|\.il)|ee|fr|k[gz]|l[tv]|md|t[jm]|u[az]|ru))$/i;
-
-  function isYandexShareUrl(value: string | null | undefined): boolean {
-    const clean = httpLink(String(value || ''));
-    if (!clean) return false;
-    try {
-      const parsed = new URL(clean);
-      if (parsed.protocol !== 'https:') return false;
-      if (!YANDEX_SHARE_HOST_RE.test(parsed.hostname.toLowerCase())) return false;
-      const segments = parsed.pathname.split('/').filter(Boolean);
-      if (segments.length >= 2 && (segments[0] === 'd' || segments[0] === 'i') && Boolean(segments[1])) {
-        return true;
-      }
-      return segments[0] === 'public' && Boolean(parsed.searchParams.get('hash'));
-    } catch {
-      return false;
-    }
-  }
-
-  function openYandexDownload(url: string) {
-    const clean = httpLink(url);
-    if (!clean) return;
+  function openQuickDownloadTarget(target: GetlinkQuickDownloadTarget) {
     quickDownload.open({
-      url: clean,
-      provider: 'yandex',
-      autoInspect: true,
-      onQueued: (result) => {
-        teraboxQueuedNotice = result;
-        void loadGetlinkHistory(getlinkHistoryPage);
-      },
-    });
-  }
-
-  function openTeraBoxDownload(url: string) {
-    const clean = httpLink(url);
-    if (!clean) return;
-    quickDownload.open({
-      url: clean,
-      provider: 'terabox',
+      url: target.url,
+      provider: target.provider,
       autoInspect: true,
       onQueued: (result) => {
         teraboxQueuedNotice = result;
@@ -914,6 +836,7 @@
         {#each getlinkHistory as item (item.id)}
           {@const shareDownload = item.terabox_download || item.yandex_download}
           {@const tbBadge = teraboxStatusInfo(shareDownload)}
+          {@const downloadTarget = item.status === 'succeeded' ? getlinkQuickDownloadTarget(item.final_url) : null}
           <article class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
@@ -924,21 +847,13 @@
                 <span class="muted text-xs">{formatHistoryDate(item.finished_at || item.updated_at)}</span>
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
-                {#if item.status === 'succeeded' && item.final_url && isTeraBoxShareUrl(item.final_url)}
+                {#if downloadTarget}
                   <button
                     class="button !px-2.5 !py-1 text-xs"
                     type="button"
-                    onclick={() => openTeraBoxDownload(item.final_url || '')}
+                    onclick={() => openQuickDownloadTarget(downloadTarget)}
                   >
-                    <Download size={13}/>{item.terabox_download?.downloaded ? 'Download ulang' : 'Download'}
-                  </button>
-                {:else if item.status === 'succeeded' && item.final_url && isYandexShareUrl(item.final_url)}
-                  <button
-                    class="button !px-2.5 !py-1 text-xs"
-                    type="button"
-                    onclick={() => openYandexDownload(item.final_url || '')}
-                  >
-                    <Download size={13}/>{item.yandex_download?.downloaded ? 'Download ulang' : 'Download'}
+                    <Download size={13}/>{(downloadTarget.provider === 'terabox' && item.terabox_download?.downloaded) || (downloadTarget.provider === 'yandex' && item.yandex_download?.downloaded) ? 'Download ulang' : 'Download'}
                   </button>
                 {/if}
                 {#if item.status === 'succeeded' && shareDownload?.status === 'failed' && shareDownload.job_id}

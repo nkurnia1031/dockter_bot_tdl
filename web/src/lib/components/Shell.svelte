@@ -324,21 +324,26 @@
 
   <ExportNoticeViewport />
   {#if $gatewayMode === 'full'}
-    <button
-      type="button"
-      class="fixed bottom-4 right-[4.25rem] z-[85] flex h-11 w-11 items-center justify-center rounded-full border border-[var(--line)] bg-sky-500 text-white shadow-lg transition hover:scale-105 hover:bg-sky-600"
-      aria-label="Tambah unduhan cepat"
-      title="Tambah unduhan cepat"
-      onclick={() => { activeTrayPanel = 'none'; quickDownload.open(); }}
-    >
-      <Plus size={19} />
-    </button>
+    {#if !page.url.pathname.startsWith('/activity')}
+      <button
+        type="button"
+        data-testid="quick-download-fab"
+        class="fixed bottom-4 right-[4.25rem] z-[85] flex h-11 w-11 items-center justify-center rounded-full border border-[var(--line)] bg-sky-500 text-white shadow-lg transition hover:scale-105 hover:bg-sky-600"
+        aria-label="Tambah unduhan cepat"
+        title="Tambah unduhan cepat"
+        onclick={() => { activeTrayPanel = 'none'; quickDownload.open(); }}
+      >
+        <Plus size={19} />
+      </button>
+    {/if}
     <QuickDownloadWizard />
   {/if}
-  <ActiveJobMiniTray
-    open={activeTrayPanel === 'jobs'}
-    onOpenChange={(next) => { activeTrayPanel = next ? 'jobs' : 'none'; }}
-  />
+  {#if !page.url.pathname.startsWith('/activity')}
+    <ActiveJobMiniTray
+      open={activeTrayPanel === 'jobs'}
+      onOpenChange={(next) => { activeTrayPanel = next ? 'jobs' : 'none'; }}
+    />
+  {/if}
   <WorkspaceDiskWidget
     open={activeTrayPanel === 'disk'}
     onOpenChange={(next) => { activeTrayPanel = next ? 'disk' : 'none'; }}

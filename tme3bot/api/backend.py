@@ -255,6 +255,27 @@ def job_dict(job: Job, *, compact: bool = False) -> dict[str, Any]:
         and item.get("retryable") is True
         for item in storage_items
     )
+    tts_retryable = job.kind == "tts" and job.status in {
+        JobStatus.FAILED,
+        JobStatus.CANCELLED,
+    }
+    transfer_retryable = (
+        job.kind == "storage_transfer"
+        and job.status in {JobStatus.FAILED, JobStatus.CANCELLED}
+        and result_value.get("retryable") is not False
+    )
+    pikpak_retryable = (
+        job.kind == "pikpak_download"
+        and job.status == JobStatus.FAILED
+        and str(job.payload.get("provider") or "").strip().lower() in {"terabox", "yandex"}
+        and bool(str(job.payload.get("share_id") or "").strip())
+        and isinstance(job.payload.get("selections"), list)
+        and len(job.payload.get("selections") or []) > 0
+    )
+    safelink_retryable = job.kind == "safelink_resolve" and job.status in {
+        JobStatus.FAILED,
+        JobStatus.CANCELLED,
+    }
     export_start_id = job.progress.get("export_start_id")
     if export_start_id is None:
         export_start_id = result_value.get("export_start_id", result_value.get("start_id"))
@@ -297,7 +318,15 @@ def job_dict(job: Job, *, compact: bool = False) -> dict[str, Any]:
         "error": job.error,
         "archived_at": job.archived_at.isoformat() if job.archived_at else None,
         "queue_position": job.progress.get("position"),
-        "retryable": (job.kind == "export" and job.status.terminal) or storage_retryable or chat_send_retryable,
+        "retryable": (
+            (job.kind == "export" and job.status.terminal)
+            or storage_retryable
+            or chat_send_retryable
+            or tts_retryable
+            or transfer_retryable
+            or pikpak_retryable
+            or safelink_retryable
+        ),
         "storage_needs_reconciliation": storage_needs_reconciliation,
         "retry_of": retry_meta.get("retry_of"),
         "retry_phase": retry_meta.get("retry_phase"),

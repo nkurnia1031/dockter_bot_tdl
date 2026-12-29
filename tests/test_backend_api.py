@@ -153,6 +153,39 @@ class JobDictionaryTests(unittest.TestCase):
         self.assertTrue(job_dict(cancelled)["retryable"])
         self.assertFalse(job_dict(ambiguous_only)["retryable"])
 
+    def test_retryable_flags_for_tts_transfer_pikpak_and_safelink(self):
+        common = {
+            "profile": "default",
+            "actor_user_id": 42,
+            "worker": "local",
+            "result": {},
+        }
+        tts_failed = Job(id="tts-1", kind="tts", status=JobStatus.FAILED, payload={}, **common)
+        tts_ok = Job(id="tts-2", kind="tts", status=JobStatus.SUCCEEDED, payload={}, **common)
+        transfer_cancel = Job(id="tr-1", kind="storage_transfer", status=JobStatus.CANCELLED, payload={}, **common)
+        safelink_fail = Job(id="sl-1", kind="safelink_resolve", status=JobStatus.FAILED, payload={}, **common)
+        tb_retry = Job(
+            id="tb-1",
+            kind="pikpak_download",
+            status=JobStatus.FAILED,
+            payload={"provider": "terabox", "share_id": "1demo", "selections": [{"fs_id": "1"}]},
+            **common,
+        )
+        pp_no_retry = Job(
+            id="pp-1",
+            kind="pikpak_download",
+            status=JobStatus.FAILED,
+            payload={"provider": "pikpak", "share_id": "1demo", "selections": [{"fs_id": "1"}]},
+            **common,
+        )
+
+        self.assertTrue(job_dict(tts_failed)["retryable"])
+        self.assertFalse(job_dict(tts_ok)["retryable"])
+        self.assertTrue(job_dict(transfer_cancel)["retryable"])
+        self.assertTrue(job_dict(safelink_fail)["retryable"])
+        self.assertTrue(job_dict(tb_retry)["retryable"])
+        self.assertFalse(job_dict(pp_no_retry)["retryable"])
+
 
 class FakeDispatcher:
     def __init__(self):
@@ -5326,6 +5359,38 @@ class BackendApiTests(unittest.TestCase):
             "/api/v1/workers/local/aria2/links/tasks/not-a-gid/pause", headers=headers, json={}
         )
         self.assertEqual(invalid_gid.status_code, 422)
+
+        # Seam 2: cancel, remove, retry proxy actions + global /api/v1/aria2/links/tasks aggregator
+        for action in ("cancel", "remove", "retry"):
+            resp = self.client.post(
+                f"/api/v1/workers/local/aria2/links/tasks/0000000000000001/{action}",
+                headers=headers,
+                json={},
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+
+        orig_tasks = self.dispatcher.aria2_links_tasks
+
+        def _fake_agg_tasks(worker_name: str):
+            if worker_name == "local":
+                return {
+                    "items": [
+                        {"gid": "0000000000000002", "status": "active", "updated_at": 200},
+                        {"gid": "0000000000000003", "status": "complete", "updated_at": 300},
+                    ]
+                }
+            raise RuntimeError("worker offline")
+
+        self.dispatcher.aria2_links_tasks = _fake_agg_tasks
+        try:
+            agg = self.client.get("/api/v1/aria2/links/tasks", headers=headers)
+            self.assertEqual(agg.status_code, 200, agg.text)
+            data = agg.json()
+            self.assertEqual([item["gid"] for item in data["items"]], ["0000000000000002", "0000000000000003"])
+            self.assertEqual(data["items"][0]["worker"], "local")
+            self.assertIsInstance(data["unavailable"], list)
+        finally:
+            self.dispatcher.aria2_links_tasks = orig_tasks
 
     def test_aria2_rpc_recovers_browser_session_without_access_cookie_or_page_reload(self):
         headers = self.browser_login()

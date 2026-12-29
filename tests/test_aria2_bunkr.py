@@ -1198,6 +1198,63 @@ class SliceDriveResolverTests(unittest.TestCase):
         self.assertEqual(uris, ["https://cdn2.slicedrive.com/J1dQwdoq1.mp4"])
         self.assertEqual(options["out"], "J1027Hi.mp4")
 
+    def test_cancel_remove_and_safe_retry_on_aria2_links(self):
+        requests_log: list[httpx.Request] = []
+        sd_resolver = self._build_resolver(requests_log)
+        links = Aria2BunkrLinks(
+            workspace_root=self.workspace,
+            state_root=self.root / "database",
+            rpc=self.rpc,
+            resolver=FakeResolver(),
+            slicedrive_resolver=sd_resolver,
+            tor_ready=lambda: True,
+            clock=lambda: 1000.0,
+        )
+
+        # 1. Embed task stores canonical source_url -> retryable after cancel/error
+        res = links.enqueue({
+            "sources": ["https://cdn.slicedrive.my.id/#/J1027Hi.mp4"],
+            "selections": {"0": ["J1027Hi.mp4"]},
+            "directory": str(self.workspace),
+            "route": "non",
+        })
+        gid1 = res["items"][0]["gid"]
+        cancelled = links.cancel(gid1)
+        self.assertEqual(cancelled["status"], "removed")
+        self.rpc.status[gid1]["status"] = "error"
+        self.rpc.status[gid1]["errorMessage"] = "HTTP 503 on https://cdn2.slicedrive.com/file?token=secret"
+        listed = links.tasks()["items"]
+        self.assertTrue(listed[0]["retryable"])
+        self.assertNotIn("token=secret", listed[0]["error_message"])
+        retried = links.retry(gid1)
+        self.assertEqual(retried["status"], "queued")
+        self.assertNotEqual(retried["gid"], gid1)
+        # Old row deleted, new row active
+        self.assertIsNone(links.store.get(gid1))
+        self.assertIsNotNone(links.store.get(retried["gid"]))
+
+        # Cancel and remove new row
+        links.cancel(retried["gid"])
+        self.rpc.status[retried["gid"]]["status"] = "removed"
+        removed = links.remove(retried["gid"])
+        self.assertTrue(removed["removed"])
+        self.assertIsNone(links.store.get(retried["gid"]))
+
+        # 2. Direct URL with query string must NOT store source_url or allow auto-retry
+        q_res = links.enqueue({
+            "sources": ["https://files.example.invalid/archive.bin?sig=topsecret"],
+            "selections": {"0": [""]},
+            "directory": str(self.workspace),
+            "route": "non",
+        })
+        q_gid = q_res["items"][0]["gid"]
+        self.assertEqual(links.store.get(q_gid)["source_url"], "")
+        links.cancel(q_gid)
+        self.rpc.status[q_gid]["status"] = "error"
+        self.assertFalse(links.tasks()["items"][0]["retryable"])
+        with self.assertRaises(BunkrLinkError):
+            links.retry(q_gid)
+
 
 if __name__ == "__main__":
     unittest.main()

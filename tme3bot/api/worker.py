@@ -878,7 +878,7 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
 
     @app.post("/internal/v1/aria2/links/tasks/{gid}/{action}", dependencies=[Depends(authorize)])
     def aria2_link_task_control(gid: str, action: str, body: dict[str, Any] | None = None):
-        if action not in {"pause", "route", "resume"}:
+        if action not in {"pause", "route", "resume", "cancel", "remove", "retry"}:
             raise DomainError("ARIA2_TASK_ACTION_INVALID", "Aksi task Aria2 tidak dikenal.", status_code=404)
         call = getattr(context.executor, "aria2_bunkr_link_task_control", None)
         if not callable(call):

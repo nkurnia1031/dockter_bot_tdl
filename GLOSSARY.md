@@ -26,6 +26,14 @@ _Avoid_: monitor global job.
 Tampilan global job yang terus memperbarui status saat halaman terlihat, dengan pembaruan lebih sering ketika ada job aktif dan lebih jarang ketika idle.
 _Avoid_: riwayat pasif.
 
+**Manajer Aktivitas Terpadu**:
+Antarmuka kendali penuh pada halaman Aktivitas yang menyatukan seluruh job Gateway, Task Aria2 Links, dan Job Getlink dalam satu viewport kerja bergaya download manager (tab kategori, tabel padat, Quick Inspector, dan modal laporan/log/konfirmasi) sehingga semua aksi pantau, hentikan, coba ulang, dan arsipkan dilakukan langsung tanpa berpindah ke halaman sumber.
+_Avoid_: daftar riwayat baca-saja, monitor terpisah per fitur.
+
+**Task Aria2 Links**:
+Tugas unduhan file langsung atau tautan embed (Direct URL, Bunkr, Vidoy/Tribunvideo, SliceDrive) yang dieksekusi oleh `aria2c` pada satu worker dan dikelola di luar tabel job Gateway, dengan kontrol jeda, lanjutkan, hentikan, hapus, ganti rute jaringan, serta coba ulang terbatas pada sumber publik bebas rahasia.
+_Avoid_: job Gateway, batch unduhan PikPak.
+
 **Progres transfer rclone**:
 Kemajuan file yang sedang ditransfer, termasuk jumlah byte, kecepatan, dan estimasi waktu, bersama hitungan file selesai dari seluruh batch. Progres byte batch ditampilkan bila ukuran semua file diketahui.
 _Avoid_: hanya status selesai per file, output mentah rclone.

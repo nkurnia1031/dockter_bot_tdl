@@ -16,7 +16,9 @@ const mocks = vi.hoisted(() => ({
 const mockApi = vi.hoisted(() => vi.fn());
 const mockApiConditional = vi.hoisted(() => vi.fn());
 
-vi.mock('$app/state', () => ({ page: { url: { pathname: '/storage/' } } }));
+const mockPage = vi.hoisted(() => ({ url: { pathname: '/storage/' } }));
+
+vi.mock('$app/state', () => ({ page: mockPage }));
 vi.mock('$lib/session.svelte', () => ({ session: mocks.session }));
 vi.mock('$lib/api', () => ({ api: mockApi, apiConditional: mockApiConditional }));
 vi.mock('./Login.svelte', () => ({ default: () => null }));
@@ -28,6 +30,7 @@ import { setGatewayMode } from '$lib/gateway-mode.svelte';
 
 describe('Global ActiveJobMiniTray (#203, #204, #205, #208)', () => {
   beforeEach(() => {
+    mockPage.url.pathname = '/storage/';
     localStorage.clear();
     sessionStorage.clear();
     jobMonitor.reset();
@@ -241,5 +244,34 @@ describe('Global ActiveJobMiniTray (#203, #204, #205, #208)', () => {
     expect(screen.queryByTestId('active-job-mini-tray-badge')).toBeNull();
     await fireEvent.click(screen.getByRole('button', { name: 'Tutup detail job' }));
     expect(await screen.findByText('Tidak ada job atau task aktif saat ini.')).toBeTruthy();
+  });
+
+  it('hides ActiveJobMiniTray and floating Quick Download FAB when on /activity/ (#248)', async () => {
+    mockPage.url.pathname = '/activity/';
+    mockApiConditional.mockResolvedValue({
+      notModified: false,
+      etag: null,
+      data: {
+        items: [
+          {
+            id: 'job-on-act',
+            kind: 'download',
+            status: 'running',
+            worker: 'worker-1',
+            profile: 'default',
+            created_at: '2026-12-28T10:00:00Z',
+          },
+        ],
+        next_offset: null,
+      },
+    });
+    mockApi.mockResolvedValue({ items: [] });
+
+    render(Shell);
+    // Wait briefly for mount effects
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId('active-job-mini-tray-badge')).toBeNull();
+    expect(screen.queryByTestId('quick-download-fab')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Tambah unduhan cepat' })).toBeNull();
   });
 });

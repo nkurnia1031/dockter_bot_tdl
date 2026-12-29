@@ -258,4 +258,64 @@ describe('Decrypt page shortlink resolver', () => {
     expect(await screen.findByText('Memproses')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
+
+  it('shows Download button for all registered resolver services (Tribunvideo & SliceDrive) and opens QuickDownloadWizard (#251)', async () => {
+    const { quickDownload } = await import('$lib/quick-download.svelte');
+    quickDownload.close();
+    const sliceUrl = 'https://cdn.slicedrive.my.id/#/J1027Hi.mp4';
+    const tribunUrl = 'https://tribunvideo.com/e/syw9founo976';
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = new URL(String(input), 'https://ui.test');
+      const path = `${url.pathname}${url.search}`;
+      if (path.includes('/decrypt/history') || path.includes('/decrypt/getlink/jobs?scope=active')) {
+        return new Response(JSON.stringify({ items: [], total: 0, active_count: 0, next_offset: null }), { status: 200 });
+      }
+      if (path.includes('/decrypt/getlink/jobs?scope=history')) {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: 'gl-slice-1',
+              status: 'succeeded',
+              target_url: 'https://droplink.co/slice',
+              final_url: sliceUrl,
+              created_at: '2026-12-28T17:20:00Z',
+              updated_at: '2026-12-28T17:20:02Z',
+              finished_at: '2026-12-28T17:20:02Z',
+            },
+            {
+              id: 'gl-tribun-1',
+              status: 'succeeded',
+              target_url: 'https://droplink.co/tribun',
+              final_url: tribunUrl,
+              created_at: '2026-12-28T17:19:00Z',
+              updated_at: '2026-12-28T17:19:02Z',
+              finished_at: '2026-12-28T17:19:02Z',
+            },
+          ],
+          total: 2,
+          active_count: 0,
+          next_offset: null,
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }));
+
+    render(DecryptPage);
+    const downloadBtns = await screen.findAllByRole('button', { name: 'Download' });
+    expect(downloadBtns).toHaveLength(2);
+
+    await fireEvent.click(downloadBtns[0]);
+    expect(quickDownload.isOpen).toBe(true);
+    expect(quickDownload.initialUrl).toBe(sliceUrl);
+    expect(quickDownload.initialProvider).toBe('direct');
+    expect(quickDownload.autoInspect).toBe(true);
+    quickDownload.close();
+
+    await fireEvent.click(downloadBtns[1]);
+    expect(quickDownload.isOpen).toBe(true);
+    expect(quickDownload.initialUrl).toBe(tribunUrl);
+    expect(quickDownload.initialProvider).toBe('direct');
+    quickDownload.close();
+  });
 });
