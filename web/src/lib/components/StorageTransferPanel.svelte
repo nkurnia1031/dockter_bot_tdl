@@ -822,7 +822,7 @@
       </div>
 
       <!-- Compact 2-column grid -->
-      <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.05fr_.95fr] lg:grid-rows-[minmax(0,1fr)]">
+      <div class={`grid gap-3 md:grid-cols-[1.05fr_.95fr] ${embedded ? 'lg:min-h-0 lg:flex-1 lg:grid-rows-[minmax(0,1fr)]' : 'md:min-h-0 md:flex-1 md:grid-rows-[minmax(0,1fr)]'}`}>
         <!-- Left: Pilih Tujuan -->
         <div class={`card flex flex-col gap-2 p-3 ${embedded ? 'lg:min-h-0 lg:overflow-hidden' : 'min-h-0 overflow-hidden'}`}>
           <div class="flex shrink-0 flex-wrap items-center justify-between gap-1.5">

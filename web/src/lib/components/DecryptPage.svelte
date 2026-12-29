@@ -668,7 +668,7 @@
   </header>
 {/if}
 
-<div class={`${embedded ? 'lg:overflow-hidden lg:grid-rows-[minmax(0,1fr)]' : 'mt-5'} grid min-h-0 flex-1 gap-3 md:grid-cols-[1.05fr_.95fr]`}>
+<div class={`${embedded ? 'lg:min-h-0 lg:flex-1 lg:overflow-hidden lg:grid-rows-[minmax(0,1fr)]' : 'mt-5'} grid gap-3 md:grid-cols-[1.05fr_.95fr]`}>
   <section class="card flex min-h-0 flex-col gap-2 overflow-y-auto p-3" aria-labelledby="decrypt-title">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <h2 id="decrypt-title" class="text-sm font-extrabold">Safelink Dekripsi</h2>

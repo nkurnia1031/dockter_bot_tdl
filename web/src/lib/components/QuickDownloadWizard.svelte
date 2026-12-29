@@ -1784,8 +1784,8 @@
             {/if}
           </div>
 
-          <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.15fr_.85fr] lg:grid-rows-[minmax(0,1fr)]">
-            <div class="flex min-h-0 flex-col gap-1.5">
+          <div class="grid gap-3 md:grid-cols-[1.15fr_.85fr] lg:min-h-0 lg:flex-1 lg:grid-rows-[minmax(0,1fr)]">
+            <div class="flex flex-col gap-1.5 lg:min-h-0">
               {#if destWorker}
                 <span class="block text-[11px] font-bold">Folder Workspace tujuan</span>
                 <WorkspaceExplorer
@@ -1799,7 +1799,7 @@
               {/if}
             </div>
 
-            <div class="flex min-h-0 flex-col gap-2 overflow-y-auto pr-0.5">
+            <div class="flex flex-col gap-2 lg:min-h-0 lg:overflow-y-auto lg:pr-0.5">
               <label class="block space-y-1">
                 <span class="text-[11px] font-bold">Worker tujuan</span>
                 <select

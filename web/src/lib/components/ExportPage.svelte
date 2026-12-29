@@ -232,7 +232,7 @@
   });
 </script>
 
-<div class={hideJobTable ? 'flex min-h-0 flex-1 flex-col gap-2 lg:overflow-hidden' : 'flex flex-col gap-2.5'}>
+<div class={hideJobTable ? 'flex flex-col gap-2 lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'flex flex-col gap-2.5'}>
 {#if !embedded}
 <header class="flex shrink-0 flex-wrap items-center justify-between gap-3">
   <div class="flex items-center gap-2.5">
@@ -257,7 +257,7 @@
 </div>
 
 {#if activeTab === 'standard'}
-<div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.15fr_.85fr] lg:grid-rows-[minmax(0,1fr)]">
+<div class="grid gap-3 md:grid-cols-[1.15fr_.85fr] lg:min-h-0 lg:flex-1 lg:grid-rows-[minmax(0,1fr)]">
   <section class="card flex min-h-0 flex-col gap-2 overflow-y-auto p-3">
     {#if !embedded}
       <div class="flex shrink-0 items-center gap-2">

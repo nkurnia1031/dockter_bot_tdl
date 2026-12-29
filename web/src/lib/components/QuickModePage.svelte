@@ -507,7 +507,7 @@
 </div>
 {/if}
 
-<section class={`card flex flex-col gap-2 p-3 ${embedded ? 'min-h-0 flex-1 lg:overflow-hidden' : 'mt-5'}`}>
+<section class={`card flex flex-col gap-2 p-3 ${embedded ? 'lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'mt-5'}`}>
   <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
     <div class="flex items-center gap-2">
       <div class="grid size-7 shrink-0 place-items-center rounded-lg bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><Plus size={16}/></div>
@@ -525,7 +525,7 @@
     <TargetPicker purpose="export" quickMode={true} requiresVerification={false} readinessRuntime="quick_mode" bind:profile={targetProfile} bind:worker={targetWorker} onWorkerChange={onQuickModeWorkerChange}/>
   </div>
 
-  <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.2fr_.8fr] lg:grid-rows-[minmax(0,1fr)]">
+  <div class="grid gap-3 md:grid-cols-[1.2fr_.8fr] lg:min-h-0 lg:flex-1 lg:grid-rows-[minmax(0,1fr)]">
     <div class="flex min-h-0 flex-col gap-2 overflow-y-auto pr-0.5">
       <div class="grid gap-2 sm:grid-cols-2">
         <label class="block text-xs font-bold">

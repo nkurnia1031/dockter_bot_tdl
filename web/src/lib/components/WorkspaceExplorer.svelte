@@ -321,7 +321,7 @@
   onblur={selection.stopDragSelect}
 />
 
-<div class={`flex flex-col rounded-xl border border-[var(--line)] bg-[var(--panel-strong)] ${compact ? 'lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'overflow-hidden'}`}>
+<div class={`flex flex-col overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--panel-strong)] ${compact ? 'lg:min-h-0 lg:flex-1' : ''}`}>
   <div class={`flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-[var(--line)] ${compact ? 'px-2.5 py-1.5' : 'px-3 py-2'}`}>
     <div class="flex min-w-0 items-center gap-0.5 text-xs">
       {#each crumbs as crumb, index}
@@ -462,7 +462,7 @@
 
     {#if displayedFolders.length > 0}
       <ul
-        class={`divide-y divide-[var(--line)] overflow-auto ${compact ? 'min-h-[160px] max-h-[45vh] flex-1 md:min-h-0 lg:max-h-none' : 'max-h-64'} ${!single && selection.dragging ? 'select-none' : ''}`}
+        class={`divide-y divide-[var(--line)] overflow-auto ${compact ? 'min-h-[140px] max-h-56 flex-1 md:min-h-0 lg:max-h-none' : 'max-h-64'} ${!single && selection.dragging ? 'select-none' : ''}`}
       >
         {#each displayedFolders as item (item.path)}
           {@const isSelected = selected.includes(item.path)}
