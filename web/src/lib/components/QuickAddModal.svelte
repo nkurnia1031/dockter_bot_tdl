@@ -190,12 +190,14 @@
               }}
               onSubmitted={(res) => {
                 const eventName =
-                  res.provider === 'direct' ||
-                  res.provider === 'vidoy' ||
-                  res.provider === 'slicedrive' ||
-                  res.provider === 'bunkr'
-                    ? 'tme3:aria2-tasks-changed'
-                    : 'tme3:jobs-changed';
+                  res.provider === 'batch'
+                    ? 'tme3:jobs-changed'
+                    : res.provider === 'direct' ||
+                        res.provider === 'vidoy' ||
+                        res.provider === 'slicedrive' ||
+                        res.provider === 'bunkr'
+                      ? 'tme3:aria2-tasks-changed'
+                      : 'tme3:jobs-changed';
                 quickAdd.notifySubmitted(
                   `Unduhan ${res.count} item masuk ke ${res.worker}.`,
                   eventName

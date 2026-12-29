@@ -11,7 +11,7 @@ export type QuickDownloadProvider =
 export type ResolvedProvider = Exclude<QuickDownloadProvider, 'auto'>;
 
 export type QuickDownloadResult = {
-  provider: ResolvedProvider;
+  provider: ResolvedProvider | 'batch';
   job_id?: string;
   batch_id?: string;
   worker: string;

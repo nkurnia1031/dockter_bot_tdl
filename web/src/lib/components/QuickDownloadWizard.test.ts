@@ -452,4 +452,273 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
       count: 3,
     })));
   });
+
+  it('handles mixed multi-link batch: queues GetLink in background, keeps 1-file items, marks folders separately, and submits across providers', async () => {
+    let getlinkPayload: Record<string, unknown> | null = null;
+    let ariaEnqueuePayload: Record<string, unknown> | null = null;
+    let teraboxSubmitPayload: Record<string, unknown> | null = null;
+
+    mockApi.mockImplementation(async (path: string, init?: { body?: string }) => {
+      if (path === '/workers') {
+        return {
+          items: [
+            { name: 'bot.utama.naufix.space', enabled: true },
+            { name: 'bot.worker2.naufix.space', enabled: true },
+          ],
+        };
+      }
+      if (path === '/decrypt/getlink/jobs') {
+        getlinkPayload = init?.body ? JSON.parse(init.body) : null;
+        return { items: [{ id: 'gl-1' }] };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/preview') {
+        return {
+          items: [
+            {
+              source_index: 0,
+              kind: 'resolved_direct',
+              title: 'vidoy-clip.mp4',
+              files: [
+                {
+                  item_id: 'm630njbaaoif',
+                  file_name: 'vidoy-clip.mp4',
+                  size_bytes: 3500000,
+                  direct_url: 'https://mp4-06.overfetch.video/s/sig/1/i/v1',
+                  headers: { Referer: 'https://xapd.online/' },
+                },
+              ],
+            },
+            {
+              source_index: 1,
+              kind: 'album',
+              title: 'Bunkr Album',
+              files: [
+                { item_id: 'a1', file_name: 'a1.mp4', size_bytes: 1000 },
+                { item_id: 'a2', file_name: 'a2.mp4', size_bytes: 2000 },
+              ],
+            },
+            {
+              source_index: 2,
+              kind: 'error',
+              title: '',
+              files: [],
+              error: 'HTTP 404',
+            },
+          ],
+        };
+      }
+      if (path === '/workers/bot.worker2.naufix.space/aria2/links/enqueue') {
+        ariaEnqueuePayload = init?.body ? JSON.parse(init.body) : null;
+        return { items: [{ status: 'queued', file_name: 'vidoy-clip.mp4' }] };
+      }
+      return { items: [] };
+    });
+
+    mockPost.mockImplementation(async (path: string, body?: Record<string, unknown>) => {
+      if (path === '/pikpak/shares/inspect') {
+        if (body?.url === 'https://1024terabox.com/s/1single') {
+          return {
+            provider: 'terabox',
+            share_id: '1single',
+            title: 'Single File',
+            items: [{ id: 'tb-f1', kind: 'drive#file', name: 'tb-single.mp4', size: 2048000, path: '/tb-single.mp4' }],
+          };
+        }
+        return {
+          provider: 'terabox',
+          share_id: '1folder',
+          title: 'Folder Share',
+          items: [{ id: 'tb-d1', kind: 'drive#folder', name: 'Season 1', size: 0, path: '/Season 1' }],
+        };
+      }
+      if (path === '/pikpak/shares/terabox/downloads') {
+        teraboxSubmitPayload = body || null;
+        return { job_id: 'tb-batch-1', count: 1 };
+      }
+      return {};
+    });
+
+    const onQueued = vi.fn();
+    render(QuickDownloadWizard);
+    quickDownload.open({ onQueued });
+
+    const multiInput = [
+      'https://xapd.online/d/m630njbaaoif',
+      'https://bunkr.cr/a/album99',
+      'https://xapd.online/d/dead404',
+      'https://1024terabox.com/s/1single',
+      'https://1024terabox.com/s/1folder',
+      'https://droplink.co/bg123',
+    ].join('\n');
+
+    await fireEvent.input(await screen.findByLabelText('URL sumber unduhan cepat'), {
+      target: { value: multiInput },
+    });
+
+    const summary = await screen.findByTestId('batch-provider-summary');
+    expect(summary.textContent).toContain('2 Vidoy');
+    expect(summary.textContent).toContain('2 TeraBox');
+    expect(summary.textContent).toContain('1 Bunkr');
+    expect(summary.textContent).toContain('1 GetLink');
+
+    await fireEvent.click(screen.getByRole('button', { name: /Periksa & Pilih \(6 URL\)/ }));
+
+    // GetLink queued in background
+    expect(await screen.findByTestId('batch-getlink-queued-banner')).toBeTruthy();
+    expect(getlinkPayload).toEqual({ urls: ['https://droplink.co/bg123'] });
+
+    // Only 1-file items appear in batch download rows (auto-selected)
+    const batchRows = screen.getAllByTestId('quick-batch-row');
+    expect(batchRows).toHaveLength(2);
+    expect(screen.getByText('vidoy-clip.mp4')).toBeTruthy();
+    expect(screen.getByText('tb-single.mp4')).toBeTruthy();
+
+    // Folders & multi-file albums are returned separately with Folder marker
+    const folderPanel = screen.getByTestId('batch-folder-panel');
+    expect(folderPanel.textContent).toContain('https://bunkr.cr/a/album99');
+    expect(folderPanel.textContent).toContain('https://1024terabox.com/s/1folder');
+    expect(folderPanel.textContent).toContain('Folder · Bunkr');
+    expect(folderPanel.textContent).toContain('Folder · TeraBox');
+
+    // Failed URL shown clearly without blocking valid items
+    const failedPanel = screen.getByTestId('batch-failed-panel');
+    expect(failedPanel.textContent).toContain('https://xapd.online/d/dead404');
+    expect(failedPanel.textContent).toContain('HTTP 404');
+
+    // Continue to destination and submit mixed batch
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+    const workerSelect = await screen.findByLabelText('Worker tujuan unduhan');
+    await fireEvent.change(workerSelect, { target: { value: 'bot.worker2.naufix.space' } });
+    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
+
+    await waitFor(() => expect(onQueued).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'batch',
+      worker: 'bot.worker2.naufix.space',
+      count: 2,
+    })));
+    expect(ariaEnqueuePayload).toEqual(expect.objectContaining({
+      sources: ['https://xapd.online/d/m630njbaaoif'],
+      directory: '/workspace',
+    }));
+    expect(teraboxSubmitPayload).toEqual(expect.objectContaining({
+      share_id: '1single',
+      worker: 'bot.worker2.naufix.space',
+      directory: '/workspace',
+      include_share_root: false,
+    }));
+  });
+
+  it('classifies TERABOX_SHARE_PASSCODE_REQUIRED as skipped folder, opens passcode flow via Buka terpisah, and makes partial batch retry idempotent', async () => {
+    let teraboxFailOnce = true;
+    const ariaEnqueueCalls: unknown[] = [];
+    const teraboxCalls: unknown[] = [];
+
+    mockApi.mockImplementation(async (path: string, init?: { body?: string }) => {
+      if (path === '/workers') {
+        return { items: [{ name: 'bot.utama.naufix.space', enabled: true }] };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/preview') {
+        return {
+          items: [
+            {
+              source_index: 0,
+              kind: 'resolved_direct',
+              title: 'clip-a.mp4',
+              files: [
+                {
+                  item_id: 'a1',
+                  file_name: 'clip-a.mp4',
+                  size_bytes: 1000,
+                  direct_url: 'https://cdn.example/a.mp4',
+                  headers: { Referer: 'https://xapd.online/' },
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/enqueue') {
+        ariaEnqueueCalls.push(init?.body ? JSON.parse(init.body) : null);
+        return { items: [{ source_index: 0, status: 'queued', file_name: 'clip-a.mp4' }] };
+      }
+      return { items: [] };
+    });
+
+    mockPost.mockImplementation(async (path: string, body?: Record<string, unknown>) => {
+      if (path === '/pikpak/shares/inspect') {
+        if (body?.url === 'https://1024terabox.com/s/1locked') {
+          const err = Object.assign(new Error('Passcode diperlukan.'), {
+            code: 'TERABOX_SHARE_PASSCODE_REQUIRED',
+          });
+          throw err;
+        }
+        return {
+          provider: 'terabox',
+          share_id: '1ok',
+          title: 'OK',
+          items: [{ id: 'f1', kind: 'drive#file', name: 'tb-ok.mp4', size: 2048 }],
+        };
+      }
+      if (path === '/pikpak/shares/terabox/downloads') {
+        teraboxCalls.push(body);
+        if (teraboxFailOnce) {
+          teraboxFailOnce = false;
+          throw new Error('Upstream sementara penuh');
+        }
+        return { job_id: 'tb-retry-ok', count: 1 };
+      }
+      return {};
+    });
+
+    const onQueued = vi.fn();
+    render(QuickDownloadWizard);
+    quickDownload.open({ onQueued });
+
+    await fireEvent.input(await screen.findByLabelText('URL sumber unduhan cepat'), {
+      target: {
+        value: [
+          'https://xapd.online/d/a1',
+          'https://1024terabox.com/s/1ok',
+          'https://1024terabox.com/s/1locked',
+        ].join('\n'),
+      },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Periksa & Pilih \(3 URL\)/ }));
+
+    // Passcode-protected TeraBox share goes to Folder / Dilewati panel (not failed)
+    const folderPanel = await screen.findByTestId('batch-folder-panel');
+    expect(folderPanel.textContent).toContain('https://1024terabox.com/s/1locked');
+    expect(folderPanel.textContent).toContain('Butuh passcode');
+
+    // Submit batch: Aria2 succeeds, TeraBox fails on first try
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+    await fireEvent.click(await screen.findByRole('button', { name: /Mulai Unduh/ }));
+
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(ariaEnqueueCalls).toHaveLength(1);
+    expect(teraboxCalls).toHaveLength(1);
+
+    // Retry Mulai Unduh -> must NOT re-enqueue Aria2 item, only retries failed TeraBox item
+    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
+    await waitFor(() => expect(onQueued).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'batch',
+      count: 1,
+    })));
+    expect(ariaEnqueueCalls).toHaveLength(1);
+    expect(teraboxCalls).toHaveLength(2);
+  });
+
+  it('deduplicates single URL with extra invalid/duplicate lines before GetLink handoff', async () => {
+    mockApi.mockResolvedValue({ items: [{ name: 'bot.utama.naufix.space', enabled: true }] });
+    render(QuickDownloadWizard);
+    quickDownload.open();
+
+    await fireEvent.input(await screen.findByLabelText('URL sumber unduhan cepat'), {
+      target: {
+        value: ['catatan bukan url', 'https://droplink.co/clean1', 'https://droplink.co/clean1'].join('\n'),
+      },
+    });
+    await fireEvent.click(await screen.findByRole('button', { name: /Buka di GetLink/ }));
+    expect(mockGoto).toHaveBeenCalledWith('/decrypt/?url=https%3A%2F%2Fdroplink.co%2Fclean1');
+  });
 });

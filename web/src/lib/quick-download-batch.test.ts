@@ -1,0 +1,232 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildAriaBatchEnqueuePayload,
+  classifyAriaPreviewItems,
+  classifyCloudShareInspect,
+  MAX_BATCH_URLS,
+  parseQuickDownloadUrls,
+  runWithConcurrency,
+  summarizeBatchProviders,
+} from './quick-download-batch';
+
+describe('quick-download-batch', () => {
+  it('parses newline-separated URLs, deduplicates, reports invalid lines, and enforces MAX_BATCH_URLS', () => {
+    const parsed = parseQuickDownloadUrls(
+      [
+        '  https://xapd.online/d/a1  ',
+        'not-a-valid-url',
+        'https://xapd.online/d/a1',
+        'https://1024terabox.com/s/1demo',
+        '',
+        'https://droplink.co/xyz',
+      ].join('\n')
+    );
+
+    expect(parsed.urls).toEqual([
+      'https://xapd.online/d/a1',
+      'https://1024terabox.com/s/1demo',
+      'https://droplink.co/xyz',
+    ]);
+    expect(parsed.invalidLines).toEqual(['not-a-valid-url']);
+    expect(parsed.duplicateCount).toBe(1);
+    expect(parsed.truncatedCount).toBe(0);
+
+    const many = Array.from({ length: MAX_BATCH_URLS + 5 }, (_, i) => `https://xapd.online/d/id${i}`).join('\n');
+    const capped = parseQuickDownloadUrls(many);
+    expect(capped.urls).toHaveLength(MAX_BATCH_URLS);
+    expect(capped.truncatedCount).toBe(5);
+  });
+
+  it('summarizes detected providers and honors manual override', () => {
+    const urls = [
+      'https://xapd.online/d/a1',
+      'https://tribunvideo.com/e/b2',
+      'https://1024terabox.com/s/1demo',
+      'https://droplink.co/xyz',
+    ];
+    expect(summarizeBatchProviders(urls, 'auto')).toEqual([
+      { provider: 'vidoy', label: 'Vidoy', count: 2 },
+      { provider: 'terabox', label: 'TeraBox', count: 1 },
+      { provider: 'getlink', label: 'GetLink', count: 1 },
+    ]);
+    expect(summarizeBatchProviders(urls, 'vidoy')).toEqual([
+      { provider: 'vidoy', label: 'Vidoy', count: 4 },
+    ]);
+  });
+
+  it('enforces the 1-file batch rule for Aria2 preview items (ready vs folder vs failed)', () => {
+    const { ready, folders, failed } = classifyAriaPreviewItems(
+      [
+        { url: 'https://xapd.online/d/one', provider: 'vidoy' },
+        { url: 'https://bunkr.cr/a/album1', provider: 'bunkr' },
+        { url: 'https://xapd.online/d/dead', provider: 'vidoy' },
+        { url: 'https://unknown-mirror.online/e/v1', provider: 'direct' },
+      ],
+      [
+        {
+          source_index: 0,
+          kind: 'resolved_direct',
+          title: 'clip1.mp4',
+          files: [
+            {
+              item_id: 'one',
+              file_name: 'clip1.mp4',
+              size_bytes: 5000,
+              direct_url: 'https://cdn.example/1.mp4',
+              headers: { Referer: 'https://xapd.online/' },
+            },
+          ],
+        },
+        {
+          source_index: 1,
+          kind: 'album',
+          title: 'Album',
+          files: [
+            { item_id: 'a', file_name: 'a.mp4', size_bytes: 100 },
+            { item_id: 'b', file_name: 'b.mp4', size_bytes: 200 },
+          ],
+        },
+        {
+          source_index: 2,
+          kind: 'error',
+          title: '',
+          files: [],
+          error: 'HTTP 404',
+        },
+        {
+          source_index: 3,
+          kind: 'resolved_direct',
+          title: 'mirror.mp4',
+          files: [
+            {
+              item_id: 'v1',
+              file_name: 'mirror.mp4',
+              size_bytes: 9000,
+              direct_url: 'https://cdn.example/2.mp4',
+              headers: { Referer: 'https://unknown-mirror.online/' },
+            },
+          ],
+        },
+      ]
+    );
+
+    expect(ready).toHaveLength(2);
+    expect(ready[0]).toMatchObject({ provider: 'vidoy', fileName: 'clip1.mp4', size: 5000 });
+    expect(ready[1]).toMatchObject({ provider: 'vidoy', fileName: 'mirror.mp4', size: 9000 });
+    expect(folders).toEqual([
+      {
+        url: 'https://bunkr.cr/a/album1',
+        provider: 'bunkr',
+        reason: 'Folder / Album (2 file)',
+        itemCount: 2,
+      },
+    ]);
+    expect(failed).toEqual([
+      { url: 'https://xapd.online/d/dead', provider: 'vidoy', error: 'HTTP 404' },
+    ]);
+  });
+
+  it('enforces the 1-file batch rule for Cloud Share inspect responses', () => {
+    const singleFile = classifyCloudShareInspect(
+      'https://1024terabox.com/s/1single',
+      'terabox',
+      {
+        provider: 'terabox',
+        share_id: '1single',
+        items: [{ id: 'f1', kind: 'drive#file', name: 'movie.mp4', size: 123456 }],
+      },
+      0
+    );
+    expect(singleFile.kind).toBe('ready');
+
+    const singleFolder = classifyCloudShareInspect(
+      'https://1024terabox.com/s/1folder',
+      'terabox',
+      {
+        provider: 'terabox',
+        share_id: '1folder',
+        items: [{ id: 'd1', kind: 'drive#folder', name: 'Season 1', size: 0 }],
+      },
+      1
+    );
+    expect(singleFolder).toEqual({
+      kind: 'folder',
+      item: {
+        url: 'https://1024terabox.com/s/1folder',
+        provider: 'terabox',
+        reason: 'Folder (Season 1)',
+        itemCount: 1,
+      },
+    });
+
+    const multiFiles = classifyCloudShareInspect(
+      'https://disk.yandex.ru/d/multi',
+      'yandex',
+      {
+        provider: 'yandex',
+        share_id: 'multi',
+        items: [
+          { id: '1', kind: 'drive#file', name: 'ep1.mp4', size: 10 },
+          { id: '2', kind: 'drive#file', name: 'ep2.mp4', size: 20 },
+        ],
+      },
+      2
+    );
+    expect(multiFiles.kind).toBe('folder');
+
+    const locked = classifyCloudShareInspect(
+      'https://mypikpak.com/s/locked',
+      'pikpak',
+      { provider: 'pikpak', share_id: 'locked', needs_pass_code: true, items: [] },
+      3
+    );
+    expect(locked.kind).toBe('folder');
+  });
+
+  it('builds a clean Aria2 batch enqueue payload and respects bounded concurrency', async () => {
+    const payload = buildAriaBatchEnqueuePayload(
+      [
+        {
+          id: 'aria2:0:one',
+          channel: 'aria2',
+          provider: 'vidoy',
+          sourceUrl: 'https://xapd.online/d/one',
+          kind: 'resolved_direct',
+          itemId: 'one',
+          fileName: 'clip1.mp4',
+          size: 5000,
+          directUrl: 'https://cdn.example/1.mp4',
+          headers: { Referer: 'https://xapd.online/' },
+        },
+      ],
+      { directory: '/workspace/roni', route: 'non', manualProvider: 'vidoy' }
+    );
+    expect(payload).toEqual({
+      sources: ['https://xapd.online/d/one'],
+      selections: { '0': ['one'] },
+      directory: '/workspace/roni',
+      route: 'non',
+      resolver: 'vidoy',
+      resolved_items: {
+        '0': {
+          direct_url: 'https://cdn.example/1.mp4',
+          file_name: 'clip1.mp4',
+          item_id: 'one',
+          headers: { Referer: 'https://xapd.online/' },
+        },
+      },
+    });
+
+    let active = 0;
+    let maxActive = 0;
+    const out = await runWithConcurrency([1, 2, 3, 4, 5], 2, async (n) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await Promise.resolve();
+      active -= 1;
+      return n * 10;
+    });
+    expect(out).toEqual([10, 20, 30, 40, 50]);
+    expect(maxActive).toBeLessThanOrEqual(2);
+  });
+});
