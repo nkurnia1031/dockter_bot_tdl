@@ -1414,6 +1414,117 @@ class VidoyEmbedResolverTests(unittest.TestCase):
         with self.assertRaises(VidoyEmbedError):
             strict_resolver.resolve_any("https://evil-pub.online/e/abc")
 
+    def test_cross_host_redirector_chain_viralindo_to_vski_to_xapd_vidoy(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            path = request.url.path
+            if host == "viralindo.my" and path == "/KcCaQieihgSM":
+                return httpx.Response(302, headers={"Location": "https://vski.cc/d/y3puux65sgwi"})
+            if host == "vski.cc" and path == "/d/y3puux65sgwi":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text=(
+                        '<html><head><noscript><meta http-equiv="refresh" '
+                        'content="1;url=https://xapd.online/d/y3puux65sgwi"></noscript></head>'
+                        '<body><script>setTimeout(function(){location.replace("https://xapd.online/d/y3puux65sgwi")},1000);</script></body></html>'
+                    ),
+                )
+            if host == "xapd.online" and path == "/d/y3puux65sgwi":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text='<html><body><div id="videq_iframe"></div><script>var SRC = "/ip129jk";</script></body></html>',
+                )
+            if host == "xapd.online" and path == "/ip129jk":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text='<script>var playerPath = "https://xapd.online/stream.php?id=y3puux65sgwi";</script>',
+                )
+            if host == "xapd.online" and path == "/stream.php":
+                self.assertEqual(request.headers.get("referer"), "https://xapd.online/")
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text=(
+                        "<html><head><title>viral-demo.mp4</title></head><body>"
+                        '<video><source src="https://mp4-06.overfetch.video/s/sig/3/i/vid" type="video/mp4"/></video>'
+                        "</body></html>"
+                    ),
+                )
+            if host == "mp4-06.overfetch.video":
+                self.assertEqual(request.headers.get("referer"), "https://xapd.online/")
+                return httpx.Response(206, content=b"\x00", headers={"Content-Range": "bytes 0-0/4567890"})
+            if host == "ssrf-redir.online" and path == "/jump":
+                return httpx.Response(302, headers={"Location": "https://127.0.0.1/admin"})
+            if host == "ssrf-meta.online" and path == "/jump":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html"},
+                    text='<meta http-equiv="refresh" content="0;url=https://169.254.169.254/latest/meta-data/">',
+                )
+            if host == "ssrf-js.online" and path == "/jump":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html"},
+                    text='<script>location.replace("https://dns-blocked.online/e/1");</script>',
+                )
+            if host == "normal-html.online" and path == "/page":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html"},
+                    text=(
+                        '<html><body><div data-url="https://thirdparty.online/track">'
+                        '<a href="https://thirdparty.online/go?url=https://thirdparty.online/x">link</a>'
+                        "</div></body></html>"
+                    ),
+                )
+            self.fail(f"unexpected request: {request.url}")
+
+        resolver = VidoyEmbedResolver(
+            client_factory=lambda **kwargs: httpx.Client(
+                transport=httpx.MockTransport(handler), **kwargs
+            ),
+            public_host_checker=lambda h: h in {
+                "viralindo.my",
+                "vski.cc",
+                "xapd.online",
+                "mp4-06.overfetch.video",
+                "ssrf-redir.online",
+                "ssrf-meta.online",
+                "ssrf-js.online",
+                "normal-html.online",
+                "thirdparty.online",
+            },
+        )
+
+        # Works in explicit resolve_any AND auto try_resolve_generic
+        for res in (
+            resolver.resolve_any("https://viralindo.my/KcCaQieihgSM"),
+            resolver.try_resolve_generic("https://viralindo.my/KcCaQieihgSM"),
+        ):
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual(res.item_id, "y3puux65sgwi")
+            self.assertEqual(res.file_name, "viral-demo.mp4")
+            self.assertEqual(res.direct_url, "https://mp4-06.overfetch.video/s/sig/3/i/vid")
+            self.assertEqual(res.headers, {"Referer": "https://xapd.online/"})
+            self.assertEqual(res.size_bytes, 4567890)
+
+        # Non-Vidoy HTML with data-url / ?url= attributes must NOT trigger spurious outbound requests
+        self.assertIsNone(resolver.try_resolve_generic("https://normal-html.online/page"))
+
+        # Cross-host redirects to private/metadata/DNS-blocked hosts are blocked (SSRF guard)
+        for blocked_url in (
+            "https://ssrf-redir.online/jump",
+            "https://ssrf-meta.online/jump",
+            "https://ssrf-js.online/jump",
+        ):
+            with self.assertRaises(VidoyEmbedError):
+                resolver.resolve_any(blocked_url)
+            self.assertIsNone(resolver.try_resolve_generic(blocked_url))
+
 
 class SliceDriveResolverTests(unittest.TestCase):
     def setUp(self):

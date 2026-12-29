@@ -14,6 +14,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -680,63 +681,70 @@ class Aria2BunkrLinks:
             "error": "",
         }
 
+    def _preview_one(self, index: int, source: str, resolver_hint: str) -> dict[str, Any]:
+        try:
+            parts = urlsplit(source)
+            host = (parts.hostname or "").lower()
+            if resolver_hint == "bunkr" or (resolver_hint == "auto" and _BUNKR_HOST.fullmatch(host)):
+                result = self.resolver.preview(source)
+                return {
+                    "source_index": index,
+                    "kind": result["kind"],
+                    "title": result["title"],
+                    "files": result["files"],
+                    "error": "",
+                }
+            if resolver_hint == "vidoy":
+                resolved = self.vidoy_resolver.resolve_any(source)
+                return self._resolved_preview_item(index, resolved)
+            if resolver_hint == "slicedrive":
+                resolved = self.slicedrive_resolver.resolve(source, allow_any_host=True)
+                return self._resolved_preview_item(index, resolved)
+            if resolver_hint == "direct":
+                clean = self._validate_direct_url(source)
+                name = Path(urlsplit(clean).path).name or "download"
+                return {
+                    "source_index": index,
+                    "kind": "direct",
+                    "title": name,
+                    "files": [{"item_id": "", "file_name": name, "thumbnail_url": ""}],
+                    "error": "",
+                }
+            if (embed_resolver := self._match_embed_resolver(source)) is not None:
+                resolved = embed_resolver.resolve(source)
+                return self._resolved_preview_item(index, resolved)
+            clean = self._validate_direct_url(source)
+            generic_resolved = self.vidoy_resolver.try_resolve_generic(clean)
+            if generic_resolved is not None:
+                return self._resolved_preview_item(index, generic_resolved)
+            name = Path(urlsplit(clean).path).name or "download"
+            return {
+                "source_index": index,
+                "kind": "direct",
+                "title": name,
+                "files": [{"item_id": "", "file_name": name, "thumbnail_url": ""}],
+                "error": "",
+            }
+        except Exception as exc:
+            message = (
+                str(exc)
+                if isinstance(exc, (BunkrLinkError, VidoyEmbedError, SliceDriveError))
+                else "Link tidak dapat diperiksa."
+            )
+            return {"source_index": index, "kind": "error", "title": "", "files": [], "error": message}
+
     def preview(self, payload: object) -> dict[str, Any]:
         sources = self._sources(payload)
         resolver_hint = self._parse_resolver_hint(payload)
-        items: list[dict[str, Any]] = []
-        for index, source in enumerate(sources):
-            try:
-                parts = urlsplit(source)
-                host = (parts.hostname or "").lower()
-                if resolver_hint == "bunkr" or (resolver_hint == "auto" and _BUNKR_HOST.fullmatch(host)):
-                    result = self.resolver.preview(source)
-                    items.append({
-                        "source_index": index,
-                        "kind": result["kind"],
-                        "title": result["title"],
-                        "files": result["files"],
-                        "error": "",
-                    })
-                elif resolver_hint == "vidoy":
-                    resolved = self.vidoy_resolver.resolve_any(source)
-                    items.append(self._resolved_preview_item(index, resolved))
-                elif resolver_hint == "slicedrive":
-                    resolved = self.slicedrive_resolver.resolve(source, allow_any_host=True)
-                    items.append(self._resolved_preview_item(index, resolved))
-                elif resolver_hint == "direct":
-                    clean = self._validate_direct_url(source)
-                    name = Path(urlsplit(clean).path).name or "download"
-                    items.append({
-                        "source_index": index,
-                        "kind": "direct",
-                        "title": name,
-                        "files": [{"item_id": "", "file_name": name, "thumbnail_url": ""}],
-                        "error": "",
-                    })
-                elif (embed_resolver := self._match_embed_resolver(source)) is not None:
-                    resolved = embed_resolver.resolve(source)
-                    items.append(self._resolved_preview_item(index, resolved))
-                else:
-                    clean = self._validate_direct_url(source)
-                    generic_resolved = self.vidoy_resolver.try_resolve_generic(clean)
-                    if generic_resolved is not None:
-                        items.append(self._resolved_preview_item(index, generic_resolved))
-                    else:
-                        name = Path(urlsplit(clean).path).name or "download"
-                        items.append({
-                            "source_index": index,
-                            "kind": "direct",
-                            "title": name,
-                            "files": [{"item_id": "", "file_name": name, "thumbnail_url": ""}],
-                            "error": "",
-                        })
-            except Exception as exc:
-                message = (
-                    str(exc)
-                    if isinstance(exc, (BunkrLinkError, VidoyEmbedError, SliceDriveError))
-                    else "Link tidak dapat diperiksa."
-                )
-                items.append({"source_index": index, "kind": "error", "title": "", "files": [], "error": message})
+        if len(sources) == 1:
+            return {"items": [self._preview_one(0, sources[0], resolver_hint)]}
+        max_workers = min(6, len(sources))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [
+                pool.submit(self._preview_one, index, source, resolver_hint)
+                for index, source in enumerate(sources)
+            ]
+            items = [future.result() for future in futures]
         return {"items": items}
 
     def enqueue(self, payload: object) -> dict[str, Any]:

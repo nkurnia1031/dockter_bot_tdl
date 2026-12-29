@@ -25,7 +25,7 @@ _DIRECT_FILE_EXTS = frozenset({
 _GENERIC_MAX_HTML_BYTES = 262_144
 _EMBED_ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 _JS_UNICODE = re.compile(r"\\u([0-9a-fA-F]{4})")
-_META_REFRESH = re.compile(r'url\s*=\s*["\']?(https?://[^"\'\s>]+)', re.I)
+_META_REFRESH_URL = re.compile(r'(?:^|;)\s*url\s*=\s*["\']?(https?://[^"\'\s;>]+)', re.I)
 _LOCATION_REPLACE = re.compile(r'location\.replace\(\s*["\'](https?://[^"\']+)["\']\s*\)', re.I)
 _SRC_VAR = re.compile(r'\bvar\s+SRC\s*=\s*["\']([^"\']+)["\']')
 _PLAYER_PATH = re.compile(r'\bplayerPath\s*=\s*["\']([^"\']+)["\']')
@@ -299,6 +299,24 @@ class VidoyEmbedResolver:
                 return int(raw_len)
         return None
 
+    @staticmethod
+    def _extract_html_redirect(html_text: str) -> str:
+        loc_match = _LOCATION_REPLACE.search(html_text)
+        if loc_match:
+            return html.unescape(loc_match.group(1).strip())
+        if "refresh" not in html_text.lower() or "<meta" not in html_text.lower():
+            return ""
+        soup = BeautifulSoup(html_text, "html.parser")
+        for meta in soup.find_all("meta"):
+            equiv = str(meta.get("http-equiv") or "").strip().lower()
+            if equiv != "refresh":
+                continue
+            content = str(meta.get("content") or "").strip()
+            match = _META_REFRESH_URL.search(content)
+            if match:
+                return html.unescape(match.group(1).strip())
+        return ""
+
     def _resolve_from_embed_html(
         self,
         client: Any,
@@ -309,9 +327,9 @@ class VidoyEmbedResolver:
         embed_html: str,
         allowed_hosts: set[str] | None = None,
     ) -> ResolvedDirectFile:
-        redirect_match = _LOCATION_REPLACE.search(embed_html) or _META_REFRESH.search(embed_html)
-        if redirect_match and not _SRC_VAR.search(embed_html):
-            candidate = urljoin(embed_url, html.unescape(redirect_match.group(1).strip()))
+        redirect_target = "" if _SRC_VAR.search(embed_html) else self._extract_html_redirect(embed_html)
+        if redirect_target:
+            candidate = urljoin(embed_url, redirect_target)
             try:
                 next_url = _require_embed_url(
                     candidate,
@@ -414,8 +432,139 @@ class VidoyEmbedResolver:
             allowed.add(alt_host)
         return allowed
 
+    def _require_public_https_url(
+        self,
+        url: str,
+        *,
+        message: str,
+        check_dns: bool = True,
+    ) -> str:
+        if not url or len(url) > 4096:
+            raise VidoyEmbedError(message)
+        try:
+            parsed = urlsplit(url)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            port = parsed.port
+        except ValueError as exc:
+            raise VidoyEmbedError(message) from exc
+        if (
+            parsed.scheme.lower() != "https"
+            or not host
+            or "@" in parsed.netloc
+            or parsed.username
+            or parsed.password
+            or port not in (None, 443)
+        ):
+            raise VidoyEmbedError(message)
+        if not _is_public_host_lexical(host) or (check_dns and not self.public_host_checker(host)):
+            raise VidoyEmbedError(message)
+        return url
+
+    @staticmethod
+    def _has_vidoy_signature(html_text: str) -> bool:
+        return (
+            bool(_SRC_VAR.search(html_text))
+            or "videq_iframe" in html_text
+            or bool(_PLAYER_PATH.search(html_text))
+        )
+
+    def _fetch_generic_embed_page(
+        self,
+        client: Any,
+        start_url: str,
+        *,
+        check_dns: bool,
+        strict: bool,
+    ) -> tuple[str, str] | None:
+        """Follow up to 6 SSRF-checked HTTPS/HTML redirects (30x + meta/JS refresh)."""
+        current = start_url
+        req_headers: dict[str, str] = {}
+        for _ in range(6):
+            try:
+                if hasattr(client, "stream"):
+                    with client.stream("GET", current, headers=req_headers) as resp:
+                        status = resp.status_code
+                        location = str(resp.headers.get("location") or "").strip()
+                        ctype = str(resp.headers.get("content-type") or "").lower()
+                        html_text = ""
+                        if status == 200 and ((not ctype and strict) or "text/html" in ctype):
+                            chunks: list[bytes] = []
+                            total = 0
+                            for chunk in resp.iter_bytes():
+                                chunks.append(chunk)
+                                total += len(chunk)
+                                if total >= _GENERIC_MAX_HTML_BYTES:
+                                    break
+                            html_text = b"".join(chunks)[:_GENERIC_MAX_HTML_BYTES].decode("utf-8", "replace")
+                else:
+                    resp = client.get(current, headers=req_headers)
+                    status = resp.status_code
+                    location = str(resp.headers.get("location") or "").strip()
+                    ctype = str(resp.headers.get("content-type") or "").lower()
+                    html_text = str(resp.text or "")[:_GENERIC_MAX_HTML_BYTES]
+            except VidoyEmbedError:
+                raise
+            except Exception as exc:
+                if strict:
+                    raise VidoyEmbedError("Gagal menghubungi halaman Vidoy.") from exc
+                return None
+
+            if status in {301, 302, 303, 307, 308}:
+                if not location:
+                    if strict:
+                        raise VidoyEmbedError("Redirect halaman Vidoy tidak valid.")
+                    return None
+                try:
+                    next_url = self._require_public_https_url(
+                        urljoin(current, location),
+                        message="Redirect halaman Vidoy mengarah ke host tidak diizinkan.",
+                        check_dns=check_dns,
+                    )
+                except VidoyEmbedError:
+                    if strict:
+                        raise
+                    return None
+                req_headers = {"Referer": f"{self._origin(current)}/"}
+                current = next_url
+                continue
+
+            if status != 200:
+                if strict:
+                    raise VidoyEmbedError(f"Halaman Vidoy mengembalikan HTTP {status}.")
+                return None
+
+            if (strict and ctype and "text/html" not in ctype) or (not strict and "text/html" not in ctype):
+                if strict:
+                    raise VidoyEmbedError("URL bukan halaman HTML player Vidoy.")
+                return None
+
+            if not self._has_vidoy_signature(html_text):
+                redirect_target = self._extract_html_redirect(html_text)
+                if redirect_target:
+                    candidate = urljoin(current, redirect_target)
+                    try:
+                        next_url = self._require_public_https_url(
+                            candidate,
+                            message="Redirect halaman Vidoy mengarah ke host tidak diizinkan.",
+                            check_dns=check_dns,
+                        )
+                    except VidoyEmbedError:
+                        if strict:
+                            raise
+                        return None
+                    if next_url != current:
+                        req_headers = {"Referer": f"{self._origin(current)}/"}
+                        current = next_url
+                        continue
+
+            return current, html_text
+
+        if strict:
+            raise VidoyEmbedError("Terlalu banyak redirect pada halaman Vidoy.")
+        return None
+
     def resolve_any(self, source: object, *, check_dns: bool = True) -> ResolvedDirectFile:
-        """Explicitly resolve any public HTTP/HTTPS URL as a Vidoy embed page.
+        """Explicitly resolve any public HTTP/HTTPS URL (including cross-host redirectors) as a Vidoy embed page.
 
         Raises VidoyEmbedError with a clear message if the host is disallowed or the
         page does not contain a Vidoy player.
@@ -442,67 +591,20 @@ class VidoyEmbedResolver:
         if not _is_public_host_lexical(host) or (check_dns and not self.public_host_checker(host)):
             raise VidoyEmbedError("Host URL Vidoy tidak diizinkan.")
 
-        allowed_hosts = self._allowed_hosts_for(host, check_dns=check_dns)
-        parts = [part for part in parsed.path.split("/") if part]
-        item_id = parts[-1] if parts and _EMBED_ID.fullmatch(parts[-1]) else "video"
+        orig_parts = [part for part in parsed.path.split("/") if part]
+        fallback_id = orig_parts[-1] if orig_parts and _EMBED_ID.fullmatch(orig_parts[-1]) else "video"
         clean_source = "" if (parsed.query or parsed.fragment) else urlunsplit(("https", host, parsed.path or "/", "", ""))
+        start_url = urlunsplit(("https", host, parsed.path or "/", parsed.query, ""))
         with self._client(timeout=15.0) as client:
-            embed_url = urlunsplit(("https", host, parsed.path or "/", parsed.query, ""))
-            embed_html = ""
-            for _ in range(4):
-                try:
-                    if hasattr(client, "stream"):
-                        with client.stream("GET", embed_url) as resp:
-                            if resp.status_code in {301, 302, 303, 307, 308}:
-                                loc = str(resp.headers.get("location") or "").strip()
-                                if not loc:
-                                    raise VidoyEmbedError("Redirect halaman Vidoy tidak valid.")
-                                embed_url = _require_embed_url(
-                                    urljoin(embed_url, loc),
-                                    message="Redirect halaman Vidoy mengarah ke host tidak diizinkan.",
-                                    allowed_hosts=allowed_hosts,
-                                )
-                                continue
-                            if resp.status_code >= 400:
-                                raise VidoyEmbedError(f"Halaman Vidoy mengembalikan HTTP {resp.status_code}.")
-                            ctype = str(resp.headers.get("content-type") or "").lower()
-                            if ctype and "text/html" not in ctype:
-                                raise VidoyEmbedError("URL bukan halaman HTML player Vidoy.")
-                            chunks: list[bytes] = []
-                            total = 0
-                            for chunk in resp.iter_bytes():
-                                chunks.append(chunk)
-                                total += len(chunk)
-                                if total >= _GENERIC_MAX_HTML_BYTES:
-                                    break
-                            embed_html = b"".join(chunks)[:_GENERIC_MAX_HTML_BYTES].decode("utf-8", "replace")
-                            break
-                    else:
-                        resp = client.get(embed_url)
-                        if resp.status_code in {301, 302, 303, 307, 308}:
-                            loc = str(resp.headers.get("location") or "").strip()
-                            if not loc:
-                                raise VidoyEmbedError("Redirect halaman Vidoy tidak valid.")
-                            embed_url = _require_embed_url(
-                                urljoin(embed_url, loc),
-                                message="Redirect halaman Vidoy mengarah ke host tidak diizinkan.",
-                                allowed_hosts=allowed_hosts,
-                            )
-                            continue
-                        if resp.status_code >= 400:
-                            raise VidoyEmbedError(f"Halaman Vidoy mengembalikan HTTP {resp.status_code}.")
-                        ctype = str(resp.headers.get("content-type") or "").lower()
-                        if ctype and "text/html" not in ctype:
-                            raise VidoyEmbedError("URL bukan halaman HTML player Vidoy.")
-                        embed_html = str(resp.text or "")[:_GENERIC_MAX_HTML_BYTES]
-                        break
-                except VidoyEmbedError:
-                    raise
-                except Exception as exc:
-                    raise VidoyEmbedError("Gagal menghubungi halaman Vidoy.") from exc
-            else:
-                raise VidoyEmbedError("Terlalu banyak redirect pada halaman Vidoy.")
-
+            fetched = self._fetch_generic_embed_page(client, start_url, check_dns=check_dns, strict=True)
+            if fetched is None:
+                raise VidoyEmbedError("Gagal mengambil halaman Vidoy.")
+            embed_url, embed_html = fetched
+            final_parsed = urlsplit(embed_url)
+            final_host = (final_parsed.hostname or "").lower().rstrip(".")
+            final_parts = [part for part in final_parsed.path.split("/") if part]
+            item_id = final_parts[-1] if final_parts and _EMBED_ID.fullmatch(final_parts[-1]) else fallback_id
+            allowed_hosts = self._allowed_hosts_for(final_host, check_dns=check_dns)
             return self._resolve_from_embed_html(
                 client,
                 clean_source=clean_source,
@@ -513,7 +615,7 @@ class VidoyEmbedResolver:
             )
 
     def try_resolve_generic(self, source: object, *, check_dns: bool = True) -> ResolvedDirectFile | None:
-        """Probe an unknown direct URL and resolve it if it serves a Vidoy-style HTML player.
+        """Probe an unknown direct URL (including cross-host redirectors) and resolve if it leads to a Vidoy player.
 
         Returns None (never raises) when the URL is a real direct file, non-Vidoy HTML,
         non-public host, or unreachable so callers can cleanly fall back to direct download.
@@ -523,70 +625,23 @@ class VidoyEmbedResolver:
         raw = str(source or "").strip()
         parsed = urlsplit(raw)
         host = (parsed.hostname or "").lower().rstrip(".")
-        allowed_hosts = self._allowed_hosts_for(host, check_dns=check_dns)
-        parts = [part for part in parsed.path.split("/") if part]
-        item_id = parts[-1] if parts and _EMBED_ID.fullmatch(parts[-1]) else "video"
+        orig_parts = [part for part in parsed.path.split("/") if part]
+        fallback_id = orig_parts[-1] if orig_parts and _EMBED_ID.fullmatch(orig_parts[-1]) else "video"
         clean_source = "" if (parsed.query or parsed.fragment) else urlunsplit(("https", host, parsed.path or "/", "", ""))
+        start_url = urlunsplit(("https", host, parsed.path or "/", parsed.query, ""))
         try:
             with self._client(timeout=12.0) as client:
-                embed_url = urlunsplit(("https", host, parsed.path or "/", parsed.query, ""))
-                embed_html = ""
-                for _ in range(4):
-                    if hasattr(client, "stream"):
-                        with client.stream("GET", embed_url) as resp:
-                            if resp.status_code in {301, 302, 303, 307, 308}:
-                                loc = str(resp.headers.get("location") or "").strip()
-                                if not loc:
-                                    return None
-                                embed_url = _require_embed_url(
-                                    urljoin(embed_url, loc),
-                                    message="Redirect embed tidak diizinkan.",
-                                    allowed_hosts=allowed_hosts,
-                                )
-                                continue
-                            if resp.status_code != 200:
-                                return None
-                            ctype = str(resp.headers.get("content-type") or "").lower()
-                            if "text/html" not in ctype:
-                                return None
-                            chunks: list[bytes] = []
-                            total = 0
-                            for chunk in resp.iter_bytes():
-                                chunks.append(chunk)
-                                total += len(chunk)
-                                if total >= _GENERIC_MAX_HTML_BYTES:
-                                    break
-                            embed_html = b"".join(chunks)[:_GENERIC_MAX_HTML_BYTES].decode("utf-8", "replace")
-                            break
-                    else:
-                        resp = client.get(embed_url)
-                        if resp.status_code in {301, 302, 303, 307, 308}:
-                            loc = str(resp.headers.get("location") or "").strip()
-                            if not loc:
-                                return None
-                            embed_url = _require_embed_url(
-                                urljoin(embed_url, loc),
-                                message="Redirect embed tidak diizinkan.",
-                                allowed_hosts=allowed_hosts,
-                            )
-                            continue
-                        if resp.status_code != 200:
-                            return None
-                        ctype = str(resp.headers.get("content-type") or "").lower()
-                        if "text/html" not in ctype:
-                            return None
-                        embed_html = str(resp.text or "")[:_GENERIC_MAX_HTML_BYTES]
-                        break
-                else:
+                fetched = self._fetch_generic_embed_page(client, start_url, check_dns=check_dns, strict=False)
+                if fetched is None:
                     return None
-
-                has_vidoy_sig = (
-                    bool(_SRC_VAR.search(embed_html))
-                    or "videq_iframe" in embed_html
-                    or bool(_PLAYER_PATH.search(embed_html))
-                )
-                if not has_vidoy_sig:
+                embed_url, embed_html = fetched
+                if not self._has_vidoy_signature(embed_html):
                     return None
+                final_parsed = urlsplit(embed_url)
+                final_host = (final_parsed.hostname or "").lower().rstrip(".")
+                final_parts = [part for part in final_parsed.path.split("/") if part]
+                item_id = final_parts[-1] if final_parts and _EMBED_ID.fullmatch(final_parts[-1]) else fallback_id
+                allowed_hosts = self._allowed_hosts_for(final_host, check_dns=check_dns)
                 return self._resolve_from_embed_html(
                     client,
                     clean_source=clean_source,
