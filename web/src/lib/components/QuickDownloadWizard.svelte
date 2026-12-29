@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { api, post } from '$lib/api';
   import ExplorerPagination from '$lib/components/ExplorerPagination.svelte';
@@ -23,6 +23,7 @@
     type QuickDownloadResult,
     type ResolvedProvider,
   } from '$lib/quick-download.svelte';
+  import { detectSafelinkEncryptedInput } from '$lib/quick-add.svelte';
   import WorkspaceExplorer from './WorkspaceExplorer.svelte';
   import {
     ArrowLeft,
@@ -31,12 +32,21 @@
     ExternalLink,
     FileText,
     Folder,
+    KeyRound,
     Link2,
     Lock,
     RefreshCw,
     Search,
     X,
   } from '@lucide/svelte';
+
+  type Props = {
+    embedded?: boolean;
+    onSwitchToDecrypt?: (raw: string, mode: 'safelink' | 'getlink') => void;
+    onSubmitted?: (result: QuickDownloadResult) => void;
+  };
+
+  let { embedded = false, onSwitchToDecrypt, onSubmitted }: Props = $props();
 
   type WorkerOption = { name: string; enabled?: boolean };
   type PikpakAccountOption = { id: string; email?: string; label?: string; status?: string };
@@ -80,6 +90,7 @@
 
   let step = $state<'input' | 'select' | 'destination'>('input');
   let urlInput = $state('');
+  let urlInputEl = $state<HTMLInputElement | null>(null);
   let manualProvider = $state<QuickDownloadProvider>('auto');
   let activeProvider = $state<ResolvedProvider | null>(null);
 
@@ -122,6 +133,7 @@
   let inspectSeq = 0;
 
   const detectedProvider = $derived(detectQuickDownloadProvider(urlInput));
+  const detectedSafelink = $derived(detectSafelinkEncryptedInput(urlInput));
   const effectiveProvider = $derived<ResolvedProvider | null>(
     !detectedProvider
       ? null
@@ -307,6 +319,11 @@
     untrack(() => {
       inspectSeq += 1;
       resetWizardState(quickDownload.initialUrl, quickDownload.initialProvider);
+      void tick().then(() => {
+        if (quickDownload.isOpen && step === 'input') {
+          urlInputEl?.focus();
+        }
+      });
       void (async () => {
         await ensureWorkersLoaded();
         if (!quickDownload.isOpen || quickDownload.requestSeq !== seq) return;
@@ -347,6 +364,10 @@
     const cleanUrl = urlInput.trim();
     if (!detectQuickDownloadProvider(cleanUrl)) {
       inspectError = 'Masukkan URL http:// atau https:// yang valid terlebih dahulu.';
+      return;
+    }
+    if (embedded && onSwitchToDecrypt) {
+      onSwitchToDecrypt(cleanUrl, 'getlink');
       return;
     }
     quickDownload.close();
@@ -640,6 +661,7 @@
       }
       if (quickDownload.requestSeq === openedSeq) {
         onQueuedCb?.(result);
+        onSubmitted?.(result);
         quickDownload.close();
       }
     } catch (cause) {
@@ -652,7 +674,7 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (!quickDownload.isOpen || event.defaultPrevented || event.key !== 'Escape') return;
+    if (embedded || !quickDownload.isOpen || event.defaultPrevented || event.key !== 'Escape') return;
     event.preventDefault();
     quickDownload.close();
   }
@@ -665,58 +687,56 @@
   onblur={stopAllDragSelect}
 />
 
-{#if quickDownload.isOpen}
-  <div
-    class="fixed inset-0 z-[96] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
-    role="presentation"
-    onclick={(event) => { if (event.target === event.currentTarget) quickDownload.close(); }}
-  >
-    <div
-      class="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] shadow-2xl"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Wizard unduhan cepat"
-    >
-      <header class="flex items-center justify-between gap-2 border-b border-[var(--line)] px-4 py-3">
-        <div class="min-w-0">
-          <div class="flex items-center gap-2">
-            <Link2 size={16} class="text-sky-500" />
-            <h2 class="truncate text-sm font-extrabold">
-              {#if step === 'input'}
-                Tambah unduhan cepat
-              {:else if step === 'select'}
-                Langkah 1/2 · Pilih file ({activeProvider ? providerDisplayLabel(activeProvider) : ''})
-              {:else}
-                Langkah 2/2 · Pilih tujuan unduhan
-              {/if}
-            </h2>
-          </div>
-          {#if activeProvider && step !== 'input'}
-            <p class="muted mt-0.5 truncate font-mono text-[11px]">{urlInput.trim()}</p>
-          {/if}
-        </div>
-        <button
-          type="button"
-          class="icon-button !h-8 !w-8 shrink-0"
-          aria-label="Tutup wizard unduhan cepat"
-          onclick={() => quickDownload.close()}
-        >
-          <X size={15} />
-        </button>
-      </header>
+{#snippet wizardContent()}
+  {#if embedded && step !== 'input'}
+    <div class="border-b border-[var(--line)] bg-[var(--surface-soft)]/40 px-4 py-2 text-xs">
+      <div class="font-extrabold">
+        {#if step === 'select'}
+          Langkah 1/2 · Pilih file ({activeProvider ? providerDisplayLabel(activeProvider) : ''})
+        {:else}
+          Langkah 2/2 · Pilih tujuan unduhan
+        {/if}
+      </div>
+      {#if activeProvider}
+        <p class="muted mt-0.5 truncate font-mono text-[11px]">{urlInput.trim()}</p>
+      {/if}
+    </div>
+  {/if}
 
-      <div class="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 text-xs">
-        {#if step === 'input'}
-          <label class="block space-y-1">
-            <span class="font-bold">URL sumber (1 URL per wizard)</span>
-            <input
-              type="url"
-              class="field w-full text-xs"
-              placeholder="https://mypikpak.com/s/... · https://1024terabox.com/s/... · https://disk.yandex.ru/d/... · https://..."
-              aria-label="URL sumber unduhan cepat"
-              bind:value={urlInput}
-            />
-          </label>
+  <div class="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 text-xs">
+    {#if step === 'input'}
+      <label class="block space-y-1">
+        <span class="font-bold">URL sumber (1 URL per wizard)</span>
+        <input
+          bind:this={urlInputEl}
+          type="text"
+          class="field w-full text-xs"
+          placeholder="https://mypikpak.com/s/... · https://1024terabox.com/s/... · https://disk.yandex.ru/d/... · https://..."
+          aria-label="URL sumber unduhan cepat"
+          bind:value={urlInput}
+        />
+      </label>
+
+      {#if detectedSafelink && onSwitchToDecrypt}
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-400/50 bg-indigo-50/70 p-2.5 text-indigo-950 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-200"
+          data-testid="safelink-detected-banner"
+        >
+          <div class="flex min-w-0 items-center gap-2">
+            <KeyRound size={15} class="shrink-0 text-indigo-500" />
+            <span>
+              Terdeteksi <strong>{detectedSafelink.kind === 'url_param' ? 'URL Safelink (?o=)' : 'teks hex terenkripsi'}</strong>. Dekripsi langsung di tab Dekripsi &amp; Getlink?
+            </span>
+          </div>
+          <button
+            type="button"
+            class="button primary !min-h-0 !px-2.5 !py-1 text-[11px]"
+            onclick={() => onSwitchToDecrypt(detectedSafelink.raw, 'safelink')}
+          >
+            <KeyRound size={12} />Buka di Dekripsi
+          </button>
+        </div>
+      {/if}
 
           <div class="grid gap-3 sm:grid-cols-2">
             <div class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/50 p-2.5">
@@ -1151,6 +1171,52 @@
           {/if}
         </div>
       </footer>
+{/snippet}
+
+{#if embedded}
+  <div class="flex min-h-0 flex-1 flex-col">
+    {@render wizardContent()}
+  </div>
+{:else if quickDownload.isOpen}
+  <div
+    class="fixed inset-0 z-[96] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+    role="presentation"
+    onclick={(event) => { if (event.target === event.currentTarget) quickDownload.close(); }}
+  >
+    <div
+      class="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] shadow-2xl"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Wizard unduhan cepat"
+    >
+      <header class="flex items-center justify-between gap-2 border-b border-[var(--line)] px-4 py-3">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2">
+            <Link2 size={16} class="text-sky-500" />
+            <h2 class="truncate text-sm font-extrabold">
+              {#if step === 'input'}
+                Tambah unduhan cepat
+              {:else if step === 'select'}
+                Langkah 1/2 · Pilih file ({activeProvider ? providerDisplayLabel(activeProvider) : ''})
+              {:else}
+                Langkah 2/2 · Pilih tujuan unduhan
+              {/if}
+            </h2>
+          </div>
+          {#if activeProvider && step !== 'input'}
+            <p class="muted mt-0.5 truncate font-mono text-[11px]">{urlInput.trim()}</p>
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="icon-button !h-8 !w-8 shrink-0"
+          aria-label="Tutup wizard unduhan cepat"
+          onclick={() => quickDownload.close()}
+        >
+          <X size={15} />
+        </button>
+      </header>
+      {@render wizardContent()}
     </div>
   </div>
 {/if}

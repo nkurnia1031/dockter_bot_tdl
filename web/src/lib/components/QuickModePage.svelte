@@ -9,6 +9,14 @@
   import JobTable from './JobTable.svelte';
   import { CheckCircle2, ChevronRight, Clock3, Download, FileDown, Folder, FolderOpen, Gauge, Image, Plus, RefreshCw, ShieldCheck, Trash2, Upload, XCircle, Zap } from '@lucide/svelte';
 
+  let {
+    embedded = false,
+    onJobSubmitted,
+  }: {
+    embedded?: boolean;
+    onJobSubmitted?: (info?: { message?: string }) => void;
+  } = $props();
+
   type Job = Record<string, any>;
   type Stage = Record<string, any>;
   type RcloneEntry = {name:string; path:string; is_dir:boolean; size:number; updated_at:string};
@@ -431,6 +439,7 @@
       await post('/exports', payload);
       beginCooldown();
       message = 'Quick Mode berhasil masuk antrean.';
+      onJobSubmitted?.({ message: 'Quick Mode berhasil masuk antrean.' });
       await Promise.all([loadStats(), loadQuickLimits()]);
     } catch (cause) {
       message = cause instanceof Error ? cause.message : 'Quick Mode gagal dibuat.';
@@ -465,6 +474,7 @@
   });
 </script>
 
+{#if !embedded}
 <header class="flex flex-wrap items-end justify-between gap-4">
   <div><p class="eyebrow">QUICK MODE MANAGER</p><h1 class="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Pantau dan ulangi Quick Mode</h1><p class="muted mt-2">Satu antrean global untuk seluruh profile-worker yang dapat Anda akses.</p></div>
   <div class="hidden rounded-2xl bg-violet-50 p-3 text-violet-700 sm:block dark:bg-violet-950 dark:text-violet-200"><Zap size={25}/></div>
@@ -495,8 +505,9 @@
     <div class="card flex items-center gap-3 p-4"><div class="grid size-10 place-items-center rounded-xl bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><Icon size={18}/></div><div><p class="muted text-xs font-bold uppercase">{item.label}</p><b class="mt-1 block text-2xl">{stats[item.key as keyof typeof stats]}</b></div></div>
   {/each}
 </div>
+{/if}
 
-<section class="card mt-6 p-5 sm:p-6">
+<section class={`card ${embedded ? '' : 'mt-6'} p-5 sm:p-6`}>
   <div class="flex flex-wrap items-center justify-between gap-3"><div class="flex items-center gap-3"><div class="grid size-10 place-items-center rounded-xl bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><Plus size={20}/></div><div><h2 class="font-extrabold">Tambah Quick Mode</h2><p class="muted text-sm">Form ini selalu mengirim job dengan Quick Mode aktif.</p></div></div><span class="badge running">Quick Mode aktif</span></div>
   <div class="mt-5"><TargetPicker purpose="export" quickMode={true} requiresVerification={false} readinessRuntime="quick_mode" bind:profile={targetProfile} bind:worker={targetWorker} onWorkerChange={onQuickModeWorkerChange}/></div>
   <section class="mt-4 rounded-2xl border border-[var(--line)] p-4" aria-label="Tujuan rclone Quick Mode">
@@ -532,6 +543,7 @@
   {#if message}<p class={`mt-3 rounded-xl px-3 py-2 text-sm ${message.includes('berhasil') ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200' : 'bg-rose-50 text-rose-700 dark:bg-rose-950 dark:text-rose-200'}`}>{message}</p>{/if}
 </section>
 
+{#if !embedded}
 <JobTable kind="export" title="Quick Mode berjalan dan antri" scope="global" profile={filterProfile} worker={filterWorker} quickMode={true} view="active"/>
 
 <section class="card mt-6 p-4 sm:p-5">
@@ -617,3 +629,4 @@
 </section>
 
 <JobTable kind="export" title="History Quick Mode lintas worker" scope="global" profile={filterProfile} worker={filterWorker} status={filterStatus} quickMode={true} retryable={true} view="history"/>
+{/if}

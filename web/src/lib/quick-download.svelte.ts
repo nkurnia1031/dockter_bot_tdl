@@ -94,6 +94,17 @@ export function providerDisplayLabel(provider: ResolvedProvider): string {
   }
 }
 
+type QuickDownloadBridge = {
+  onOpen?: () => void;
+  onClose?: () => void;
+};
+
+let bridge: QuickDownloadBridge = {};
+
+export function registerQuickDownloadBridge(next: QuickDownloadBridge) {
+  bridge = next;
+}
+
 class QuickDownloadStore {
   isOpen = $state(false);
   initialUrl = $state('');
@@ -102,19 +113,26 @@ class QuickDownloadStore {
   requestSeq = $state(0);
   onQueued: ((result: QuickDownloadResult) => void) | undefined = undefined;
 
-  open(options: QuickDownloadOpenOptions = {}) {
+  open(options: QuickDownloadOpenOptions = {}, internal = false) {
     this.initialUrl = String(options.url || '').trim();
     this.initialProvider = options.provider || 'auto';
     this.autoInspect = Boolean(options.autoInspect);
     this.onQueued = options.onQueued;
     this.requestSeq += 1;
     this.isOpen = true;
+    if (!internal) {
+      bridge.onOpen?.();
+    }
   }
 
-  close() {
+  close(internal = false) {
+    const wasOpen = this.isOpen;
     this.isOpen = false;
     this.autoInspect = false;
     this.onQueued = undefined;
+    if (!internal && wasOpen) {
+      bridge.onClose?.();
+    }
   }
 }
 

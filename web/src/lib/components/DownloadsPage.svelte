@@ -66,12 +66,16 @@
 
   let {
     embedded = false,
+    hideJobTable = false,
     exportJobId = '',
     onClearExportJobId,
+    onJobSubmitted,
   }: {
     embedded?: boolean;
+    hideJobTable?: boolean;
     exportJobId?: string;
     onClearExportJobId?: () => void;
+    onJobSubmitted?: (info?: { message?: string }) => void;
   } = $props();
 
   let workspaceTab = $state<WorkspaceTab>('artifacts');
@@ -237,7 +241,11 @@
       );
       selection.clearSelection();
       message = `${ids.length} artifact dikelompokkan otomatis berdasarkan profile-worker dan masuk antrean.${result.groups?.length ? ` ${result.groups.length} job dibuat.` : ''}`;
-      workspaceTab = 'jobs';
+      if (hideJobTable) {
+        onJobSubmitted?.({ message });
+      } else {
+        workspaceTab = 'jobs';
+      }
       await load();
     } catch (cause) {
       message = cause instanceof Error ? cause.message : 'Download gagal dibuat.';
@@ -412,8 +420,9 @@
   onblur={selection.stopDragSelect}
 />
 
-<div class="flex flex-col gap-2.5 md:h-[calc(100vh-5.5rem)] md:overflow-hidden">
+<div class={hideJobTable ? 'flex flex-col gap-2.5' : 'flex flex-col gap-2.5 md:h-[calc(100vh-5.5rem)] md:overflow-hidden'}>
   <!-- Compact 1-Row Header & Top-Level Workspace Tabs (PikPak / Rclone Principle) -->
+  {#if !hideJobTable}
   <header class="flex shrink-0 flex-wrap items-center justify-between gap-3">
     {#if !embedded}
       <div class="flex items-center gap-3">
@@ -472,6 +481,7 @@
       </button>
     </div>
   </header>
+  {/if}
 
   {#if activeExportJobId}
     <div
@@ -890,16 +900,18 @@
   {/if}
 
   <!-- TAB 2: Monitor Job (Always Mounted for Live Badge + Zero-Lag Switch, Viewport-Locked Scroll) -->
-  <div class={workspaceTab === 'jobs' ? 'min-h-0 flex-1 overflow-y-auto pr-0.5' : 'hidden'}>
-    <JobTable
-      kind="download"
-      title="Progress & riwayat download"
-      scope="global"
-      onActiveJobsChange={(items) => {
-        activeDownloadJobs = items;
-      }}
-    />
-  </div>
+  {#if !hideJobTable}
+    <div class={workspaceTab === 'jobs' ? 'min-h-0 flex-1 overflow-y-auto pr-0.5' : 'hidden'}>
+      <JobTable
+        kind="download"
+        title="Progress & riwayat download"
+        scope="global"
+        onActiveJobsChange={(items) => {
+          activeDownloadJobs = items;
+        }}
+      />
+    </div>
+  {/if}
 </div>
 
 <Modal

@@ -25,12 +25,14 @@ vi.mock('./RequestIndicator.svelte', () => ({ default: () => null }));
 import Shell from './Shell.svelte';
 import { exportNotices } from '$lib/export-notices.svelte';
 import { getGatewayMode, setGatewayMode } from '$lib/gateway-mode.svelte';
+import { quickAdd } from '$lib/quick-add.svelte';
 
 describe('Shell operations layout', () => {
   beforeEach(() => {
     localStorage.clear();
     sessionStorage.clear();
     exportNotices.reset();
+    quickAdd.reset();
     setGatewayMode('full');
     mockApi.mockReset().mockResolvedValue({ mode: 'full' });
     mockApiConditional.mockReset().mockResolvedValue({ notModified: false, data: { items: [] }, etag: null });
@@ -39,22 +41,31 @@ describe('Shell operations layout', () => {
     mocks.session.restore.mockReset();
   });
 
-  afterEach(() => { cleanup(); exportNotices.reset(); sessionStorage.clear(); setGatewayMode('full'); });
+  afterEach(() => { cleanup(); exportNotices.reset(); quickAdd.reset(); sessionStorage.clear(); setGatewayMode('full'); });
 
-  it('groups all primary destinations into the approved navigation sections', () => {
+  it('groups retained destinations into navigation sections and hides the 5 execution-only routes from sidebar (#256)', async () => {
     render(Shell);
 
     for (const group of ['Monitor', 'Transfer', 'Pemrosesan', 'Sistem']) {
       expect(screen.getByRole('heading', { name: group })).toBeTruthy();
     }
     for (const destination of [
-      'Ringkasan', 'Aktivitas', 'Storage', 'Export & Download', 'AriaNg', 'Kirim ke Chat',
-      'Quick Mode', 'TTS', 'Dekripsi', 'Utility', 'Backup',
-      'Profil / Vault', 'Workers', 'Pengaturan', 'Pengembangan'
+      'Ringkasan', 'Aktivitas', 'Storage', 'Export & Download', 'AriaNg', 'PikPak',
+      'Dekripsi', 'Profil / Vault', 'Workers', 'Pengaturan', 'Pengembangan'
     ]) {
       expect(screen.getAllByRole('link').some((link) => link.textContent?.trim() === destination)).toBe(true);
     }
+    for (const hiddenDestination of ['Kirim ke Chat', 'Quick Mode', 'TTS', 'Utility', 'Backup']) {
+      expect(screen.getAllByRole('link').some((link) => link.textContent?.trim() === hiddenDestination)).toBe(false);
+    }
     expect(screen.getAllByRole('link').filter((link) => ['Export', 'Download'].includes(link.textContent?.trim() || ''))).toHaveLength(0);
+
+    // Floating + FAB opens Tambah Job Cepat modal in Full and Lite modes
+    await fireEvent.click(screen.getByRole('button', { name: 'Tambah Job Cepat' }));
+    expect(await screen.findByTestId('quick-add-modal')).toBeTruthy();
+    quickAdd.close();
+    setGatewayMode('lite');
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Tambah Job Cepat' })).toBeTruthy());
   });
 
   it('starts in dark mode and lets the operator change the theme', async () => {

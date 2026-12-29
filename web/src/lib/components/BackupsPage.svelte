@@ -7,6 +7,14 @@
   import { tdlLaneLabel } from '$lib/tdl-lanes';
   import { normalizeLocalProfileCatalog, profileOptionLabel, profileOptionsForWorker, type LocalProfileOption } from '$lib/profile-catalog';
   import { Archive, Clipboard, Download, Play, RefreshCw } from '@lucide/svelte';
+
+  let {
+    embedded = false,
+    onJobSubmitted,
+  }: {
+    embedded?: boolean;
+    onJobSubmitted?: (info?: { message?: string }) => void;
+  } = $props();
   type Worker = { name: string; enabled?: boolean };
   type TdlSession = { name: string; ready: boolean; code: string; identity_matches_metadata: boolean };
   type TdlDiagnostics = { worker: string; profile: string; checked_at: string; ready: boolean; identity_match: boolean; reason_codes: string[]; sessions: TdlSession[] };
@@ -63,7 +71,12 @@
   }
   async function run() {
     pending = true;
-    try { await post('/backups'); message = 'Backup gateway mulai dijalankan.'; await load(); }
+    try {
+      await post('/backups');
+      message = 'Backup gateway mulai dijalankan.';
+      await load();
+      onJobSubmitted?.({ message: 'Backup gateway mulai dijalankan.' });
+    }
     finally { pending = false; }
   }
   async function saveSettings() {
@@ -192,7 +205,8 @@
         body: JSON.stringify({ worker: diagnosticWorker, profile: diagnosticProfile, run_id: verifyRunId }),
       });
       verificationMessage = 'Job diterima. Worker akan mengambil part dari channel backup lalu memeriksa arsip dan sesi.';
-      if (!['succeeded', 'failed', 'cancelled'].includes(String(verificationJob?.status || ''))) {
+      onJobSubmitted?.({ message: 'Job verifikasi backup masuk antrean.' });
+      if (!embedded && !['succeeded', 'failed', 'cancelled'].includes(String(verificationJob?.status || ''))) {
         verificationTimer = setInterval(() => { void refreshVerificationJob(); }, 2500);
       }
     } catch (cause) {
@@ -234,8 +248,10 @@
   });
 </script>
 
+{#if !embedded}
 <header class="flex flex-wrap items-end justify-between gap-4"><div><p class="eyebrow">BACKUP</p><h1 class="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Backup terenkripsi</h1><p class="muted mt-2">Backup gateway, riwayat arsip worker lama, jadwal, dan hasil upload channel.</p></div><div class="page-icon"><Archive size={23}/></div></header>
-<section class="card mt-7 p-5 sm:p-6">
+{/if}
+<section class={`card ${embedded ? '' : 'mt-7'} p-5 sm:p-6`}>
   <div class="flex flex-wrap items-center justify-between gap-3"><div><h2 class="font-extrabold">Konfigurasi aktif</h2><p class="muted mt-1 text-sm">{data.schedule || '-'} · {data.timezone || '-'} · retensi {data.retention ?? '-'} · volume {data.volume_size || '-'}</p></div><div class="flex gap-2"><button class="button secondary" onclick={load}><RefreshCw size={15}/>Refresh</button><button class="button" onclick={run} disabled={pending || (!isLite && data.enabled === false)}><Play size={15}/>{pending ? 'Memulai...' : 'Backup sekarang'}</button></div></div>
   {#if isLite}<p class="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-200">Jadwal backup otomatis dimatikan pada mode Lite. Backup manual, verifikasi arsip, dan diagnosis worker tetap tersedia.</p>{/if}
   {#if message}<p class="mt-4 rounded-xl bg-[var(--brand-soft)] p-3 text-sm">{message}</p>{/if}
@@ -312,7 +328,9 @@
   </section>
   <div class="responsive-card-table mt-5"><table class="mobile-card-table w-full min-w-[850px] text-left text-sm"><thead class="border-b border-[var(--line)] text-xs uppercase text-[var(--muted)]"><tr><th class="py-3">Node</th><th>Run ID lengkap</th><th>Status</th><th>Mulai</th><th>Selesai</th><th>Error</th></tr></thead><tbody class="divide-y border-[var(--line)]">{#each data.items || [] as item}<tr><td class="py-4 font-bold" data-label="Node">{item.node_name}</td><td data-label="Run ID"><code class="select-all break-all text-xs">{item.run_id || '-'}</code></td><td data-label="Status"><span class={`badge ${item.status}`}>{item.status}</span></td><td data-label="Mulai">{formatDate(item.started_at)}</td><td data-label="Selesai">{formatDate(item.completed_at)}</td><td class="max-w-72 truncate text-rose-600" data-label="Error">{item.error || '-'}</td></tr>{:else}<tr><td colspan="6" class="py-10 text-center muted empty-table-cell">Belum ada riwayat backup.</td></tr>{/each}</tbody></table></div>
 </section>
-{#if !isLite}
-  <JobTable kind="backup_node" title="Job backup"/>
+{#if !embedded}
+  {#if !isLite}
+    <JobTable kind="backup_node" title="Job backup"/>
+  {/if}
+  <JobTable kind="backup_verify" title="Job verifikasi arsip backup" view="history"/>
 {/if}
-<JobTable kind="backup_verify" title="Job verifikasi arsip backup" view="history"/>

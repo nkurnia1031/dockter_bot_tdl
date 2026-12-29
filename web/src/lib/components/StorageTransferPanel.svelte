@@ -16,6 +16,12 @@
   } from '$lib/storage-transfer-utils';
   import { ArrowRight, ArrowUp, File, Folder, Plus, RefreshCw, Send, Trash2 } from '@lucide/svelte';
 
+  let {
+    onJobSubmitted,
+  }: {
+    onJobSubmitted?: (info?: { message?: string }) => void;
+  } = $props();
+
   const SOURCE_PAGE_SIZE = 10;
   const SOURCE_PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
   const REMOTE_FETCH_LIMIT = 200;
@@ -555,6 +561,7 @@
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('tme3:jobs-changed'));
       }
+      onJobSubmitted?.({ message: submitNotice });
     } catch (cause) {
       submitError = cause instanceof Error ? cause.message : 'Gagal mengirim job transfer.';
     } finally {

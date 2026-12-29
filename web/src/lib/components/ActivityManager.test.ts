@@ -21,6 +21,7 @@ vi.mock('$lib/session.svelte', () => ({ session: mockSession }));
 import ActivityManager from './ActivityManager.svelte';
 import { setGatewayMode } from '$lib/gateway-mode.svelte';
 import { jobMonitor } from '$lib/job-monitor.svelte';
+import { quickAdd } from '$lib/quick-add.svelte';
 import { quickDownload } from '$lib/quick-download.svelte';
 
 function makeFixtures() {
@@ -225,6 +226,7 @@ describe('Unified ActivityManager (#245–#251)', () => {
     localStorage.clear();
     sessionStorage.clear();
     jobMonitor.reset();
+    quickAdd.reset();
     quickDownload.close();
     setGatewayMode('full');
     mockApi.mockReset();
@@ -235,6 +237,7 @@ describe('Unified ActivityManager (#245–#251)', () => {
   afterEach(() => {
     cleanup();
     jobMonitor.reset();
+    quickAdd.reset();
     quickDownload.close();
     setGatewayMode('full');
   });
@@ -343,16 +346,25 @@ describe('Unified ActivityManager (#245–#251)', () => {
     render(ActivityManager);
 
     expect(await screen.findByText('gdrive → telegram')).toBeTruthy();
-    // In Gateway Lite: no Live Log button, no + Unduh Baru button, no /aria2/links/tasks call
+    // In Gateway Lite: no Live Log button, no /aria2/links/tasks call, + Tambah Job opens Lite-safe Export tab
     expect(screen.queryByRole('button', { name: /Log gdrive/ })).toBeNull();
-    expect(screen.queryByRole('button', { name: /Unduh Baru/ })).toBeNull();
     expect(mockApi).not.toHaveBeenCalledWith('/aria2/links/tasks', expect.anything());
+    await fireEvent.click(screen.getByRole('button', { name: /Tambah Job/ }));
+    expect(quickAdd.isOpen).toBe(true);
+    expect(quickAdd.activeTab).toBe('export');
+    quickAdd.close();
 
     // Manual worker refresh triggers POST /jobs/refresh-active
     await fireEvent.click(screen.getByRole('button', { name: 'Refresh status worker' }));
     await waitFor(() =>
       expect(mockApi).toHaveBeenCalledWith('/jobs/refresh-active', expect.objectContaining({ method: 'POST' }))
     );
+
+    // Keyboard shortcut 'n' opens Tambah Job Cepat on Export tab in Lite mode
+    await fireEvent.keyDown(window, { key: 'n' });
+    expect(quickAdd.isOpen).toBe(true);
+    expect(quickAdd.activeTab).toBe('export');
+    quickAdd.close();
 
     // Toggle Arsip checkbox reveals archived job
     await fireEvent.click(screen.getByLabelText('Arsip'));

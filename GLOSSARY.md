@@ -30,6 +30,10 @@ _Avoid_: riwayat pasif.
 Antarmuka kendali penuh pada halaman Aktivitas yang menyatukan seluruh job Gateway, Task Aria2 Links, dan Job Getlink dalam satu viewport kerja bergaya download manager (tab kategori, tabel padat, Quick Inspector, dan modal laporan/log/konfirmasi) sehingga semua aksi pantau, hentikan, coba ulang, dan arsipkan dilakukan langsung tanpa berpindah ke halaman sumber.
 _Avoid_: daftar riwayat baca-saja, monitor terpisah per fitur.
 
+**Tambah Job Cepat**:
+Peluncur modal terpadu yang dapat dipanggil dari halaman mana pun untuk membuat seluruh jenis job aplikasi—termasuk unduhan URL, Export, Download TDL, Quick Mode, Storage, Utility, Kirim ke Chat, TTS, Dekripsi & Getlink, dan Backup—tanpa perlu berpindah halaman lebih dahulu, dengan tab bawaan pada unduhan URL cepat.
+_Avoid_: wizard khusus URL saja, formulir duplikat terpisah dari halaman fitur.
+
 **Task Aria2 Links**:
 Tugas unduhan file langsung atau tautan embed (Direct URL, Bunkr, Vidoy/Tribunvideo, SliceDrive) yang dieksekusi oleh `aria2c` pada satu worker dan dikelola di luar tabel job Gateway, dengan kontrol jeda, lanjutkan, hentikan, hapus, ganti rute jaringan, serta coba ulang terbatas pada sumber publik bebas rahasia.
 _Avoid_: job Gateway, batch unduhan PikPak.

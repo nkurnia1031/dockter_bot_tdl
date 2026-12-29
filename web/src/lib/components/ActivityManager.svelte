@@ -28,6 +28,7 @@
   import { jobMonitor } from '$lib/job-monitor.svelte';
   import { formatDuration } from '$lib/job-progress';
   import { formatBytes } from '$lib/presentation';
+  import { quickAdd } from '$lib/quick-add.svelte';
   import { quickDownload } from '$lib/quick-download.svelte';
   import { session } from '$lib/session.svelte';
   import ActivityDetailModal from './ActivityDetailModal.svelte';
@@ -586,6 +587,8 @@
     const inEditable =
       tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(target?.isContentEditable);
 
+    if (quickAdd.isOpen || quickDownload.isOpen) return;
+
     if (event.key === 'Escape') {
       if (confirmSpec) { confirmSpec = null; return; }
       if (logModalOpen) { logModalOpen = false; return; }
@@ -594,21 +597,16 @@
       if (checkedUids.length) { checkedUids = []; return; }
       return;
     }
-    if (inEditable || confirmSpec || detailModalOpen || logModalOpen || quickDownload.isOpen) return;
+    if (inEditable || confirmSpec || detailModalOpen || logModalOpen) return;
 
     if (event.key === '/') {
       event.preventDefault();
       searchInputEl?.focus();
       return;
     }
-    if (event.key === 'n' && !isLite) {
+    if (event.key === 'n') {
       event.preventDefault();
-      quickDownload.open({
-        onQueued: (res) => {
-          showNotice(`Unduhan ${res.count} item masuk ke ${res.worker}.`);
-          void refreshAll({ quiet: true, force: true });
-        },
-      });
+      quickAdd.open({ isLite });
       return;
     }
     if (event.key === 'R' && event.shiftKey) {
@@ -727,20 +725,13 @@
         <h1 class="!m-0 !text-sm !font-extrabold !tracking-tight">Aktivitas</h1>
       </div>
 
-      {#if !isLite}
-        <button
-          type="button"
-          class="button primary !min-h-0 !px-2.5 !py-1.5 text-xs"
-          onclick={() => quickDownload.open({
-            onQueued: (res) => {
-              showNotice(`Unduhan ${res.count} item masuk ke ${res.worker}.`);
-              void refreshAll({ quiet: true, force: true });
-            },
-          })}
-        >
-          <Plus size={14} />Unduh Baru
-        </button>
-      {/if}
+      <button
+        type="button"
+        class="button primary !min-h-0 !px-2.5 !py-1.5 text-xs"
+        onclick={() => quickAdd.open({ isLite })}
+      >
+        <Plus size={14} />Tambah Job
+      </button>
 
       {#if checkedItems.length > 0}
         <span class="mx-1 h-4 w-px bg-[var(--line)]" aria-hidden="true"></span>

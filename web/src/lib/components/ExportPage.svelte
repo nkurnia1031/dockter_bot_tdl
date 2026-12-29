@@ -8,7 +8,15 @@
   import TargetPicker from './TargetPicker.svelte';
   import { CalendarRange, FileDown, ListFilter, Plus, Trash2 } from '@lucide/svelte';
 
-  let { embedded = false }: { embedded?: boolean } = $props();
+  let {
+    embedded = false,
+    hideJobTable = false,
+    onJobSubmitted,
+  }: {
+    embedded?: boolean;
+    hideJobTable?: boolean;
+    onJobSubmitted?: (info?: { message?: string }) => void;
+  } = $props();
 
   let activeTab = $state<'standard' | 'advanced'>('standard');
   let advancedMode = $state<'channel_discussion' | 'by_date'>('channel_discussion');
@@ -133,6 +141,7 @@
       exportNotices.remember(job, { chatRef: normalizedChatRef, quickMode });
       message='';
       startExportCooldown();
+      onJobSubmitted?.({ message: quickMode ? 'Quick Mode Export masuk antrean.' : 'Job Export masuk antrean.' });
       // Do not let the secondary source refresh consume the short visual
       // cooldown. The button should show that the enqueue request succeeded
       // immediately, even if this refresh is slow or temporarily unavailable.
@@ -182,6 +191,7 @@
       if (!isExportJob(response)) throw new Error('Respons export dari backend tidak valid.');
       exportNotices.remember(response, { chatRef: normalizedChatRef, quickMode: false });
       advMessage = '';
+      onJobSubmitted?.({ message: 'Job Export Lanjutan masuk antrean.' });
     } catch (cause) {
       advMessage = cause instanceof Error ? cause.message : 'Export Lanjutan gagal dibuat.';
     } finally {
@@ -324,4 +334,6 @@
   {#if advMessage}<p class="mt-3 rounded-xl bg-rose-50 px-3 py-2 text-sm text-rose-700 dark:bg-rose-950 dark:text-rose-200">{advMessage}</p>{/if}
 </section>
 {/if}
+{#if !hideJobTable}
 <JobTable kind="export" title="Riwayat export" retryable={true} />
+{/if}

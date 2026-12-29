@@ -28,6 +28,14 @@
     Move, Pencil, RefreshCw, Search, Send, Trash2, X
   } from '@lucide/svelte';
 
+  let {
+    embedded = false,
+    onJobSubmitted,
+  }: {
+    embedded?: boolean;
+    onJobSubmitted?: (info?: { message?: string }) => void;
+  } = $props();
+
   type FolderEntry = {
     id:number; parent_id:number|null; name:string; path:string; status:string;
     updated_at:string; trashed_at?:string|null; file_count?:number;
@@ -401,6 +409,7 @@
       const job = await post<{id:string}>('/storage/sync', {worker, profile:syncProfile});
       syncJobId = job.id;
       message = `Sinkronisasi channel Telegram masuk antrean untuk profil ${syncProfile}.`;
+      onJobSubmitted?.({ message });
     } catch (cause) {
       message = cause instanceof Error ? cause.message : 'Sinkronisasi Storage gagal dibuat.';
     } finally {
@@ -685,6 +694,7 @@
     });
     uploadOpen=false; workspaceFolders=[]; keywords=''; transferMode='copy'; confirmMove=false;
     message=`Upload ${provider==='telegram'?'Telegram':'rclone'} masuk antrean sebagai ${selectedTransferMode}. Struktur subfolder akan dipertahankan.`;
+    onJobSubmitted?.({ message });
   }
   function startDownload() {
     if (provider === 'telegram') downloadProfile = downloadProfiles[0] || '';
@@ -719,6 +729,7 @@
       clearSelection();
       clearRcloneSelection();
       message = `Unduhan masuk antrean pada worker ${worker}. Progress per file tersedia di bawah.`;
+      onJobSubmitted?.({ message: `Unduhan Storage masuk antrean pada worker ${worker}.` });
     } catch (cause) {
       message = cause instanceof Error ? cause.message : 'Unduhan Storage gagal dibuat.';
     } finally {
@@ -1008,10 +1019,12 @@
   onblur={stopActiveDragSelect}
 />
 
+{#if !embedded}
 <header class="flex flex-wrap items-center justify-between gap-3">
   <div class="min-w-0 flex-1"><p class="eyebrow">STORAGE</p><h1 class="mt-1 text-2xl font-black tracking-tight sm:text-3xl">Cloud Storage</h1><p class="muted mt-1 text-sm">{provider==='telegram'?'Kelola katalog Telegram seperti file hosting—folder bersama untuk seluruh user.':provider==='rclone-config'?'Kelola remote rclone.conf terpusat di Gateway dengan penyamaran rahasia dan sinkronisasi otomatis ke worker.':'Pilih cloud rclone pada worker terpilih, jelajahi folder, atau tentukan tujuan upload.'}</p></div>
   <div class="page-icon shrink-0"><HardDrive size={21}/></div>
 </header>
+{/if}
 
 {#if provider !== 'rclone-config' && provider !== 'transfer'}
 <div class="mt-4"><TargetPicker purpose="storage" requireProfile={false} requiresVerification={false} readinessRuntime={provider==='telegram'?'storage':'rclone_storage'} allowDisabledWorkerSelection bind:worker onWorkerChange={handleWorkerChange} /></div>
@@ -1374,7 +1387,7 @@
   </div>
 </section>
 {:else if provider==='transfer'}
-<div class="mt-4"><StorageTransferPanel /></div>
+<div class="mt-4"><StorageTransferPanel {onJobSubmitted} /></div>
 {:else if provider==='rclone-config'}
 <RcloneConfigManager {worker} />
 {:else if provider==='telegram'}
@@ -1611,12 +1624,14 @@
 </section>
 {/if}
 
-{#if provider==='telegram'}
-  <JobTable kind="storage_download,storage_upload,storage_sync" title="Aktivitas Storage Telegram" retryable={true}/>
-{:else if provider==='rclone'}
-  <JobTable kind="storage_download,storage_upload,storage_rclone_manage" title="Aktivitas Storage Rclone" retryable={true}/>
-{:else if provider==='transfer'}
-  <JobTable kind="storage_transfer" title="Transfer antar endpoint Storage" retryable={true}/>
+{#if !embedded}
+  {#if provider==='telegram'}
+    <JobTable kind="storage_download,storage_upload,storage_sync" title="Aktivitas Storage Telegram" retryable={true}/>
+  {:else if provider==='rclone'}
+    <JobTable kind="storage_download,storage_upload,storage_rclone_manage" title="Aktivitas Storage Rclone" retryable={true}/>
+  {:else if provider==='transfer'}
+    <JobTable kind="storage_transfer" title="Transfer antar endpoint Storage" retryable={true}/>
+  {/if}
 {/if}
 
 <Modal class="themed-modal" transition={modalMotion} transitionParams={{ y: 10, duration: 220 }} open={downloadOpen} onclose={() => downloadOpen=false} title="Download ke worker" size="lg">

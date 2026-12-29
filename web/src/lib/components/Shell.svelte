@@ -11,12 +11,13 @@
   import ExportNoticeViewport from './ExportNoticeViewport.svelte';
   import WorkspaceDiskWidget from './WorkspaceDiskWidget.svelte';
   import ActiveJobMiniTray from './ActiveJobMiniTray.svelte';
-  import QuickDownloadWizard from './QuickDownloadWizard.svelte';
-  import { quickDownload } from '$lib/quick-download.svelte';
+  import QuickAddModal from './QuickAddModal.svelte';
+  import QuickAddToast from './QuickAddToast.svelte';
+  import { quickAdd } from '$lib/quick-add.svelte';
   import {
-    Activity, Archive, Boxes, ChevronLeft, ChevronRight, Code2, FileDown,
-    HardDrive, KeyRound, LayoutDashboard, LogOut, Menu, MessageCircle, Moon,
-    Cloud, Monitor, Plus, RefreshCw, Server, Settings, Sun, UserRoundPlus, Users, Volume2, Wrench, X, Zap
+    Activity, Boxes, ChevronLeft, ChevronRight, Code2, FileDown,
+    HardDrive, KeyRound, LayoutDashboard, LogOut, Menu, Moon,
+    Cloud, Monitor, Plus, RefreshCw, Server, Settings, Sun, UserRoundPlus, Users, X
   } from '@lucide/svelte';
 
   let { children } = $props();
@@ -32,15 +33,10 @@
       { href: '/storage/', label: 'Storage', icon: HardDrive },
       { href: '/export-download/', label: 'Export & Download', icon: FileDown },
       { href: '/aria2/', label: 'AriaNg', icon: Boxes },
-      { href: '/pikpak/', label: 'PikPak', icon: Cloud },
-      { href: '/chat-send/', label: 'Kirim ke Chat', icon: MessageCircle }
+      { href: '/pikpak/', label: 'PikPak', icon: Cloud }
     ] },
     { label: 'Pemrosesan', links: [
-      { href: '/quick-mode/', label: 'Quick Mode', icon: Zap },
-      { href: '/tts/', label: 'TTS', icon: Volume2 },
-      { href: '/decrypt/', label: 'Dekripsi', icon: KeyRound },
-      { href: '/utility/', label: 'Utility', icon: Wrench },
-      { href: '/backups/', label: 'Backup', icon: Archive }
+      { href: '/decrypt/', label: 'Dekripsi', icon: KeyRound }
     ] },
     { label: 'Sistem', links: [
       { href: '/profiles/', label: 'Profil / Vault', icon: UserRoundPlus },
@@ -48,6 +44,14 @@
       { href: '/settings/', label: 'Pengaturan', icon: Settings },
       { href: '/development/', label: 'Pengembangan', icon: Code2 }
     ] }
+  ];
+
+  const hiddenRouteTitles: Array<{ prefix: string; label: string }> = [
+    { prefix: '/chat-send', label: 'Kirim ke Chat' },
+    { prefix: '/quick-mode', label: 'Quick Mode' },
+    { prefix: '/tts', label: 'TTS' },
+    { prefix: '/utility', label: 'Utility' },
+    { prefix: '/backups', label: 'Backup' }
   ];
 
   let mobileOpen = $state(false);
@@ -105,6 +109,8 @@
       const match = group.links.find((link) => active(link.href));
       if (match) return match.label;
     }
+    const hidden = hiddenRouteTitles.find((item) => pathname.startsWith(item.prefix));
+    if (hidden) return hidden.label;
     return 'TME3Bot';
   };
   const labelForTheme = (value: Theme) => value === 'light' ? 'Terang' : value === 'dark' ? 'Gelap' : 'Sistem';
@@ -323,20 +329,21 @@
   </div>
 
   <ExportNoticeViewport />
-  {#if $gatewayMode === 'full'}
+  <QuickAddToast />
+  {#if $gatewayMode === 'full' || $gatewayMode === 'lite'}
     {#if !page.url.pathname.startsWith('/activity')}
       <button
         type="button"
         data-testid="quick-download-fab"
         class="fixed bottom-4 right-[4.25rem] z-[85] flex h-11 w-11 items-center justify-center rounded-full border border-[var(--line)] bg-sky-500 text-white shadow-lg transition hover:scale-105 hover:bg-sky-600"
-        aria-label="Tambah unduhan cepat"
-        title="Tambah unduhan cepat"
-        onclick={() => { activeTrayPanel = 'none'; quickDownload.open(); }}
+        aria-label="Tambah Job Cepat"
+        title="Tambah Job Cepat"
+        onclick={() => { activeTrayPanel = 'none'; quickAdd.open({ isLite: $gatewayMode === 'lite' }); }}
       >
         <Plus size={19} />
       </button>
     {/if}
-    <QuickDownloadWizard />
+    <QuickAddModal />
   {/if}
   {#if !page.url.pathname.startsWith('/activity')}
     <ActiveJobMiniTray

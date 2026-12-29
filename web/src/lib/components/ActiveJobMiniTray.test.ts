@@ -272,6 +272,6 @@ describe('Global ActiveJobMiniTray (#203, #204, #205, #208)', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByTestId('active-job-mini-tray-badge')).toBeNull();
     expect(screen.queryByTestId('quick-download-fab')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Tambah unduhan cepat' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Tambah Job Cepat' })).toBeNull();
   });
 });

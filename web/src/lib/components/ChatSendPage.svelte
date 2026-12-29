@@ -5,6 +5,14 @@
   import JobTable from './JobTable.svelte';
   import { MessageCircle, Send } from '@lucide/svelte';
 
+  let {
+    embedded = false,
+    onJobSubmitted,
+  }: {
+    embedded?: boolean;
+    onJobSubmitted?: (info?: { message?: string }) => void;
+  } = $props();
+
   type LocalProfile = { name: string; ready?: boolean; reason_codes?: string[] };
   type Job = Record<string, any>;
 
@@ -104,6 +112,7 @@
       window.dispatchEvent(new CustomEvent('tme3:data-mutated', { detail: { path: '/chat-send/jobs' } }));
       notice = `Job Kirim ke Chat diterima${result.id ? ` (#${String(result.id).slice(0, 8)})` : ''}.`;
       folders = [];
+      onJobSubmitted?.({ message: notice });
     } catch (cause) {
       error = cause instanceof Error ? cause.message : 'Job Kirim ke Chat gagal dibuat.';
     } finally {
@@ -112,13 +121,17 @@
   }
 </script>
 
-<svelte:head><title>Kirim ke Chat · tme3bot</title></svelte:head>
+{#if !embedded}
+  <svelte:head><title>Kirim ke Chat · tme3bot</title></svelte:head>
+{/if}
 
 <div class="space-y-6">
-  <header class="flex flex-wrap items-start gap-3">
-    <div class="grid size-12 place-items-center rounded-2xl bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><MessageCircle size={23}/></div>
-    <div><h1 class="text-2xl font-black tracking-tight">Kirim ke Chat</h1><p class="muted mt-1">Kirim file Workspace sebagai dokumen Telegram, satu file dalam satu waktu.</p></div>
-  </header>
+  {#if !embedded}
+    <header class="flex flex-wrap items-start gap-3">
+      <div class="grid size-12 place-items-center rounded-2xl bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><MessageCircle size={23}/></div>
+      <div><h1 class="text-2xl font-black tracking-tight">Kirim ke Chat</h1><p class="muted mt-1">Kirim file Workspace sebagai dokumen Telegram, satu file dalam satu waktu.</p></div>
+    </header>
+  {/if}
 
   <section class="grid gap-5 xl:grid-cols-[minmax(20rem,.85fr)_minmax(28rem,1.15fr)]">
     <div class="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-4 sm:p-5">
@@ -179,5 +192,7 @@
     </div>
   </section>
 
-  <JobTable kind="chat_send" title="Riwayat Kirim ke Chat" retryable={true}/>
+  {#if !embedded}
+    <JobTable kind="chat_send" title="Riwayat Kirim ke Chat" retryable={true}/>
+  {/if}
 </div>

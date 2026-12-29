@@ -7,6 +7,14 @@
   import JobTable from './JobTable.svelte';
   import { FolderCog, Play, Plus, Trash2 } from '@lucide/svelte';
 
+  let {
+    embedded = false,
+    onJobSubmitted,
+  }: {
+    embedded?: boolean;
+    onJobSubmitted?: (info?: { message?: string }) => void;
+  } = $props();
+
   type Job = Record<string, any>;
   type FlattenAction = {
     type: 'delete_empty' | 'move' | 'merge' | 'replace' | 'skip_multiple';
@@ -173,6 +181,10 @@
       });
       if (!submitted.id) throw new Error('Job apply tidak mengembalikan ID.');
       flattenPreview = null;
+      if (embedded && onJobSubmitted) {
+        onJobSubmitted({ message: 'Apply Flatten masuk antrean.' });
+        return;
+      }
       message = 'Apply Flatten berjalan pada worker terpilih...';
       const job = await waitForJob(String(submitted.id));
       if (!job) return;
@@ -233,6 +245,7 @@
       });
       if (utility === 'compress' && trimmedCompressPassword) compressPassword = '';
       message = `${selected.length} folder masuk antrean utility.`;
+      onJobSubmitted?.({ message });
     } catch (cause) { message = cause instanceof Error ? cause.message : 'Utility gagal dibuat.'; }
     finally { pending = false; }
   }
@@ -266,9 +279,11 @@
   void loadSettings();
 </script>
 
+{#if !embedded}
 <header class="flex flex-wrap items-end justify-between gap-4"><div><p class="eyebrow">UTILITY</p><h1 class="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Utility workspace</h1><p class="muted mt-2">Jelajahi folder pada worker aktif dan proses beberapa folder sekaligus.</p></div><div class="page-icon"><FolderCog size={23}/></div></header>
+{/if}
 
-<div class="mt-7 grid gap-5 xl:grid-cols-[1.15fr_.85fr]">
+<div class={`${embedded ? '' : 'mt-7'} grid gap-5 xl:grid-cols-[1.15fr_.85fr]`}>
   <section class="card p-5 sm:p-6">
     <h2 class="font-extrabold">Worker dan folder workspace</h2><p class="muted mb-4 mt-1 text-sm">Utility berjalan pada worker yang dipilih, tanpa bergantung profile actor.</p>
     <TargetPicker purpose="utility" requireProfile={false} bind:worker requiresVerification={false} showReadiness={false} />
@@ -374,4 +389,6 @@
     <div class="mt-7"><h3 class="font-bold">Folder tersimpan</h3><div class="mt-2 space-y-2">{#each saved as path}<div class="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] px-3 py-2"><button class="min-w-0 truncate text-left font-mono text-xs" onclick={() => selected = selected.includes(path) ? selected : [...selected, path]}>{path}</button><button class="button ghost size-8 !p-0 text-rose-600" aria-label={`Hapus ${path}`} onclick={async () => { await remove(`/utility/folders?path=${encodeURIComponent(path)}`); await loadSaved(); }}><Trash2 size={15}/></button></div>{:else}<p class="muted text-sm">Belum ada folder tersimpan.</p>{/each}</div></div>
   </section>
 </div>
+{#if !embedded}
 <JobTable kind="utility" title="Riwayat utility"/>
+{/if}
