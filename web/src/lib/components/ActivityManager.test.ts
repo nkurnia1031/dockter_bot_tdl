@@ -265,7 +265,7 @@ describe('Unified ActivityManager (#245–#251)', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Download https://cdn.slicedrive.my.id/#/J1027Hi.mp4' }));
     expect(quickDownload.isOpen).toBe(true);
     expect(quickDownload.initialUrl).toBe('https://cdn.slicedrive.my.id/#/J1027Hi.mp4');
-    expect(quickDownload.initialProvider).toBe('direct');
+    expect(quickDownload.initialProvider).toBe('slicedrive');
     expect(quickDownload.autoInspect).toBe(true);
   });
 

@@ -308,14 +308,14 @@ describe('Decrypt page shortlink resolver', () => {
     await fireEvent.click(downloadBtns[0]);
     expect(quickDownload.isOpen).toBe(true);
     expect(quickDownload.initialUrl).toBe(sliceUrl);
-    expect(quickDownload.initialProvider).toBe('direct');
+    expect(quickDownload.initialProvider).toBe('slicedrive');
     expect(quickDownload.autoInspect).toBe(true);
     quickDownload.close();
 
     await fireEvent.click(downloadBtns[1]);
     expect(quickDownload.isOpen).toBe(true);
     expect(quickDownload.initialUrl).toBe(tribunUrl);
-    expect(quickDownload.initialProvider).toBe('direct');
+    expect(quickDownload.initialProvider).toBe('vidoy');
     quickDownload.close();
   });
 });
