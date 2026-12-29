@@ -19,6 +19,7 @@ from tme3bot.worker.aria2_bunkr import (
     redact_aria2_response,
 )
 from tme3bot.worker.slicedrive_embed import SliceDriveError
+from tme3bot.worker.vidoy_embed import VidoyEmbedError
 
 
 class FakeResolver:
