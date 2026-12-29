@@ -162,11 +162,13 @@
   });
 </script>
 
-{#if !embedded}
-  <svelte:head>
+<svelte:head>
+  {#if !embedded}
     <title>TTS Novel · tme3</title>
-  </svelte:head>
+  {/if}
+</svelte:head>
 
+{#if !embedded}
   <header class="flex flex-wrap items-end justify-between gap-4">
     <div>
       <p class="eyebrow">TEXT TO SPEECH</p>

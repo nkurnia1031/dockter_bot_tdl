@@ -650,12 +650,14 @@
   }
 </script>
 
-{#if !embedded}
-  <svelte:head>
+<svelte:head>
+  {#if !embedded}
     <title>Dekripsi teks dan Getlink · tme3</title>
     <meta name="description" content="Dekripsi parameter Safelink di browser dan jalankan Getlink melalui proxy Gateway." />
-  </svelte:head>
+  {/if}
+</svelte:head>
 
+{#if !embedded}
   <header class="flex flex-wrap items-end justify-between gap-4">
     <div>
       <p class="eyebrow">ALAT BROWSER</p>

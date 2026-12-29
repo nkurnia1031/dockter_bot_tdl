@@ -121,9 +121,11 @@
   }
 </script>
 
-{#if !embedded}
-  <svelte:head><title>Kirim ke Chat · tme3bot</title></svelte:head>
-{/if}
+<svelte:head>
+  {#if !embedded}
+    <title>Kirim ke Chat · tme3bot</title>
+  {/if}
+</svelte:head>
 
 <div class="space-y-6">
   {#if !embedded}
