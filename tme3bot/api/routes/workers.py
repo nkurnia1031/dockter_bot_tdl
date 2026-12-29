@@ -3197,9 +3197,11 @@ def register_workers(app, context, *, current_actor):
             result = call(name, *args)
         except JsonHttpError as exc:
             if exc.status in {400, 409, 422}:
+                err_obj = exc.payload.get("error") if isinstance(exc.payload, dict) else None
                 detail = exc.payload.get("detail") if isinstance(exc.payload, dict) else None
-                message = detail.get("message") if isinstance(detail, dict) else None
-                code = detail.get("code") if isinstance(detail, dict) else None
+                source_err = err_obj if isinstance(err_obj, dict) else (detail if isinstance(detail, dict) else {})
+                message = source_err.get("message") or (detail if isinstance(detail, str) else None)
+                code = source_err.get("code")
                 raise DomainError(
                     str(code or "ARIA2_LINK_REQUEST_INVALID"),
                     str(message or "Worker menolak permintaan Links.")[:240],

@@ -259,6 +259,31 @@ class Aria2BunkrLinksTests(unittest.TestCase):
         self.assertEqual(list(outside.iterdir()), [])
         self.assertFalse(any(call[0] == "addUri" for call in self.rpc.calls))
 
+    def test_enqueue_auto_creates_missing_nested_subfolder_inside_workspace(self):
+        nested_dir = self.workspace / "berlabel" / "roni"
+        self.assertFalse(nested_dir.exists())
+        result = self.links.enqueue({
+            "sources": ["https://example.invalid/direct.zip"],
+            "selections": {},
+            "directory": str(nested_dir),
+            "route": "non",
+        })
+        self.assertEqual(result["items"][0]["status"], "queued")
+        self.assertTrue(nested_dir.is_dir())
+
+        # Symlink parent escaping workspace must still be rejected
+        outside = self.root / "outside_escape"
+        outside.mkdir()
+        (self.workspace / "escape_link").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(BunkrLinkError):
+            self.links.enqueue({
+                "sources": ["https://example.invalid/direct2.zip"],
+                "selections": {},
+                "directory": str(self.workspace / "escape_link" / "roni"),
+                "route": "non",
+            })
+        self.assertFalse((outside / "roni").exists())
+
     def test_tor_route_is_applied_per_task_and_unavailable_tor_fails_closed(self):
         result = self.links.enqueue({
             "sources": ["https://example.invalid/direct.zip"],

@@ -760,7 +760,7 @@ class Aria2BunkrLinks:
         route = str(payload.get("route") or "non").lower()
         if route not in {"non", "tor"}:
             raise BunkrLinkError("Mode jaringan tidak valid.")
-        base_dir = self._workspace_directory(payload.get("directory"), create=False)
+        base_dir = self._workspace_directory(payload.get("directory"), create=True)
         tor_available = route != "tor" or self._tor_available(force=True)
 
         results: list[dict[str, Any]] = []
@@ -1082,17 +1082,33 @@ class Aria2BunkrLinks:
         candidate = Path(str(value or self.workspace_root / "aria2"))
         if not candidate.is_absolute():
             candidate = root / candidate
+        if ".." in candidate.parts:
+            raise BunkrLinkError("Folder tujuan harus berada di dalam Workspace.")
         try:
             if candidate.exists() or candidate.is_symlink():
                 resolved = candidate.resolve(strict=True)
             elif create:
-                parent = candidate.parent.resolve(strict=True)
-                parent.relative_to(root)
-                if not parent.is_dir():
+                missing_parts: list[str] = []
+                probe = candidate
+                while not probe.exists() and not probe.is_symlink():
+                    if probe == probe.parent:
+                        raise ValueError("No existing ancestor")
+                    missing_parts.append(probe.name)
+                    probe = probe.parent
+                current = probe.resolve(strict=True)
+                current.relative_to(root)
+                if not current.is_dir():
                     raise ValueError
-                candidate = parent / candidate.name
-                candidate.mkdir()
-                resolved = candidate.resolve(strict=True)
+                for part in reversed(missing_parts):
+                    if part in {"", ".", ".."}:
+                        raise ValueError
+                    next_dir = current / part
+                    if next_dir.is_symlink():
+                        raise ValueError
+                    next_dir.mkdir(exist_ok=True)
+                    current = next_dir.resolve(strict=True)
+                    current.relative_to(root)
+                resolved = current
             else:
                 resolved = candidate.resolve(strict=True)
             resolved.relative_to(root)
