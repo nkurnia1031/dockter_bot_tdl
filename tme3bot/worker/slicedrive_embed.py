@@ -12,7 +12,7 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
-from tme3bot.worker.vidoy_embed import ResolvedDirectFile
+from tme3bot.worker.vidoy_embed import ResolvedDirectFile, _is_public_host, _is_public_host_lexical
 
 
 _SLICEDRIVE_HOST = re.compile(r"^(?:[a-z0-9-]+\.)*slicedrive\.my\.id$", re.I)
@@ -63,8 +63,14 @@ def _validate_http_url(value: object) -> str:
 class SliceDriveResolver:
     """Resolve https://cdn.slicedrive.my.id/#/<id> using its public videos.json index."""
 
-    def __init__(self, *, client_factory: Callable[..., Any] = httpx.Client):
+    def __init__(
+        self,
+        *,
+        client_factory: Callable[..., Any] = httpx.Client,
+        public_host_checker: Callable[[str], bool] = _is_public_host,
+    ):
         self.client_factory = client_factory
+        self.public_host_checker = public_host_checker
 
     @staticmethod
     def is_supported_url(value: object) -> bool:
@@ -75,7 +81,7 @@ class SliceDriveResolver:
             return False
 
     @staticmethod
-    def normalize_source(value: object) -> str:
+    def normalize_source(value: object, *, allow_any_host: bool = False) -> str:
         raw = str(value or "").strip()
         if len(raw) > 4096:
             raise SliceDriveError("URL terlalu panjang.")
@@ -85,10 +91,11 @@ class SliceDriveResolver:
             port = parsed.port
         except ValueError as exc:
             raise SliceDriveError("URL SliceDrive tidak valid.") from exc
+        host_ok = bool(_SLICEDRIVE_HOST.fullmatch(host)) or (allow_any_host and _is_public_host_lexical(host))
         if (
             parsed.scheme.lower() not in {"http", "https"}
             or not host
-            or not _SLICEDRIVE_HOST.fullmatch(host)
+            or not host_ok
             or parsed.username
             or parsed.password
             or port not in (None, 80, 443)
@@ -128,10 +135,12 @@ class SliceDriveResolver:
             pass
         return None
 
-    def resolve(self, source: object) -> ResolvedDirectFile:
-        clean = self.normalize_source(source)
+    def resolve(self, source: object, *, allow_any_host: bool = False) -> ResolvedDirectFile:
+        clean = self.normalize_source(source, allow_any_host=allow_any_host)
         parsed = urlsplit(clean)
         host = (parsed.hostname or "").lower()
+        if allow_any_host and not _SLICEDRIVE_HOST.fullmatch(host) and not self.public_host_checker(host):
+            raise SliceDriveError("Host SliceDrive tidak diizinkan.")
         video_id = unquote(parsed.fragment.lstrip("/"))
         index_url = urlunsplit(("https", host, "/videos.json", "", ""))
 
@@ -172,6 +181,11 @@ class SliceDriveResolver:
                 raise SliceDriveError("Video tidak ditemukan pada SliceDrive.")
 
             direct_url = _validate_http_url(match.get("cdn"))
+            direct_host = (urlsplit(direct_url).hostname or "").lower().rstrip(".")
+            if not _is_public_host_lexical(direct_host) or (
+                allow_any_host and not _SLICEDRIVE_HOST.fullmatch(host) and not self.public_host_checker(direct_host)
+            ):
+                raise SliceDriveError("Host direct link tidak diizinkan.")
             raw_name = str(match.get("name") or match.get("id") or video_id)
             file_name = _safe_name(raw_name, f"{video_id}.mp4")
             if "." not in Path(file_name).name:

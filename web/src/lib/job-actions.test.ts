@@ -25,17 +25,22 @@ describe('job-actions dispatcher', () => {
     expect(getlinkQuickDownloadTarget('https://bunkr.cr/a/album1')?.provider).toBe('bunkr');
     expect(getlinkQuickDownloadTarget('https://tribunvideo.com/e/syw9founo976')).toEqual({
       url: 'https://tribunvideo.com/e/syw9founo976',
-      provider: 'direct',
-      serviceLabel: 'Tribunvideo',
+      provider: 'vidoy',
+      serviceLabel: 'Vidoy',
     });
     expect(getlinkQuickDownloadTarget('https://xapd.online/e/mgbd9s7pss0k')).toEqual({
       url: 'https://xapd.online/e/mgbd9s7pss0k',
-      provider: 'direct',
-      serviceLabel: 'Tribunvideo',
+      provider: 'vidoy',
+      serviceLabel: 'Vidoy',
+    });
+    expect(getlinkQuickDownloadTarget('https://xapd.online/d/m630njbaaoif')).toEqual({
+      url: 'https://xapd.online/d/m630njbaaoif',
+      provider: 'vidoy',
+      serviceLabel: 'Vidoy',
     });
     expect(getlinkQuickDownloadTarget('https://cdn.slicedrive.my.id/#/J1027Hi.mp4')).toEqual({
       url: 'https://cdn.slicedrive.my.id/#/J1027Hi.mp4',
-      provider: 'direct',
+      provider: 'slicedrive',
       serviceLabel: 'SliceDrive',
     });
     // Rejects Getlink intermediates and arbitrary non-resolver URLs

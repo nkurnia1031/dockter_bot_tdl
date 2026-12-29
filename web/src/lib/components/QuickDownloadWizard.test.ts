@@ -33,6 +33,9 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
     expect(detectQuickDownloadProvider('https://bunkr.cr/a/demo')).toBe('bunkr');
     expect(detectQuickDownloadProvider('https://mypikpak.com/s/demo')).toBe('pikpak');
     expect(detectQuickDownloadProvider('https://1024terabox.com/s/1demo')).toBe('terabox');
+    expect(detectQuickDownloadProvider('https://xapd.online/d/m630njbaaoif')).toBe('vidoy');
+    expect(detectQuickDownloadProvider('https://tribunvideo.com/e/syw9founo976')).toBe('vidoy');
+    expect(detectQuickDownloadProvider('https://cdn.slicedrive.my.id/#/J1027Hi.mp4')).toBe('slicedrive');
     expect(detectQuickDownloadProvider('https://cdn.example.com/file.zip')).toBe('direct');
     expect(detectQuickDownloadProvider('not-a-url')).toBeNull();
   });
@@ -154,7 +157,7 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
     await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
 
     await waitFor(() => expect(onQueued).toHaveBeenCalledWith(expect.objectContaining({
-      provider: 'direct',
+      provider: 'vidoy',
       worker: 'bot.worker2.naufix.space',
       count: 1,
     })));
@@ -172,6 +175,71 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
         },
       },
     });
+  });
+
+  it('forwards explicit manual resolver hint (vidoy) for unknown mirror domains in preview and enqueue', async () => {
+    let previewPayload: Record<string, unknown> | null = null;
+    let enqueuePayload: Record<string, unknown> | null = null;
+    mockApi.mockImplementation(async (path: string, init?: { body?: string }) => {
+      if (path === '/workers') {
+        return { items: [{ name: 'bot.utama.naufix.space', enabled: true }] };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/preview') {
+        previewPayload = init?.body ? JSON.parse(init.body) : null;
+        return {
+          items: [
+            {
+              source_index: 0,
+              kind: 'resolved_direct',
+              title: 'mirror.mp4',
+              files: [
+                {
+                  item_id: 'm630njbaaoif',
+                  source_url: 'https://unknown-mirror.xyz/d/m630njbaaoif',
+                  file_name: 'mirror.mp4',
+                  size_bytes: 2048000,
+                  direct_url: 'https://mp4-09.overfetch.video/s/sig/1/i/m',
+                  headers: { Referer: 'https://unknown-mirror.xyz/' },
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/enqueue') {
+        enqueuePayload = init?.body ? JSON.parse(init.body) : null;
+        return { items: [{ status: 'queued', file_name: 'mirror.mp4' }] };
+      }
+      return { items: [] };
+    });
+
+    const onQueued = vi.fn();
+    render(QuickDownloadWizard);
+    quickDownload.open({ onQueued });
+
+    await fireEvent.input(await screen.findByLabelText('URL sumber unduhan cepat'), {
+      target: { value: 'https://unknown-mirror.xyz/d/m630njbaaoif' },
+    });
+    await fireEvent.change(screen.getByLabelText('Pilih provider manual'), {
+      target: { value: 'vidoy' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Periksa & Pilih/ }));
+
+    await screen.findByLabelText('Worker tujuan unduhan');
+    expect(previewPayload).toEqual({
+      sources: ['https://unknown-mirror.xyz/d/m630njbaaoif'],
+      resolver: 'vidoy',
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
+    await waitFor(() => expect(onQueued).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'vidoy',
+      count: 1,
+    })));
+    expect(enqueuePayload).toEqual(expect.objectContaining({
+      sources: ['https://unknown-mirror.xyz/d/m630njbaaoif'],
+      resolver: 'vidoy',
+    }));
   });
 
   it('supports Bunkr Shift-click, partial size indicator, Back preserving selection, and Aria2 enqueue (#210, #220)', async () => {

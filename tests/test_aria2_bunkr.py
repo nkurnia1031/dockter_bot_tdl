@@ -1104,7 +1104,7 @@ class VidoyEmbedResolverTests(unittest.TestCase):
         def handler(request: httpx.Request) -> httpx.Response:
             host = request.url.host
             path = request.url.path
-            if host == "xapd.online" and path == "/e/mgbd9s7pss0k":
+            if host == "xapd.online" and path in {"/e/mgbd9s7pss0k", "/d/m630njbaaoif"}:
                 return httpx.Response(
                     200,
                     headers={"Content-Type": "text/html; charset=utf-8"},
@@ -1145,11 +1145,16 @@ class VidoyEmbedResolverTests(unittest.TestCase):
             )
         )
         self.assertTrue(resolver.is_supported_url("https://xapd.online/e/mgbd9s7pss0k"))
+        self.assertTrue(resolver.is_supported_url("https://xapd.online/d/m630njbaaoif"))
         resolved = resolver.resolve("https://xapd.online/e/mgbd9s7pss0k")
         self.assertEqual(resolved.file_name, "Ometv daster ijo p1.mp4")
         self.assertEqual(resolved.direct_url, "https://mp4-06.overfetch.video/s/sig/1/i/file999")
         self.assertEqual(resolved.headers, {"Referer": "https://xapd.online/"})
         self.assertEqual(resolved.size_bytes, 3550227)
+        resolved_d = resolver.resolve("https://xapd.online/d/m630njbaaoif")
+        self.assertEqual(resolved_d.item_id, "m630njbaaoif")
+        self.assertEqual(resolved_d.source_url, "https://xapd.online/d/m630njbaaoif")
+        self.assertEqual(resolved_d.direct_url, "https://mp4-06.overfetch.video/s/sig/1/i/file999")
 
     def test_generic_vidoy_fallback_preview_enqueue_retry_and_ssrf_guard(self):
         requests_log: list[httpx.Request] = []
@@ -1332,6 +1337,56 @@ class VidoyEmbedResolverTests(unittest.TestCase):
         # 6. Malicious generic mirror returning internal direct_url must NOT be probed (SSRF guard)
         self.assertIsNone(vidoy_resolver.try_resolve_generic("https://ssrf-mirror.online/e/evil"))
         self.assertFalse(any(req.url.host == "169.254.169.254" for req in requests_log))
+
+        # 7. Explicit resolver hints ('vidoy', 'direct') in preview & enqueue
+        forced_vidoy = links.preview({
+            "sources": ["https://vidoy-mirror-99.online/e/abc12345"],
+            "resolver": "vidoy",
+        })
+        self.assertEqual(forced_vidoy["items"][0]["kind"], "resolved_direct")
+        # Non-Vidoy page under explicit resolver='vidoy' returns clear error instead of downloading HTML
+        non_vidoy_err = links.preview({
+            "sources": ["https://blog-mirror.online/post/1"],
+            "resolver": "vidoy",
+        })
+        self.assertEqual(non_vidoy_err["items"][0]["kind"], "error")
+        self.assertTrue(non_vidoy_err["items"][0]["error"])
+        # Explicit resolver='direct' skips Vidoy auto-probe
+        calls_before_direct = len(requests_log)
+        forced_direct = links.preview({
+            "sources": ["https://vidoy-mirror-99.online/e/abc12345"],
+            "resolver": "direct",
+        })
+        self.assertEqual(forced_direct["items"][0]["kind"], "direct")
+        self.assertEqual(len(requests_log), calls_before_direct)
+
+        # Explicit resolver='vidoy' in enqueue resolves unknown mirror directly
+        links.cancel(enqueued2["items"][0]["gid"])
+        self.rpc.status[enqueued2["items"][0]["gid"]]["status"] = "removed"
+        links.remove(enqueued2["items"][0]["gid"])
+        enqueued_forced = links.enqueue({
+            "sources": ["https://vidoy-mirror-99.online/e/abc12345"],
+            "selections": {"0": ["abc12345"]},
+            "directory": str(self.workspace),
+            "route": "non",
+            "resolver": "vidoy",
+        })
+        self.assertEqual(enqueued_forced["items"][0]["status"], "queued")
+
+        # alt_host (www.<host>) must NOT bypass public_host_checker on redirect
+        def alt_redirect_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "evil-pub.online":
+                return httpx.Response(302, headers={"Location": "https://www.evil-pub.online/e/abc"})
+            self.fail(f"blocked alt_host should never be requested: {request.url}")
+
+        strict_resolver = VidoyEmbedResolver(
+            client_factory=lambda **kwargs: httpx.Client(
+                transport=httpx.MockTransport(alt_redirect_handler), **kwargs
+            ),
+            public_host_checker=lambda h: h == "evil-pub.online",
+        )
+        with self.assertRaises(VidoyEmbedError):
+            strict_resolver.resolve_any("https://evil-pub.online/e/abc")
 
 
 class SliceDriveResolverTests(unittest.TestCase):

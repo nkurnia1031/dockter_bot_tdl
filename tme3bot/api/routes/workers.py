@@ -3215,7 +3215,7 @@ def register_workers(app, context, *, current_actor):
     @app.post("/api/v1/workers/{name}/aria2/links/preview")
     def aria2_links_preview(name: str, body: dict, actor=Depends(current_actor)):
         del actor
-        if not isinstance(body, dict) or set(body) != {"sources"}:
+        if not isinstance(body, dict) or "sources" not in body or not set(body).issubset({"sources", "resolver"}):
             raise DomainError("ARIA2_LINK_REQUEST_INVALID", "Daftar URL tidak valid.", status_code=422)
         try:
             if len(json.dumps(body, separators=(",", ":")).encode("utf-8")) > 256 * 1024:

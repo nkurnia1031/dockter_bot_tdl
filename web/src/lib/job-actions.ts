@@ -102,15 +102,19 @@ export function getlinkQuickDownloadTarget(
   }
   if (VIDOY_EMBED_HOST_RE.test(host)) {
     const segments = parsed.pathname.split('/').filter(Boolean);
-    if (segments.length >= 2 && segments[segments.length - 2].toLowerCase() === 'e' && segments[segments.length - 1]) {
-      return { url, provider: 'direct', serviceLabel: 'Tribunvideo' };
+    if (
+      segments.length >= 2 &&
+      ['e', 'd'].includes(segments[segments.length - 2].toLowerCase()) &&
+      segments[segments.length - 1]
+    ) {
+      return { url, provider: 'vidoy', serviceLabel: 'Vidoy' };
     }
     return null;
   }
   if (SLICEDRIVE_HOST_RE.test(host)) {
     const fragmentId = parsed.hash.replace(/^#\/?/, '').trim();
     if (fragmentId) {
-      return { url, provider: 'direct', serviceLabel: 'SliceDrive' };
+      return { url, provider: 'slicedrive', serviceLabel: 'SliceDrive' };
     }
     return null;
   }

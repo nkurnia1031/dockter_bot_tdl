@@ -132,16 +132,25 @@
   let lastOpenedSeq = 0;
   let inspectSeq = 0;
 
+  type Aria2Provider = 'direct' | 'vidoy' | 'slicedrive' | 'bunkr';
+
+  function isAria2Provider(provider: ResolvedProvider | null): provider is Aria2Provider {
+    return (
+      provider === 'direct' ||
+      provider === 'vidoy' ||
+      provider === 'slicedrive' ||
+      provider === 'bunkr'
+    );
+  }
+
   const detectedProvider = $derived(detectQuickDownloadProvider(urlInput));
   const detectedSafelink = $derived(detectSafelinkEncryptedInput(urlInput));
   const effectiveProvider = $derived<ResolvedProvider | null>(
     !detectedProvider
       ? null
-      : detectedProvider === 'getlink'
-        ? 'getlink'
-        : manualProvider === 'auto'
-          ? detectedProvider
-          : manualProvider
+      : manualProvider === 'auto'
+        ? detectedProvider
+        : manualProvider
   );
 
   // Flattened Aria2 preview files (for Direct / Bunkr)
@@ -185,7 +194,12 @@
     items: AriaPreviewItem[],
     provider: ResolvedProvider | null
   ): boolean {
-    if (provider !== 'direct' || items.length !== 1) return false;
+    if (
+      (provider !== 'direct' && provider !== 'vidoy' && provider !== 'slicedrive') ||
+      items.length !== 1
+    ) {
+      return false;
+    }
     const item = items[0];
     return (
       item.kind === 'resolved_direct' &&
@@ -196,7 +210,8 @@
   }
 
   const isSingleDirectFile = $derived(
-    activeProvider === 'direct' && flatAriaFiles.length === 1
+    (activeProvider === 'direct' || activeProvider === 'vidoy' || activeProvider === 'slicedrive') &&
+      flatAriaFiles.length === 1
   );
   const isResolvedSingleDirect = $derived(
     isSingleResolvedDirectItems(ariaPreviewItems, activeProvider)
@@ -225,7 +240,7 @@
   const selectedShareEntries = $derived(shareSelection.selectedEntries.map((e) => e.raw!));
 
   const activeSelectionSummary = $derived(
-    activeProvider === 'direct' || activeProvider === 'bunkr'
+    isAria2Provider(activeProvider)
       ? ariaSelection.selectionSummary
       : shareSelection.selectionSummary
   );
@@ -342,7 +357,7 @@
       inspectError = 'Masukkan URL http:// atau https:// yang valid terlebih dahulu.';
       return;
     }
-    if (detected === 'getlink' || provider === 'getlink') {
+    if (provider === 'getlink') {
       await handoffToGetlink();
       return;
     }
@@ -353,7 +368,7 @@
     await ensureWorkersLoaded();
     if (!quickDownload.isOpen || quickDownload.requestSeq !== openedSeq) return;
 
-    if (provider === 'direct' || provider === 'bunkr') {
+    if (isAria2Provider(provider)) {
       await inspectAria2Source(cleanUrl, provider);
     } else {
       await inspectCloudShare(cleanUrl, '', { resetBreadcrumbs: true });
@@ -374,7 +389,7 @@
     await goto(`/decrypt/?url=${encodeURIComponent(cleanUrl)}`);
   }
 
-  async function inspectAria2Source(cleanUrl: string, provider: 'direct' | 'bunkr') {
+  async function inspectAria2Source(cleanUrl: string, provider: Aria2Provider) {
     const previewWorker = utamaWorker || pickUtamaWorker(workers);
     if (!previewWorker) {
       inspectError = 'Worker utama tidak tersedia untuk pratinjau.';
@@ -384,11 +399,15 @@
     const seq = ++inspectSeq;
     inspecting = true;
     try {
+      const previewBody: Record<string, unknown> = { sources: [cleanUrl] };
+      if (manualProvider !== 'auto') {
+        previewBody.resolver = provider;
+      }
       const res = await api<{ items?: AriaPreviewItem[] }>(
         `/workers/${encodeURIComponent(previewWorker)}/aria2/links/preview`,
         {
           method: 'POST',
-          body: JSON.stringify({ sources: [cleanUrl] }),
+          body: JSON.stringify(previewBody),
         }
       );
       if (!quickDownload.isOpen || quickDownload.requestSeq !== openedSeq || seq !== inspectSeq) return;
@@ -530,7 +549,7 @@
     submitError = '';
     try {
       let result: QuickDownloadResult;
-      if (activeProvider === 'direct' || activeProvider === 'bunkr') {
+      if (isAria2Provider(activeProvider)) {
         const selections: Record<string, string[]> = {};
         const resolvedItems: Record<
           string,
@@ -554,6 +573,9 @@
           directory: workspaceTarget.path,
           route: ariaRoute,
         };
+        if (manualProvider !== 'auto') {
+          enqueueBody.resolver = activeProvider;
+        }
         if (Object.keys(resolvedItems).length > 0) {
           enqueueBody.resolved_items = resolvedItems;
         }
@@ -747,8 +769,10 @@
               <span class="font-bold">Provider (manual jika perlu)</span>
               <select class="field w-full text-xs" aria-label="Pilih provider manual" bind:value={manualProvider}>
                 <option value="auto">Otomatis</option>
-                <option value="direct">Direct URL (Aria2 Links)</option>
+                <option value="vidoy">Vidoy / Embed Video (Resolver)</option>
+                <option value="slicedrive">SliceDrive (Resolver)</option>
                 <option value="bunkr">Bunkr (Aria2 Links)</option>
+                <option value="direct">Direct URL (Aria2 Links)</option>
                 <option value="pikpak">PikPak Share</option>
                 <option value="terabox">TeraBox Share</option>
                 <option value="yandex">Yandex Disk Share</option>
@@ -769,7 +793,7 @@
         {:else if step === 'select'}
           {#if inspecting}
             <p class="muted flex items-center gap-2 py-6 text-xs"><RefreshCw size={14} class="animate-spin" />Memeriksa isi tautan…</p>
-          {:else if activeProvider === 'direct' || activeProvider === 'bunkr'}
+          {:else if isAria2Provider(activeProvider)}
             {#if isSingleDirectFile && flatAriaFiles[0]}
               {@const single = flatAriaFiles[0]}
               <div class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/40 p-3 space-y-1.5">
@@ -1081,7 +1105,7 @@
                     {/each}
                   </select>
                 </label>
-              {:else if activeProvider === 'direct' || activeProvider === 'bunkr'}
+              {:else if isAria2Provider(activeProvider)}
                 <label class="block space-y-1">
                   <span class="text-[11px] font-bold">Rute jaringan Aria2</span>
                   <select class="field !py-1.5 w-full text-xs" aria-label="Rute jaringan Aria2" bind:value={ariaRoute}>

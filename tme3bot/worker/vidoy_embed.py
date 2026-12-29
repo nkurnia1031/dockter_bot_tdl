@@ -184,7 +184,7 @@ class VidoyEmbedResolver:
             or port not in (None, 80, 443)
         ):
             return False
-        if _VIDOY_EMBED_HOST.fullmatch(host):
+        if self.is_supported_url(raw):
             return False
         if not _is_public_host_lexical(host):
             return False
@@ -216,9 +216,10 @@ class VidoyEmbedResolver:
         ):
             raise VidoyEmbedError("Host embed video tidak didukung.")
         parts = [part for part in parsed.path.split("/") if part]
-        if len(parts) < 2 or parts[-2].lower() != "e" or not _EMBED_ID.fullmatch(parts[-1]):
-            raise VidoyEmbedError("Format URL embed harus /e/<id>.")
-        return urlunsplit(("https", host, f"/e/{parts[-1]}", "", ""))
+        if len(parts) < 2 or parts[-2].lower() not in {"e", "d"} or not _EMBED_ID.fullmatch(parts[-1]):
+            raise VidoyEmbedError("Format URL embed harus /e/<id> atau /d/<id>.")
+        prefix = parts[-2].lower()
+        return urlunsplit(("https", host, f"/{prefix}/{parts[-1]}", "", ""))
 
     def _client(self, *, timeout: float = 20.0):
         return self.client_factory(
@@ -406,6 +407,111 @@ class VidoyEmbedResolver:
                 embed_html=embed_html,
             )
 
+    def _allowed_hosts_for(self, host: str, *, check_dns: bool) -> set[str]:
+        allowed = {host}
+        alt_host = host[4:] if host.startswith("www.") else f"www.{host}"
+        if _is_public_host_lexical(alt_host) and (not check_dns or self.public_host_checker(alt_host)):
+            allowed.add(alt_host)
+        return allowed
+
+    def resolve_any(self, source: object, *, check_dns: bool = True) -> ResolvedDirectFile:
+        """Explicitly resolve any public HTTP/HTTPS URL as a Vidoy embed page.
+
+        Raises VidoyEmbedError with a clear message if the host is disallowed or the
+        page does not contain a Vidoy player.
+        """
+        if self.is_supported_url(source):
+            return self.resolve(source)
+        raw = str(source or "").strip()
+        if not raw or len(raw) > 4096:
+            raise VidoyEmbedError("URL Vidoy tidak valid atau terlalu panjang.")
+        try:
+            parsed = urlsplit(raw)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            port = parsed.port
+        except ValueError as exc:
+            raise VidoyEmbedError("URL Vidoy tidak valid.") from exc
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not host
+            or parsed.username
+            or parsed.password
+            or port not in (None, 80, 443)
+        ):
+            raise VidoyEmbedError("URL Vidoy harus memakai HTTP atau HTTPS yang valid.")
+        if not _is_public_host_lexical(host) or (check_dns and not self.public_host_checker(host)):
+            raise VidoyEmbedError("Host URL Vidoy tidak diizinkan.")
+
+        allowed_hosts = self._allowed_hosts_for(host, check_dns=check_dns)
+        parts = [part for part in parsed.path.split("/") if part]
+        item_id = parts[-1] if parts and _EMBED_ID.fullmatch(parts[-1]) else "video"
+        clean_source = "" if (parsed.query or parsed.fragment) else urlunsplit(("https", host, parsed.path or "/", "", ""))
+        with self._client(timeout=15.0) as client:
+            embed_url = urlunsplit(("https", host, parsed.path or "/", parsed.query, ""))
+            embed_html = ""
+            for _ in range(4):
+                try:
+                    if hasattr(client, "stream"):
+                        with client.stream("GET", embed_url) as resp:
+                            if resp.status_code in {301, 302, 303, 307, 308}:
+                                loc = str(resp.headers.get("location") or "").strip()
+                                if not loc:
+                                    raise VidoyEmbedError("Redirect halaman Vidoy tidak valid.")
+                                embed_url = _require_embed_url(
+                                    urljoin(embed_url, loc),
+                                    message="Redirect halaman Vidoy mengarah ke host tidak diizinkan.",
+                                    allowed_hosts=allowed_hosts,
+                                )
+                                continue
+                            if resp.status_code >= 400:
+                                raise VidoyEmbedError(f"Halaman Vidoy mengembalikan HTTP {resp.status_code}.")
+                            ctype = str(resp.headers.get("content-type") or "").lower()
+                            if ctype and "text/html" not in ctype:
+                                raise VidoyEmbedError("URL bukan halaman HTML player Vidoy.")
+                            chunks: list[bytes] = []
+                            total = 0
+                            for chunk in resp.iter_bytes():
+                                chunks.append(chunk)
+                                total += len(chunk)
+                                if total >= _GENERIC_MAX_HTML_BYTES:
+                                    break
+                            embed_html = b"".join(chunks)[:_GENERIC_MAX_HTML_BYTES].decode("utf-8", "replace")
+                            break
+                    else:
+                        resp = client.get(embed_url)
+                        if resp.status_code in {301, 302, 303, 307, 308}:
+                            loc = str(resp.headers.get("location") or "").strip()
+                            if not loc:
+                                raise VidoyEmbedError("Redirect halaman Vidoy tidak valid.")
+                            embed_url = _require_embed_url(
+                                urljoin(embed_url, loc),
+                                message="Redirect halaman Vidoy mengarah ke host tidak diizinkan.",
+                                allowed_hosts=allowed_hosts,
+                            )
+                            continue
+                        if resp.status_code >= 400:
+                            raise VidoyEmbedError(f"Halaman Vidoy mengembalikan HTTP {resp.status_code}.")
+                        ctype = str(resp.headers.get("content-type") or "").lower()
+                        if ctype and "text/html" not in ctype:
+                            raise VidoyEmbedError("URL bukan halaman HTML player Vidoy.")
+                        embed_html = str(resp.text or "")[:_GENERIC_MAX_HTML_BYTES]
+                        break
+                except VidoyEmbedError:
+                    raise
+                except Exception as exc:
+                    raise VidoyEmbedError("Gagal menghubungi halaman Vidoy.") from exc
+            else:
+                raise VidoyEmbedError("Terlalu banyak redirect pada halaman Vidoy.")
+
+            return self._resolve_from_embed_html(
+                client,
+                clean_source=clean_source,
+                item_id=item_id,
+                embed_url=embed_url,
+                embed_html=embed_html,
+                allowed_hosts=allowed_hosts,
+            )
+
     def try_resolve_generic(self, source: object, *, check_dns: bool = True) -> ResolvedDirectFile | None:
         """Probe an unknown direct URL and resolve it if it serves a Vidoy-style HTML player.
 
@@ -417,8 +523,7 @@ class VidoyEmbedResolver:
         raw = str(source or "").strip()
         parsed = urlsplit(raw)
         host = (parsed.hostname or "").lower().rstrip(".")
-        alt_host = host[4:] if host.startswith("www.") else f"www.{host}"
-        allowed_hosts = {host, alt_host}
+        allowed_hosts = self._allowed_hosts_for(host, check_dns=check_dns)
         parts = [part for part in parsed.path.split("/") if part]
         item_id = parts[-1] if parts and _EMBED_ID.fullmatch(parts[-1]) else "video"
         clean_source = "" if (parsed.query or parsed.fragment) else urlunsplit(("https", host, parsed.path or "/", "", ""))

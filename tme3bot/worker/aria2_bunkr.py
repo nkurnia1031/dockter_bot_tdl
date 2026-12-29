@@ -652,15 +652,43 @@ class Aria2BunkrLinks:
                 return candidate
         return None
 
+    @staticmethod
+    def _parse_resolver_hint(payload: object) -> str:
+        raw = payload.get("resolver") if isinstance(payload, dict) else None
+        if raw is None or str(raw).strip() == "":
+            return "auto"
+        hint = str(raw).strip().lower()
+        if hint not in {"auto", "direct", "vidoy", "slicedrive", "bunkr"}:
+            raise BunkrLinkError("Mode resolver tidak valid.")
+        return hint
+
+    @staticmethod
+    def _resolved_preview_item(index: int, resolved: Any) -> dict[str, Any]:
+        return {
+            "source_index": index,
+            "kind": "resolved_direct",
+            "title": resolved.file_name,
+            "files": [{
+                "item_id": resolved.item_id,
+                "source_url": resolved.source_url,
+                "file_name": resolved.file_name,
+                "size_bytes": resolved.size_bytes,
+                "thumbnail_url": resolved.thumbnail_url,
+                "direct_url": resolved.direct_url,
+                "headers": dict(resolved.headers),
+            }],
+            "error": "",
+        }
+
     def preview(self, payload: object) -> dict[str, Any]:
         sources = self._sources(payload)
+        resolver_hint = self._parse_resolver_hint(payload)
         items: list[dict[str, Any]] = []
         for index, source in enumerate(sources):
             try:
                 parts = urlsplit(source)
                 host = (parts.hostname or "").lower()
-                embed_resolver = self._match_embed_resolver(source)
-                if _BUNKR_HOST.fullmatch(host):
+                if resolver_hint == "bunkr" or (resolver_hint == "auto" and _BUNKR_HOST.fullmatch(host)):
                     result = self.resolver.preview(source)
                     items.append({
                         "source_index": index,
@@ -669,42 +697,30 @@ class Aria2BunkrLinks:
                         "files": result["files"],
                         "error": "",
                     })
-                elif embed_resolver is not None:
-                    resolved = embed_resolver.resolve(source)
+                elif resolver_hint == "vidoy":
+                    resolved = self.vidoy_resolver.resolve_any(source)
+                    items.append(self._resolved_preview_item(index, resolved))
+                elif resolver_hint == "slicedrive":
+                    resolved = self.slicedrive_resolver.resolve(source, allow_any_host=True)
+                    items.append(self._resolved_preview_item(index, resolved))
+                elif resolver_hint == "direct":
+                    clean = self._validate_direct_url(source)
+                    name = Path(urlsplit(clean).path).name or "download"
                     items.append({
                         "source_index": index,
-                        "kind": "resolved_direct",
-                        "title": resolved.file_name,
-                        "files": [{
-                            "item_id": resolved.item_id,
-                            "source_url": resolved.source_url,
-                            "file_name": resolved.file_name,
-                            "size_bytes": resolved.size_bytes,
-                            "thumbnail_url": resolved.thumbnail_url,
-                            "direct_url": resolved.direct_url,
-                            "headers": dict(resolved.headers),
-                        }],
+                        "kind": "direct",
+                        "title": name,
+                        "files": [{"item_id": "", "file_name": name, "thumbnail_url": ""}],
                         "error": "",
                     })
+                elif (embed_resolver := self._match_embed_resolver(source)) is not None:
+                    resolved = embed_resolver.resolve(source)
+                    items.append(self._resolved_preview_item(index, resolved))
                 else:
                     clean = self._validate_direct_url(source)
                     generic_resolved = self.vidoy_resolver.try_resolve_generic(clean)
                     if generic_resolved is not None:
-                        items.append({
-                            "source_index": index,
-                            "kind": "resolved_direct",
-                            "title": generic_resolved.file_name,
-                            "files": [{
-                                "item_id": generic_resolved.item_id,
-                                "source_url": generic_resolved.source_url,
-                                "file_name": generic_resolved.file_name,
-                                "size_bytes": generic_resolved.size_bytes,
-                                "thumbnail_url": generic_resolved.thumbnail_url,
-                                "direct_url": generic_resolved.direct_url,
-                                "headers": dict(generic_resolved.headers),
-                            }],
-                            "error": "",
-                        })
+                        items.append(self._resolved_preview_item(index, generic_resolved))
                     else:
                         name = Path(urlsplit(clean).path).name or "download"
                         items.append({
@@ -725,7 +741,7 @@ class Aria2BunkrLinks:
 
     def enqueue(self, payload: object) -> dict[str, Any]:
         required_keys = {"sources", "selections", "directory", "route"}
-        allowed_keys = required_keys | {"resolved_items"}
+        allowed_keys = required_keys | {"resolved_items", "resolver"}
         if (
             not isinstance(payload, dict)
             or not required_keys.issubset(payload)
@@ -733,6 +749,7 @@ class Aria2BunkrLinks:
         ):
             raise BunkrLinkError("Format permintaan Links tidak valid.")
         sources = self._sources({"sources": payload.get("sources")})
+        resolver_hint = self._parse_resolver_hint(payload)
         selections = payload.get("selections")
         if not isinstance(selections, dict):
             raise BunkrLinkError("Pilihan item album tidak valid.")
@@ -751,7 +768,7 @@ class Aria2BunkrLinks:
             try:
                 parts = urlsplit(source)
                 host = (parts.hostname or "").lower()
-                if _BUNKR_HOST.fullmatch(host):
+                if resolver_hint == "bunkr" or (resolver_hint == "auto" and _BUNKR_HOST.fullmatch(host)):
                     clean_source = self.resolver.normalize_source(source)
                     result = self.resolver.preview(clean_source)
                     album_name = str(result["title"]) if result["kind"] == "album" else ""
@@ -788,7 +805,9 @@ class Aria2BunkrLinks:
                             results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": "FILE_CONFLICT"})
                         except Exception as exc:
                             results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": self._reason(exc)})
-                elif (embed_resolver := self._match_embed_resolver(source)) is not None:
+                elif resolver_hint in {"vidoy", "slicedrive"} or (
+                    resolver_hint == "auto" and (embed_resolver := self._match_embed_resolver(source)) is not None
+                ):
                     selected_entry = selections.get(str(index))
                     if selected_entry is not None:
                         if not isinstance(selected_entry, list):
@@ -806,13 +825,29 @@ class Aria2BunkrLinks:
                             pre.get("file_name") or Path(urlsplit(direct_url).path).name or "download"
                         )
                         item_id = str(pre.get("item_id") or "")
+                        if resolver_hint == "slicedrive":
+                            safe_source = self.slicedrive_resolver.normalize_source(source, allow_any_host=True)
+                        elif resolver_hint == "vidoy":
+                            if self.vidoy_resolver.is_supported_url(source):
+                                safe_source = self.vidoy_resolver.normalize_source(source)
+                            else:
+                                clean_v = self._validate_direct_url(source)
+                                pv = urlsplit(clean_v)
+                                safe_source = "" if (pv.query or pv.fragment) else clean_v
+                        else:
+                            safe_source = embed_resolver.normalize_source(source)
                     else:
-                        resolved = embed_resolver.resolve(source)
+                        if resolver_hint == "vidoy":
+                            resolved = self.vidoy_resolver.resolve_any(source)
+                        elif resolver_hint == "slicedrive":
+                            resolved = self.slicedrive_resolver.resolve(source, allow_any_host=True)
+                        else:
+                            resolved = embed_resolver.resolve(source)
                         direct_url = resolved.direct_url
                         clean_headers = resolved.headers
                         name = resolved.file_name
                         item_id = resolved.item_id
-                    safe_source = embed_resolver.normalize_source(source)
+                        safe_source = resolved.source_url
                     results.append(self._enqueue_direct_with_conflict(
                         direct_url=direct_url,
                         file_name=name,
@@ -830,7 +865,7 @@ class Aria2BunkrLinks:
                     # Never persist query strings or fragments on direct URLs (may carry signed tokens).
                     safe_source = "" if (parsed_clean.query or parsed_clean.fragment) else clean
                     if str(index) in resolved_items:
-                        if not self.vidoy_resolver.is_generic_probe_candidate(clean, check_dns=False):
+                        if resolver_hint == "direct" or not self.vidoy_resolver.is_generic_probe_candidate(clean, check_dns=False):
                             raise BunkrLinkError("Sumber tidak mendukung item terpecahkan.")
                         selected = selections.get(str(index))
                         if selected is not None:
@@ -864,7 +899,11 @@ class Aria2BunkrLinks:
                             headers=clean_headers,
                         ))
                     else:
-                        generic_resolved = self.vidoy_resolver.try_resolve_generic(clean)
+                        generic_resolved = (
+                            None
+                            if resolver_hint == "direct"
+                            else self.vidoy_resolver.try_resolve_generic(clean)
+                        )
                         if generic_resolved is not None:
                             selected = selections.get(str(index))
                             if selected is not None:
