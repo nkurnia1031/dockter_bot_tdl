@@ -83,7 +83,7 @@ describe('QuickAddModal & QuickAddToast (#252–#257)', () => {
     await fireEvent.click(within(banner).getByRole('button', { name: /Buka di Dekripsi/ }));
 
     // Switched to embedded Decrypt tab: textarea prefilled, no standalone page H1 or Riwayat Getlink
-    const textarea = (await within(modal).findByLabelText('Teks terenkripsi')) as HTMLTextAreaElement;
+    const textarea = (await within(modal).findByRole('textbox', { name: 'Teks terenkripsi' })) as HTMLTextAreaElement;
     expect(textarea.value).toBe(safelink);
     expect(within(modal).queryByRole('heading', { name: 'Dekripsi teks', level: 1 })).toBeNull();
     expect(within(modal).queryByText('Riwayat Getlink')).toBeNull();
@@ -140,7 +140,7 @@ describe('QuickAddModal & QuickAddToast (#252–#257)', () => {
 
     // Switch to Quick Mode tab -> renders embedded creation form without standalone header or JobTable
     await fireEvent.click(within(rail).getByRole('tab', { name: 'Quick Mode' }));
-    expect(await within(modal).findByText('Tambah Quick Mode')).toBeTruthy();
+    expect(await within(modal).findByRole('heading', { name: 'Tambah Quick Mode' })).toBeTruthy();
     expect(within(modal).queryByText('History Quick Mode lintas worker')).toBeNull();
 
     // On /activity/, toast hides "Lihat di Aktivitas" CTA
