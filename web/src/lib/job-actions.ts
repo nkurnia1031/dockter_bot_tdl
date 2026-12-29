@@ -8,7 +8,7 @@ export type GatewayJobLike = Record<string, any>;
 export type Aria2LinkAction = 'pause' | 'resume' | 'cancel' | 'remove' | 'retry' | 'route';
 export type PikpakAction = 'pause' | 'resume' | 'cancel';
 
-const VIDOY_EMBED_HOST_RE = /^(?:www\.)?(?:tribunvideo\.com|twgd\.online)$/i;
+const VIDOY_EMBED_HOST_RE = /^(?:www\.)?(?:tribunvideo\.com|twgd\.online|xapd\.online)$/i;
 const SLICEDRIVE_HOST_RE = /^(?:[a-z0-9-]+\.)*slicedrive\.my\.id$/i;
 const EXTRA_TERABOX_HOSTS = new Set([
   'dm.1024tera.com',

@@ -688,14 +688,32 @@ class Aria2BunkrLinks:
                     })
                 else:
                     clean = self._validate_direct_url(source)
-                    name = Path(urlsplit(clean).path).name or "download"
-                    items.append({
-                        "source_index": index,
-                        "kind": "direct",
-                        "title": name,
-                        "files": [{"item_id": "", "file_name": name, "thumbnail_url": ""}],
-                        "error": "",
-                    })
+                    generic_resolved = self.vidoy_resolver.try_resolve_generic(clean)
+                    if generic_resolved is not None:
+                        items.append({
+                            "source_index": index,
+                            "kind": "resolved_direct",
+                            "title": generic_resolved.file_name,
+                            "files": [{
+                                "item_id": generic_resolved.item_id,
+                                "source_url": generic_resolved.source_url,
+                                "file_name": generic_resolved.file_name,
+                                "size_bytes": generic_resolved.size_bytes,
+                                "thumbnail_url": generic_resolved.thumbnail_url,
+                                "direct_url": generic_resolved.direct_url,
+                                "headers": dict(generic_resolved.headers),
+                            }],
+                            "error": "",
+                        })
+                    else:
+                        name = Path(urlsplit(clean).path).name or "download"
+                        items.append({
+                            "source_index": index,
+                            "kind": "direct",
+                            "title": name,
+                            "files": [{"item_id": "", "file_name": name, "thumbnail_url": ""}],
+                            "error": "",
+                        })
             except Exception as exc:
                 message = (
                     str(exc)
@@ -807,23 +825,81 @@ class Aria2BunkrLinks:
                         headers=clean_headers,
                     ))
                 else:
-                    if str(index) in resolved_items:
-                        raise BunkrLinkError("Sumber tidak mendukung item terpecahkan.")
                     clean = self._validate_direct_url(source)
                     parsed_clean = urlsplit(clean)
                     # Never persist query strings or fragments on direct URLs (may carry signed tokens).
                     safe_source = "" if (parsed_clean.query or parsed_clean.fragment) else clean
-                    name = Path(parsed_clean.path).name or "download"
-                    results.append(self._enqueue_direct_with_conflict(
-                        direct_url=clean,
-                        file_name=name,
-                        source_url=safe_source,
-                        item_id="",
-                        directory=base_dir,
-                        route=route,
-                        tor_available=tor_available,
-                        source_index=index,
-                    ))
+                    if str(index) in resolved_items:
+                        if not self.vidoy_resolver.is_generic_probe_candidate(clean, check_dns=False):
+                            raise BunkrLinkError("Sumber tidak mendukung item terpecahkan.")
+                        selected = selections.get(str(index))
+                        if selected is not None:
+                            if not isinstance(selected, list):
+                                raise BunkrLinkError("Format pilihan item tidak valid.")
+                            if not selected:
+                                results.append({
+                                    "source_index": index,
+                                    "status": "skipped",
+                                    "reason_code": "NO_ITEMS_SELECTED",
+                                })
+                                continue
+                        pre = resolved_items[str(index)]
+                        if not isinstance(pre, dict):
+                            raise BunkrLinkError("Data item terpecahkan tidak valid.")
+                        direct_url = self._validate_direct_url(pre.get("direct_url"))
+                        clean_headers = self._sanitize_headers(pre.get("headers"))
+                        name = self._safe_component(
+                            pre.get("file_name") or Path(urlsplit(direct_url).path).name or "download"
+                        )
+                        item_id = str(pre.get("item_id") or "")
+                        results.append(self._enqueue_direct_with_conflict(
+                            direct_url=direct_url,
+                            file_name=name,
+                            source_url=safe_source,
+                            item_id=item_id,
+                            directory=base_dir,
+                            route=route,
+                            tor_available=tor_available,
+                            source_index=index,
+                            headers=clean_headers,
+                        ))
+                    else:
+                        generic_resolved = self.vidoy_resolver.try_resolve_generic(clean)
+                        if generic_resolved is not None:
+                            selected = selections.get(str(index))
+                            if selected is not None:
+                                if not isinstance(selected, list):
+                                    raise BunkrLinkError("Format pilihan item tidak valid.")
+                                if not selected:
+                                    results.append({
+                                        "source_index": index,
+                                        "status": "skipped",
+                                        "reason_code": "NO_ITEMS_SELECTED",
+                                    })
+                                    continue
+                            results.append(self._enqueue_direct_with_conflict(
+                                direct_url=generic_resolved.direct_url,
+                                file_name=generic_resolved.file_name,
+                                source_url=safe_source,
+                                item_id=generic_resolved.item_id,
+                                directory=base_dir,
+                                route=route,
+                                tor_available=tor_available,
+                                source_index=index,
+                                headers=generic_resolved.headers,
+                            ))
+                        else:
+                            name = Path(parsed_clean.path).name or "download"
+                            results.append(self._enqueue_direct_with_conflict(
+                                direct_url=clean,
+                                file_name=name,
+                                source_url=safe_source,
+                                item_id="",
+                                directory=base_dir,
+                                route=route,
+                                tor_available=tor_available,
+                                source_index=index,
+                            ))
             except Exception as exc:
                 results.append({"source_index": index, "status": "failed", "reason_code": self._reason(exc)})
         return {"items": results}
@@ -1294,7 +1370,14 @@ class Aria2BunkrLinks:
             item_id = resolved.item_id or item_id
             headers = resolved.headers
         else:
-            direct_url = self._validate_direct_url(source_url)
+            generic_resolved = self.vidoy_resolver.try_resolve_generic(source_url)
+            if generic_resolved is not None:
+                direct_url = generic_resolved.direct_url
+                file_name = generic_resolved.file_name or file_name
+                item_id = generic_resolved.item_id or item_id
+                headers = generic_resolved.headers
+            else:
+                direct_url = self._validate_direct_url(source_url)
 
         # Clean up stale aria2 control file + partial failed artifact only if .aria2 exists
         if dest_raw:

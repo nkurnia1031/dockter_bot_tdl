@@ -28,6 +28,11 @@ describe('job-actions dispatcher', () => {
       provider: 'direct',
       serviceLabel: 'Tribunvideo',
     });
+    expect(getlinkQuickDownloadTarget('https://xapd.online/e/mgbd9s7pss0k')).toEqual({
+      url: 'https://xapd.online/e/mgbd9s7pss0k',
+      provider: 'direct',
+      serviceLabel: 'Tribunvideo',
+    });
     expect(getlinkQuickDownloadTarget('https://cdn.slicedrive.my.id/#/J1027Hi.mp4')).toEqual({
       url: 'https://cdn.slicedrive.my.id/#/J1027Hi.mp4',
       provider: 'direct',

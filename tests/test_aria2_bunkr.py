@@ -1100,6 +1100,236 @@ class VidoyEmbedResolverTests(unittest.TestCase):
         })
         self.assertEqual(bad_crlf["items"][0]["status"], "failed")
 
+    def test_resolves_xapd_online_directly(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            path = request.url.path
+            if host == "xapd.online" and path == "/e/mgbd9s7pss0k":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text=(
+                        '<html><body><img class="thumbnail" src="https://i.xapd.online/image/demo.jpg"/>'
+                        '<script>var SRC = "/ip129jk";</script></body></html>'
+                    ),
+                )
+            if host == "xapd.online" and path == "/ip129jk":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text='<script>var playerPath = "https://xapd.online/stream.php?id=mgbd9s7pss0k";</script>',
+                )
+            if host == "xapd.online" and path == "/stream.php":
+                self.assertEqual(request.headers.get("referer"), "https://xapd.online/")
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text=(
+                        "<html><head><title>Ometv daster ijo p1.mp4</title></head><body>"
+                        '<video><source src="https://mp4-06.overfetch.video/s/sig/1/i/file999" '
+                        'type="video/mp4"/></video></body></html>'
+                    ),
+                )
+            if host == "mp4-06.overfetch.video":
+                self.assertEqual(request.headers.get("referer"), "https://xapd.online/")
+                return httpx.Response(
+                    206,
+                    content=b"\x00",
+                    headers={"Content-Range": "bytes 0-0/3550227"},
+                )
+            self.fail(f"unexpected request: {request.url}")
+
+        resolver = VidoyEmbedResolver(
+            client_factory=lambda **kwargs: httpx.Client(
+                transport=httpx.MockTransport(handler), **kwargs
+            )
+        )
+        self.assertTrue(resolver.is_supported_url("https://xapd.online/e/mgbd9s7pss0k"))
+        resolved = resolver.resolve("https://xapd.online/e/mgbd9s7pss0k")
+        self.assertEqual(resolved.file_name, "Ometv daster ijo p1.mp4")
+        self.assertEqual(resolved.direct_url, "https://mp4-06.overfetch.video/s/sig/1/i/file999")
+        self.assertEqual(resolved.headers, {"Referer": "https://xapd.online/"})
+        self.assertEqual(resolved.size_bytes, 3550227)
+
+    def test_generic_vidoy_fallback_preview_enqueue_retry_and_ssrf_guard(self):
+        requests_log: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests_log.append(request)
+            host = request.url.host
+            path = request.url.path
+            if host == "vidoy-mirror-99.online" and path == "/e/abc12345":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text=(
+                        '<html><body><div id="videq_iframe"></div>'
+                        '<script>var SRC = "/loader99";</script></body></html>'
+                    ),
+                )
+            if host == "vidoy-mirror-99.online" and path == "/loader99":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text='<script>var playerPath = "/stream.php?id=abc12345";</script>',
+                )
+            if host == "vidoy-mirror-99.online" and path == "/stream.php":
+                self.assertEqual(request.headers.get("referer"), "https://vidoy-mirror-99.online/")
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text=(
+                        "<html><head><title>mirror-clip.mp4</title></head><body>"
+                        '<video><source src="https://mp4-09.overfetch.video/s/sig/2/i/m99" '
+                        'type="video/mp4"/></video></body></html>'
+                    ),
+                )
+            if host == "mp4-09.overfetch.video":
+                self.assertEqual(request.headers.get("referer"), "https://vidoy-mirror-99.online/")
+                return httpx.Response(
+                    206,
+                    content=b"\x00",
+                    headers={"Content-Range": "bytes 0-0/1234567"},
+                )
+            if host == "cdn-mirror.online" and path == "/download/999":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "video/mp4"},
+                    content=b"\x00\x00\x00\x18ftypmp42",
+                )
+            if host == "blog-mirror.online" and path == "/post/1":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text="<html><body><h1>Hello world</h1></body></html>",
+                )
+            if host == "ssrf-mirror.online" and path == "/e/evil":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text=(
+                        '<html><body><div id="videq_iframe"></div>'
+                        '<video><source src="http://169.254.169.254/latest/meta-data/" '
+                        'type="video/mp4"/></video></body></html>'
+                    ),
+                )
+            self.fail(f"unexpected request: {request.url}")
+
+        vidoy_resolver = VidoyEmbedResolver(
+            client_factory=lambda **kwargs: httpx.Client(
+                transport=httpx.MockTransport(handler), **kwargs
+            ),
+            public_host_checker=lambda _: True,
+        )
+
+        # SSRF guard & file-extension skip
+        for blocked in (
+            "http://127.0.0.1/e/abc",
+            "http://localhost/e/abc",
+            "http://192.168.1.1/e/abc",
+            "https://host.internal/e/abc",
+            "https://example.invalid/e/abc",
+            "https://vidoy-mirror-99.online/video.mp4",
+        ):
+            self.assertFalse(vidoy_resolver.is_generic_probe_candidate(blocked, check_dns=False))
+            self.assertIsNone(vidoy_resolver.try_resolve_generic(blocked))
+
+        links = Aria2BunkrLinks(
+            workspace_root=self.workspace,
+            state_root=self.root / "database",
+            rpc=self.rpc,
+            resolver=FakeResolver(),
+            vidoy_resolver=vidoy_resolver,
+            tor_ready=lambda: True,
+            clock=lambda: 1000.0,
+        )
+
+        # 1. Unknown Vidoy mirror auto-resolves in preview (including http:// input)
+        preview = links.preview({
+            "sources": [
+                "http://vidoy-mirror-99.online/e/abc12345",
+                "https://cdn-mirror.online/download/999",
+                "https://blog-mirror.online/post/1",
+            ]
+        })
+        self.assertEqual(preview["items"][0]["kind"], "resolved_direct")
+        self.assertEqual(preview["items"][0]["title"], "mirror-clip.mp4")
+        f0 = preview["items"][0]["files"][0]
+        self.assertEqual(f0["direct_url"], "https://mp4-09.overfetch.video/s/sig/2/i/m99")
+        self.assertEqual(f0["headers"], {"Referer": "https://vidoy-mirror-99.online/"})
+        self.assertEqual(f0["size_bytes"], 1234567)
+
+        # Real direct binary & non-Vidoy HTML fall back cleanly to 'direct'
+        self.assertEqual(preview["items"][1]["kind"], "direct")
+        self.assertEqual(preview["items"][2]["kind"], "direct")
+
+        # 2. Enqueue using resolved_items (no extra HTTP calls)
+        calls_before = len(requests_log)
+        enqueued = links.enqueue({
+            "sources": ["https://vidoy-mirror-99.online/e/abc12345"],
+            "selections": {"0": ["abc12345"]},
+            "directory": str(self.workspace),
+            "route": "non",
+            "resolved_items": {
+                "0": {
+                    "direct_url": f0["direct_url"],
+                    "file_name": f0["file_name"],
+                    "item_id": f0["item_id"],
+                    "headers": f0["headers"],
+                }
+            },
+        })
+        self.assertEqual(enqueued["items"][0]["status"], "queued")
+        self.assertEqual(len(requests_log), calls_before)
+        gid1 = enqueued["items"][0]["gid"]
+        self.assertEqual(links.store.get(gid1)["source_url"], "https://vidoy-mirror-99.online/e/abc12345")
+
+        # 3. Retry re-resolves fresh MP4 URL & Referer for generic Vidoy mirror
+        links.cancel(gid1)
+        self.rpc.status[gid1]["status"] = "error"
+        retried = links.retry(gid1)
+        self.assertEqual(retried["status"], "queued")
+        self.assertNotEqual(retried["gid"], gid1)
+        add_calls = [call for call in self.rpc.calls if call[0] == "addUri"]
+        self.assertEqual(add_calls[-1][1][0], ["https://mp4-09.overfetch.video/s/sig/2/i/m99"])
+        self.assertEqual(add_calls[-1][1][1]["referer"], "https://vidoy-mirror-99.online/")
+
+        # 4. Direct enqueue without resolved_items also auto-resolves generic Vidoy mirror
+        enqueued2 = links.enqueue({
+            "sources": ["https://vidoy-mirror-99.online/e/abc12345"],
+            "selections": {"0": ["abc12345"]},
+            "directory": str(self.workspace),
+            "route": "non",
+        })
+        self.assertEqual(enqueued2["items"][0]["status"], "queued")
+        add_calls = [call for call in self.rpc.calls if call[0] == "addUri"]
+        self.assertEqual(add_calls[-1][1][0], ["https://mp4-09.overfetch.video/s/sig/2/i/m99"])
+        self.assertEqual(add_calls[-1][1][1]["referer"], "https://vidoy-mirror-99.online/")
+
+        # 5. Empty explicit selection skips generic Vidoy enqueue
+        skipped = links.enqueue({
+            "sources": ["https://vidoy-mirror-99.online/e/abc12345"],
+            "selections": {"0": []},
+            "directory": str(self.workspace),
+            "route": "non",
+            "resolved_items": {
+                "0": {
+                    "direct_url": f0["direct_url"],
+                    "file_name": f0["file_name"],
+                    "item_id": f0["item_id"],
+                    "headers": f0["headers"],
+                }
+            },
+        })
+        self.assertEqual(
+            skipped["items"],
+            [{"source_index": 0, "status": "skipped", "reason_code": "NO_ITEMS_SELECTED"}],
+        )
+
+        # 6. Malicious generic mirror returning internal direct_url must NOT be probed (SSRF guard)
+        self.assertIsNone(vidoy_resolver.try_resolve_generic("https://ssrf-mirror.online/e/evil"))
+        self.assertFalse(any(req.url.host == "169.254.169.254" for req in requests_log))
+
 
 class SliceDriveResolverTests(unittest.TestCase):
     def setUp(self):
