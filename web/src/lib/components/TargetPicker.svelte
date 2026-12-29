@@ -131,46 +131,54 @@
   }
 </script>
 
-<section class="rounded-2xl border border-[var(--line)] bg-[var(--surface-soft)] p-4">
-  <div class="flex flex-wrap items-end gap-3">
+<section class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] px-3 py-2" data-testid="target-picker">
+  <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
     {#if requireProfile}
-      <label class="min-w-[10rem] flex-1 text-sm font-bold">Profile target
-        <select class="field mt-2" bind:value={profile} onchange={invalidate} disabled={disabled || checking}>
+      <label class="flex min-w-[9.5rem] flex-1 items-center gap-1.5 text-xs font-bold">
+        <span class="shrink-0 text-[var(--muted)]">Profile target</span>
+        <select class="field !min-h-0 !py-1 !text-xs font-semibold" bind:value={profile} onchange={invalidate} disabled={disabled || checking}>
           <option value="" disabled>Pilih profile</option>
           {#each session.current.profiles as item}<option value={item}>{item}</option>{/each}
         </select>
       </label>
     {/if}
-    <label class="min-w-[10rem] flex-1 text-sm font-bold">Worker target
-      <select class="field mt-2" bind:value={worker} onchange={() => { invalidate(); onWorkerChange?.(worker); }} disabled={disabled || checking}>
+    <label class="flex min-w-[10.5rem] flex-1 items-center gap-1.5 text-xs font-bold">
+      <span class="shrink-0 text-[var(--muted)]">Worker target</span>
+      <select class="field !min-h-0 !py-1 !text-xs font-semibold" bind:value={worker} onchange={() => { invalidate(); onWorkerChange?.(worker); }} disabled={disabled || checking}>
         <option value="" disabled>Pilih worker</option>
         {#each workerOptions as item}<option value={item.name} disabled={!allowDisabledWorkerSelection && item.enabled === false}>{item.name}{item.enabled === false ? ' (nonaktif)' : ''}</option>{/each}
       </select>
     </label>
     {#if requiresVerification}
-      <button class="button secondary shrink-0" onclick={check} disabled={disabled || checking || !worker || (requireProfile && !profile)}>
-        <RefreshCw size={15} class={checking ? 'animate-spin' : ''}/>{checking ? 'Memeriksa...' : 'Verifikasi target'}
+      <button type="button" class="button secondary !min-h-0 shrink-0 !px-2.5 !py-1 text-xs" onclick={check} disabled={disabled || checking || !worker || (requireProfile && !profile)}>
+        <RefreshCw size={13} class={checking ? 'animate-spin' : ''}/>{checking ? 'Memeriksa...' : 'Verifikasi target'}
       </button>
     {/if}
+    {#if requiresVerification && verified}
+      <div class="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-200" role="status">
+        <CheckCircle2 size={13} class="shrink-0"/>
+        <b class="shrink-0">Target backend terverifikasi</b>
+        <span class="truncate">{verified.profile ? `${verified.profile} · ` : ''}{verified.worker}</span>
+      </div>
+    {:else if requiresVerification}
+      <div class="inline-flex items-center gap-1 text-[11px] text-[var(--muted)]"><ShieldCheck size={13} class="shrink-0"/><span>Verifikasi sebelum kirim</span></div>
+    {:else if showReadiness}
+      <div
+        class={`inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${readinessStyle}`}
+        aria-label={`Kesiapan ${readinessRuntimeLabel}`}
+        role="status"
+        title="Status scan hanya informasi; command aktual menentukan hasil job."
+      >
+        {#if readiness.status === 'ready'}<CheckCircle2 size={13} class="shrink-0"/>{:else}<ShieldCheck size={13} class="shrink-0"/>{/if}
+        <b class="shrink-0">{readinessLabels[readiness.status]}</b>
+        <span class="truncate opacity-85">{requireProfile && profile ? `${profile} · ` : ''}{worker || 'worker belum dipilih'}</span>
+        {#if readiness.status === 'ready' && readiness.checked_at}
+          <span class="hidden text-[10px] opacity-70 xl:inline">{new Date(readiness.checked_at).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}</span>
+        {:else if readiness.reason_code && readiness.status !== 'unscanned'}
+          <span class="text-[10px] opacity-75">{readiness.reason_code}</span>
+        {/if}
+      </div>
+    {/if}
   </div>
-  {#if requiresVerification && verified}
-    <div class="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-200">
-      <CheckCircle2 size={17}/><b>Target backend terverifikasi</b><span>{verified.profile ? `${verified.profile} · ` : ''}{verified.worker}</span><span class="text-xs opacity-75">{verified.checked_at ? new Date(verified.checked_at).toLocaleString('id-ID') : ''}</span>
-    </div>
-  {:else if requiresVerification}
-    <div class="mt-3 flex items-center gap-2 text-xs text-[var(--muted)]"><ShieldCheck size={15}/>Pilih target lalu verifikasi sebelum mengirim job.</div>
-  {:else if showReadiness}
-    <div class={`mt-3 flex flex-wrap items-center gap-2 rounded-xl border px-3 py-2 text-sm ${readinessStyle}`} aria-label={`Kesiapan ${readinessRuntimeLabel}`} role="status">
-      {#if readiness.status === 'ready'}<CheckCircle2 size={17}/>{:else}<ShieldCheck size={17}/>{/if}
-      <b>{readinessLabels[readiness.status]}</b>
-      <span>{requireProfile && profile ? `${profile} · ` : ''}{worker || 'worker belum dipilih'}</span>
-      {#if readiness.status === 'ready' && readiness.checked_at}
-        <span class="text-xs opacity-75">{new Date(readiness.checked_at).toLocaleString('id-ID')}</span>
-      {:else if readiness.reason_code && readiness.status !== 'unscanned'}
-        <span class="text-xs opacity-75">{readiness.reason_code}</span>
-      {/if}
-      <span class="w-full text-xs opacity-75">Status scan hanya informasi; command aktual menentukan hasil job.</span>
-    </div>
-  {/if}
-  {#if error}<div class="mt-3 flex gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200"><TriangleAlert size={16} class="shrink-0"/><span>{error}</span></div>{/if}
+  {#if error}<div class="mt-1.5 flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200"><TriangleAlert size={14} class="shrink-0"/><span>{error}</span></div>{/if}
 </section>

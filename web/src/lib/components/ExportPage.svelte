@@ -232,89 +232,213 @@
   });
 </script>
 
+<div class={hideJobTable ? 'flex h-full min-h-0 flex-1 flex-col gap-2.5' : 'flex flex-col gap-2.5'}>
 {#if !embedded}
-<header class="flex flex-wrap items-end justify-between gap-4"><div><p class="eyebrow">EXPORT</p><h1 class="mt-2 text-3xl font-black tracking-tight sm:text-4xl">Source & pembuatan export</h1><p class="muted mt-2">Pilih source tersimpan atau masukkan @username, ID, link publik t.me, atau nomor telepon.</p></div><div class="hidden rounded-2xl bg-violet-50 p-3 text-violet-700 sm:block dark:bg-violet-950 dark:text-violet-200"><FileDown size={24}/></div></header>
+<header class="flex shrink-0 flex-wrap items-center justify-between gap-3">
+  <div class="flex items-center gap-2.5">
+    <div class="grid size-9 shrink-0 place-items-center rounded-xl bg-violet-50 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><FileDown size={20}/></div>
+    <div>
+      <p class="eyebrow text-[10px]">EXPORT</p>
+      <h1 class="text-xl font-black tracking-tight sm:text-2xl">Source &amp; pembuatan export</h1>
+    </div>
+  </div>
+  <p class="muted hidden text-xs lg:block">Pilih source tersimpan atau masukkan @username, ID, link publik t.me, atau nomor telepon.</p>
+</header>
 {/if}
 
-<div class={embedded ? '' : 'mt-6'}><TargetPicker purpose="export" quickMode={activeTab === 'standard' && quickMode} requiresVerification={false} readinessRuntime={activeTab === 'standard' && quickMode ? 'quick_mode' : 'export'} bind:profile={targetProfile} bind:worker={targetWorker} /></div>
-
-<div class="mt-5 inline-flex rounded-xl border border-[var(--line)] bg-[var(--panel)] p-1" role="tablist" aria-label="Mode halaman Export">
-  <button type="button" role="tab" aria-selected={activeTab === 'standard'} class={`rounded-lg px-4 py-2 text-sm font-bold transition-colors ${activeTab === 'standard' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted hover:text-[var(--ink)]'}`} onclick={() => activeTab = 'standard'}>Export Standar</button>
-  <button type="button" role="tab" aria-selected={activeTab === 'advanced'} class={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-sm font-bold transition-colors ${activeTab === 'advanced' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted hover:text-[var(--ink)]'}`} onclick={() => activeTab = 'advanced'}><CalendarRange size={15}/>Export Lanjutan</button>
+<div class="flex shrink-0 flex-wrap items-center gap-2">
+  <div class="min-w-0 flex-1">
+    <TargetPicker purpose="export" quickMode={activeTab === 'standard' && quickMode} requiresVerification={false} readinessRuntime={activeTab === 'standard' && quickMode ? 'quick_mode' : 'export'} bind:profile={targetProfile} bind:worker={targetWorker} />
+  </div>
+  <div class="inline-flex shrink-0 rounded-xl border border-[var(--line)] bg-[var(--panel)] p-0.5" role="tablist" aria-label="Mode halaman Export">
+    <button type="button" role="tab" aria-selected={activeTab === 'standard'} class={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${activeTab === 'standard' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted hover:text-[var(--ink)]'}`} onclick={() => activeTab = 'standard'}>Export Standar</button>
+    <button type="button" role="tab" aria-selected={activeTab === 'advanced'} class={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${activeTab === 'advanced' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted hover:text-[var(--ink)]'}`} onclick={() => activeTab = 'advanced'}><CalendarRange size={14}/>Export Lanjutan</button>
+  </div>
 </div>
 
 {#if activeTab === 'standard'}
-<div class="mt-5 grid gap-5 xl:grid-cols-[.84fr_1.16fr]">
-  <section class="card p-5 sm:p-6"><div class="flex items-center gap-3"><div class="grid size-10 place-items-center rounded-xl bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><Plus size={20}/></div><div><h2 class="font-extrabold">Export baru</h2><p class="muted text-sm">Start ID dapat dioverride saat diperlukan.</p></div></div>
-    <label class="mt-6 block text-sm font-bold">Pilih source tersimpan<select class="field mt-2" value={selected} onchange={(event) => choose((event.currentTarget as HTMLSelectElement).value)}><option value="">Source baru...</option>{#each sources as source}<option value={source.chat_ref}>{source.label ? `${source.label} — ` : ''}{source.chat_ref} (berikutnya: {Number(source.last_id) + 1})</option>{/each}</select></label>
-    <div class="mt-4 grid gap-4 sm:grid-cols-2"><label class="block text-sm font-bold sm:col-span-2">Referensi chat<input class="field mt-2" value={chatRef} oninput={(event) => updateChatRef((event.currentTarget as HTMLInputElement).value)} placeholder="@iyear · 123456789 · https://t.me/iyear · +1 123456789" /></label><label class="block text-sm font-bold">Start message ID<input class="field mt-2 disabled:cursor-not-allowed disabled:opacity-60" type="number" min="1" bind:value={startId} disabled={!overwriteStartId} /></label><label class="block text-sm font-bold">Label<input class="field mt-2" list="labels" bind:value={label} placeholder="Opsional" /><datalist id="labels">{#each labels as item}<option value={item.label}></option>{/each}</datalist></label></div>
-    <label class="mt-4 flex cursor-pointer items-start gap-3 rounded-2xl border border-[var(--line)] bg-[var(--surface-soft)] p-4"><input class="mt-1 size-4 accent-violet-600" type="checkbox" role="switch" bind:checked={overwriteStartId} /><span><span class="block text-sm font-extrabold">Overwrite Start ID</span><span class="muted mt-1 block text-xs">Aktifkan hanya untuk export ini. Last ID backend tidak akan diturunkan.</span></span></label>
-    <label class="mt-3 flex cursor-pointer items-start gap-3 rounded-2xl border border-violet-200 bg-violet-50 p-4 text-violet-950 dark:border-violet-900 dark:bg-violet-950/40 dark:text-violet-100"><input class="mt-1 size-4 accent-violet-600" type="checkbox" role="switch" checked={quickMode} onchange={(event) => updateQuickMode((event.currentTarget as HTMLInputElement).checked)} /><span><span class="block text-sm font-extrabold">Quick Mode Export</span><span class="muted mt-1 block text-xs">Download, thumbnail, compress, dan upload otomatis ke ModeCepat/tahun.</span></span></label>
-    {#if isNumericChatRef(chatRef)}<label class="mt-3 flex cursor-pointer items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-100"><input class="mt-1 size-4 accent-amber-600" type="checkbox" role="switch" bind:checked={saveNumericSource} /><span><span class="block text-sm font-extrabold">Simpan source numeric</span><span class="muted mt-1 block text-xs">Default mati agar ID sekali pakai tidak memenuhi daftar source. Aktifkan jika Last ID ingin disimpan.</span></span></label>{/if}
-    {#if labels.length}<div class="mt-3 flex flex-wrap gap-2">{#each labels as item}<button class="rounded-full border border-violet-200 bg-violet-50 px-2.5 py-1 text-xs font-bold text-violet-700 transition hover:-translate-y-0.5 dark:border-violet-900 dark:bg-violet-950 dark:text-violet-200" onclick={() => label = item.label}>{item.label}</button>{/each}</div>{/if}
-    <div class="mt-6 grid gap-3 sm:grid-cols-[1fr_auto]"><button class="button w-full" onclick={submit} disabled={submitting || exportCooldown}><FileDown size={16}/>{submitting ? 'Mengirim...' : exportCooldown ? 'Tunggu sebentar...' : 'Mulai export'}</button><button class="button secondary w-full sm:w-auto" onclick={resetForm} disabled={submitting}>Reset form</button></div>{#if message}<p class="mt-3 rounded-xl bg-rose-50 px-3 py-2 text-sm text-rose-700 dark:bg-rose-950 dark:text-rose-200">{message}</p>{/if}
+<div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.15fr_.85fr]">
+  <section class="card flex min-h-0 flex-col gap-2.5 p-3">
+    <div class="flex shrink-0 items-center gap-2">
+      <div class="grid size-7 shrink-0 place-items-center rounded-lg bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><Plus size={16}/></div>
+      <div>
+        <h2 class="text-sm font-extrabold leading-tight">Export baru</h2>
+        <p class="muted text-[11px]">Start ID dapat dioverride saat diperlukan.</p>
+      </div>
+    </div>
+
+    <div class="grid gap-2 sm:grid-cols-2">
+      <label class="block text-xs font-bold">
+        Pilih source tersimpan
+        <select class="field mt-1 !py-1.5 text-xs" value={selected} onchange={(event) => choose((event.currentTarget as HTMLSelectElement).value)}>
+          <option value="">Source baru...</option>
+          {#each sources as source}
+            <option value={source.chat_ref}>{source.label ? `${source.label} — ` : ''}{source.chat_ref} (berikutnya: {Number(source.last_id) + 1})</option>
+          {/each}
+        </select>
+      </label>
+      <label class="block text-xs font-bold">
+        Referensi chat
+        <input class="field mt-1 !py-1.5 text-xs" value={chatRef} oninput={(event) => updateChatRef((event.currentTarget as HTMLInputElement).value)} placeholder="@iyear · 123456789 · https://t.me/iyear · +1 123456789" />
+      </label>
+      <label class="block text-xs font-bold">
+        Start message ID
+        <input class="field mt-1 !py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-60" type="number" min="1" bind:value={startId} disabled={!overwriteStartId} />
+      </label>
+      <label class="block text-xs font-bold">
+        Label
+        <input class="field mt-1 !py-1.5 text-xs" list="labels" bind:value={label} placeholder="Opsional" />
+        <datalist id="labels">{#each labels as item}<option value={item.label}></option>{/each}</datalist>
+      </label>
+    </div>
+
+    <div class="flex flex-wrap gap-1.5">
+      <label
+        class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] px-2.5 py-1.5 text-xs font-bold"
+        title="Aktifkan hanya untuk export ini. Last ID backend tidak akan diturunkan."
+      >
+        <input class="size-3.5 accent-violet-600" type="checkbox" role="switch" bind:checked={overwriteStartId} />
+        <span>Overwrite Start ID</span>
+      </label>
+      <label
+        class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 px-2.5 py-1.5 text-xs font-bold text-violet-950 dark:border-violet-900 dark:bg-violet-950/40 dark:text-violet-100"
+        title="Download, thumbnail, compress, dan upload otomatis ke ModeCepat/tahun."
+      >
+        <input class="size-3.5 accent-violet-600" type="checkbox" role="switch" checked={quickMode} onchange={(event) => updateQuickMode((event.currentTarget as HTMLInputElement).checked)} />
+        <span>Quick Mode Export</span>
+      </label>
+      {#if isNumericChatRef(chatRef)}
+        <label
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-100"
+          title="Default mati agar ID sekali pakai tidak memenuhi daftar source. Aktifkan jika Last ID ingin disimpan."
+        >
+          <input class="size-3.5 accent-amber-600" type="checkbox" role="switch" bind:checked={saveNumericSource} />
+          <span>Simpan source numeric</span>
+        </label>
+      {/if}
+    </div>
+
+    {#if labels.length}
+      <div class="flex max-h-14 flex-wrap gap-1.5 overflow-y-auto">
+        {#each labels as item}
+          <button type="button" class="rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] font-bold text-violet-700 transition hover:-translate-y-0.5 dark:border-violet-900 dark:bg-violet-950 dark:text-violet-200" onclick={() => label = item.label}>{item.label}</button>
+        {/each}
+      </div>
+    {/if}
+
+    {#if message}
+      <p class="rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{message}</p>
+    {/if}
+
+    <div class="mt-auto grid shrink-0 gap-2 pt-1 sm:grid-cols-[1fr_auto]">
+      <button type="button" class="button !min-h-0 !py-1.5 w-full text-xs" onclick={submit} disabled={submitting || exportCooldown}><FileDown size={15}/>{submitting ? 'Mengirim...' : exportCooldown ? 'Tunggu sebentar...' : 'Mulai export'}</button>
+      <button type="button" class="button secondary !min-h-0 !py-1.5 w-full text-xs sm:w-auto" onclick={resetForm} disabled={submitting}>Reset form</button>
+    </div>
   </section>
 
-  <section class="card overflow-hidden"><div class="flex items-center justify-between border-b border-[var(--line)] px-5 py-4 sm:px-6"><div class="flex items-center gap-3"><div class="grid size-9 place-items-center rounded-xl bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"><ListFilter size={18}/></div><div><h2 class="font-extrabold">Source tersimpan</h2><p class="muted text-sm">Klik source untuk memakai Last ID berikutnya.</p></div></div><span class="badge">{sources.length} source</span></div>
-    <div class="divide-y divide-[var(--line)] px-5 sm:px-6">{#each sources as source}<article class="group flex items-center justify-between gap-3 py-4"><button class="min-w-0 text-left" onclick={() => choose(source.chat_ref)}><b class="block truncate text-sm group-hover:text-violet-700 dark:group-hover:text-violet-300">{source.chat_ref}</b><p class="muted mt-1 text-sm">{source.label || 'Tanpa label'} · Last ID {source.last_id}</p></button><button class="button ghost size-9 !rounded-lg !p-0 text-rose-600 hover:!bg-rose-50 dark:hover:!bg-rose-950" onclick={async () => { await remove(`/sources/${encodeURIComponent(source.chat_ref)}`); await load(); }} aria-label={`Hapus ${source.chat_ref}`}><Trash2 size={16}/></button></article>{:else}<div class="py-14 text-center"><ListFilter class="mx-auto mb-3 text-violet-500" size={28}/><p class="font-bold">Belum ada source.</p><p class="muted mt-1 text-sm">Export yang sukses akan menyimpan source ini.</p></div>{/each}</div>
+  <section class="card flex min-h-0 flex-col overflow-hidden">
+    <div class="flex shrink-0 items-center justify-between border-b border-[var(--line)] px-3 py-2">
+      <div class="flex min-w-0 items-center gap-2">
+        <div class="grid size-7 shrink-0 place-items-center rounded-lg bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"><ListFilter size={15}/></div>
+        <div class="min-w-0">
+          <h2 class="text-sm font-extrabold leading-tight">Source tersimpan</h2>
+          <p class="muted truncate text-[11px]">Klik source untuk memakai Last ID berikutnya.</p>
+        </div>
+      </div>
+      <span class="badge shrink-0">{sources.length} source</span>
+    </div>
+    <div class={`min-h-0 flex-1 divide-y divide-[var(--line)] overflow-y-auto ${hideJobTable ? '' : 'max-h-[340px]'}`}>
+      {#each sources as source}
+        <article class="group flex items-center justify-between gap-2 px-2.5 py-1.5 transition-colors hover:bg-[var(--brand-soft)]/30">
+          <button type="button" class="min-w-0 flex-1 text-left" onclick={() => choose(source.chat_ref)}>
+            <b class="block truncate text-xs group-hover:text-violet-700 dark:group-hover:text-violet-300">{source.chat_ref}</b>
+            <p class="muted truncate text-[11px]">{source.label || 'Tanpa label'} · Last ID {source.last_id}</p>
+          </button>
+          <button type="button" class="button ghost !min-h-0 size-7 shrink-0 !rounded-lg !p-0 text-rose-600 hover:!bg-rose-50 dark:hover:!bg-rose-950" onclick={async () => { await remove(`/sources/${encodeURIComponent(source.chat_ref)}`); await load(); }} aria-label={`Hapus ${source.chat_ref}`}><Trash2 size={14}/></button>
+        </article>
+      {:else}
+        <div class="px-3 py-8 text-center">
+          <ListFilter class="mx-auto mb-2 text-violet-500" size={22}/>
+          <p class="text-xs font-bold">Belum ada source.</p>
+          <p class="muted mt-0.5 text-[11px]">Export yang sukses akan menyimpan source ini.</p>
+        </div>
+      {/each}
+    </div>
   </section>
 </div>
 {:else}
-<section class="card mt-5 p-5 sm:p-6" aria-label="Export Lanjutan">
-  <div class="flex flex-wrap items-center justify-between gap-3">
-    <div class="flex items-center gap-3">
-      <div class="grid size-10 place-items-center rounded-xl bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><CalendarRange size={20}/></div>
-      <div>
-        <h2 class="font-extrabold">Export Lanjutan (Rentang Tanggal &amp; Discussion)</h2>
-        <p class="muted text-sm">Kelompokkan hasil export ke beberapa file JSON terpisah di halaman Downloads tanpa mengubah tampilan Export Standar.</p>
-      </div>
+<section class="card flex min-h-0 flex-1 flex-col gap-2.5 p-3" aria-label="Export Lanjutan">
+  <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
+    <div class="flex items-center gap-2">
+      <div class="grid size-7 shrink-0 place-items-center rounded-lg bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><CalendarRange size={16}/></div>
+      <h2 class="text-sm font-extrabold leading-tight">Export Lanjutan (Rentang Tanggal &amp; Discussion)</h2>
+    </div>
+    <div class="inline-flex flex-wrap gap-1 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-0.5">
+      <button
+        type="button"
+        class={`rounded-lg px-2.5 py-1 text-xs font-bold transition ${advancedMode === 'channel_discussion' ? 'bg-[var(--brand-soft)] text-[var(--brand)] shadow-xs' : 'muted hover:text-[var(--ink)]'}`}
+        title="Ambil daftar post channel pada rentang tanggal, lalu export media dari thread komentar/discussion tiap post (--reply) walaupun bukan anggota grup diskusi."
+        onclick={() => advancedMode = 'channel_discussion'}
+      >
+        Per Post Channel (Discussion)
+      </button>
+      <button
+        type="button"
+        class={`rounded-lg px-2.5 py-1 text-xs font-bold transition ${advancedMode === 'by_date' ? 'bg-[var(--brand-soft)] text-[var(--brand)] shadow-xs' : 'muted hover:text-[var(--ink)]'}`}
+        title="Export chat dalam rentang tanggal tertentu lalu pecah otomatis menjadi 1 file JSON per tanggal (tanggal tanpa media dilewati)."
+        onclick={() => advancedMode = 'by_date'}
+      >
+        Per Tanggal (Split Harian)
+      </button>
     </div>
   </div>
 
-  <div class="mt-5 grid gap-3 sm:grid-cols-2">
-    <button type="button" class={`rounded-2xl border p-4 text-left transition ${advancedMode === 'channel_discussion' ? 'border-[var(--brand)] bg-[var(--brand-soft)]' : 'border-[var(--line)] bg-[var(--surface-soft)]'}`} onclick={() => advancedMode = 'channel_discussion'}>
-      <b class="block text-sm">Per Post Channel (Discussion)</b>
-      <span class="muted mt-1 block text-xs">Ambil daftar post channel pada rentang tanggal, lalu export media dari thread komentar/discussion tiap post (<code>--reply</code>) walaupun bukan anggota grup diskusi.</span>
-    </button>
-    <button type="button" class={`rounded-2xl border p-4 text-left transition ${advancedMode === 'by_date' ? 'border-[var(--brand)] bg-[var(--brand-soft)]' : 'border-[var(--line)] bg-[var(--surface-soft)]'}`} onclick={() => advancedMode = 'by_date'}>
-      <b class="block text-sm">Per Tanggal (Split Harian)</b>
-      <span class="muted mt-1 block text-xs">Export chat dalam rentang tanggal tertentu lalu pecah otomatis menjadi 1 file JSON per tanggal (tanggal tanpa media dilewati).</span>
-    </button>
-  </div>
+  <p class="muted shrink-0 text-[11px]">
+    {#if advancedMode === 'channel_discussion'}
+      Export media dari thread komentar/discussion tiap post channel (<code>--reply</code>) ke file JSON terpisah di halaman Downloads.
+    {:else}
+      Export chat dalam rentang tanggal tertentu lalu pecah otomatis menjadi 1 file JSON per tanggal (tanggal tanpa media dilewati).
+    {/if}
+  </p>
 
-  <div class="mt-5 grid gap-4 sm:grid-cols-2">
-    <label class="block text-sm font-bold">Referensi channel / chat
-      <input class="field mt-2" bind:value={advChatRef} placeholder="3286739983 · @channel · https://t.me/c/3286739983/3552" />
+  <div class="grid gap-2 sm:grid-cols-2">
+    <label class="block text-xs font-bold">
+      Referensi channel / chat
+      <input class="field mt-1 !py-1.5 text-xs" bind:value={advChatRef} placeholder="3286739983 · @channel · https://t.me/c/3286739983/3552" />
     </label>
-    <label class="block text-sm font-bold">Label prefix file JSON (opsional)
-      <input class="field mt-2" list="labels" bind:value={advLabel} placeholder={advancedMode === 'channel_discussion' ? 'Kosong = ambil dari caption post' : 'Media_mantan'} />
+    <label class="block text-xs font-bold">
+      Label prefix file JSON (opsional)
+      <input class="field mt-1 !py-1.5 text-xs" list="labels" bind:value={advLabel} placeholder={advancedMode === 'channel_discussion' ? 'Kosong = ambil dari caption post' : 'Media_mantan'} />
     </label>
     {#if advancedMode === 'channel_discussion'}
-      <label class="block text-sm font-bold sm:col-span-2">ID post channel (opsional)
-        <input class="field mt-2" type="number" min="1" bind:value={advPostId} placeholder="Contoh: 3552 — kosongkan untuk semua post dalam rentang tanggal" />
+      <label class="block text-xs font-bold sm:col-span-2">
+        ID post channel (opsional)
+        <input class="field mt-1 !py-1.5 text-xs" type="number" min="1" bind:value={advPostId} placeholder="Contoh: 3552 — kosongkan untuk semua post dalam rentang tanggal" />
       </label>
     {/if}
-    <label class="block text-sm font-bold">Dari tanggal (opsional)
-      <input class="field mt-2 disabled:cursor-not-allowed disabled:opacity-60" type="date" bind:value={advDateFrom} disabled={advancedMode === 'channel_discussion' && Boolean(String(advPostId ?? '').trim())} />
+    <label class="block text-xs font-bold">
+      Dari tanggal (opsional)
+      <input class="field mt-1 !py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-60" type="date" bind:value={advDateFrom} disabled={advancedMode === 'channel_discussion' && Boolean(String(advPostId ?? '').trim())} />
     </label>
-    <label class="block text-sm font-bold">Sampai tanggal (opsional)
-      <input class="field mt-2 disabled:cursor-not-allowed disabled:opacity-60" type="date" bind:value={advDateTo} disabled={advancedMode === 'channel_discussion' && Boolean(String(advPostId ?? '').trim())} />
+    <label class="block text-xs font-bold">
+      Sampai tanggal (opsional)
+      <input class="field mt-1 !py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-60" type="date" bind:value={advDateTo} disabled={advancedMode === 'channel_discussion' && Boolean(String(advPostId ?? '').trim())} />
     </label>
   </div>
 
   {#if advancedMode === 'channel_discussion'}
-    <label class="mt-4 flex cursor-pointer items-start gap-3 rounded-2xl border border-[var(--line)] bg-[var(--surface-soft)] p-4">
-      <input class="mt-1 size-4 accent-violet-600" type="checkbox" bind:checked={advIncludeChannelMedia} />
-      <span>
-        <span class="block text-sm font-extrabold">Ikutkan foto/media post channel utama</span>
-        <span class="muted mt-1 block text-xs">Default mati (hanya media dari discussion). Jika aktif, foto/media pada post channel utama ikut dibuatkan JSON <code>_post.json</code> terpisah agar tetap aman untuk <code>tdl dl</code>.</span>
-      </span>
+    <label
+      class="inline-flex w-fit cursor-pointer items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] px-2.5 py-1.5 text-xs font-bold"
+      title="Default mati (hanya media dari discussion). Jika aktif, foto/media pada post channel utama ikut dibuatkan JSON _post.json terpisah agar tetap aman untuk tdl dl."
+    >
+      <input class="size-3.5 accent-violet-600" type="checkbox" bind:checked={advIncludeChannelMedia} />
+      <span>Ikutkan foto/media post channel utama</span>
     </label>
   {/if}
 
-  <p class="muted mt-4 rounded-xl border border-dashed border-[var(--line)] px-3.5 py-2.5 text-xs">
-    Contoh nama file JSON di halaman Downloads:
-    <b class="text-[var(--ink)]">
+  <p class="muted truncate rounded-lg border border-dashed border-[var(--line)] px-2.5 py-1.5 text-[11px]">
+    Contoh nama file JSON di Downloads:
+    <b class="font-mono text-[var(--ink)]">
       {#if advancedMode === 'channel_discussion'}
         {#if advLabel.trim()}
           {advLabel.trim()}_{String(advPostId ?? '').trim() || '3552'}_Judul_Caption.json
@@ -327,13 +451,17 @@
     </b>
   </p>
 
-  <div class="mt-5 grid gap-3 sm:grid-cols-[1fr_auto]">
-    <button type="button" class="button w-full" onclick={submitAdvanced} disabled={advSubmitting || !targetWorker || !targetProfile}><FileDown size={16}/>{advSubmitting ? 'Mengirim...' : 'Mulai Export Lanjutan'}</button>
-    <button type="button" class="button secondary w-full sm:w-auto" onclick={resetAdvancedForm} disabled={advSubmitting}>Reset</button>
+  {#if advMessage}
+    <p class="rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{advMessage}</p>
+  {/if}
+
+  <div class="mt-auto grid shrink-0 gap-2 pt-1 sm:grid-cols-[1fr_auto]">
+    <button type="button" class="button !min-h-0 !py-1.5 w-full text-xs" onclick={submitAdvanced} disabled={advSubmitting || !targetWorker || !targetProfile}><FileDown size={15}/>{advSubmitting ? 'Mengirim...' : 'Mulai Export Lanjutan'}</button>
+    <button type="button" class="button secondary !min-h-0 !py-1.5 w-full text-xs sm:w-auto" onclick={resetAdvancedForm} disabled={advSubmitting}>Reset</button>
   </div>
-  {#if advMessage}<p class="mt-3 rounded-xl bg-rose-50 px-3 py-2 text-sm text-rose-700 dark:bg-rose-950 dark:text-rose-200">{advMessage}</p>{/if}
 </section>
 {/if}
 {#if !hideJobTable}
 <JobTable kind="export" title="Riwayat export" retryable={true} />
 {/if}
+</div>

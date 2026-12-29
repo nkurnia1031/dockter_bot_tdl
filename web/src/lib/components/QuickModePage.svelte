@@ -507,40 +507,135 @@
 </div>
 {/if}
 
-<section class={`card ${embedded ? '' : 'mt-6'} p-5 sm:p-6`}>
-  <div class="flex flex-wrap items-center justify-between gap-3"><div class="flex items-center gap-3"><div class="grid size-10 place-items-center rounded-xl bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><Plus size={20}/></div><div><h2 class="font-extrabold">Tambah Quick Mode</h2><p class="muted text-sm">Form ini selalu mengirim job dengan Quick Mode aktif.</p></div></div><span class="badge running">Quick Mode aktif</span></div>
-  <div class="mt-5"><TargetPicker purpose="export" quickMode={true} requiresVerification={false} readinessRuntime="quick_mode" bind:profile={targetProfile} bind:worker={targetWorker} onWorkerChange={onQuickModeWorkerChange}/></div>
-  <section class="mt-4 rounded-2xl border border-[var(--line)] p-4" aria-label="Tujuan rclone Quick Mode">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div><b class="text-sm">Folder tujuan rclone</b><p class="muted mt-1 text-xs">{quickRcloneCreate?'Subfolder baru: ':quickRclonePath?'Folder terpilih: ':'Root terkonfigurasi: '}{quickRclonePath||'root rclone_destination'}</p></div>
-      <button type="button" class="button secondary" onclick={toggleQuickRclonePicker} disabled={!targetWorker}><FolderOpen size={15}/>{quickRclonePickerOpen?'Tutup pemilih':'Pilih folder'}</button>
-    </div>
-    {#if quickModeRcloneReadiness.status !== 'ready'}<p class="muted mt-2 text-xs">Status scan rclone terakhir: {quickModeRcloneReadiness.reason_code || quickModeRcloneReadiness.status}. Browser akan menguji akses worker saat dimuat.</p>{/if}
-    {#if quickRclonePickerOpen}
-      <div class="mt-4 rounded-xl border border-[var(--line)] p-3">
-        <div class="flex flex-wrap items-center gap-1 text-sm"><button type="button" class="button ghost" onclick={()=>loadQuickRcloneFolder('')}>Root</button>{#each quickRcloneBrowserPath.split('/').filter(Boolean) as crumb,index}<ChevronRight size={14}/><button type="button" class="rounded px-2 py-1 font-semibold hover:bg-[var(--brand-soft)]" onclick={()=>loadQuickRcloneFolder(quickRcloneBrowserPath.split('/').filter(Boolean).slice(0,index+1).join('/'))}>{crumb}</button>{/each}</div>
-        <div class="mt-3 flex flex-wrap gap-2"><button type="button" class="button" onclick={()=>chooseQuickRcloneFolder(quickRcloneBrowserPath)}>Gunakan folder ini</button><label class="flex min-w-[220px] flex-1 gap-2"><input class="field" bind:value={quickRcloneNewFolder} placeholder="Nama subfolder baru"/><button type="button" class="button secondary shrink-0" onclick={chooseQuickRcloneNewFolder}>Buat tujuan baru</button></label></div>
-        {#if quickRcloneError}<p class="mt-2 text-sm text-rose-700">{quickRcloneError}</p>{/if}
-        <div class="mt-3 divide-y divide-[var(--line)] rounded-lg border border-[var(--line)]">
-          {#each quickRcloneBrowser.items.filter((entry)=>entry.is_dir) as entry (entry.path)}<div class="flex items-center gap-2 p-2 text-sm"><Folder size={16} class="text-amber-500"/><button type="button" class="min-w-0 flex-1 truncate text-left font-semibold" onclick={()=>loadQuickRcloneFolder(entry.path)}>{entry.name}</button><button type="button" class="button secondary !py-1" onclick={()=>chooseQuickRcloneFolder(entry.path)}>Pilih</button></div>{/each}
-          {#if !quickRcloneBrowser.items.some((entry)=>entry.is_dir)}<p class="muted p-4 text-center text-sm">{quickRcloneLoading?'Memuat folder…':'Tidak ada subfolder di lokasi ini.'}</p>{/if}
-        </div>
+<section class={`card flex flex-col gap-2.5 p-3 ${embedded ? 'h-full min-h-0 flex-1 overflow-hidden' : 'mt-5'}`}>
+  <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
+    <div class="flex items-center gap-2">
+      <div class="grid size-7 shrink-0 place-items-center rounded-lg bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><Plus size={16}/></div>
+      <div class="flex flex-wrap items-baseline gap-x-2">
+        <h2 class="text-sm font-extrabold leading-tight">Tambah Quick Mode</h2>
+        <p class="muted text-[11px]">Form ini selalu mengirim job dengan Quick Mode aktif.</p>
       </div>
-    {/if}
-    <p class="muted mt-2 text-xs">Subfolder baru dibuat saat job mulai. Jika nama tujuan sudah ada, job berhenti sebelum upload.</p>
-  </section>
-  <div class="mt-5 grid gap-4 lg:grid-cols-2">
-    <label class="block text-sm font-bold">Pilih source tersimpan<select class="field mt-2" value={selected} onchange={(event) => choose((event.currentTarget as HTMLSelectElement).value)} disabled={sourceLoading}><option value="">Source baru...</option>{#each sources as source}<option value={source.chat_ref}>{source.label ? `${source.label} — ` : ''}{source.chat_ref} (berikutnya: {Number(source.last_id) + 1})</option>{/each}</select></label>
-    <label class="block text-sm font-bold">Referensi chat<input class="field mt-2" value={chatRef} oninput={(event) => updateChatRef((event.currentTarget as HTMLInputElement).value)} placeholder="@iyear · 123456789 · https://t.me/iyear · +1 123456789" /></label>
-    <label class="block text-sm font-bold lg:col-span-2">URL Telegram manual <span class="muted font-normal">(opsional, mengesampingkan referensi chat)</span><input class="field mt-2" value={url} oninput={(event) => updateUrl((event.currentTarget as HTMLInputElement).value)} placeholder="https://t.me/c/..." /></label>
-    <label class="block text-sm font-bold">Start message ID<input class="field mt-2 disabled:cursor-not-allowed disabled:opacity-60" type="number" min="1" bind:value={startId} disabled={!overwriteStartId}/></label>
-    <label class="block text-sm font-bold">Label<input class="field mt-2" list="quick-mode-labels" bind:value={label} placeholder="Opsional"/><datalist id="quick-mode-labels">{#each labels as item}<option value={item.label}></option>{/each}</datalist></label>
+    </div>
+    <span class="badge running shrink-0">Quick Mode aktif</span>
   </div>
-  <label class="mt-4 flex cursor-pointer items-start gap-3 rounded-2xl border border-[var(--line)] bg-[var(--surface-soft)] p-4"><input class="mt-1 size-4 accent-violet-600" type="checkbox" role="switch" bind:checked={overwriteStartId}/><span><span class="block text-sm font-extrabold">Overwrite Start ID</span><span class="muted mt-1 block text-xs">Gunakan Start ID manual untuk job ini.</span></span></label>
-  {#if isNumeric(chatRef)}<label class="mt-3 flex cursor-pointer items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-100"><input class="mt-1 size-4 accent-amber-600" type="checkbox" role="switch" bind:checked={saveNumericSource}/><span><span class="block text-sm font-extrabold">Simpan source numeric</span><span class="muted mt-1 block text-xs">Simpan Last ID numeric source untuk penggunaan berikutnya.</span></span></label>{/if}
-  {#if labels.length}<div class="mt-3 flex flex-wrap gap-2">{#each labels as item}<button class="rounded-full border border-violet-200 bg-violet-50 px-2.5 py-1 text-xs font-bold text-violet-700 dark:border-violet-900 dark:bg-violet-950 dark:text-violet-200" onclick={() => { label = item.label; clearMessage(); }}>{item.label}</button>{/each}</div>{/if}
-  <div class="mt-5 flex flex-wrap justify-end gap-3"><button class="button secondary" onclick={resetForm} disabled={submitting}>Reset form</button><button class="button" onclick={submit} disabled={submitting || cooldown}>{submitting ? 'Mengirim...' : cooldown ? 'Tunggu sebentar...' : 'Tambah Quick Mode'}<FileDown size={16}/></button></div>
-  {#if message}<p class={`mt-3 rounded-xl px-3 py-2 text-sm ${message.includes('berhasil') ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200' : 'bg-rose-50 text-rose-700 dark:bg-rose-950 dark:text-rose-200'}`}>{message}</p>{/if}
+
+  <div class="shrink-0">
+    <TargetPicker purpose="export" quickMode={true} requiresVerification={false} readinessRuntime="quick_mode" bind:profile={targetProfile} bind:worker={targetWorker} onWorkerChange={onQuickModeWorkerChange}/>
+  </div>
+
+  <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.2fr_.8fr]">
+    <div class="flex min-h-0 flex-col gap-2">
+      <div class="grid gap-2 sm:grid-cols-2">
+        <label class="block text-xs font-bold">
+          Pilih source tersimpan
+          <select class="field mt-1 !py-1.5 text-xs" value={selected} onchange={(event) => choose((event.currentTarget as HTMLSelectElement).value)} disabled={sourceLoading}>
+            <option value="">Source baru...</option>
+            {#each sources as source}
+              <option value={source.chat_ref}>{source.label ? `${source.label} — ` : ''}{source.chat_ref} (berikutnya: {Number(source.last_id) + 1})</option>
+            {/each}
+          </select>
+        </label>
+        <label class="block text-xs font-bold">
+          Referensi chat
+          <input class="field mt-1 !py-1.5 text-xs" value={chatRef} oninput={(event) => updateChatRef((event.currentTarget as HTMLInputElement).value)} placeholder="@iyear · 123456789 · https://t.me/iyear · +1 123456789" />
+        </label>
+        <label class="block text-xs font-bold sm:col-span-2">
+          URL Telegram manual <span class="muted font-normal">(opsional, mengesampingkan referensi chat)</span>
+          <input class="field mt-1 !py-1.5 text-xs" value={url} oninput={(event) => updateUrl((event.currentTarget as HTMLInputElement).value)} placeholder="https://t.me/c/..." />
+        </label>
+        <label class="block text-xs font-bold">
+          Start message ID
+          <input class="field mt-1 !py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-60" type="number" min="1" bind:value={startId} disabled={!overwriteStartId}/>
+        </label>
+        <label class="block text-xs font-bold">
+          Label
+          <input class="field mt-1 !py-1.5 text-xs" list="quick-mode-labels" bind:value={label} placeholder="Opsional"/>
+          <datalist id="quick-mode-labels">{#each labels as item}<option value={item.label}></option>{/each}</datalist>
+        </label>
+      </div>
+
+      <div class="flex flex-wrap gap-1.5">
+        <label
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] px-2.5 py-1.5 text-xs font-bold"
+          title="Gunakan Start ID manual untuk job ini."
+        >
+          <input class="size-3.5 accent-violet-600" type="checkbox" role="switch" bind:checked={overwriteStartId}/>
+          <span>Overwrite Start ID</span>
+        </label>
+        {#if isNumeric(chatRef)}
+          <label
+            class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-100"
+            title="Simpan Last ID numeric source untuk penggunaan berikutnya."
+          >
+            <input class="size-3.5 accent-amber-600" type="checkbox" role="switch" bind:checked={saveNumericSource}/>
+            <span>Simpan source numeric</span>
+          </label>
+        {/if}
+      </div>
+
+      {#if labels.length}
+        <div class="flex max-h-14 flex-wrap gap-1.5 overflow-y-auto">
+          {#each labels as item}
+            <button type="button" class="rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] font-bold text-violet-700 dark:border-violet-900 dark:bg-violet-950 dark:text-violet-200" onclick={() => { label = item.label; clearMessage(); }}>{item.label}</button>
+          {/each}
+        </div>
+      {/if}
+
+      {#if message}
+        <p class={`rounded-lg px-2.5 py-1.5 text-xs ${message.includes('berhasil') ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-200' : 'bg-rose-50 text-rose-700 dark:bg-rose-950 dark:text-rose-200'}`}>{message}</p>
+      {/if}
+
+      <div class="mt-auto flex shrink-0 flex-wrap justify-end gap-2 pt-1">
+        <button type="button" class="button secondary !min-h-0 !py-1.5 text-xs" onclick={resetForm} disabled={submitting}>Reset form</button>
+        <button type="button" class="button !min-h-0 !py-1.5 text-xs" onclick={submit} disabled={submitting || cooldown}>{submitting ? 'Mengirim...' : cooldown ? 'Tunggu sebentar...' : 'Tambah Quick Mode'}<FileDown size={15}/></button>
+      </div>
+    </div>
+
+    <section class="flex min-h-0 flex-col rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/50 p-2.5" aria-label="Tujuan rclone Quick Mode">
+      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
+        <div class="min-w-0 flex-1">
+          <b class="block text-xs">Folder tujuan rclone</b>
+          <p class="muted mt-0.5 break-all text-[11px]">{quickRcloneCreate?'Subfolder baru: ':quickRclonePath?'Folder terpilih: ':'Root terkonfigurasi: '}{quickRclonePath||'root rclone_destination'}</p>
+        </div>
+        <button type="button" class="button secondary !min-h-0 shrink-0 !px-2.5 !py-1 text-xs" onclick={toggleQuickRclonePicker} disabled={!targetWorker}><FolderOpen size={13}/>{quickRclonePickerOpen?'Tutup pemilih':'Pilih folder'}</button>
+      </div>
+      {#if quickModeRcloneReadiness.status !== 'ready'}
+        <p class="muted mt-1.5 shrink-0 text-[11px]">Status scan rclone terakhir: {quickModeRcloneReadiness.reason_code || quickModeRcloneReadiness.status}. Browser akan menguji akses worker saat dimuat.</p>
+      {/if}
+      {#if quickRclonePickerOpen}
+        <div class="mt-2 flex min-h-0 flex-1 flex-col gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--panel)] p-2">
+          <div class="flex shrink-0 flex-wrap items-center gap-0.5 text-xs">
+            <button type="button" class="button ghost !min-h-0 !px-1.5 !py-0.5 text-xs" onclick={()=>loadQuickRcloneFolder('')}>Root</button>
+            {#each quickRcloneBrowserPath.split('/').filter(Boolean) as crumb,index}
+              <ChevronRight size={12}/>
+              <button type="button" class="rounded px-1.5 py-0.5 text-xs font-semibold hover:bg-[var(--brand-soft)]" onclick={()=>loadQuickRcloneFolder(quickRcloneBrowserPath.split('/').filter(Boolean).slice(0,index+1).join('/'))}>{crumb}</button>
+            {/each}
+          </div>
+          <div class="flex shrink-0 flex-col gap-1.5">
+            <button type="button" class="button !min-h-0 w-full !py-1 text-xs" onclick={()=>chooseQuickRcloneFolder(quickRcloneBrowserPath)}>Gunakan folder ini</button>
+            <label class="flex gap-1.5">
+              <input class="field !py-1 text-xs" bind:value={quickRcloneNewFolder} placeholder="Nama subfolder baru"/>
+              <button type="button" class="button secondary !min-h-0 shrink-0 !px-2 !py-1 text-xs" onclick={chooseQuickRcloneNewFolder}>Buat tujuan baru</button>
+            </label>
+          </div>
+          {#if quickRcloneError}<p class="shrink-0 text-xs text-rose-700">{quickRcloneError}</p>{/if}
+          <div class="min-h-0 max-h-56 flex-1 divide-y divide-[var(--line)] overflow-y-auto rounded-lg border border-[var(--line)]">
+            {#each quickRcloneBrowser.items.filter((entry)=>entry.is_dir) as entry (entry.path)}
+              <div class="flex items-center gap-1.5 px-2 py-1.5 text-xs">
+                <Folder size={14} class="shrink-0 text-amber-500"/>
+                <button type="button" class="min-w-0 flex-1 truncate text-left font-semibold" onclick={()=>loadQuickRcloneFolder(entry.path)}>{entry.name}</button>
+                <button type="button" class="button secondary !min-h-0 !px-2 !py-0.5 text-[11px]" onclick={()=>chooseQuickRcloneFolder(entry.path)}>Pilih</button>
+              </div>
+            {/each}
+            {#if !quickRcloneBrowser.items.some((entry)=>entry.is_dir)}
+              <p class="muted p-3 text-center text-xs">{quickRcloneLoading?'Memuat folder…':'Tidak ada subfolder di lokasi ini.'}</p>
+            {/if}
+          </div>
+        </div>
+      {/if}
+      <p class="muted mt-auto shrink-0 pt-2 text-[11px]">Subfolder baru dibuat saat job mulai. Jika nama tujuan sudah ada, job berhenti sebelum upload.</p>
+    </section>
+  </div>
 </section>
 
 {#if !embedded}

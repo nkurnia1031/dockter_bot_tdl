@@ -48,7 +48,10 @@ describe('UtilityPage access controls', () => {
     expect(await screen.findByRole('combobox', { name: 'Worker target' })).toBeTruthy();
     expect(screen.queryByRole('status', { name: 'Kesiapan Utility' })).toBeNull();
     await fireEvent.click(await screen.findByRole('button', { name: 'Pilih' }));
-    const submit = screen.getByRole('button', { name: 'Jalankan utility' }) as HTMLButtonElement;
+    const nextButton = screen.getByRole('button', { name: /Lanjut/ }) as HTMLButtonElement;
+    await waitFor(() => expect(nextButton.disabled).toBe(false));
+    await fireEvent.click(nextButton);
+    const submit = await screen.findByRole('button', { name: 'Jalankan utility' }) as HTMLButtonElement;
     await waitFor(() => expect(submit.disabled).toBe(false));
     await fireEvent.click(submit);
 
@@ -79,7 +82,10 @@ describe('UtilityPage access controls', () => {
     render(UtilityPage);
     expect(screen.queryByRole('status', { name: 'Kesiapan Utility' })).toBeNull();
     await fireEvent.click(await screen.findByRole('button', { name: 'Pilih' }));
-    const submit = screen.getByRole('button', { name: 'Jalankan utility' }) as HTMLButtonElement;
+    const nextButton = screen.getByRole('button', { name: /Lanjut/ }) as HTMLButtonElement;
+    await waitFor(() => expect(nextButton.disabled).toBe(false));
+    await fireEvent.click(nextButton);
+    const submit = await screen.findByRole('button', { name: 'Jalankan utility' }) as HTMLButtonElement;
     await waitFor(() => expect(submit.disabled).toBe(false));
     await fireEvent.click(submit);
     expect(requests.some((url) => url.endsWith('/utility/jobs'))).toBe(true);
@@ -114,7 +120,8 @@ describe('UtilityPage access controls', () => {
     await session.restore();
     render(UtilityPage);
     await fireEvent.click(await screen.findByRole('checkbox', { name: 'Pilih video' }));
-    await fireEvent.change(screen.getByRole('combobox', { name: 'Jenis operasi' }), {
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+    await fireEvent.change(await screen.findByRole('combobox', { name: 'Jenis operasi' }), {
       target: { value: 'video_convert' }
     });
     await fireEvent.change(screen.getByRole('combobox', { name: 'Codec video' }), {
@@ -193,7 +200,8 @@ describe('UtilityPage access controls', () => {
     await session.restore();
     render(UtilityPage);
     await fireEvent.click(await screen.findByRole('checkbox', { name: 'Pilih demo' }));
-    await fireEvent.change(screen.getByRole('combobox', { name: 'Jenis operasi' }), {
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+    await fireEvent.change(await screen.findByRole('combobox', { name: 'Jenis operasi' }), {
       target: { value: 'flatten' }
     });
     await fireEvent.click(screen.getByRole('button', { name: 'Preview Flatten' }));
@@ -246,7 +254,8 @@ describe('UtilityPage access controls', () => {
     await session.restore();
     render(UtilityPage);
     await fireEvent.click(await screen.findByRole('checkbox', { name: 'Pilih videos' }));
-    await fireEvent.change(screen.getByRole('combobox', { name: 'Jenis operasi' }), {
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+    await fireEvent.change(await screen.findByRole('combobox', { name: 'Jenis operasi' }), {
       target: { value: 'video_convert' }
     });
 
@@ -301,8 +310,9 @@ describe('UtilityPage access controls', () => {
     await session.restore();
     render(UtilityPage);
     await fireEvent.click(await screen.findByRole('checkbox', { name: 'Pilih biasa' }));
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
 
-    const moveSizeInput = screen.getByLabelText(/Batas ukuran grup pindah/i) as HTMLInputElement;
+    const moveSizeInput = await screen.findByLabelText(/Batas ukuran grup pindah/i) as HTMLInputElement;
     expect(moveSizeInput.value).toBe('');
 
     // Blank input omits move_size so backend inherits saved default.
@@ -364,7 +374,8 @@ describe('UtilityPage access controls', () => {
     await session.restore();
     render(UtilityPage);
     await fireEvent.click(await screen.findByRole('checkbox', { name: 'Pilih biasa' }));
-    await fireEvent.change(screen.getByRole('combobox', { name: 'Jenis operasi' }), {
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+    await fireEvent.change(await screen.findByRole('combobox', { name: 'Jenis operasi' }), {
       target: { value: 'compress' }
     });
 
@@ -376,7 +387,7 @@ describe('UtilityPage access controls', () => {
     expect(screen.queryByRole('checkbox', { name: /tanpa password|nonaktifkan password/i })).toBeNull();
 
     // Blank inputs omit both overrides so saved defaults apply.
-    await fireEvent.click(await screen.findByRole('button', { name: 'Jalankan utility' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Jalankan utility' }));
     await waitFor(() => expect(submissions).toHaveLength(1));
     expect(submissions[0]).toEqual({
       utility: 'compress',
@@ -418,5 +429,58 @@ describe('UtilityPage access controls', () => {
       worker: 'local',
       password: 'extract-pw'
     });
+  });
+
+  it('transitions between Step 1 and Step 2 and preserves folder selections on back navigation', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true,
+        actor: { telegram_user_id: 42, profile: 'default', worker_route: 'local' },
+        profiles: ['default']
+      }), { status: 200 });
+      if (url.endsWith('/workers')) return new Response(JSON.stringify({ items: [
+        { name: 'local', url: 'http://worker-local', enabled: true }
+      ] }), { status: 200 });
+      if (url.endsWith('/profiles/local')) return readinessResponse();
+      if (url.endsWith('/utility/folders')) return new Response(JSON.stringify({ items: ['/workspace/arsip'] }), { status: 200 });
+      if (url.includes('/utility/tree')) return new Response(JSON.stringify({ path: '/workspace', items: [
+        { name: 'alpha', path: '/workspace/alpha', kind: 'directory', files: 3, directories: 0, has_children: false },
+        { name: 'beta', path: '/workspace/beta', kind: 'directory', files: 1, directories: 0, has_children: false }
+      ] }), { status: 200 });
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    await session.restore();
+    render(UtilityPage);
+
+    const stepsNav = screen.getByTestId('utility-wizard-steps');
+    expect(stepsNav.textContent).toContain('1. Pilih Worker & Folder');
+    expect(stepsNav.textContent).toContain('2. Operasi & Opsi');
+
+    // Step 1 starts with Lanjut disabled until a folder is selected.
+    const nextButton = screen.getByRole('button', { name: /Lanjut/ }) as HTMLButtonElement;
+    expect(nextButton.disabled).toBe(true);
+    expect(screen.queryByRole('combobox', { name: 'Jenis operasi' })).toBeNull();
+
+    // Select a folder from explorer and a saved folder chip.
+    await fireEvent.click(await screen.findByRole('checkbox', { name: 'Pilih alpha' }));
+    await fireEvent.click(await screen.findByRole('button', { name: '/workspace/arsip' }));
+    await waitFor(() => expect(nextButton.disabled).toBe(false));
+    expect(screen.getByText('2 folder dipilih')).toBeTruthy();
+
+    // Advance to Step 2 and verify summary + operations controls.
+    await fireEvent.click(nextButton);
+    expect(await screen.findByRole('combobox', { name: 'Jenis operasi' })).toBeTruthy();
+    expect(screen.getByText('Worker: local')).toBeTruthy();
+    expect(screen.getByText('2 folder dipilih')).toBeTruthy();
+    expect(screen.queryByRole('combobox', { name: 'Worker target' })).toBeNull();
+
+    // Navigate back via Kembali and confirm selections are preserved.
+    await fireEvent.click(screen.getByRole('button', { name: /Kembali/ }));
+    const alphaCheckbox = await screen.findByRole('checkbox', { name: 'Pilih alpha' }) as HTMLInputElement;
+    expect(alphaCheckbox.checked).toBe(true);
+    expect(screen.getByText('2 folder dipilih')).toBeTruthy();
+    expect((screen.getByRole('button', { name: /Lanjut/ }) as HTMLButtonElement).disabled).toBe(false);
   });
 });

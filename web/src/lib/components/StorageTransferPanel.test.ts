@@ -79,9 +79,12 @@ describe('StorageTransferPanel', () => {
 
     render(StorageTransferPanel);
 
-    // Wait for source file to load
+    // Wait for source file to load on Step 1
     const checkbox = await screen.findByLabelText('Pilih sumber Movie.mp4');
     await fireEvent.click(checkbox);
+
+    // Advance to Step 2
+    await fireEvent.click(screen.getByRole('button', { name: 'Lanjut' }));
 
     // Add first destination (gdrive2:/)
     await fireEvent.click(screen.getByRole('button', { name: 'Tambah tujuan ini' }));
@@ -166,6 +169,7 @@ describe('StorageTransferPanel', () => {
 
     render(StorageTransferPanel);
     await fireEvent.click(await screen.findByLabelText('Pilih sumber col'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Lanjut' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Tambah tujuan ini' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Sync' }));
 
@@ -302,7 +306,8 @@ describe('StorageTransferPanel', () => {
     expect(bar.textContent).toContain('12 item sumber dipilih');
     expect(bar.textContent).toContain('12 KiB');
 
-    // Add destination and submit
+    // Advance to Step 2, add destination and submit
+    await fireEvent.click(screen.getByRole('button', { name: 'Lanjut' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Tambah tujuan ini' }));
     await waitFor(() => {
       const previewReq = requests.find((r) => r.url === '/api/v1/storage/transfer/preview' && r.method === 'POST');
@@ -393,7 +398,8 @@ describe('StorageTransferPanel', () => {
     await fireEvent.change(screen.getByLabelText('Urutkan sumber'), { target: { value: 'size_desc' } });
     expect(screen.getByTestId('transfer-source-selection-bar').textContent).toContain('2 item sumber dipilih');
 
-    // Submit and verify both items are included despite active filter
+    // Advance to Step 2, submit and verify both items are included despite active filter
+    await fireEvent.click(screen.getByRole('button', { name: 'Lanjut' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Tambah tujuan ini' }));
     await fireEvent.click(screen.getByRole('button', { name: 'Mulai Copy' }));
 
@@ -531,14 +537,13 @@ describe('StorageTransferPanel', () => {
 
     render(StorageTransferPanel);
 
-    // Destination pane stays single-folder choice (no checkbox for TargetSub)
-    await screen.findByRole('button', { name: 'TargetSub' });
-    expect(screen.queryByLabelText('Pilih sumber TargetSub')).toBeNull();
-    expect(screen.queryByLabelText('Pilih tujuan TargetSub')).toBeNull();
+    // Wait for initial endpoints to hydrate on Step 1
+    await waitFor(() => {
+      expect(requests.some((r) => r.url === '/api/v1/storage/transfer/endpoints')).toBe(true);
+    });
 
     // Switch Source to Workspace
-    const workspaceButtons = screen.getAllByRole('button', { name: 'Workspace' });
-    await fireEvent.click(workspaceButtons[0]);
+    await fireEvent.click(screen.getByRole('button', { name: 'Workspace' }));
 
     await fireEvent.click(await screen.findByLabelText('Pilih sumber known.mp4'));
     await fireEvent.click(screen.getByLabelText('Pilih sumber FolderTanpaUkuran'));
@@ -555,10 +560,7 @@ describe('StorageTransferPanel', () => {
     expect(bar.textContent).toContain('ukuran parsial');
 
     // Switch Source to Telegram Storage (multi-page: 2 folders + 11 files = 13 items)
-    const telegramButtons = screen.getAllByRole('button', { name: 'Telegram' });
-    await fireEvent.click(telegramButtons[0]);
-    expect((screen.getByRole('button', { name: 'Move' }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole('button', { name: 'Sync' }) as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.click(screen.getByRole('button', { name: 'Telegram' }));
 
     await screen.findByLabelText('Pilih sumber AlbumLengkap');
     expect((screen.getByRole('checkbox', { name: 'Pilih sumber AlbumLengkap' }) as HTMLInputElement).disabled).toBe(true);
@@ -570,6 +572,14 @@ describe('StorageTransferPanel', () => {
     expect(bar.getAttribute('data-partial')).toBe('false');
     expect(bar.textContent).toContain('1 item sumber dipilih');
     expect(bar.textContent).toContain('1.0 KiB');
+
+    // Advance to Step 2 and verify Destination stays single-folder and Move/Sync are disabled for Telegram source
+    await fireEvent.click(screen.getByRole('button', { name: 'Lanjut' }));
+    await screen.findByRole('button', { name: 'TargetSub' });
+    expect(screen.queryByLabelText('Pilih sumber TargetSub')).toBeNull();
+    expect(screen.queryByLabelText('Pilih tujuan TargetSub')).toBeNull();
+    expect((screen.getByRole('button', { name: 'Move' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Sync' }) as HTMLButtonElement).disabled).toBe(true);
 
     // Submit and verify the exact Telegram message ID is preserved.
     await fireEvent.click(screen.getByRole('button', { name: 'Tambah tujuan ini' }));
@@ -585,5 +595,67 @@ describe('StorageTransferPanel', () => {
     expect(payload.items[0].item_id).toBe(100);
     expect(payload.items[0].message_id).toBe(900);
     expect(payload.items[0].size_known).toBe(true);
+  });
+
+  it('preserves source selections when navigating back and forth between Step 1 and Step 2', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/storage/transfer/endpoints') {
+        return new Response(JSON.stringify({
+          remotes: [
+            { name: 'gdrive1', type: 'drive' },
+            { name: 'gdrive2', type: 'drive' },
+          ],
+          workers: ['bot.utama.naufix.space'],
+          default_worker: 'bot.utama.naufix.space',
+          telegram: { configured: false, label: 'Telegram Storage' },
+        }), { status: 200 });
+      }
+      if (url.startsWith('/api/v1/storage/rclone/browser?')) {
+        if (url.includes('remote=gdrive1')) {
+          return new Response(JSON.stringify({
+            items: [
+              { name: 'a.mp4', path: 'a.mp4', is_dir: false, size: 1024 },
+              { name: 'b.mp4', path: 'b.mp4', is_dir: false, size: 2048 },
+            ],
+            total: 2,
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    render(StorageTransferPanel);
+
+    const stepBar = screen.getByTestId('transfer-wizard-steps');
+    expect(stepBar.textContent).toContain('1. Pilih Sumber');
+    expect(stepBar.textContent).toContain('2. Tujuan & Mode Transfer');
+
+    const nextBtn = screen.getByRole('button', { name: 'Lanjut' }) as HTMLButtonElement;
+    const step2Pill = screen.getByRole('button', { name: /2\. Tujuan & Mode Transfer/ }) as HTMLButtonElement;
+    expect(nextBtn.disabled).toBe(true);
+    expect(step2Pill.disabled).toBe(true);
+
+    await fireEvent.click(await screen.findByLabelText('Pilih sumber a.mp4'));
+    await fireEvent.click(screen.getByLabelText('Pilih sumber b.mp4'));
+    expect(nextBtn.disabled).toBe(false);
+    expect(step2Pill.disabled).toBe(false);
+
+    // Go to Step 2 via Lanjut
+    await fireEvent.click(nextBtn);
+    expect(screen.getByTestId('transfer-step2-summary').textContent).toContain('2 item sumber');
+    expect(screen.getByRole('heading', { name: 'Pilih Tujuan' })).toBeTruthy();
+
+    // Go back to Step 1 via Kembali -> selections are preserved
+    await fireEvent.click(screen.getByRole('button', { name: 'Kembali' }));
+    expect(screen.getByTestId('transfer-source-selection-bar').textContent).toContain('2 item sumber dipilih');
+    expect((screen.getByLabelText('Pilih sumber a.mp4') as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText('Pilih sumber b.mp4') as HTMLInputElement).checked).toBe(true);
+
+    // Jump directly to Step 2 via step indicator -> selections still intact
+    await fireEvent.click(screen.getByRole('button', { name: /2\. Tujuan & Mode Transfer/ }));
+    expect(screen.getByTestId('transfer-step2-summary').textContent).toContain('2 item sumber');
+    expect(screen.getByTestId('transfer-step2-summary').textContent).toContain('gdrive1:/');
   });
 });

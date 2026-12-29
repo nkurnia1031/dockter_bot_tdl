@@ -420,13 +420,13 @@
   onblur={selection.stopDragSelect}
 />
 
-<div class={hideJobTable ? 'flex flex-col gap-2.5' : 'flex flex-col gap-2.5 md:h-[calc(100vh-5.5rem)] md:overflow-hidden'}>
+<div class={hideJobTable ? 'flex h-full min-h-0 flex-1 flex-col gap-2 overflow-hidden' : embedded ? 'flex flex-col gap-2 md:h-[calc(100vh-11rem)] md:overflow-hidden' : 'flex flex-col gap-2 md:h-[calc(100vh-5.5rem)] md:overflow-hidden'}>
   <!-- Compact 1-Row Header & Top-Level Workspace Tabs (PikPak / Rclone Principle) -->
   {#if !hideJobTable}
-  <header class="flex shrink-0 flex-wrap items-center justify-between gap-3">
+  <header class="flex shrink-0 flex-wrap items-center justify-between gap-2">
     {#if !embedded}
-      <div class="flex items-center gap-3">
-        <div class="page-icon !h-10 !w-10"><Boxes size={20} /></div>
+      <div class="flex items-center gap-2.5">
+        <div class="page-icon !h-9 !w-9"><Boxes size={18} /></div>
         <div>
           <p class="eyebrow text-[10px]">DOWNLOAD</p>
           <h1 class="text-xl font-black tracking-tight sm:text-2xl">Download manager</h1>
@@ -437,13 +437,13 @@
     <div
       role="tablist"
       aria-label="Navigasi Download"
-      class="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--panel)] p-1"
+      class="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--panel)] p-0.5"
     >
       <button
         type="button"
         role="tab"
         aria-selected={workspaceTab === 'artifacts'}
-        class={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors sm:text-sm ${
+        class={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-bold transition-colors ${
           workspaceTab === 'artifacts'
             ? 'bg-[var(--brand-soft)] text-[var(--brand)] shadow-sm'
             : 'muted hover:text-[var(--ink)]'
@@ -452,8 +452,8 @@
           workspaceTab = 'artifacts';
         }}
       >
-        <Boxes size={14} />
-        <span>Antrean & Artifact</span>
+        <Boxes size={13} />
+        <span>Antrean &amp; Artifact</span>
         <span class="rounded-full bg-[var(--panel-strong)] px-1.5 py-0.2 text-[11px] font-mono">
           {visible.length}
         </span>
@@ -462,7 +462,7 @@
         type="button"
         role="tab"
         aria-selected={workspaceTab === 'jobs'}
-        class={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors sm:text-sm ${
+        class={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-bold transition-colors ${
           workspaceTab === 'jobs'
             ? 'bg-[var(--brand-soft)] text-[var(--brand)] shadow-sm'
             : 'muted hover:text-[var(--ink)]'
@@ -471,7 +471,7 @@
           workspaceTab = 'jobs';
         }}
       >
-        <Activity size={14} />
+        <Activity size={13} />
         <span>Monitor Job</span>
         {#if activeDownloadJobs.length > 0}
           <span class="rounded-full bg-sky-600 px-1.5 py-0.2 text-[11px] font-bold text-white">
@@ -485,7 +485,7 @@
 
   {#if activeExportJobId}
     <div
-      class="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-500/30 bg-violet-500/10 px-3 py-2 text-xs"
+      class="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-500/30 bg-violet-500/10 px-2.5 py-1.5 text-xs"
       role="status"
       aria-label="Filter hasil Export aktif"
     >
@@ -494,7 +494,7 @@
       </span>
       <button
         type="button"
-        class="button secondary !px-2.5 !py-1 text-xs"
+        class="button secondary !min-h-0 !px-2 !py-0.5 text-[11px]"
         onclick={clearExportJobFilter}
       >
         Hapus filter
@@ -505,7 +505,7 @@
   <!-- Compact 1-Line Active Job Bar when viewing Artifacts -->
   {#if workspaceTab === 'artifacts' && activeDownloadJobs.length > 0}
     <div
-      class="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs"
+      class="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs"
       role="status"
       aria-label="Ringkasan job download aktif"
     >
@@ -523,30 +523,31 @@
       </div>
       <button
         type="button"
-        class="button secondary !px-2.5 !py-1 text-xs"
+        class="button secondary !min-h-0 !px-2 !py-0.5 text-[11px]"
         onclick={() => {
           workspaceTab = 'jobs';
         }}
       >
-        <Activity size={13} /> Buka Monitor Job
+        <Activity size={12} /> Buka Monitor Job
       </button>
     </div>
   {/if}
 
   {#if message}
-    <p class="shrink-0 rounded-xl bg-[var(--brand-soft)] px-3 py-2 text-xs sm:text-sm">{message}</p>
+    <p class="shrink-0 rounded-xl bg-[var(--brand-soft)] px-2.5 py-1.5 text-xs">{message}</p>
   {/if}
 
   <!-- TAB 1: Antrean & Artifact (Viewport-Locked Internal Scroll) -->
   {#if workspaceTab === 'artifacts'}
     <section class="card flex min-h-0 flex-1 flex-col overflow-hidden" aria-label="Antrean dan katalog artifact">
       <!-- Compact Toolbar + 1-Row Filter -->
-      <div class="shrink-0 border-b border-[var(--line)] p-3 sm:px-4">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex max-w-full gap-1 overflow-x-auto rounded-xl bg-[var(--brand-soft)] p-1">
+      <div class="shrink-0 border-b border-[var(--line)] px-2.5 py-2 sm:px-3">
+        <div class="flex flex-wrap items-center justify-between gap-1.5">
+          <div class="flex max-w-full gap-0.5 overflow-x-auto rounded-lg bg-[var(--brand-soft)] p-0.5">
             {#each tabs as tab}
               <button
-                class={`rounded-lg px-2.5 py-1.5 text-xs font-bold sm:text-sm ${
+                type="button"
+                class={`rounded-md px-2 py-1 text-xs font-bold ${
                   activeTab === tab.key ? 'bg-[var(--panel-strong)] shadow-sm' : 'muted'
                 }`}
                 onclick={() => {
@@ -562,49 +563,53 @@
             {/each}
           </div>
 
-          <div class="flex flex-wrap gap-1.5">
+          <div class="flex flex-wrap gap-1">
             <button
-              class="button secondary !px-2.5 !py-1.5 text-xs"
+              type="button"
+              class="button secondary !min-h-0 !px-2 !py-1 text-[11px]"
               onclick={refreshCatalog}
               disabled={catalogRefreshing || pending || syncing}
               aria-label="Refresh katalog unduhan"
             >
-              <RefreshCw class={catalogRefreshing ? 'animate-spin' : ''} size={14} /> Refresh katalog
+              <RefreshCw class={catalogRefreshing ? 'animate-spin' : ''} size={13} /> Refresh katalog
             </button>
             <button
-              class="button secondary !px-2.5 !py-1.5 text-xs"
+              type="button"
+              class="button secondary !min-h-0 !px-2 !py-1 text-[11px]"
               onclick={reconcile}
               disabled={pending}
             >
-              <RefreshCw class={syncing ? 'animate-spin' : ''} size={14} /> Reconcile global
+              <RefreshCw class={syncing ? 'animate-spin' : ''} size={13} /> Reconcile global
             </button>
             {#if activeTab === 'pending' || activeTab === 'failed'}
               <button
-                class="button secondary !px-2.5 !py-1.5 text-xs"
+                type="button"
+                class="button secondary !min-h-0 !px-2 !py-1 text-[11px]"
                 onclick={clearFailed}
                 disabled={pending || syncing}
               >
-                <Trash2 size={14} /> Clear failed
+                <Trash2 size={13} /> Clear failed
               </button>
               <button
-                class="button secondary !px-2.5 !py-1.5 text-xs"
+                type="button"
+                class="button secondary !min-h-0 !px-2 !py-1 text-[11px]"
                 onclick={startAll}
                 disabled={pending || syncing || !selectable.length}
               >
-                <Play size={14} /> Mulai semua
+                <Play size={13} /> Mulai semua
               </button>
             {/if}
           </div>
         </div>
 
-        <!-- 1-Row Compact Filter Bar + Quick Search + Size + Sort (PikPak Style) -->
-        <div class="mt-2.5 grid gap-2 sm:grid-cols-2 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)_auto_auto_auto_auto_auto]">
-          <label class="text-[11px] font-bold uppercase text-[var(--muted)]">
+        <!-- Compact Responsive Filter Bar + Quick Search + Size + Sort -->
+        <div class="mt-2 grid gap-1.5 sm:grid-cols-2 md:grid-cols-4 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,.95fr)_minmax(0,.95fr)_auto_auto_auto_auto_auto]">
+          <label class="text-[10px] font-bold uppercase text-[var(--muted)]">
             Cari cepat
-            <div class="relative mt-1">
-              <Search size={13} class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
+            <div class="relative mt-0.5">
+              <Search size={12} class="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
               <input
-                class="field !py-1.5 !pl-7 text-xs"
+                class="field !py-1 !pl-6 text-xs"
                 aria-label="Cari cepat artifact"
                 value={selection.query}
                 oninput={(event) => selection.setQuery(event.currentTarget.value)}
@@ -612,28 +617,28 @@
               />
             </div>
           </label>
-          <label class="text-[11px] font-bold uppercase text-[var(--muted)]">
+          <label class="text-[10px] font-bold uppercase text-[var(--muted)]">
             Profile
-            <select class="field mt-1 !py-1.5 text-xs" bind:value={profileFilter} onchange={changeFilter}>
+            <select class="field mt-0.5 !py-1 text-xs" bind:value={profileFilter} onchange={changeFilter}>
               <option value="">Semua profile</option>
               {#each profileOptions as item}
                 <option value={item.name}>{profileOptionLabel(item)}</option>
               {/each}
             </select>
           </label>
-          <label class="text-[11px] font-bold uppercase text-[var(--muted)]">
+          <label class="text-[10px] font-bold uppercase text-[var(--muted)]">
             Worker / VPS
-            <select class="field mt-1 !py-1.5 text-xs" bind:value={workerFilter} onchange={changeFilter}>
+            <select class="field mt-0.5 !py-1 text-xs" bind:value={workerFilter} onchange={changeFilter}>
               <option value="">Semua worker</option>
               {#each workerOptions as value}
                 <option value={value}>{value}</option>
               {/each}
             </select>
           </label>
-          <label class="text-[11px] font-bold uppercase text-[var(--muted)]">
+          <label class="text-[10px] font-bold uppercase text-[var(--muted)]">
             Ukuran
             <select
-              class="field mt-1 !py-1.5 text-xs"
+              class="field mt-0.5 !py-1 text-xs"
               aria-label="Filter ukuran artifact"
               value={selection.sizeFilter}
               onchange={(event) => selection.setSizeFilter(event.currentTarget.value as ExplorerSizeFilter)}
@@ -644,10 +649,10 @@
               <option value="large">&gt; 1 GB</option>
             </select>
           </label>
-          <label class="text-[11px] font-bold uppercase text-[var(--muted)]">
+          <label class="text-[10px] font-bold uppercase text-[var(--muted)]">
             Urutkan
             <select
-              class="field mt-1 !py-1.5 text-xs"
+              class="field mt-0.5 !py-1 text-xs"
               aria-label="Urutkan artifact"
               value={selection.sortMode}
               onchange={(event) => selection.setSortMode(event.currentTarget.value as ExplorerSortMode)}
@@ -662,7 +667,7 @@
           </label>
           <button
             type="button"
-            class={`button secondary self-end !px-2.5 !py-1.5 text-xs ${
+            class={`button secondary !min-h-0 self-end !px-2 !py-1 text-[11px] ${
               advancedFiltersOpen || hasAdvancedFilterValues ? 'border-[var(--brand)] text-[var(--brand)]' : ''
             }`}
             onclick={() => {
@@ -670,43 +675,44 @@
             }}
             aria-expanded={advancedFiltersOpen}
           >
-            <SlidersHorizontal size={14} />
+            <SlidersHorizontal size={13} />
             <span>Filter lanjutan{hasAdvancedFilterValues ? ' ●' : ''}</span>
           </button>
           <button
             type="button"
-            class={`button secondary self-end !px-2.5 !py-1.5 text-xs ${
+            class={`button secondary !min-h-0 self-end !px-2 !py-1 text-[11px] ${
               selection.allPageSelected ? 'border-[var(--brand)] text-[var(--brand)]' : ''
             }`}
             onclick={selection.toggleSelectCurrentPage}
             disabled={pending || syncing || !selection.pageSelectableEntries.length}
           >
-            <CheckSquare size={14} /> {selection.allPageSelected ? 'Batal halaman ini' : `Pilih halaman ini (${selection.pageSelectableEntries.length})`}
+            <CheckSquare size={13} /> {selection.allPageSelected ? 'Batal halaman ini' : `Pilih halaman ini (${selection.pageSelectableEntries.length})`}
           </button>
           <button
-            class="button secondary self-end !px-2.5 !py-1.5 text-xs"
+            type="button"
+            class="button secondary !min-h-0 self-end !px-2 !py-1 text-[11px]"
             onclick={selection.toggleSelectAllMatching}
             disabled={pending || syncing || !selectable.length}
           >
-            <CheckSquare size={14} /> {selection.allVisibleSelected ? 'Clear selection' : 'Select all'}
+            <CheckSquare size={13} /> {selection.allVisibleSelected ? 'Clear selection' : 'Select all'}
           </button>
         </div>
 
         {#if advancedFiltersOpen}
-          <div class="mt-2 grid gap-2 border-t border-[var(--line)] pt-2 sm:grid-cols-2">
-            <label class="text-[11px] font-bold uppercase text-[var(--muted)]">
+          <div class="mt-1.5 grid gap-1.5 border-t border-[var(--line)] pt-1.5 sm:grid-cols-2">
+            <label class="text-[10px] font-bold uppercase text-[var(--muted)]">
               Label
               <input
-                class="field mt-1 !py-1.5 text-xs"
+                class="field mt-0.5 !py-1 text-xs"
                 bind:value={labelFilter}
                 onchange={changeFilter}
                 placeholder="Cari label"
               />
             </label>
-            <label class="text-[11px] font-bold uppercase text-[var(--muted)]">
+            <label class="text-[10px] font-bold uppercase text-[var(--muted)]">
               Referensi chat
               <input
-                class="field mt-1 !py-1.5 text-xs"
+                class="field mt-0.5 !py-1 text-xs"
                 bind:value={chatRefFilter}
                 onchange={changeFilter}
                 placeholder="@username, link, ID, atau telepon"
@@ -728,29 +734,31 @@
         onclear={selection.clearSelection}
       >
         {#snippet actions()}
-          <button class="button !px-3 !py-1.5 text-xs" onclick={() => start(selection.selectedIds)} disabled={pending || syncing}>
-            <Download size={14} /> Mulai terpilih
+          <button type="button" class="button !min-h-0 !px-2.5 !py-1 text-xs" onclick={() => start(selection.selectedIds)} disabled={pending || syncing}>
+            <Download size={13} /> Mulai terpilih
           </button>
           <button
-            class="button secondary !px-3 !py-1.5 text-xs"
+            type="button"
+            class="button secondary !min-h-0 !px-2.5 !py-1 text-xs"
             onclick={() => start(selection.selectedIds, 'next')}
             disabled={pending || syncing}
           >
-            <FastForward size={14} /> Berikutnya
+            <FastForward size={13} /> Berikutnya
           </button>
           <button
-            class="button danger !px-3 !py-1.5 text-xs"
+            type="button"
+            class="button danger !min-h-0 !px-2.5 !py-1 text-xs"
             onclick={() => (confirm = 'delete')}
             disabled={pending || syncing}
           >
-            <Trash2 size={14} /> Hapus terpilih
+            <Trash2 size={13} /> Hapus terpilih
           </button>
         {/snippet}
       </ExplorerSelectionBar>
 
       <!-- Internal Viewport-Locked Unified Responsive List (1-Row Grid >= md, Compact 2-Line < md) -->
       <div class={`min-h-0 flex-1 overflow-y-auto ${selection.dragging ? 'select-none' : ''}`}>
-        <div class="sticky top-0 z-10 hidden border-b border-[var(--line)] bg-[var(--panel-strong)] px-3 py-2 text-[11px] font-bold uppercase text-[var(--muted)] md:grid md:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] md:items-center md:gap-2">
+        <div class="sticky top-0 z-10 hidden border-b border-[var(--line)] bg-[var(--panel-strong)] px-2.5 py-1.5 text-[10px] font-bold uppercase text-[var(--muted)] md:grid md:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] md:items-center md:gap-2">
           <button
             type="button"
             class={`inline-flex h-4 w-4 items-center justify-center rounded border text-[10px] font-bold transition-colors ${
@@ -767,7 +775,7 @@
           </button>
           <span>Artifact</span>
           <span>Origin</span>
-          <span>Media & Ukuran</span>
+          <span>Media &amp; Ukuran</span>
           <span>Status</span>
           <span class="text-right">Aksi</span>
         </div>
@@ -776,7 +784,7 @@
           {#each paginated as item (item.id)}
             {@const isSelected = selection.isSelected(item.id)}
             <li
-              class={`px-3 py-2 text-xs transition-colors md:grid md:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] md:items-center md:gap-2 ${
+              class={`px-2.5 py-1.5 text-xs transition-colors md:grid md:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] md:items-center md:gap-2 ${
                 isSelected ? 'bg-violet-500/12' : 'hover:bg-[var(--brand-soft)]/35'
               } ${isArtifactSelectable(item) ? 'cursor-pointer' : ''}`}
               data-testid="downloads-artifact-row"
@@ -805,7 +813,7 @@
               </div>
 
               <!-- Origin + Media + Status + Action (compact row 2 on narrow, cols 3-6 on desktop) -->
-              <div class="mt-1.5 flex flex-wrap items-center justify-between gap-2 pl-6 md:contents">
+              <div class="mt-1 flex flex-wrap items-center justify-between gap-2 pl-6 md:contents">
                 <div class="flex min-w-0 items-center gap-1.5 md:block">
                   <span class="badge !text-[10px]">{item.profile || '-'}</span>
                   <div class="muted truncate text-[10px] md:mt-0.5" title={item.worker || 'local'}>
@@ -835,11 +843,12 @@
 
                 <div class="flex justify-end gap-1">
                   {#if activeTab === 'archived'}
-                    <button class="button secondary !px-2 !py-1 text-[11px]" onclick={() => restore(item)}>
+                    <button type="button" class="button secondary !min-h-0 !px-2 !py-0.5 text-[11px]" onclick={() => restore(item)}>
                       <RotateCcw size={12} /> Restore
                     </button>
                     <button
-                      class="button danger !px-2 !py-1 text-[11px]"
+                      type="button"
+                      class="button danger !min-h-0 !px-2 !py-0.5 text-[11px]"
                       onclick={() => {
                         selection.setSelectedIds([item.id]);
                         confirm = 'purge';
@@ -848,12 +857,13 @@
                       <Trash2 size={12} /> Purge
                     </button>
                   {:else if activeTab === 'history' && item.status === 'downloaded'}
-                    <button class="button secondary !px-2 !py-1 text-[11px]" onclick={() => archive(item)}>
+                    <button type="button" class="button secondary !min-h-0 !px-2 !py-0.5 text-[11px]" onclick={() => archive(item)}>
                       <Archive size={12} /> Archive
                     </button>
                   {:else if ['pending', 'failed'].includes(item.status) && Boolean(item.available ?? true)}
                     <button
-                      class="button secondary !px-2.5 !py-1 text-[11px]"
+                      type="button"
+                      class="button secondary !min-h-0 !px-2 !py-0.5 text-[11px]"
                       onclick={() => start([item.id])}
                       disabled={pending || syncing}
                     >
@@ -866,9 +876,9 @@
               </div>
             </li>
           {:else}
-            <li class="py-12 text-center">
+            <li class="py-10 text-center">
               <History class="mx-auto mb-2 text-violet-400" />
-              <b>
+              <b class="text-xs">
                 {activeExportJobId
                   ? `Tidak ada artifact yang cocok untuk Export #${activeExportJobId.slice(0, 8)} pada status ini.`
                   : 'Tidak ada artifact pada tab ini.'}
@@ -881,7 +891,7 @@
       <!-- Pinned Pagination Footer (Always visible without page scroll) -->
       {#if visible.length > 0}
         <footer
-          class="shrink-0 border-t border-[var(--line)] bg-[var(--panel-strong)] px-3 py-2"
+          class="shrink-0 border-t border-[var(--line)] bg-[var(--panel-strong)] px-2.5 py-1.5"
           aria-label="Navigasi halaman artifact"
         >
           <ExplorerPagination

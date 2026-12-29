@@ -1166,4 +1166,46 @@ describe('Storage file manager', () => {
     ]);
     expect(sources.some((s) => s.path === 'ambiguous.bin')).toBe(false);
   }, 15000);
+
+  it('hides Konfigurasi Rclone tab, public links, readiness scan grid, and JobTable when embedded', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const url = new URL(String(input), 'https://ui.test');
+      if (url.pathname.endsWith('/auth/browser/session')) return new Response(JSON.stringify({
+        authenticated: true, profiles: ['default'], actor: { telegram_user_id: 1, profile: 'default', worker_route: 'local' },
+      }), { status: 200 });
+      if (url.pathname.endsWith('/workers')) return new Response(JSON.stringify({
+        items: [{ name: 'local', url: 'http://worker', enabled: true }],
+      }), { status: 200 });
+      if (url.pathname.endsWith('/profiles/local')) return new Response(JSON.stringify({
+        profiles: [{ name: 'default', workers: ['local'] }],
+        runtime_readiness: { checked_at: 'now', workers: [], cells: [] },
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/browser')) return new Response(JSON.stringify({
+        current_folder: null, breadcrumbs: [], folders: [], items: [], total_folders: 0, total_items: 0,
+      }), { status: 200 });
+      if (url.pathname.endsWith('/storage/folders/tree')) return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      if (url.pathname.endsWith('/storage/transfer/endpoints')) return new Response(JSON.stringify({
+        remotes: [{ name: 'gdrive1', type: 'drive' }],
+        workers: ['local'],
+        default_worker: 'local',
+        telegram: { configured: true, label: 'Telegram Storage' },
+      }), { status: 200 });
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }));
+
+    await restoreFullSession();
+    render(StoragePage, { embedded: true });
+
+    expect(screen.getByRole('tab', { name: 'Telegram' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: 'Rclone' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: 'Transfer' })).toBeTruthy();
+    expect(screen.queryByRole('tab', { name: 'Konfigurasi Rclone' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Link unduhan publik' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Kesiapan Storage' })).toBeNull();
+    expect(screen.queryByText('Aktivitas Storage Telegram')).toBeNull();
+
+    // Switching to Transfer tab in embedded mode renders the 2-step transfer wizard
+    await fireEvent.click(screen.getByRole('tab', { name: 'Transfer' }));
+    expect(await screen.findByTestId('transfer-wizard-steps')).toBeTruthy();
+  }, 15000);
 });

@@ -62,6 +62,12 @@
     capability_unavailable: 'Capability worker belum dapat diperiksa',
   } as Record<string, string>)[code] || code;
 
+  function formatWorkerScan(option: TtsWorker): string {
+    return option.profiles?.length
+      ? option.profiles.map((profile) => `${profile.profile}: ${profile.status === 'ready' ? 'siap' : workerReason(profile.reason_code)}`).join(' · ')
+      : 'belum dipindai';
+  }
+
   async function loadWorkers() {
     workersLoading = true;
     try {
@@ -179,92 +185,109 @@
   </header>
 {/if}
 
-<section class={`card ${embedded ? '' : 'mt-6'} grid gap-5 p-4 sm:p-6 lg:grid-cols-[1fr_1.15fr]`}>
-  <div>
-    <div class="flex flex-wrap items-center gap-2">
-      <h2 class="text-lg font-extrabold">Chat tujuan MP3</h2>
-      <span class={`badge ${chatConfigured ? 'succeeded' : ''}`}>{chatConfigured ? 'ID tersimpan' : 'Belum diatur'}</span>
+<div class={`${embedded ? '' : 'mt-5'} grid min-h-0 flex-1 gap-3 md:grid-cols-[1.35fr_.65fr]`}>
+  <section class="card flex min-h-0 flex-col gap-2 p-3" aria-labelledby="tts-create-title">
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <h2 id="tts-create-title" class="text-sm font-extrabold">Buat audio</h2>
+      <span class="muted text-[11px]">Maks. 100.000 karakter · monitor hanya judul, progres &amp; status</span>
     </div>
-    <p class="muted mt-1 text-sm">ID chat hanya untuk pengiriman TTS. Nilai tersimpan tidak ditampilkan kembali.</p>
-    <div class="mt-4 flex flex-wrap gap-2">
-      <label class="min-w-56 flex-1 text-sm font-semibold">ID chat Telegram
-        <input class="field mt-1.5" bind:value={chatDraft} autocomplete="off" placeholder="-100123456789 · @iyear · https://t.me/iyear" />
-      </label>
-      <button class="button self-end" onclick={() => saveChatId()} disabled={chatSaving || !chatDraft.trim()}>{chatSaving ? 'Menyimpan...' : 'Simpan ID chat'}</button>
-      {#if chatConfigured}<button class="button secondary self-end" onclick={() => saveChatId(true)} disabled={chatSaving}>Hapus</button>{/if}
-    </div>
-    {#if chatError}<p role="alert" class="mt-2 text-sm text-rose-600">{chatError}</p>{/if}
-    {#if chatMessage}<p role="status" class="mt-2 text-sm text-emerald-700 dark:text-emerald-300">{chatMessage}</p>{/if}
-    <p class="muted mt-2 text-xs">Terima ID numeric, username, link publik t.me, dan nomor telepon internasional. Pengiriman job menguji jalur TDL yang dipakai.</p>
-  </div>
-  <div>
-    <div class="flex items-center justify-between gap-3">
-      <h2 class="text-lg font-extrabold">Worker TTS</h2>
-      <button class="button secondary !px-3 !py-2" onclick={refreshWorkers} disabled={workersLoading || workersRefreshing}>
-        <RefreshCw size={15}/>{workersRefreshing ? 'Memuat...' : 'Muat ulang status'}
-      </button>
-    </div>
-    <p class="muted mt-1 text-sm">Hasil scan hanya informasi. Job dapat dicoba pada worker aktif; hasil command TDL dan TTS memperbarui status.</p>
-    {#if workersLoading}
-      <p class="muted mt-3 text-sm">Memeriksa worker...</p>
-    {:else}
-      {#if workers.length === 0}<p class="muted mt-3 text-sm">Belum ada worker terdaftar.</p>{/if}
-      {#if workers.length > 0 && activeWorkers.length === 0}<p class="mt-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-100">Belum ada worker aktif untuk menerima job TTS.</p>{/if}
-      <div class="mt-3 space-y-2">
-        {#each workers as option}
-          <div class="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3 py-2 text-sm">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="font-bold">{option.name}</span>
-              <span class={option.ready ? 'text-emerald-600' : 'text-amber-600'}>{workerReason(option.reason_code)}</span>
-            </div>
-            <p class="muted mt-1 text-xs">Hasil scan terakhir (informasi): {option.profiles?.length ? option.profiles.map((profile) => `${profile.profile}: ${profile.status === 'ready' ? 'siap' : workerReason(profile.reason_code)}`).join(' · ') : 'belum dipindai'}</p>
-          </div>
-        {/each}
-      </div>
-      <a class="muted mt-2 inline-block text-xs underline" href="/api/v1/diagnostics/tts/logs?limit=100" target="_blank" rel="noreferrer">Buka log diagnosis JSON</a>
-    {/if}
-  </div>
-</section>
 
-<section class="card mt-5 p-4 sm:p-6">
-  <div class="mb-5">
-    <h2 class="text-lg font-extrabold">Buat audio</h2>
-    <p class="muted mt-1 text-sm">Teks maksimal 100.000 karakter. Monitor hanya menampilkan judul, jumlah karakter, progress, dan status.</p>
-  </div>
-  <form class="grid gap-4" onsubmit={submit}>
-    {#if activeWorkers.length > 0 && !workersLoading}
-      <label class="grid gap-1.5 text-sm font-semibold">Worker untuk job ini
-        <select class="field" bind:value={worker}>
-          <option value="">{workerSelectionRequired ? 'Pilih worker untuk job ini' : 'Otomatis — antrean terpendek'}</option>
-          {#each activeWorkers as option}<option value={option.name}>{option.name} · {option.queued_jobs} job dalam antrean</option>{/each}
-        </select>
-      </label>
-    {/if}
-    <label class="grid gap-1.5 text-sm font-semibold">
-      Judul audio
-      <input class="field" bind:value={title} maxlength="200" autocomplete="off" placeholder="Contoh: Bab 1 — Awal Perjalanan" required />
-    </label>
-    <label class="grid gap-1.5 text-sm font-semibold">
-      Teks
-      <textarea class="field min-h-48 resize-y leading-6" bind:value={text} maxlength={maxChars} placeholder="Tempel teks novel di sini..." required></textarea>
-      <span class="muted text-right text-xs">{text.length.toLocaleString('id-ID')} / {maxChars.toLocaleString('id-ID')} karakter</span>
-    </label>
-    {#if error}<p role="alert" class="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200">{error}</p>{/if}
-    {#if notice}<p role="status" class="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-200">{notice}</p>{/if}
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <p class="muted text-xs">Pause berlaku setelah batch aktif selesai. Resume melanjutkan dari checkpoint.</p>
-      <button class="button primary" type="submit" disabled={submitting || workersLoading || activeWorkers.length === 0 || (workerSelectionRequired && !worker) || !title.trim() || !text.trim() || text.length > maxChars}>
-        <Volume2 size={16}/>{submitting ? 'Mengirim...' : 'Buat job TTS'}
-      </button>
+    <form class="flex min-h-0 flex-1 flex-col gap-2" onsubmit={submit}>
+      <div class={`grid gap-2 ${activeWorkers.length > 0 && !workersLoading ? 'sm:grid-cols-2' : ''}`}>
+        {#if activeWorkers.length > 0 && !workersLoading}
+          <label class="grid gap-1 text-xs font-semibold">Worker untuk job ini
+            <select class="field !px-2.5 !py-1.5 text-sm" bind:value={worker}>
+              <option value="">{workerSelectionRequired ? 'Pilih worker untuk job ini' : 'Otomatis — antrean terpendek'}</option>
+              {#each activeWorkers as option}<option value={option.name}>{option.name} · {option.queued_jobs} job dalam antrean</option>{/each}
+            </select>
+          </label>
+        {/if}
+        <label class="grid gap-1 text-xs font-semibold">
+          Judul audio
+          <input class="field !px-2.5 !py-1.5 text-sm" bind:value={title} maxlength="200" autocomplete="off" placeholder="Contoh: Bab 1 — Awal Perjalanan" required />
+        </label>
+      </div>
+
+      <div class="flex min-h-0 flex-1 flex-col gap-1">
+        <div class="flex items-baseline justify-between gap-2">
+          <label for="tts-text" class="text-xs font-semibold">Teks</label>
+          <span class="muted text-[11px]">{text.length.toLocaleString('id-ID')} / {maxChars.toLocaleString('id-ID')} karakter</span>
+        </div>
+        <textarea
+          id="tts-text"
+          class="field min-h-[140px] flex-1 resize-none !px-2.5 !py-2 text-sm leading-5"
+          bind:value={text}
+          maxlength={maxChars}
+          placeholder="Tempel teks novel di sini..."
+          required
+        ></textarea>
+      </div>
+
+      {#if error}<p role="alert" class="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200">{error}</p>{/if}
+      {#if notice}<p role="status" class="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-200">{notice}</p>{/if}
+
+      <div class="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2">
+        <p class="muted text-[11px]">Pause berlaku setelah batch aktif selesai. Resume melanjutkan dari checkpoint.</p>
+        <button class="button primary !min-h-0 !px-3 !py-1.5 text-xs" type="submit" disabled={submitting || workersLoading || activeWorkers.length === 0 || (workerSelectionRequired && !worker) || !title.trim() || !text.trim() || text.length > maxChars}>
+          <Volume2 size={14}/>{submitting ? 'Mengirim...' : 'Buat job TTS'}
+        </button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card flex min-h-0 flex-col gap-2.5 p-3" aria-label="Pengaturan & Worker TTS">
+    <div class="shrink-0 border-b border-[var(--line)] pb-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-1.5">
+        <h2 class="text-sm font-extrabold">Chat tujuan MP3</h2>
+        <span class={`badge ${chatConfigured ? 'succeeded' : ''}`}>{chatConfigured ? 'ID tersimpan' : 'Belum diatur'}</span>
+      </div>
+      <p class="muted mt-0.5 text-[11px]">Khusus pengiriman TTS. Nilai tersimpan tidak ditampilkan kembali.</p>
+      <div class="mt-2 flex flex-wrap items-end gap-1.5">
+        <label class="min-w-0 flex-1 text-xs font-semibold">ID chat Telegram
+          <input class="field mt-1 !px-2.5 !py-1.5 text-xs" bind:value={chatDraft} autocomplete="off" placeholder="-100123456789 · @iyear · https://t.me/iyear" />
+        </label>
+        <div class="flex shrink-0 gap-1.5">
+          <button class="button !min-h-0 !px-2.5 !py-1.5 text-xs" onclick={() => saveChatId()} disabled={chatSaving || !chatDraft.trim()}>{chatSaving ? 'Menyimpan...' : 'Simpan ID chat'}</button>
+          {#if chatConfigured}<button class="button secondary !min-h-0 !px-2.5 !py-1.5 text-xs" onclick={() => saveChatId(true)} disabled={chatSaving}>Hapus</button>{/if}
+        </div>
+      </div>
+      {#if chatError}<p role="alert" class="mt-1.5 text-xs text-rose-600">{chatError}</p>{/if}
+      {#if chatMessage}<p role="status" class="mt-1.5 text-xs text-emerald-700 dark:text-emerald-300">{chatMessage}</p>{/if}
+      <p class="muted mt-1 text-[11px]">ID numeric, username, link publik t.me, atau nomor telepon internasional.</p>
     </div>
-  </form>
-</section>
+
+    <div class="flex min-h-0 flex-1 flex-col">
+      <div class="flex shrink-0 items-center justify-between gap-2">
+        <h2 class="text-sm font-extrabold">Worker TTS</h2>
+        <button class="button secondary !min-h-0 !px-2.5 !py-1 text-xs" onclick={refreshWorkers} disabled={workersLoading || workersRefreshing}>
+          <RefreshCw size={13} class={workersRefreshing ? 'animate-spin' : ''}/>{workersRefreshing ? 'Memuat...' : 'Muat ulang status'}
+        </button>
+      </div>
+      <p class="muted mt-0.5 shrink-0 text-[11px]">Hasil scan hanya informasi; hasil command TDL &amp; TTS memperbarui status.</p>
+      {#if workersLoading}
+        <p class="muted mt-2 text-xs">Memeriksa worker...</p>
+      {:else}
+        {#if workers.length === 0}<p class="muted mt-2 text-xs">Belum ada worker terdaftar.</p>{/if}
+        {#if workers.length > 0 && activeWorkers.length === 0}<p class="mt-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-100">Belum ada worker aktif untuk menerima job TTS.</p>{/if}
+        {#if workers.length > 0}
+          <div class="mt-2 min-h-0 max-h-56 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
+            {#each workers as option (option.name)}
+              <div class="rounded-lg border border-[var(--line)] bg-[var(--panel)] px-2.5 py-1.5 text-xs">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="truncate font-bold">{option.name}</span>
+                  <span class={`shrink-0 text-[11px] font-medium ${option.ready ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>{workerReason(option.reason_code)}</span>
+                </div>
+                <p class="muted mt-0.5 truncate text-[11px]" title={`Hasil scan terakhir (informasi): ${formatWorkerScan(option)}`}>Hasil scan terakhir (informasi): {formatWorkerScan(option)}</p>
+              </div>
+            {/each}
+          </div>
+        {/if}
+        <a class="muted mt-2 inline-block shrink-0 text-[11px] underline" href="/api/v1/diagnostics/tts/logs?limit=100" target="_blank" rel="noreferrer">Buka log diagnosis JSON</a>
+      {/if}
+    </div>
+  </section>
+</div>
 
 {#if !embedded}
   <JobTable kind="tts" title="Antrean dan riwayat TTS" retryable={true} />
 {/if}
-
-<style>
-  .field { width: 100%; border: 1px solid var(--line); border-radius: .8rem; background: var(--panel-strong); padding: .75rem .85rem; color: var(--ink); outline: none; }
-  .field:focus { border-color: var(--brand); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 16%, transparent); }
-</style>

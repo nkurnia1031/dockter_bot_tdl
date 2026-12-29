@@ -14,13 +14,17 @@
     type TransferBrowserItem,
     type TransferEndpointKind,
   } from '$lib/storage-transfer-utils';
-  import { ArrowRight, ArrowUp, File, Folder, Plus, RefreshCw, Send, Trash2 } from '@lucide/svelte';
+  import { ArrowLeft, ArrowRight, ArrowUp, File, Folder, Plus, RefreshCw, Send, Trash2 } from '@lucide/svelte';
 
   let {
+    embedded = false,
     onJobSubmitted,
   }: {
+    embedded?: boolean;
     onJobSubmitted?: (info?: { message?: string }) => void;
   } = $props();
+
+  let wizardStep = $state<1 | 2>(1);
 
   const SOURCE_PAGE_SIZE = 10;
   const SOURCE_PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
@@ -580,51 +584,100 @@
   onblur={sourceSelection.stopDragSelect}
 />
 
-<section class="space-y-4">
-  <div class="grid gap-4 lg:grid-cols-2">
-    <!-- Source Explorer -->
-    <div class="card flex min-w-0 flex-col gap-3 p-4">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <h2 class="text-base font-extrabold">Sumber</h2>
-        <div class="inline-flex rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] p-0.5 text-xs">
-          <button type="button" class={`rounded-md px-2.5 py-1 font-bold ${srcKind === 'rclone' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => switchSrcKind('rclone')}>Cloud</button>
-          <button type="button" class={`rounded-md px-2.5 py-1 font-bold ${srcKind === 'workspace' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => switchSrcKind('workspace')}>Workspace</button>
-          <button type="button" class={`rounded-md px-2.5 py-1 font-bold ${srcKind === 'telegram' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => switchSrcKind('telegram')}>Telegram</button>
-        </div>
-      </div>
+<section
+  class={`flex flex-col gap-2.5 ${
+    embedded
+      ? 'min-h-0 flex-1 overflow-hidden'
+      : 'md:h-[calc(100dvh-16rem)] md:min-h-[360px] md:overflow-hidden'
+  }`}
+>
+  <!-- Compact Wizard Step Indicator -->
+  <div
+    data-testid="transfer-wizard-steps"
+    class="flex shrink-0 flex-wrap items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--panel)] px-2.5 py-1.5 text-xs"
+  >
+    <button
+      type="button"
+      aria-current={wizardStep === 1 ? 'step' : undefined}
+      class={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-bold transition-colors ${
+        wizardStep === 1
+          ? 'bg-[var(--brand-soft)] text-[var(--brand)]'
+          : 'muted hover:text-[var(--ink)]'
+      }`}
+      onclick={() => { wizardStep = 1; }}
+    >
+      <span>1. Pilih Sumber</span>
+      {#if selectedSourceItems.length > 0}
+        <span class="rounded-full bg-[var(--brand)]/15 px-1.5 py-0.5 text-[10px] font-extrabold text-[var(--brand)]">
+          {selectedSourceItems.length}
+        </span>
+      {/if}
+    </button>
+    <ArrowRight size={13} class="muted shrink-0" />
+    <button
+      type="button"
+      aria-current={wizardStep === 2 ? 'step' : undefined}
+      disabled={selectedSourceItems.length === 0 && wizardStep === 1}
+      class={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+        wizardStep === 2
+          ? 'bg-[var(--brand-soft)] text-[var(--brand)]'
+          : 'muted hover:text-[var(--ink)]'
+      }`}
+      onclick={() => {
+        if (selectedSourceItems.length > 0) wizardStep = 2;
+      }}
+    >
+      <span>2. Tujuan & Mode Transfer</span>
+    </button>
+  </div>
 
-      <div class="flex flex-wrap items-center gap-2">
+  {#if wizardStep === 1}
+    <!-- Step 1: Pilih Sumber -->
+    <div class="card flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-3">
+      <!-- Compact top bar -->
+      <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+        <h2 class="mr-1 text-sm font-extrabold">Sumber</h2>
+        <div class="inline-flex rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] p-0.5 text-xs">
+          <button type="button" class={`rounded-md px-2 py-1 font-bold ${srcKind === 'rclone' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => switchSrcKind('rclone')}>Rclone</button>
+          <button type="button" class={`rounded-md px-2 py-1 font-bold ${srcKind === 'workspace' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => switchSrcKind('workspace')}>Workspace</button>
+          <button type="button" class={`rounded-md px-2 py-1 font-bold ${srcKind === 'telegram' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => switchSrcKind('telegram')}>Telegram</button>
+        </div>
         {#if srcKind === 'rclone'}
-          <select aria-label="Remote sumber" class="field flex-1 text-xs" bind:value={srcRemote} onchange={() => { srcPath = ''; void loadSourcePane({ clearQuery: true }); }}>
+          <select aria-label="Remote sumber" class="field !min-h-0 min-w-[140px] flex-1 !py-1 text-xs" bind:value={srcRemote} onchange={() => { srcPath = ''; void loadSourcePane({ clearQuery: true }); }}>
             {#each remotes as r (r.name)}
               <option value={r.name}>{r.name} ({rcloneTypeLabel(r.type)})</option>
             {/each}
           </select>
         {:else if srcKind === 'workspace'}
-          <select aria-label="Worker sumber Workspace" class="field flex-1 text-xs" bind:value={srcWorker} onchange={() => { srcPath = '/workspace'; void loadSourcePane({ clearQuery: true }); }}>
+          <select aria-label="Worker sumber Workspace" class="field !min-h-0 min-w-[140px] flex-1 !py-1 text-xs" bind:value={srcWorker} onchange={() => { srcPath = '/workspace'; void loadSourcePane({ clearQuery: true }); }}>
             {#each workers as w (w)}
               <option value={w}>{w}</option>
             {/each}
           </select>
         {:else}
-          <span class="muted flex-1 text-xs">Telegram Storage {telegramConfigured ? '(siap)' : '(belum diatur)'}</span>
+          <span class="muted min-w-[140px] flex-1 truncate text-xs">Telegram Storage {telegramConfigured ? '(siap)' : '(belum diatur)'}</span>
         {/if}
-        <button type="button" class="button secondary !px-2.5 !py-1.5 text-xs" onclick={() => navigateUp('src')} title="Naik satu folder"><ArrowUp size={13}/></button>
-        <button type="button" class="button secondary !px-2.5 !py-1.5 text-xs" onclick={() => void loadSourcePane()} disabled={srcLoading} title="Muat ulang sumber"><RefreshCw size={13} class={srcLoading ? 'animate-spin' : ''}/></button>
+        <button type="button" class="button secondary !min-h-0 !px-2 !py-1 text-xs" onclick={() => navigateUp('src')} title="Naik satu folder" aria-label="Naik satu folder sumber"><ArrowUp size={13}/></button>
+        <button type="button" class="button secondary !min-h-0 !px-2 !py-1 text-xs" onclick={() => void loadSourcePane()} disabled={srcLoading} title="Muat ulang sumber" aria-label="Muat ulang sumber"><RefreshCw size={13} class={srcLoading ? 'animate-spin' : ''}/></button>
       </div>
 
-      <p class="muted truncate font-mono text-xs">{currentSourceEndpoint()?.label || '-'}</p>
-
-      <div class="flex flex-wrap items-center gap-2">
+      <!-- Breadcrumbs + compact search / size filter / sort bar -->
+      <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+        <span
+          class="muted max-w-full truncate rounded-md border border-[var(--line)] bg-[var(--surface-soft)] px-2 py-1 font-mono text-[11px] sm:max-w-[220px]"
+          title={currentSourceEndpoint()?.label || '-'}
+        >
+          {currentSourceEndpoint()?.label || '-'}
+        </span>
         <input
-          class="field !w-auto min-w-[140px] flex-1 text-xs"
+          class="field !min-h-0 !w-auto min-w-[130px] flex-1 !py-1 text-xs"
           aria-label="Cari nama di sumber"
           placeholder="Cari nama di folder sumber..."
           value={sourceSelection.query}
           oninput={(event) => sourceSelection.setQuery(event.currentTarget.value)}
         />
         <select
-          class="field !w-32 text-xs"
+          class="field !min-h-0 !w-28 !py-1 text-xs"
           aria-label="Filter ukuran sumber"
           value={sourceSelection.sizeFilter}
           onchange={(event) => sourceSelection.setSizeFilter(event.currentTarget.value as ExplorerSizeFilter)}
@@ -635,7 +688,7 @@
           <option value="large">&gt; 1 GiB</option>
         </select>
         <select
-          class="field !w-36 text-xs"
+          class="field !min-h-0 !w-32 !py-1 text-xs"
           aria-label="Urutkan sumber"
           value={sourceSelection.sortMode}
           onchange={(event) => sourceSelection.setSortMode(event.currentTarget.value as ExplorerSortMode)}
@@ -649,30 +702,34 @@
         </select>
       </div>
 
-      {#if srcError}<p role="alert" class="rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{srcError}</p>{/if}
+      {#if srcError}<p role="alert" class="shrink-0 rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{srcError}</p>{/if}
 
       {#if !srcLoading && sourceSelection.visibleEntries.length > 0}
-        <ExplorerPagination
-          pagination={sourceSelection.pagination}
-          showJumpToPage
-          pageSizeOptions={SOURCE_PAGE_SIZE_OPTIONS}
-          testId="transfer-source-pagination"
-          onpagechange={sourceSelection.setPage}
-          onpagesizechange={sourceSelection.setPageSize}
-        />
-
-        <ExplorerSelectionToolbar
-          pageSelectableCount={sourceSelection.pageSelectableEntries.length}
-          allMatchingCount={sourceSelection.selectableEntries.length}
-          allPageSelected={sourceSelection.allPageSelected}
-          allMatchingSelected={sourceSelection.allVisibleSelected}
-          disabled={srcLoading}
-          ontogglepage={sourceSelection.toggleSelectCurrentPage}
-          ontoggleall={sourceSelection.toggleSelectAllMatching}
-        />
+        <div class="flex shrink-0 flex-wrap items-center justify-between gap-1.5">
+          <ExplorerSelectionToolbar
+            pageSelectableCount={sourceSelection.pageSelectableEntries.length}
+            allMatchingCount={sourceSelection.selectableEntries.length}
+            allPageSelected={sourceSelection.allPageSelected}
+            allMatchingSelected={sourceSelection.allVisibleSelected}
+            disabled={srcLoading}
+            showHint={false}
+            ontogglepage={sourceSelection.toggleSelectCurrentPage}
+            ontoggleall={sourceSelection.toggleSelectAllMatching}
+          />
+          <ExplorerPagination
+            pagination={sourceSelection.pagination}
+            showJumpToPage
+            showNavWhenSinglePage={false}
+            pageSizeOptions={SOURCE_PAGE_SIZE_OPTIONS}
+            testId="transfer-source-pagination"
+            onpagechange={sourceSelection.setPage}
+            onpagesizechange={sourceSelection.setPageSize}
+          />
+        </div>
       {/if}
 
-      <div class="max-h-72 overflow-y-auto rounded-xl border border-[var(--line)]">
+      <!-- Scrollable item list -->
+      <div class={`min-h-0 flex-1 overflow-y-auto rounded-xl border border-[var(--line)] ${embedded ? '' : 'max-h-60 md:max-h-none'}`}>
         {#if srcLoading}
           <p class="muted p-3 text-xs">Memuat sumber…</p>
         {:else if !srcItems.length}
@@ -682,17 +739,17 @@
         {:else}
           <ul
             data-testid="transfer-source-list"
-            class="divide-y divide-[var(--line)]"
-            class:select-none={sourceSelection.dragging}
+            class={`divide-y divide-[var(--line)] ${sourceSelection.dragging ? 'select-none' : ''}`}
           >
             {#each sourcePageItems as item (item.key)}
-              {@const isSelected = sourceSelection.isSelected(item.key)}
               <li
                 data-testid="transfer-source-row"
-                data-selected={isSelected ? 'true' : 'false'}
-                class="flex items-center gap-2 px-3 py-2 text-xs transition-colors {isSelected
-                  ? 'bg-sky-50/75 dark:bg-sky-950/35'
-                  : 'hover:bg-[var(--surface-soft)]'}"
+                data-selected={sourceSelection.isSelected(item.key) ? 'true' : 'false'}
+                class={`flex items-center gap-2 px-3 py-1.5 text-xs transition-colors ${
+                  sourceSelection.isSelected(item.key)
+                    ? 'bg-sky-50/75 dark:bg-sky-950/35'
+                    : 'hover:bg-[var(--surface-soft)]'
+                }`}
                 onpointerdown={(event) => sourceSelection.handleRowPointerDown(item.key, event)}
                 onpointerenter={() => sourceSelection.handleRowPointerEnter(item.key)}
               >
@@ -701,7 +758,7 @@
                   class="shrink-0 cursor-pointer"
                   aria-label={`Pilih sumber ${item.name}`}
                   disabled={!isSourceItemSelectable(item)}
-                  checked={isSelected}
+                  checked={sourceSelection.isSelected(item.key)}
                   onclick={(event) => sourceSelection.handleCheckboxClick(item.key, event)}
                 />
                 {#if item.is_dir}
@@ -719,135 +776,228 @@
       </div>
 
       {#if srcKind === 'telegram'}
-        <p class="muted text-xs">Pilih file saja; folder Telegram belum dapat dipindahkan sebagai satu sumber karena cakupan inventori tidak dapat dibuktikan lengkap.</p>
+        <p class="muted shrink-0 text-[11px]">Pilih file saja; folder Telegram belum dapat dipindahkan sebagai satu sumber karena cakupan inventori tidak dapat dibuktikan lengkap.</p>
       {/if}
 
-      <ExplorerSelectionBar
-        summary={sourceSelection.selectionSummary}
-        itemLabel="item sumber"
-        sticky={false}
-        testId="transfer-source-selection-bar"
-        onclear={sourceSelection.clearSelection}
-      />
-      {#if sourceSelection.selectedCount === 0}
-        <p class="muted text-xs">0 item sumber dipilih</p>
-      {/if}
-    </div>
-
-    <!-- Destination Explorer -->
-    <div class="card flex min-w-0 flex-col gap-3 p-4">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <h2 class="text-base font-extrabold">Tujuan</h2>
-        <div class="inline-flex rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] p-0.5 text-xs">
-          <button type="button" class={`rounded-md px-2.5 py-1 font-bold ${dstKind === 'rclone' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => switchDstKind('rclone')}>Cloud</button>
-          <button type="button" class={`rounded-md px-2.5 py-1 font-bold ${dstKind === 'workspace' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => switchDstKind('workspace')}>Workspace</button>
-          <button type="button" class={`rounded-md px-2.5 py-1 font-bold ${dstKind === 'telegram' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => switchDstKind('telegram')}>Telegram</button>
+      <!-- Pinned wizard footer -->
+      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2">
+        <div class="min-w-0 flex-1">
+          <ExplorerSelectionBar
+            summary={sourceSelection.selectionSummary}
+            itemLabel="item sumber"
+            sticky={false}
+            testId="transfer-source-selection-bar"
+            onclear={sourceSelection.clearSelection}
+          />
+          {#if sourceSelection.selectedCount === 0}
+            <p class="muted text-xs">0 item sumber dipilih</p>
+          {/if}
         </div>
-      </div>
-
-      <div class="flex flex-wrap items-center gap-2">
-        {#if dstKind === 'rclone'}
-          <select aria-label="Remote tujuan" class="field flex-1 text-xs" bind:value={dstRemote} onchange={() => { dstPath = ''; void loadDestPane(); }}>
-            {#each remotes as r (r.name)}
-              <option value={r.name}>{r.name} ({rcloneTypeLabel(r.type)})</option>
-            {/each}
-          </select>
-        {:else if dstKind === 'workspace'}
-          <select aria-label="Worker tujuan Workspace" class="field flex-1 text-xs" bind:value={dstWorker} onchange={() => { dstPath = '/workspace'; void loadDestPane(); }}>
-            {#each workers as w (w)}
-              <option value={w}>{w}</option>
-            {/each}
-          </select>
-        {:else}
-          <span class="muted flex-1 text-xs">Telegram Storage {telegramConfigured ? '(siap)' : '(belum diatur)'}</span>
-        {/if}
-        <button type="button" class="button secondary !px-2.5 !py-1.5 text-xs" onclick={() => navigateUp('dst')} title="Naik satu folder"><ArrowUp size={13}/></button>
-        <button type="button" class="button secondary !px-2.5 !py-1.5 text-xs" onclick={() => void loadDestPane()} disabled={dstLoading} title="Muat ulang tujuan"><RefreshCw size={13} class={dstLoading ? 'animate-spin' : ''}/></button>
-      </div>
-
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <p class="muted min-w-0 flex-1 truncate font-mono text-xs">{currentDestinationEndpoint()?.label || '-'}</p>
-        <button type="button" class="button !px-2.5 !py-1 text-xs" onclick={addCurrentDestination} disabled={!currentDestinationEndpoint()}>
-          <Plus size={13}/>Tambah tujuan ini
+        <button
+          type="button"
+          class="button primary !min-h-0 shrink-0 !px-3.5 !py-1.5 text-xs"
+          disabled={selectedSourceItems.length === 0}
+          onclick={() => { wizardStep = 2; }}
+        >
+          <span>Lanjut</span><ArrowRight size={14}/>
         </button>
       </div>
+    </div>
+  {:else}
+    <!-- Step 2: Tujuan & Mode Transfer -->
+    <div class="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
+      <!-- Compact source selection summary strip -->
+      <div
+        data-testid="transfer-step2-summary"
+        class="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] px-3 py-1.5 text-xs"
+      >
+        <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+          <span class="font-bold">
+            {sourceSelection.selectionSummary.count} item sumber{#if sourceSelection.selectionSummary.sizeLabel}{' · '}{sourceSelection.selectionSummary.sizeLabel}{/if}
+          </span>
+          <span class="muted">dari</span>
+          <span class="truncate font-mono text-[11px] font-semibold">{currentSourceEndpoint()?.label || '-'}</span>
+        </div>
+        <span class="muted shrink-0 text-[11px] font-bold uppercase">{srcKind}</span>
+      </div>
 
-      {#if dstError}<p role="alert" class="rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{dstError}</p>{/if}
+      <!-- Compact 2-column grid -->
+      <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.05fr_.95fr]">
+        <!-- Left: Pilih Tujuan -->
+        <div class="card flex min-h-0 flex-col gap-2 overflow-hidden p-3">
+          <div class="flex shrink-0 flex-wrap items-center justify-between gap-1.5">
+            <h2 class="text-sm font-extrabold">Pilih Tujuan</h2>
+            <div class="inline-flex rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] p-0.5 text-xs">
+              <button type="button" class={`rounded-md px-2 py-1 font-bold ${dstKind === 'rclone' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => switchDstKind('rclone')}>Rclone</button>
+              <button type="button" class={`rounded-md px-2 py-1 font-bold ${dstKind === 'workspace' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => switchDstKind('workspace')}>Workspace</button>
+              <button type="button" class={`rounded-md px-2 py-1 font-bold ${dstKind === 'telegram' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => switchDstKind('telegram')}>Telegram</button>
+            </div>
+          </div>
 
-      <div class="max-h-40 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)]">
-        {#if dstLoading}
-          <p class="muted p-3 text-xs">Memuat folder tujuan…</p>
-        {:else if !dstItems.filter((i) => i.is_dir).length}
-          <p class="muted p-3 text-xs">Tidak ada subfolder.</p>
-        {:else}
-          {#each dstItems.filter((i) => i.is_dir) as item (item.key)}
-            <button type="button" class="flex w-full items-center gap-2 px-3 py-2 text-left text-xs hover:bg-[var(--surface-soft)]" onclick={() => openFolder('dst', item)}>
-              <Folder size={14} class="shrink-0 text-amber-500"/>
-              <span class="min-w-0 flex-1 truncate font-semibold">{item.name}</span>
+          <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+            {#if dstKind === 'rclone'}
+              <select aria-label="Remote tujuan" class="field !min-h-0 flex-1 !py-1 text-xs" bind:value={dstRemote} onchange={() => { dstPath = ''; void loadDestPane(); }}>
+                {#each remotes as r (r.name)}
+                  <option value={r.name}>{r.name} ({rcloneTypeLabel(r.type)})</option>
+                {/each}
+              </select>
+            {:else if dstKind === 'workspace'}
+              <select aria-label="Worker tujuan Workspace" class="field !min-h-0 flex-1 !py-1 text-xs" bind:value={dstWorker} onchange={() => { dstPath = '/workspace'; void loadDestPane(); }}>
+                {#each workers as w (w)}
+                  <option value={w}>{w}</option>
+                {/each}
+              </select>
+            {:else}
+              <span class="muted flex-1 text-xs">Telegram Storage {telegramConfigured ? '(siap)' : '(belum diatur)'}</span>
+            {/if}
+            <button type="button" class="button secondary !min-h-0 !px-2 !py-1 text-xs" onclick={() => navigateUp('dst')} title="Naik satu folder" aria-label="Naik satu folder tujuan"><ArrowUp size={13}/></button>
+            <button type="button" class="button secondary !min-h-0 !px-2 !py-1 text-xs" onclick={() => void loadDestPane()} disabled={dstLoading} title="Muat ulang tujuan" aria-label="Muat ulang tujuan"><RefreshCw size={13} class={dstLoading ? 'animate-spin' : ''}/></button>
+          </div>
+
+          <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
+            <p class="muted min-w-0 flex-1 truncate font-mono text-[11px]">{currentDestinationEndpoint()?.label || '-'}</p>
+            <button type="button" class="button !min-h-0 shrink-0 !px-2.5 !py-1 text-xs" onclick={addCurrentDestination} disabled={!currentDestinationEndpoint()}>
+              <Plus size={13}/>Tambah tujuan ini
             </button>
-          {/each}
-        {/if}
-      </div>
+          </div>
 
-      <div class="space-y-1.5">
-        <p class="text-xs font-bold">Daftar tujuan ({destinations.length})</p>
-        {#if !destinations.length}
-          <p class="muted text-xs">Belum ada tujuan ditambahkan.</p>
-        {:else}
-          <ul class="space-y-1">
-            {#each destinations as dest, idx (`${dest.kind}:${dest.label}`)}
-              <li class="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] px-2.5 py-1.5 text-xs">
-                <span class="min-w-0 flex-1 truncate font-mono">{dest.label}</span>
-                <button type="button" class="button secondary !px-2 !py-0.5 text-xs text-rose-600" aria-label={`Hapus tujuan ${dest.label}`} onclick={() => removeDestination(idx)}>
-                  <Trash2 size={12}/>
+          {#if dstError}<p role="alert" class="shrink-0 rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{dstError}</p>{/if}
+
+          <div class="min-h-0 max-h-48 flex-1 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)]">
+            {#if dstLoading}
+              <p class="muted p-3 text-xs">Memuat folder tujuan…</p>
+            {:else if !dstItems.filter((i) => i.is_dir).length}
+              <p class="muted p-3 text-xs">Tidak ada subfolder.</p>
+            {:else}
+              {#each dstItems.filter((i) => i.is_dir) as item (item.key)}
+                <button type="button" class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-[var(--surface-soft)]" onclick={() => openFolder('dst', item)}>
+                  <Folder size={14} class="shrink-0 text-amber-500"/>
+                  <span class="min-w-0 flex-1 truncate font-semibold">{item.name}</span>
                 </button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
-    </div>
-  </div>
+              {/each}
+            {/if}
+          </div>
+        </div>
 
-  <!-- Transfer Options & Route Preview -->
-  <div class="card space-y-3 p-4">
-    <div class="flex flex-wrap items-end gap-3">
-      <div class="space-y-1">
-        <span class="block text-xs font-bold">Mode transfer</span>
-        <div class="inline-flex rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] p-0.5 text-xs">
-          <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'copy' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => { mode = 'copy'; syncConfirmed = false; preview = null; }}>Copy</button>
-          <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'move' ? 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'muted'}`} disabled={srcKind === 'telegram'} title={srcKind === 'telegram' ? 'Telegram sebagai sumber hanya mendukung Copy.' : undefined} onclick={() => { mode = 'move'; syncConfirmed = false; preview = null; }}>Move</button>
-          <button type="button" class={`rounded-md px-3 py-1.5 font-bold ${mode === 'sync' ? 'bg-rose-100 text-rose-900 dark:bg-rose-950 dark:text-rose-200' : 'muted'}`} disabled={srcKind === 'telegram'} title={srcKind === 'telegram' ? 'Telegram sebagai sumber hanya mendukung Copy.' : undefined} onclick={() => { mode = 'sync'; syncConfirmed = false; preview = null; }}>Sync</button>
+        <!-- Right: Daftar Tujuan, Mode & Pratinjau -->
+        <div class="card flex min-h-0 flex-col gap-2 overflow-y-auto p-3">
+          <div class="shrink-0 space-y-1">
+            <p class="text-xs font-extrabold">Daftar tujuan ({destinations.length})</p>
+            {#if !destinations.length}
+              <p class="muted rounded-lg border border-dashed border-[var(--line)] px-2.5 py-2 text-xs">Belum ada tujuan ditambahkan.</p>
+            {:else}
+              <ul class="max-h-24 space-y-1 overflow-y-auto">
+                {#each destinations as dest, idx (`${dest.kind}:${dest.label}`)}
+                  <li class="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] px-2.5 py-1 text-xs">
+                    <span class="min-w-0 flex-1 truncate font-mono">{dest.label}</span>
+                    <button type="button" class="button secondary !min-h-0 !px-1.5 !py-0.5 text-xs text-rose-600" aria-label={`Hapus tujuan ${dest.label}`} onclick={() => removeDestination(idx)}>
+                      <Trash2 size={12}/>
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+
+          <div class="grid shrink-0 items-end gap-2 sm:grid-cols-2">
+            <div class="space-y-1">
+              <span class="block text-xs font-bold">Mode transfer</span>
+              <div class="inline-flex w-full rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] p-0.5 text-xs">
+                <button type="button" class={`flex-1 rounded-md px-2 py-1 font-bold ${mode === 'copy' ? 'bg-[var(--brand-soft)] text-[var(--brand)]' : 'muted'}`} onclick={() => { mode = 'copy'; syncConfirmed = false; preview = null; }}>Copy</button>
+                <button type="button" class={`flex-1 rounded-md px-2 py-1 font-bold ${mode === 'move' ? 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'muted'}`} disabled={srcKind === 'telegram'} title={srcKind === 'telegram' ? 'Telegram sebagai sumber hanya mendukung Copy.' : undefined} onclick={() => { mode = 'move'; syncConfirmed = false; preview = null; }}>Move</button>
+                <button type="button" class={`flex-1 rounded-md px-2 py-1 font-bold ${mode === 'sync' ? 'bg-rose-100 text-rose-900 dark:bg-rose-950 dark:text-rose-200' : 'muted'}`} disabled={srcKind === 'telegram'} title={srcKind === 'telegram' ? 'Telegram sebagai sumber hanya mendukung Copy.' : undefined} onclick={() => { mode = 'sync'; syncConfirmed = false; preview = null; }}>Sync</button>
+              </div>
+            </div>
+
+            <label class="space-y-1 text-xs font-bold">
+              <span class="block truncate">Worker relay {pinnedWorkspaceWorker ? '(terkunci ke pemilik Workspace)' : ''}</span>
+              <select
+                aria-label="Worker relay transfer"
+                class="field !min-h-0 !py-1 text-xs"
+                value={pinnedWorkspaceWorker || relayWorker}
+                disabled={Boolean(pinnedWorkspaceWorker) || endpointsLoading}
+                onchange={(e) => { relayWorker = (e.currentTarget as HTMLSelectElement).value; preview = null; }}
+              >
+                {#each workers as w (w)}
+                  <option value={w}>{w}{w === defaultWorker ? ' (utama)' : ''}</option>
+                {/each}
+              </select>
+            </label>
+          </div>
+
+          <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              class="button secondary !min-h-0 !px-2.5 !py-1 text-xs"
+              disabled={previewLoading || !selectedSourceItems.length || !destinations.length}
+              onclick={() => void runPreview()}
+            >
+              <ArrowRight size={13}/>{previewLoading ? 'Memeriksa rute…' : 'Pratinjau rute'}
+            </button>
+            {#if preview?.routes?.length}
+              <span class="muted truncate text-[11px]">Worker eksekusi: <b>{preview.worker}</b>{preview.worker_pinned ? ' (pinned)' : ''}</span>
+            {/if}
+          </div>
+
+          {#if srcKind === 'telegram'}
+            <p class="shrink-0 rounded-lg border border-sky-300 bg-sky-50 px-2.5 py-1.5 text-[11px] text-sky-900 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-200">
+              Telegram sebagai sumber hanya mendukung Copy file satu per satu. Folder tidak dapat dipilih karena TDL belum membuktikan inventori lengkap; Move dan Sync juga tidak tersedia.
+            </p>
+          {:else if mode === 'move'}
+            <p class="shrink-0 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
+              Mode Move menyalin ke semua tujuan terlebih dahulu, lalu menghapus sumber per file hanya setelah semua tujuan selesai (atau cocok duplikat ukuran sama).
+            </p>
+          {:else if mode === 'sync'}
+            <div class="shrink-0 space-y-1.5 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-900 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-200">
+              <p>
+                Mode Sync menyalin file baru, menimpa file yang ukurannya berbeda, dan <b>menghapus file ekstra</b> di dalam folder tujuan rclone/Workspace yang tidak ada di sumber hanya setelah seluruh salinan ke tujuan tersebut sukses. Untuk tujuan Telegram, hanya menyalin file yang belum ada tanpa menghapus pesan Telegram.
+              </p>
+              <label class="flex cursor-pointer items-center gap-2 font-semibold">
+                <input type="checkbox" bind:checked={syncConfirmed} />
+                <span>Saya paham Sync dapat menimpa file beda ukuran dan menghapus file ekstra di folder tujuan.</span>
+              </label>
+            </div>
+          {/if}
+
+          {#if previewError}<p role="alert" class="shrink-0 rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{previewError}</p>{/if}
+          {#if submitError}<p role="alert" class="shrink-0 rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{submitError}</p>{/if}
+          {#if submitNotice}<p role="status" class="shrink-0 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-xs text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">{submitNotice}</p>{/if}
+
+          {#if preview?.routes?.length}
+            <div class="max-h-28 space-y-1.5 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-2" data-testid="transfer-route-preview">
+              <div class="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                <b>Pratinjau Rute ({preview.mode.toUpperCase()})</b>
+              </div>
+              <div class="space-y-1">
+                {#each preview.routes as route (route.destination_id)}
+                  <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--panel-strong)] px-2.5 py-1.5 text-xs">
+                    <div class="min-w-0 flex-1">
+                      <p class="truncate font-mono text-[11px] font-semibold">{route.destination.label}</p>
+                      <p class="muted text-[11px]">{route.note}</p>
+                    </div>
+                    <span class={`badge shrink-0 ${route.method === 'provider_side' ? 'succeeded' : 'running'}`}>
+                      {route.method === 'provider_side' ? 'Langsung di provider' : `Relay: ${route.relay_worker}`}
+                    </span>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/if}
         </div>
       </div>
 
-      <label class="min-w-[14rem] flex-1 space-y-1 text-xs font-bold">
-        <span>Worker relay {pinnedWorkspaceWorker ? '(terkunci ke pemilik Workspace)' : ''}</span>
-        <select
-          aria-label="Worker relay transfer"
-          class="field text-xs"
-          value={pinnedWorkspaceWorker || relayWorker}
-          disabled={Boolean(pinnedWorkspaceWorker) || endpointsLoading}
-          onchange={(e) => { relayWorker = (e.currentTarget as HTMLSelectElement).value; preview = null; }}
-        >
-          {#each workers as w (w)}
-            <option value={w}>{w}{w === defaultWorker ? ' (utama)' : ''}</option>
-          {/each}
-        </select>
-      </label>
-
-      <div class="flex flex-wrap items-center gap-2">
+      <!-- Pinned wizard footer -->
+      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2">
         <button
           type="button"
-          class="button secondary text-xs"
-          disabled={previewLoading || !selectedSourceItems.length || !destinations.length}
-          onclick={() => void runPreview()}
+          class="button secondary !min-h-0 !px-3 !py-1.5 text-xs"
+          onclick={() => { wizardStep = 1; }}
         >
-          <ArrowRight size={14}/>{previewLoading ? 'Memeriksa rute…' : 'Pratinjau rute'}
+          <ArrowLeft size={14}/><span>Kembali</span>
         </button>
         <button
           type="button"
-          class="button primary text-xs"
+          class="button primary !min-h-0 !px-3.5 !py-1.5 text-xs"
           disabled={submitting || !selectedSourceItems.length || !destinations.length || (mode === 'sync' && !syncConfirmed)}
           onclick={() => void submitTransfer()}
         >
@@ -855,51 +1005,5 @@
         </button>
       </div>
     </div>
-
-    {#if srcKind === 'telegram'}
-      <p class="rounded-lg border border-sky-300 bg-sky-50 px-3 py-2 text-xs text-sky-900 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-200">
-        Telegram sebagai sumber hanya mendukung Copy file satu per satu. Folder tidak dapat dipilih karena TDL belum membuktikan inventori lengkap; Move dan Sync juga tidak tersedia.
-      </p>
-    {:else if mode === 'move'}
-      <p class="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
-        Mode Move menyalin ke semua tujuan terlebih dahulu, lalu menghapus sumber per file hanya setelah semua tujuan selesai (atau cocok duplikat ukuran sama).
-      </p>
-    {:else if mode === 'sync'}
-      <div class="space-y-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2.5 text-xs text-rose-900 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-200">
-        <p>
-          Mode Sync menyalin file baru, menimpa file yang ukurannya berbeda, dan <b>menghapus file ekstra</b> di dalam folder tujuan rclone/Workspace yang tidak ada di sumber hanya setelah seluruh salinan ke tujuan tersebut sukses. Untuk tujuan Telegram, hanya menyalin file yang belum ada tanpa menghapus pesan Telegram.
-        </p>
-        <label class="flex cursor-pointer items-center gap-2 font-semibold">
-          <input type="checkbox" bind:checked={syncConfirmed} />
-          <span>Saya paham Sync dapat menimpa file beda ukuran dan menghapus file ekstra di folder tujuan.</span>
-        </label>
-      </div>
-    {/if}
-
-    {#if previewError}<p role="alert" class="rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{previewError}</p>{/if}
-    {#if submitError}<p role="alert" class="rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{submitError}</p>{/if}
-    {#if submitNotice}<p role="status" class="rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">{submitNotice}</p>{/if}
-
-    {#if preview?.routes?.length}
-      <div class="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3" data-testid="transfer-route-preview">
-        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <b>Pratinjau Rute ({preview.mode.toUpperCase()})</b>
-          <span class="muted">Worker eksekusi: <b>{preview.worker}</b>{preview.worker_pinned ? ' (pinned)' : ''}</span>
-        </div>
-        <div class="space-y-1.5">
-          {#each preview.routes as route (route.destination_id)}
-            <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--panel-strong)] px-3 py-2 text-xs">
-              <div class="min-w-0 flex-1">
-                <p class="truncate font-mono font-semibold">{route.destination.label}</p>
-                <p class="muted mt-0.5">{route.note}</p>
-              </div>
-              <span class={`badge shrink-0 ${route.method === 'provider_side' ? 'succeeded' : 'running'}`}>
-                {route.method === 'provider_side' ? 'Langsung di provider' : `Relay: ${route.relay_worker}`}
-              </span>
-            </div>
-          {/each}
-        </div>
-      </div>
-    {/if}
-  </div>
+  {/if}
 </section>

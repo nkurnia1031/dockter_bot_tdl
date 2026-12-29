@@ -1017,8 +1017,8 @@
             <p class="rounded-xl bg-rose-50 p-2.5 text-rose-800 dark:bg-rose-950 dark:text-rose-200" role="alert">{inspectError}</p>
           {/if}
         {:else}
-          <!-- Step 2: Destination selection -->
-          <div class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/50 p-2.5 text-[11px] space-y-1">
+          <!-- Step 2: Destination selection (compact 2-column 1-viewport layout) -->
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/50 px-2.5 py-1.5 text-[11px]">
             <div>
               <b>{selectedCount} item</b> siap diunduh ({activeProvider ? providerDisplayLabel(activeProvider) : ''})
               {#if activeSelectionSummary.sizeLabel}
@@ -1026,76 +1026,82 @@
               {/if}
             </div>
             {#if isResolvedSingleDirect && flatAriaFiles[0]}
-              <div class="flex flex-wrap items-center gap-2 text-[11px]">
-                <span class="truncate font-semibold">{flatAriaFiles[0].fileName}</span>
+              <div class="flex min-w-0 items-center gap-1.5 text-[11px]">
+                <span class="max-w-[16rem] truncate font-semibold">{flatAriaFiles[0].fileName}</span>
                 <span class="badge queued shrink-0">Direct link &amp; header siap</span>
               </div>
             {/if}
           </div>
 
-          <div class="grid gap-3 sm:grid-cols-2">
-            <label class="block space-y-1">
-              <span class="font-bold">Worker tujuan</span>
-              <select
-                class="field w-full text-xs"
-                aria-label="Worker tujuan unduhan"
-                bind:value={destWorker}
-                disabled={loadingWorkers}
-                onchange={() => { selectedFolders = []; browsedFolder = '/workspace'; initialFolder = '/workspace'; }}
-              >
-                {#each workers.filter((w) => w.enabled !== false) as w (w.name)}
-                  <option value={w.name}>{w.name}</option>
-                {/each}
-              </select>
-            </label>
+          <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.15fr_.85fr]">
+            <div class="flex min-h-0 flex-col gap-1.5">
+              {#if destWorker}
+                <span class="block text-[11px] font-bold">Folder Workspace tujuan</span>
+                <WorkspaceExplorer
+                  worker={destWorker}
+                  initialPath={initialFolder}
+                  single={true}
+                  compact={true}
+                  bind:selected={selectedFolders}
+                  bind:current={browsedFolder}
+                />
+              {/if}
+            </div>
 
-            {#if activeProvider === 'pikpak'}
+            <div class="flex flex-col gap-2.5">
               <label class="block space-y-1">
-                <span class="font-bold">Akun PikPak (wajib)</span>
+                <span class="text-[11px] font-bold">Worker tujuan</span>
                 <select
-                  class="field w-full text-xs"
-                  aria-label="Akun PikPak tujuan"
-                  bind:value={selectedAccountId}
-                  disabled={loadingAccounts}
+                  class="field !py-1.5 w-full text-xs"
+                  aria-label="Worker tujuan unduhan"
+                  bind:value={destWorker}
+                  disabled={loadingWorkers}
+                  onchange={() => { selectedFolders = []; browsedFolder = '/workspace'; initialFolder = '/workspace'; }}
                 >
-                  {#if !pikpakAccounts.length}
-                    <option value="">Tidak ada akun PikPak</option>
-                  {/if}
-                  {#each pikpakAccounts as acc (acc.id)}
-                    <option value={acc.id}>{acc.label || acc.email || acc.id}</option>
+                  {#each workers.filter((w) => w.enabled !== false) as w (w.name)}
+                    <option value={w.name}>{w.name}</option>
                   {/each}
                 </select>
               </label>
-            {:else if activeProvider === 'direct' || activeProvider === 'bunkr'}
-              <label class="block space-y-1">
-                <span class="font-bold">Rute jaringan Aria2</span>
-                <select class="field w-full text-xs" aria-label="Rute jaringan Aria2" bind:value={ariaRoute}>
-                  <option value="non">Direct</option>
-                  <option value="tor">Tor</option>
-                </select>
-              </label>
-            {/if}
-          </div>
 
-          {#if destWorker}
-            <div class="space-y-2">
-              <span class="block font-bold">Folder Workspace tujuan</span>
-              <WorkspaceExplorer
-                worker={destWorker}
-                initialPath={initialFolder}
-                single={true}
-                bind:selected={selectedFolders}
-                bind:current={browsedFolder}
-              />
+              {#if activeProvider === 'pikpak'}
+                <label class="block space-y-1">
+                  <span class="text-[11px] font-bold">Akun PikPak (wajib)</span>
+                  <select
+                    class="field !py-1.5 w-full text-xs"
+                    aria-label="Akun PikPak tujuan"
+                    bind:value={selectedAccountId}
+                    disabled={loadingAccounts}
+                  >
+                    {#if !pikpakAccounts.length}
+                      <option value="">Tidak ada akun PikPak</option>
+                    {/if}
+                    {#each pikpakAccounts as acc (acc.id)}
+                      <option value={acc.id}>{acc.label || acc.email || acc.id}</option>
+                    {/each}
+                  </select>
+                </label>
+              {:else if activeProvider === 'direct' || activeProvider === 'bunkr'}
+                <label class="block space-y-1">
+                  <span class="text-[11px] font-bold">Rute jaringan Aria2</span>
+                  <select class="field !py-1.5 w-full text-xs" aria-label="Rute jaringan Aria2" bind:value={ariaRoute}>
+                    <option value="non">Direct</option>
+                    <option value="tor">Tor</option>
+                  </select>
+                </label>
+              {/if}
+
               <label class="block space-y-1">
-                <span class="muted text-[11px]">Subfolder tambahan (opsional)</span>
-                <input type="text" class="field w-full text-xs" placeholder="mis. batch-baru" aria-label="Subfolder tujuan" bind:value={subfolder} />
+                <span class="muted text-[11px] font-semibold">Subfolder tambahan (opsional)</span>
+                <input type="text" class="field !py-1.5 w-full text-xs" placeholder="mis. batch-baru" aria-label="Subfolder tujuan" bind:value={subfolder} />
               </label>
-              <p class="muted font-mono text-[11px]">
+
+              <p class="muted rounded-lg border border-[var(--line)] bg-[var(--surface-soft)]/40 px-2.5 py-1.5 font-mono text-[11px] break-all">
                 Path akhir: <b>{workspaceTarget.error ? workspaceTarget.error : workspaceTarget.path}</b>
               </p>
+
               {#if activeProvider === 'terabox' || activeProvider === 'yandex'}
-                <label class="flex items-start gap-2 rounded-xl border border-[var(--line)] bg-[var(--panel)] p-2.5 text-xs">
+                <label class="flex items-start gap-2 rounded-xl border border-[var(--line)] bg-[var(--panel)] p-2 text-xs">
                   <input
                     type="checkbox"
                     class="mt-0.5"
@@ -1106,18 +1112,18 @@
                     <span class="block font-bold">
                       Sertakan folder root share {activeProvider === 'yandex' ? 'Yandex Disk' : 'TeraBox'}
                     </span>
-                    <span class="muted block text-[11px]">
-                      Default: folder root share dihilangkan dan subfolder di bawahnya tetap dipertahankan.
+                    <span class="muted block text-[10px]">
+                      Default: folder root share dihilangkan, subfolder di bawahnya tetap dipertahankan.
                     </span>
                   </span>
                 </label>
               {/if}
-            </div>
-          {/if}
 
-          {#if submitError}
-            <p class="rounded-xl bg-rose-50 p-2.5 text-rose-800 dark:bg-rose-950 dark:text-rose-200" role="alert">{submitError}</p>
-          {/if}
+              {#if submitError}
+                <p class="rounded-xl bg-rose-50 p-2 text-rose-800 dark:bg-rose-950 dark:text-rose-200" role="alert">{submitError}</p>
+              {/if}
+            </div>
+          </div>
         {/if}
       </div>
 
