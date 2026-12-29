@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { detectQuickDownloadProvider } from './quick-download.svelte';
 import {
   buildAriaBatchEnqueuePayload,
   classifyAriaPreviewItems,
@@ -228,5 +229,72 @@ describe('quick-download-batch', () => {
     });
     expect(out).toEqual([10, 20, 30, 40, 50]);
     expect(maxActive).toBeLessThanOrEqual(2);
+  });
+
+  it('detects UC Drive share hosts and classifies 1-file vs multi-file UC Drive previews', () => {
+    expect(detectQuickDownloadProvider('https://uc-share.com/s/0c37e741dd974')).toBe('ucdrive');
+    expect(detectQuickDownloadProvider('https://www.uc-share.com/s/0c37e741dd974')).toBe('ucdrive');
+    expect(detectQuickDownloadProvider('https://drive.ucweb.com/s/0c37e741dd974')).toBe('ucdrive');
+    expect(detectQuickDownloadProvider('https://www.drive.ucweb.com/s/0c37e741dd974')).toBe('ucdrive');
+    expect(detectQuickDownloadProvider('https://drive.uc.cn/s/0c37e741dd974')).toBe('ucdrive');
+    expect(detectQuickDownloadProvider('https://fast.uc.cn/s/0c37e741dd974')).toBe('ucdrive');
+    expect(detectQuickDownloadProvider('https://uc-share.com/about')).toBe('direct');
+
+    expect(
+      summarizeBatchProviders(
+        ['https://uc-share.com/s/0c37e741dd974', 'https://drive.ucweb.com/s/abc123'],
+        'auto'
+      )
+    ).toEqual([{ provider: 'ucdrive', label: 'UC Drive', count: 2 }]);
+
+    const { ready, folders, failed } = classifyAriaPreviewItems(
+      [
+        { url: 'https://uc-share.com/s/single1', provider: 'ucdrive' },
+        { url: 'https://drive.ucweb.com/s/album2', provider: 'ucdrive' },
+      ],
+      [
+        {
+          source_index: 0,
+          kind: 'resolved_direct',
+          title: 'uc-single.mp4',
+          files: [
+            {
+              item_id: 'fid1',
+              file_name: 'uc-single.mp4',
+              size_bytes: 10485760,
+              direct_url: 'https://dl.uc.cn/file/uc-single.mp4',
+              headers: { 'User-Agent': 'UCBrowser' },
+            },
+          ],
+        },
+        {
+          source_index: 1,
+          kind: 'album',
+          title: 'UC Multi',
+          files: [
+            { item_id: 'f1', file_name: 'part1.mp4', size_bytes: 1000 },
+            { item_id: 'f2', file_name: 'part2.mp4', size_bytes: 2000 },
+          ],
+        },
+      ]
+    );
+
+    expect(failed).toEqual([]);
+    expect(ready).toHaveLength(1);
+    expect(ready[0]).toMatchObject({
+      channel: 'aria2',
+      provider: 'ucdrive',
+      fileName: 'uc-single.mp4',
+      size: 10485760,
+      directUrl: 'https://dl.uc.cn/file/uc-single.mp4',
+    });
+    expect(folders).toEqual([
+      {
+        url: 'https://drive.ucweb.com/s/album2',
+        provider: 'ucdrive',
+        reason: 'Folder / Album (2 file)',
+        itemCount: 2,
+      },
+    ]);
   });
 });

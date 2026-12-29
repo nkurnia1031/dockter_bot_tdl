@@ -229,7 +229,10 @@
     provider: ResolvedProvider | null
   ): boolean {
     if (
-      (provider !== 'direct' && provider !== 'vidoy' && provider !== 'slicedrive') ||
+      (provider !== 'direct' &&
+        provider !== 'vidoy' &&
+        provider !== 'slicedrive' &&
+        provider !== 'ucdrive') ||
       items.length !== 1
     ) {
       return false;
@@ -244,7 +247,10 @@
   }
 
   const isSingleDirectFile = $derived(
-    (activeProvider === 'direct' || activeProvider === 'vidoy' || activeProvider === 'slicedrive') &&
+    (activeProvider === 'direct' ||
+      activeProvider === 'vidoy' ||
+      activeProvider === 'slicedrive' ||
+      activeProvider === 'ucdrive') &&
       flatAriaFiles.length === 1
   );
   const isResolvedSingleDirect = $derived(
@@ -1298,6 +1304,7 @@
                 <option value="auto">Otomatis</option>
                 <option value="vidoy">Vidoy / Embed Video (Resolver)</option>
                 <option value="slicedrive">SliceDrive (Resolver)</option>
+                <option value="ucdrive">UC Drive (Resolver)</option>
                 <option value="bunkr">Bunkr (Aria2 Links)</option>
                 <option value="direct">Direct URL (Aria2 Links)</option>
                 <option value="pikpak">PikPak Share</option>

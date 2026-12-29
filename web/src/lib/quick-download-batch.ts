@@ -7,7 +7,7 @@ import {
 
 export const MAX_BATCH_URLS = 50;
 
-export type Aria2BatchProvider = 'direct' | 'vidoy' | 'slicedrive' | 'bunkr';
+export type Aria2BatchProvider = 'direct' | 'vidoy' | 'slicedrive' | 'ucdrive' | 'bunkr';
 export type CloudShareBatchProvider = 'terabox' | 'yandex' | 'pikpak';
 
 export type ParsedUrlBatch = {
@@ -107,6 +107,7 @@ export function isAria2Provider(provider: ResolvedProvider | null): provider is 
     provider === 'direct' ||
     provider === 'vidoy' ||
     provider === 'slicedrive' ||
+    provider === 'ucdrive' ||
     provider === 'bunkr'
   );
 }
@@ -123,6 +124,8 @@ export function shortProviderBadge(provider: ResolvedProvider): string {
       return 'Vidoy';
     case 'slicedrive':
       return 'SliceDrive';
+    case 'ucdrive':
+      return 'UC Drive';
     case 'bunkr':
       return 'Bunkr';
     case 'direct':

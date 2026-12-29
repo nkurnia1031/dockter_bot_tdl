@@ -36,6 +36,10 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
     expect(detectQuickDownloadProvider('https://xapd.online/d/m630njbaaoif')).toBe('vidoy');
     expect(detectQuickDownloadProvider('https://tribunvideo.com/e/syw9founo976')).toBe('vidoy');
     expect(detectQuickDownloadProvider('https://cdn.slicedrive.my.id/#/J1027Hi.mp4')).toBe('slicedrive');
+    expect(detectQuickDownloadProvider('https://uc-share.com/s/0c37e741dd974')).toBe('ucdrive');
+    expect(detectQuickDownloadProvider('https://drive.ucweb.com/s/0c37e741dd974')).toBe('ucdrive');
+    expect(detectQuickDownloadProvider('https://drive.uc.cn/s/0c37e741dd974')).toBe('ucdrive');
+    expect(detectQuickDownloadProvider('https://fast.uc.cn/s/0c37e741dd974')).toBe('ucdrive');
     expect(detectQuickDownloadProvider('https://cdn.example.com/file.zip')).toBe('direct');
     expect(detectQuickDownloadProvider('not-a-url')).toBeNull();
   });
@@ -720,5 +724,109 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
     });
     await fireEvent.click(await screen.findByRole('button', { name: /Buka di GetLink/ }));
     expect(mockGoto).toHaveBeenCalledWith('/decrypt/?url=https%3A%2F%2Fdroplink.co%2Fclean1');
+  });
+
+  it('exposes UC Drive (Resolver) dropdown option, skips to destination for 1-file UC Drive, and shows file selector for multi-file UC Drive album', async () => {
+    let previewPayload: Record<string, unknown> | null = null;
+    let enqueuePayload: Record<string, unknown> | null = null;
+    mockApi.mockImplementation(async (path: string, init?: { body?: string }) => {
+      if (path === '/workers') {
+        return { items: [{ name: 'bot.utama.naufix.space', enabled: true }] };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/preview') {
+        previewPayload = init?.body ? JSON.parse(init.body) : null;
+        const src = String((previewPayload?.sources as string[] | undefined)?.[0] || '');
+        if (src.includes('multi')) {
+          return {
+            items: [
+              {
+                source_index: 0,
+                kind: 'album',
+                title: 'UC Folder',
+                files: [
+                  { item_id: 'u1', file_name: 'ep1.mp4', size_bytes: 1024 },
+                  { item_id: 'u2', file_name: 'ep2.mp4', size_bytes: 2048 },
+                ],
+              },
+            ],
+          };
+        }
+        return {
+          items: [
+            {
+              source_index: 0,
+              kind: 'resolved_direct',
+              title: 'uc-clip.mp4',
+              files: [
+                {
+                  item_id: '0c37e741dd974',
+                  source_url: src,
+                  file_name: 'uc-clip.mp4',
+                  size_bytes: 4096000,
+                  direct_url: 'https://dl.ucweb.com/s/uc-clip.mp4',
+                  headers: { Referer: 'https://drive.ucweb.com/' },
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/enqueue') {
+        enqueuePayload = init?.body ? JSON.parse(init.body) : null;
+        return { items: [{ status: 'queued', file_name: 'uc-clip.mp4' }] };
+      }
+      return { items: [] };
+    });
+
+    const onQueued = vi.fn();
+    render(QuickDownloadWizard);
+    quickDownload.open({ onQueued });
+
+    // Dropdown includes UC Drive (Resolver) option
+    const providerSelect = (await screen.findByLabelText('Pilih provider manual')) as HTMLSelectElement;
+    const ucOption = Array.from(providerSelect.options).find((o) => o.value === 'ucdrive');
+    expect(ucOption?.textContent).toBe('UC Drive (Resolver)');
+
+    // 1. Single-file UC Drive with manual resolver hint skips straight to Step 2 Destination
+    await fireEvent.input(screen.getByLabelText('URL sumber unduhan cepat'), {
+      target: { value: 'https://uc-share.com/s/0c37e741dd974' },
+    });
+    await fireEvent.change(providerSelect, { target: { value: 'ucdrive' } });
+    await fireEvent.click(screen.getByRole('button', { name: /Periksa & Pilih/ }));
+
+    await screen.findByLabelText('Worker tujuan unduhan');
+    expect(screen.getByText('uc-clip.mp4')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Lanjut/ })).toBeNull();
+    expect(previewPayload).toEqual({
+      sources: ['https://uc-share.com/s/0c37e741dd974'],
+      resolver: 'ucdrive',
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
+    await waitFor(() =>
+      expect(onQueued).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: 'ucdrive', count: 1 })
+      )
+    );
+    expect(enqueuePayload).toEqual(
+      expect.objectContaining({
+        sources: ['https://uc-share.com/s/0c37e741dd974'],
+        resolver: 'ucdrive',
+        resolved_items: {
+          '0': {
+            direct_url: 'https://dl.ucweb.com/s/uc-clip.mp4',
+            file_name: 'uc-clip.mp4',
+            item_id: '0c37e741dd974',
+            headers: { Referer: 'https://drive.ucweb.com/' },
+          },
+        },
+      })
+    );
+
+    // 2. Multi-file UC Drive (kind: 'album') stays on Step 1 file selector
+    quickDownload.open({ url: 'https://drive.ucweb.com/s/multi99', autoInspect: true });
+    expect(await screen.findByText('ep1.mp4')).toBeTruthy();
+    expect(screen.getByText('ep2.mp4')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Lanjut/ })).toBeTruthy();
   });
 });

@@ -54,7 +54,7 @@ function cleanHttpUrl(rawUrl: string | null | undefined): string {
 /**
  * Returns a Quick Download target when `rawUrl` belongs to any registered
  * download/resolver service (TeraBox, Yandex Disk, PikPak, Bunkr,
- * Tribunvideo/twgd, or SliceDrive).
+ * Tribunvideo/twgd, SliceDrive, or UC Drive).
  */
 export function getlinkQuickDownloadTarget(
   rawUrl: string | null | undefined
@@ -99,6 +99,9 @@ export function getlinkQuickDownloadTarget(
       return null;
     }
     return { url, provider: 'bunkr', serviceLabel: 'Bunkr' };
+  }
+  if (provider === 'ucdrive') {
+    return { url, provider: 'ucdrive', serviceLabel: 'UC Drive' };
   }
   if (VIDOY_EMBED_HOST_RE.test(host)) {
     const segments = parsed.pathname.split('/').filter(Boolean);

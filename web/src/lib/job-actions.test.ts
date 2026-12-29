@@ -43,6 +43,16 @@ describe('job-actions dispatcher', () => {
       provider: 'slicedrive',
       serviceLabel: 'SliceDrive',
     });
+    expect(getlinkQuickDownloadTarget('https://uc-share.com/s/0c37e741dd974')).toEqual({
+      url: 'https://uc-share.com/s/0c37e741dd974',
+      provider: 'ucdrive',
+      serviceLabel: 'UC Drive',
+    });
+    expect(getlinkQuickDownloadTarget('https://drive.ucweb.com/s/0c37e741dd974')).toEqual({
+      url: 'https://drive.ucweb.com/s/0c37e741dd974',
+      provider: 'ucdrive',
+      serviceLabel: 'UC Drive',
+    });
     // Rejects Getlink intermediates and arbitrary non-resolver URLs
     expect(getlinkQuickDownloadTarget('https://droplink.co/abc')).toBeNull();
     expect(getlinkQuickDownloadTarget('https://example.org/blog-post')).toBeNull();

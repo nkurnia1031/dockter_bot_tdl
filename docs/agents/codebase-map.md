@@ -37,7 +37,7 @@ Adding or changing an Aria2 Links task action requires updating:
 ### 3. Quick Download & Getlink Resolver Registry
 Keep supported resolver/download hosts aligned across:
 - Frontend provider detection & Getlink Download button: `web/src/lib/quick-download.svelte.ts` and `web/src/lib/job-actions.ts` (`getlinkQuickDownloadTarget`, consumed by `web/src/lib/activity-manager.svelte.ts` and `web/src/routes/decrypt/+page.svelte`).
-- Worker embed/share resolvers: `tme3bot/worker/aria2_bunkr.py`, `tme3bot/worker/vidoy_embed.py` (`tribunvideo.com`/`twgd.online`), `tme3bot/worker/slicedrive_embed.py` (`slicedrive.my.id`), plus TeraBox/Yandex/PikPak services.
+- Worker embed/share resolvers: `tme3bot/worker/aria2_bunkr.py`, `tme3bot/worker/vidoy_embed.py` (`tribunvideo.com`/`twgd.online`), `tme3bot/worker/slicedrive_embed.py` (`slicedrive.my.id`), `tme3bot/worker/ucdrive_embed.py` (`uc-share.com`/`drive.ucweb.com`/`drive.uc.cn`/`fast.uc.cn`), plus TeraBox/Yandex/PikPak services.
 
 ### 4. Activity & Log Snapshot Shapes
 - `GET /api/v1/jobs/{id}/log-snapshot` returns `{ log: { lines: string[] } }` (handle `snap.log?.lines`, `snap.log?.text`, `snap.lines`, and string `snap.log`).

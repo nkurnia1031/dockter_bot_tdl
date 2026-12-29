@@ -30,7 +30,7 @@ export const QUICK_ADD_TABS: readonly QuickAddTabDef[] = [
     id: 'url',
     label: 'Unduh URL',
     shortLabel: 'Unduh URL',
-    description: 'Direct, Bunkr, Tribunvideo, SliceDrive, TeraBox, Yandex, PikPak, GetLink',
+    description: 'Direct, Bunkr, Tribunvideo, SliceDrive, UC Drive, TeraBox, Yandex, PikPak, GetLink',
     href: '/aria2/',
     liteSupported: false,
   },

@@ -15,10 +15,12 @@ from tme3bot.worker.aria2_bunkr import (
     BunkrResolver,
     BunkrTaskStore,
     SliceDriveResolver,
+    UCDriveResolver,
     VidoyEmbedResolver,
     redact_aria2_response,
 )
 from tme3bot.worker.slicedrive_embed import SliceDriveError
+from tme3bot.worker.ucdrive_embed import UCDriveError
 from tme3bot.worker.vidoy_embed import VidoyEmbedError
 
 
@@ -1679,6 +1681,180 @@ class SliceDriveResolverTests(unittest.TestCase):
         self.assertFalse(links.tasks()["items"][0]["retryable"])
         with self.assertRaises(BunkrLinkError):
             links.retry(q_gid)
+
+
+class UCDriveAria2LinksTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.rpc = FakeRpc()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _build_resolver(self, requests_log: list[httpx.Request]) -> UCDriveResolver:
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests_log.append(request)
+            if request.url.host == "drive.ucweb.com" and request.url.path == "/s/Single11":
+                return httpx.Response(200, text='{"stoken":"st_single"}')
+            if request.url.host == "drive.ucweb.com" and request.url.path == "/s/Multi222":
+                return httpx.Response(200, text='{"stoken":"st_multi"}')
+            if request.url.host == "m-intldrive.ucweb.com" and request.url.path.endswith("/detail"):
+                pwd_id = request.url.params.get("pwd_id")
+                if pwd_id == "Single11":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "code": 0,
+                            "data": {
+                                "share": {"title": "Solo"},
+                                "list": [
+                                    {
+                                        "fid": "f_one",
+                                        "share_fid_token": "tok_one",
+                                        "file_name": "solo.mp4",
+                                        "size": 1024,
+                                        "file": True,
+                                    }
+                                ],
+                            },
+                        },
+                    )
+                if pwd_id == "Multi222":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "code": 0,
+                            "data": {
+                                "share": {"title": "UC Album"},
+                                "list": [
+                                    {
+                                        "fid": "f_a",
+                                        "share_fid_token": "tok_a",
+                                        "file_name": "part1.mp4",
+                                        "size": 2048,
+                                        "file": True,
+                                    },
+                                    {
+                                        "fid": "f_b",
+                                        "share_fid_token": "tok_b",
+                                        "file_name": "part2.zip",
+                                        "size": 4096,
+                                        "file": True,
+                                    },
+                                ],
+                            },
+                        },
+                    )
+            if request.url.host == "m-intldrive.ucweb.com" and request.url.path.endswith("/video_preview"):
+                fid = request.url.params.get("fid")
+                if fid == "f_b":
+                    return httpx.Response(404, text="not video")
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "play_info": {"url": f"https://cdn.ucweb.com/{fid}.mp4?token=signed"},
+                            "preview_url": f"https://img.ucweb.com/{fid}.jpg",
+                        },
+                    },
+                )
+            if request.url.host == "m-intldrive.ucweb.com" and request.url.path.endswith("/download_url"):
+                fid = request.url.params.get("fid")
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {"download_url": f"https://cdn.ucweb.com/{fid}.zip?token=signed"},
+                    },
+                )
+            self.fail(f"unexpected request: {request.url}")
+
+        return UCDriveResolver(
+            client_factory=lambda **kw: httpx.Client(transport=httpx.MockTransport(handler), **kw),
+            public_host_checker=lambda host: host in {"cdn.ucweb.com", "img.ucweb.com"},
+        )
+
+    def test_preview_enqueue_and_retry_single_and_multi_ucdrive_shares(self):
+        requests_log: list[httpx.Request] = []
+        uc_resolver = self._build_resolver(requests_log)
+        links = Aria2BunkrLinks(
+            workspace_root=self.workspace,
+            state_root=self.root / "database",
+            rpc=self.rpc,
+            resolver=FakeResolver(),
+            ucdrive_resolver=uc_resolver,
+            tor_ready=lambda: True,
+            clock=lambda: 1000.0,
+        )
+
+        # 1. Single-file preview -> resolved_direct, pre-resolved enqueue avoids extra HTTP calls
+        preview_single = links.preview({"sources": ["https://uc-share.com/s/Single11?la=en#frag"]})
+        item = preview_single["items"][0]
+        self.assertEqual(item["kind"], "resolved_direct")
+        self.assertEqual(item["title"], "solo.mp4")
+        f0 = item["files"][0]
+        self.assertEqual(f0["source_url"], "https://drive.ucweb.com/s/Single11")
+        calls_after_preview = len(requests_log)
+
+        enq_single = links.enqueue({
+            "sources": ["https://uc-share.com/s/Single11?la=en#frag"],
+            "selections": {"0": ["f_one"]},
+            "directory": str(self.workspace),
+            "route": "non",
+            "resolved_items": {
+                "0": {
+                    "direct_url": f0["direct_url"],
+                    "file_name": f0["file_name"],
+                    "item_id": f0["item_id"],
+                    "headers": f0["headers"],
+                }
+            },
+        })
+        self.assertEqual(enq_single["items"][0]["status"], "queued")
+        self.assertEqual(len(requests_log), calls_after_preview)
+        gid_single = enq_single["items"][0]["gid"]
+        row = links.store.get(gid_single)
+        self.assertEqual(row["kind"], "ucdrive")
+        self.assertEqual(row["source_url"], "https://drive.ucweb.com/s/Single11")
+        self.assertEqual(row["item_id"], "f_one")
+
+        # Retry re-resolves via ucdrive_resolver.resolve_file
+        links.cancel(gid_single)
+        self.rpc.status[gid_single]["status"] = "error"
+        retried = links.retry(gid_single)
+        self.assertEqual(retried["status"], "queued")
+        self.assertNotEqual(retried["gid"], gid_single)
+        self.assertIsNone(links.store.get(gid_single))
+        self.assertEqual(links.store.get(retried["gid"])["kind"], "ucdrive")
+
+        # 2. Multi-file share preview -> album, enqueue selected file in album subdir
+        preview_multi = links.preview({
+            "sources": ["https://drive.ucweb.com/s/Multi222"],
+            "resolver": "ucdrive",
+        })
+        multi_item = preview_multi["items"][0]
+        self.assertEqual(multi_item["kind"], "album")
+        self.assertEqual(multi_item["title"], "UC Album")
+        self.assertEqual([f["item_id"] for f in multi_item["files"]], ["f_a", "f_b"])
+
+        enq_multi = links.enqueue({
+            "sources": ["https://drive.ucweb.com/s/Multi222"],
+            "selections": {"0": ["f_b"]},
+            "directory": str(self.workspace),
+            "route": "non",
+            "resolver": "ucdrive",
+        })
+        self.assertEqual(len(enq_multi["items"]), 1)
+        self.assertEqual(enq_multi["items"][0]["status"], "queued")
+        gid_b = enq_multi["items"][0]["gid"]
+        row_b = links.store.get(gid_b)
+        self.assertEqual(row_b["kind"], "ucdrive")
+        self.assertEqual(row_b["item_id"], "f_b")
+        self.assertEqual(Path(row_b["destination"]).parent.name, "UC Album")
 
 
 if __name__ == "__main__":

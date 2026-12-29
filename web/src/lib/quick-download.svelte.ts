@@ -3,6 +3,7 @@ export type QuickDownloadProvider =
   | 'direct'
   | 'vidoy'
   | 'slicedrive'
+  | 'ucdrive'
   | 'bunkr'
   | 'pikpak'
   | 'terabox'
@@ -49,6 +50,14 @@ const TERABOX_HOSTS = new Set([
 ]);
 
 const PIKPAK_HOSTS = new Set(['mypikpak.com', 'www.mypikpak.com']);
+const UCDRIVE_HOSTS = new Set([
+  'uc-share.com',
+  'www.uc-share.com',
+  'drive.ucweb.com',
+  'www.drive.ucweb.com',
+  'drive.uc.cn',
+  'fast.uc.cn',
+]);
 const YANDEX_HOST_RE =
   /^(?:yadi\.sk|disk\.(?:360\.)?yandex\.(?:az|by|co(?:m(?:\.(?:am|ge|tr))?|\.il)|ee|fr|k[gz]|l[tv]|md|t[jm]|u[az]|ru))$/i;
 const BUNKR_HOST_RE = /(?:^|\.)(?:bunkr|bunkrr|bunkr-albums)\.[a-z0-9-]+$/i;
@@ -98,6 +107,16 @@ export function detectQuickDownloadProvider(rawUrl: string): ResolvedProvider | 
   if (SLICEDRIVE_HOST_RE.test(host) && parsed.hash.replace(/^#\/?/, '').trim()) {
     return 'slicedrive';
   }
+  if (UCDRIVE_HOSTS.has(host)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (
+      segments.length === 2 &&
+      segments[0].toLowerCase() === 's' &&
+      /^[0-9a-z]{4,64}$/i.test(segments[1])
+    ) {
+      return 'ucdrive';
+    }
+  }
   return 'direct';
 }
 
@@ -109,6 +128,8 @@ export function providerDisplayLabel(provider: ResolvedProvider): string {
       return 'Vidoy / Embed Video (Resolver)';
     case 'slicedrive':
       return 'SliceDrive (Resolver)';
+    case 'ucdrive':
+      return 'UC Drive (Resolver)';
     case 'bunkr':
       return 'Bunkr (Aria2 Links)';
     case 'pikpak':

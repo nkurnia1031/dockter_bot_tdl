@@ -28,6 +28,10 @@ from tme3bot.worker.slicedrive_embed import (
     SliceDriveError,
     SliceDriveResolver,
 )
+from tme3bot.worker.ucdrive_embed import (
+    UCDriveError,
+    UCDriveResolver,
+)
 from tme3bot.worker.vidoy_embed import (
     ResolvedDirectFile,
     VidoyEmbedError,
@@ -591,6 +595,7 @@ class Aria2BunkrLinks:
         resolver: BunkrResolver | None = None,
         vidoy_resolver: VidoyEmbedResolver | None = None,
         slicedrive_resolver: SliceDriveResolver | None = None,
+        ucdrive_resolver: UCDriveResolver | None = None,
         clock: Callable[[], float] = time.time,
     ):
         self.workspace_root = Path(workspace_root)
@@ -601,6 +606,7 @@ class Aria2BunkrLinks:
         self.resolver = resolver or BunkrResolver()
         self.vidoy_resolver = vidoy_resolver or VidoyEmbedResolver()
         self.slicedrive_resolver = slicedrive_resolver or SliceDriveResolver()
+        self.ucdrive_resolver = ucdrive_resolver or UCDriveResolver()
         self.clock = clock
         self.store = BunkrTaskStore(self.state_root / "aria2-link-tasks.sqlite3")
         self._lock = threading.RLock()
@@ -659,7 +665,7 @@ class Aria2BunkrLinks:
         if raw is None or str(raw).strip() == "":
             return "auto"
         hint = str(raw).strip().lower()
-        if hint not in {"auto", "direct", "vidoy", "slicedrive", "bunkr"}:
+        if hint not in {"auto", "direct", "vidoy", "slicedrive", "bunkr", "ucdrive"}:
             raise BunkrLinkError("Mode resolver tidak valid.")
         return hint
 
@@ -687,6 +693,17 @@ class Aria2BunkrLinks:
             host = (parts.hostname or "").lower()
             if resolver_hint == "bunkr" or (resolver_hint == "auto" and _BUNKR_HOST.fullmatch(host)):
                 result = self.resolver.preview(source)
+                return {
+                    "source_index": index,
+                    "kind": result["kind"],
+                    "title": result["title"],
+                    "files": result["files"],
+                    "error": "",
+                }
+            if resolver_hint == "ucdrive" or (
+                resolver_hint == "auto" and self.ucdrive_resolver.is_supported_url(source)
+            ):
+                result = self.ucdrive_resolver.preview(source)
                 return {
                     "source_index": index,
                     "kind": result["kind"],
@@ -728,7 +745,7 @@ class Aria2BunkrLinks:
         except Exception as exc:
             message = (
                 str(exc)
-                if isinstance(exc, (BunkrLinkError, VidoyEmbedError, SliceDriveError))
+                if isinstance(exc, (BunkrLinkError, VidoyEmbedError, SliceDriveError, UCDriveError))
                 else "Link tidak dapat diperiksa."
             )
             return {"source_index": index, "kind": "error", "title": "", "files": [], "error": message}
@@ -813,6 +830,96 @@ class Aria2BunkrLinks:
                             results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": "FILE_CONFLICT"})
                         except Exception as exc:
                             results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": self._reason(exc)})
+                elif resolver_hint == "ucdrive" or (
+                    resolver_hint == "auto" and self.ucdrive_resolver.is_supported_url(source)
+                ):
+                    clean_source = self.ucdrive_resolver.normalize_source(source)
+                    if str(index) in resolved_items:
+                        selected_entry = selections.get(str(index))
+                        if selected_entry is not None:
+                            if not isinstance(selected_entry, list):
+                                raise BunkrLinkError("Pilihan item tidak valid.")
+                            if not selected_entry:
+                                results.append({"source_index": index, "status": "skipped", "reason_code": "NO_ITEMS_SELECTED"})
+                                continue
+                        pre = resolved_items[str(index)]
+                        if not isinstance(pre, dict):
+                            raise BunkrLinkError("Data item terpecahkan tidak valid.")
+                        direct_url = self._validate_direct_url(pre.get("direct_url"))
+                        clean_headers = self._sanitize_headers(pre.get("headers"))
+                        name = self._safe_component(
+                            pre.get("file_name") or Path(urlsplit(direct_url).path).name or "download"
+                        )
+                        item_id = str(pre.get("item_id") or "")
+                        try:
+                            results.append(self._enqueue_one(
+                                direct_url=direct_url,
+                                file_name=name,
+                                source_url=clean_source,
+                                item_id=item_id,
+                                album_name="",
+                                directory=base_dir,
+                                kind="ucdrive",
+                                route=route,
+                                tor_available=tor_available,
+                                source_index=index,
+                                headers=clean_headers,
+                            ))
+                        except FileExistsError:
+                            results.append({
+                                "source_index": index,
+                                "file_name": name,
+                                "status": "failed",
+                                "reason_code": "FILE_CONFLICT",
+                            })
+                    else:
+                        result = self.ucdrive_resolver.preview(source)
+                        album_name = str(result["title"]) if result["kind"] == "album" else ""
+                        public_files = result["files"]
+                        selected = selections.get(str(index), [item["item_id"] for item in public_files])
+                        if not isinstance(selected, list):
+                            raise BunkrLinkError("Pilihan item album tidak valid.")
+                        selected_ids = {str(value) for value in selected}
+                        chosen = [item for item in public_files if str(item["item_id"]) in selected_ids]
+                        if result["kind"] == "resolved_direct":
+                            chosen = [public_files[0]] if selected_ids else []
+                        if not chosen:
+                            results.append({"source_index": index, "status": "skipped", "reason_code": "NO_ITEMS_SELECTED"})
+                            continue
+                        for item in chosen:
+                            try:
+                                if result["kind"] == "resolved_direct" and item.get("direct_url"):
+                                    direct_url = self._validate_direct_url(item.get("direct_url"))
+                                    clean_headers = self._sanitize_headers(item.get("headers"))
+                                    file_name = str(item.get("file_name") or "download")
+                                    item_id = str(item.get("item_id") or "")
+                                else:
+                                    resolved = self.ucdrive_resolver.resolve_file(source, str(item["item_id"]))
+                                    direct_url = resolved.direct_url
+                                    clean_headers = self._sanitize_headers(resolved.headers)
+                                    file_name = resolved.file_name
+                                    item_id = resolved.item_id
+                                target_dir = self._workspace_directory(
+                                    str(base_dir / self._safe_component(album_name)) if album_name else str(base_dir),
+                                    create=True,
+                                )
+                                results.append(self._enqueue_one(
+                                    direct_url=direct_url,
+                                    file_name=file_name,
+                                    source_url=clean_source,
+                                    item_id=item_id,
+                                    album_name=album_name,
+                                    directory=target_dir,
+                                    kind="ucdrive",
+                                    route=route,
+                                    tor_available=tor_available,
+                                    source_index=index,
+                                    headers=clean_headers,
+                                ))
+                            except FileExistsError:
+                                results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": "FILE_CONFLICT"})
+                            except Exception as exc:
+                                results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": self._reason(exc)})
                 elif resolver_hint in {"vidoy", "slicedrive"} or (
                     resolver_hint == "auto" and (embed_resolver := self._match_embed_resolver(source)) is not None
                 ):
@@ -1185,7 +1292,7 @@ class Aria2BunkrLinks:
 
     @staticmethod
     def _reason(exc: Exception) -> str:
-        if isinstance(exc, (BunkrLinkError, VidoyEmbedError, SliceDriveError)):
+        if isinstance(exc, (BunkrLinkError, VidoyEmbedError, SliceDriveError, UCDriveError)):
             text = str(exc)
             if text.startswith("ARIA2_TOR_UNAVAILABLE"):
                 return "ARIA2_TOR_UNAVAILABLE"
@@ -1426,6 +1533,12 @@ class Aria2BunkrLinks:
             direct_url = resolved.direct_url
             file_name = resolved.file_name or file_name
             item_id = resolved.item_id or item_id
+        elif kind == "ucdrive":
+            resolved = self.ucdrive_resolver.resolve_file(source_url, item_id or None)
+            direct_url = resolved.direct_url
+            file_name = resolved.file_name or file_name
+            item_id = resolved.item_id or item_id
+            headers = resolved.headers
         elif (embed_resolver := self._match_embed_resolver(source_url)) is not None:
             resolved = embed_resolver.resolve(source_url)
             direct_url = resolved.direct_url
