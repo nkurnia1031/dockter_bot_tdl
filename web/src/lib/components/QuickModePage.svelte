@@ -507,13 +507,15 @@
 </div>
 {/if}
 
-<section class={`card flex flex-col gap-2.5 p-3 ${embedded ? 'h-full min-h-0 flex-1 overflow-hidden' : 'mt-5'}`}>
+<section class={`card flex flex-col gap-2 p-3 ${embedded ? 'min-h-0 flex-1 lg:overflow-hidden' : 'mt-5'}`}>
   <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
     <div class="flex items-center gap-2">
       <div class="grid size-7 shrink-0 place-items-center rounded-lg bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><Plus size={16}/></div>
       <div class="flex flex-wrap items-baseline gap-x-2">
         <h2 class="text-sm font-extrabold leading-tight">Tambah Quick Mode</h2>
-        <p class="muted text-[11px]">Form ini selalu mengirim job dengan Quick Mode aktif.</p>
+        {#if !embedded}
+          <p class="muted text-[11px]">Form ini selalu mengirim job dengan Quick Mode aktif.</p>
+        {/if}
       </div>
     </div>
     <span class="badge running shrink-0">Quick Mode aktif</span>
@@ -523,8 +525,8 @@
     <TargetPicker purpose="export" quickMode={true} requiresVerification={false} readinessRuntime="quick_mode" bind:profile={targetProfile} bind:worker={targetWorker} onWorkerChange={onQuickModeWorkerChange}/>
   </div>
 
-  <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.2fr_.8fr]">
-    <div class="flex min-h-0 flex-col gap-2">
+  <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.2fr_.8fr] lg:grid-rows-[minmax(0,1fr)]">
+    <div class="flex min-h-0 flex-col gap-2 overflow-y-auto pr-0.5">
       <div class="grid gap-2 sm:grid-cols-2">
         <label class="block text-xs font-bold">
           Pilih source tersimpan
@@ -591,7 +593,7 @@
       </div>
     </div>
 
-    <section class="flex min-h-0 flex-col rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/50 p-2.5" aria-label="Tujuan rclone Quick Mode">
+    <section class="flex min-h-0 flex-col overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/50 p-2.5" aria-label="Tujuan rclone Quick Mode">
       <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
         <div class="min-w-0 flex-1">
           <b class="block text-xs">Folder tujuan rclone</b>
@@ -619,7 +621,7 @@
             </label>
           </div>
           {#if quickRcloneError}<p class="shrink-0 text-xs text-rose-700">{quickRcloneError}</p>{/if}
-          <div class="min-h-0 max-h-56 flex-1 divide-y divide-[var(--line)] overflow-y-auto rounded-lg border border-[var(--line)]">
+          <div class="min-h-[140px] flex-1 divide-y divide-[var(--line)] overflow-y-auto rounded-lg border border-[var(--line)]">
             {#each quickRcloneBrowser.items.filter((entry)=>entry.is_dir) as entry (entry.path)}
               <div class="flex items-center gap-1.5 px-2 py-1.5 text-xs">
                 <Folder size={14} class="shrink-0 text-amber-500"/>

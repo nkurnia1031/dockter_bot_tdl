@@ -326,7 +326,7 @@
 
 <section
   class={embedded
-    ? 'flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--panel-strong)] p-3'
+    ? 'flex flex-col lg:min-h-0 lg:flex-1 lg:overflow-hidden'
     : 'card mt-4 flex max-h-[calc(100dvh-11.5rem)] min-h-[26rem] flex-col overflow-hidden p-3.5 sm:p-4'}
 >
   <nav
@@ -363,7 +363,7 @@
   </nav>
 
   {#if wizardStep === 1}
-    <div class="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden pt-2.5">
+    <div class={`flex flex-col gap-2 pt-2 ${embedded ? 'lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'min-h-0 flex-1 overflow-hidden'}`}>
       <div class="shrink-0">
         <TargetPicker
           purpose="utility"
@@ -375,7 +375,7 @@
         />
       </div>
 
-      <div class="flex min-h-0 flex-1 flex-col">
+      <div class={`flex flex-col ${embedded ? 'lg:min-h-0 lg:flex-1' : 'min-h-0 flex-1'}`}>
         <WorkspaceExplorer
           single={false}
           compact={true}
@@ -390,10 +390,10 @@
         <div class="flex items-center gap-2">
           <span class="muted shrink-0 text-[11px] font-bold">Folder tersimpan</span>
           {#if saved.length}
-            <div class="flex max-h-14 min-w-0 flex-1 flex-wrap items-center gap-1 overflow-y-auto">
+            <div class="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto pb-0.5">
               {#each saved as path (path)}
                 <span
-                  class={`inline-flex max-w-full items-center gap-0.5 rounded-full border py-0.5 pl-2 pr-1 font-mono text-[11px] ${
+                  class={`inline-flex shrink-0 items-center gap-0.5 rounded-full border py-0.5 pl-2 pr-1 font-mono text-[11px] ${
                     selected.includes(path)
                       ? 'border-violet-400/60 bg-violet-100/80 text-violet-800 dark:border-violet-700 dark:bg-violet-950/70 dark:text-violet-200'
                       : 'border-[var(--line)] bg-[var(--panel-strong)]'

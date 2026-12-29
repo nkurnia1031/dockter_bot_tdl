@@ -420,7 +420,7 @@
   onblur={selection.stopDragSelect}
 />
 
-<div class={hideJobTable ? 'flex h-full min-h-0 flex-1 flex-col gap-2 overflow-hidden' : embedded ? 'flex flex-col gap-2 md:h-[calc(100vh-11rem)] md:overflow-hidden' : 'flex flex-col gap-2 md:h-[calc(100vh-5.5rem)] md:overflow-hidden'}>
+<div class={hideJobTable ? 'flex flex-col gap-2 lg:min-h-0 lg:flex-1 lg:overflow-hidden' : embedded ? 'flex flex-col gap-2 lg:h-[calc(100vh-11rem)] lg:overflow-hidden' : 'flex flex-col gap-2 md:h-[calc(100vh-5.5rem)] md:overflow-hidden'}>
   <!-- Compact 1-Row Header & Top-Level Workspace Tabs (PikPak / Rclone Principle) -->
   {#if !hideJobTable}
   <header class="flex shrink-0 flex-wrap items-center justify-between gap-2">
@@ -539,7 +539,7 @@
 
   <!-- TAB 1: Antrean & Artifact (Viewport-Locked Internal Scroll) -->
   {#if workspaceTab === 'artifacts'}
-    <section class="card flex min-h-0 flex-1 flex-col overflow-hidden" aria-label="Antrean dan katalog artifact">
+    <section class={`card flex flex-col ${hideJobTable ? 'lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'min-h-0 flex-1 overflow-hidden'}`} aria-label="Antrean dan katalog artifact">
       <!-- Compact Toolbar + 1-Row Filter -->
       <div class="shrink-0 border-b border-[var(--line)] px-2.5 py-2 sm:px-3">
         <div class="flex flex-wrap items-center justify-between gap-1.5">
@@ -602,72 +602,67 @@
           </div>
         </div>
 
-        <!-- Compact Responsive Filter Bar + Quick Search + Size + Sort -->
-        <div class="mt-2 grid gap-1.5 sm:grid-cols-2 md:grid-cols-4 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,.95fr)_minmax(0,.95fr)_auto_auto_auto_auto_auto]">
-          <label class="text-[10px] font-bold uppercase text-[var(--muted)]">
-            Cari cepat
-            <div class="relative mt-0.5">
-              <Search size={12} class="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
-              <input
-                class="field !py-1 !pl-6 text-xs"
-                aria-label="Cari cepat artifact"
-                value={selection.query}
-                oninput={(event) => selection.setQuery(event.currentTarget.value)}
-                placeholder="Nama file, label, chat..."
-              />
-            </div>
-          </label>
-          <label class="text-[10px] font-bold uppercase text-[var(--muted)]">
-            Profile
-            <select class="field mt-0.5 !py-1 text-xs" bind:value={profileFilter} onchange={changeFilter}>
-              <option value="">Semua profile</option>
-              {#each profileOptions as item}
-                <option value={item.name}>{profileOptionLabel(item)}</option>
-              {/each}
-            </select>
-          </label>
-          <label class="text-[10px] font-bold uppercase text-[var(--muted)]">
-            Worker / VPS
-            <select class="field mt-0.5 !py-1 text-xs" bind:value={workerFilter} onchange={changeFilter}>
-              <option value="">Semua worker</option>
-              {#each workerOptions as value}
-                <option value={value}>{value}</option>
-              {/each}
-            </select>
-          </label>
-          <label class="text-[10px] font-bold uppercase text-[var(--muted)]">
-            Ukuran
-            <select
-              class="field mt-0.5 !py-1 text-xs"
-              aria-label="Filter ukuran artifact"
-              value={selection.sizeFilter}
-              onchange={(event) => selection.setSizeFilter(event.currentTarget.value as ExplorerSizeFilter)}
-            >
-              <option value="all">Semua</option>
-              <option value="small">&lt; 100 MB</option>
-              <option value="medium">100 MB – 1 GB</option>
-              <option value="large">&gt; 1 GB</option>
-            </select>
-          </label>
-          <label class="text-[10px] font-bold uppercase text-[var(--muted)]">
-            Urutkan
-            <select
-              class="field mt-0.5 !py-1 text-xs"
-              aria-label="Urutkan artifact"
-              value={selection.sortMode}
-              onchange={(event) => selection.setSortMode(event.currentTarget.value as ExplorerSortMode)}
-            >
-              <option value="modified_desc">Terbaru</option>
-              <option value="modified_asc">Terlama</option>
-              <option value="name_asc">Nama A→Z</option>
-              <option value="name_desc">Nama Z→A</option>
-              <option value="size_desc">Ukuran Terbesar</option>
-              <option value="size_asc">Ukuran Terkecil</option>
-            </select>
-          </label>
+        <!-- Compact 1-Row Filter Bar + Quick Search + Size + Sort -->
+        <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
+          <div class="relative min-w-[140px] flex-1">
+            <Search size={12} class="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
+            <input
+              class="field !min-h-0 !py-1 !pl-6 text-xs"
+              aria-label="Cari cepat artifact"
+              value={selection.query}
+              oninput={(event) => selection.setQuery(event.currentTarget.value)}
+              placeholder="Cari file, label, chat..."
+            />
+          </div>
+          <select
+            class="field !min-h-0 !w-auto max-w-[150px] !py-1 text-xs"
+            aria-label="Profile"
+            bind:value={profileFilter}
+            onchange={changeFilter}
+          >
+            <option value="">Semua profile</option>
+            {#each profileOptions as item}
+              <option value={item.name}>{profileOptionLabel(item)}</option>
+            {/each}
+          </select>
+          <select
+            class="field !min-h-0 !w-auto max-w-[150px] !py-1 text-xs"
+            aria-label="Worker / VPS"
+            bind:value={workerFilter}
+            onchange={changeFilter}
+          >
+            <option value="">Semua worker</option>
+            {#each workerOptions as value}
+              <option value={value}>{value}</option>
+            {/each}
+          </select>
+          <select
+            class="field !min-h-0 !w-auto !py-1 text-xs"
+            aria-label="Filter ukuran artifact"
+            value={selection.sizeFilter}
+            onchange={(event) => selection.setSizeFilter(event.currentTarget.value as ExplorerSizeFilter)}
+          >
+            <option value="all">Semua ukuran</option>
+            <option value="small">&lt; 100 MB</option>
+            <option value="medium">100 MB – 1 GB</option>
+            <option value="large">&gt; 1 GB</option>
+          </select>
+          <select
+            class="field !min-h-0 !w-auto !py-1 text-xs"
+            aria-label="Urutkan artifact"
+            value={selection.sortMode}
+            onchange={(event) => selection.setSortMode(event.currentTarget.value as ExplorerSortMode)}
+          >
+            <option value="modified_desc">Terbaru</option>
+            <option value="modified_asc">Terlama</option>
+            <option value="name_asc">Nama A→Z</option>
+            <option value="name_desc">Nama Z→A</option>
+            <option value="size_desc">Ukuran Terbesar</option>
+            <option value="size_asc">Ukuran Terkecil</option>
+          </select>
           <button
             type="button"
-            class={`button secondary !min-h-0 self-end !px-2 !py-1 text-[11px] ${
+            class={`button secondary !min-h-0 !px-2 !py-1 text-[11px] ${
               advancedFiltersOpen || hasAdvancedFilterValues ? 'border-[var(--brand)] text-[var(--brand)]' : ''
             }`}
             onclick={() => {
@@ -680,7 +675,7 @@
           </button>
           <button
             type="button"
-            class={`button secondary !min-h-0 self-end !px-2 !py-1 text-[11px] ${
+            class={`button secondary !min-h-0 !px-2 !py-1 text-[11px] lg:hidden ${
               selection.allPageSelected ? 'border-[var(--brand)] text-[var(--brand)]' : ''
             }`}
             onclick={selection.toggleSelectCurrentPage}
@@ -690,7 +685,7 @@
           </button>
           <button
             type="button"
-            class="button secondary !min-h-0 self-end !px-2 !py-1 text-[11px]"
+            class="button secondary !min-h-0 !px-2 !py-1 text-[11px]"
             onclick={selection.toggleSelectAllMatching}
             disabled={pending || syncing || !selectable.length}
           >
@@ -756,9 +751,9 @@
         {/snippet}
       </ExplorerSelectionBar>
 
-      <!-- Internal Viewport-Locked Unified Responsive List (1-Row Grid >= md, Compact 2-Line < md) -->
-      <div class={`min-h-0 flex-1 overflow-y-auto ${selection.dragging ? 'select-none' : ''}`}>
-        <div class="sticky top-0 z-10 hidden border-b border-[var(--line)] bg-[var(--panel-strong)] px-2.5 py-1.5 text-[10px] font-bold uppercase text-[var(--muted)] md:grid md:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] md:items-center md:gap-2">
+      <!-- Internal Viewport-Locked Unified Responsive List (1-Row Grid >= lg, Compact 2-Line < lg) -->
+      <div class={`flex-1 overflow-y-auto ${hideJobTable ? 'min-h-[220px] max-h-[55vh] lg:min-h-0 lg:max-h-none' : 'min-h-0'} ${selection.dragging ? 'select-none' : ''}`}>
+        <div class="sticky top-0 z-10 hidden border-b border-[var(--line)] bg-[var(--panel-strong)] px-2.5 py-1.5 text-[10px] font-bold uppercase text-[var(--muted)] lg:grid lg:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] lg:items-center lg:gap-2">
           <button
             type="button"
             class={`inline-flex h-4 w-4 items-center justify-center rounded border text-[10px] font-bold transition-colors ${
@@ -784,7 +779,7 @@
           {#each paginated as item (item.id)}
             {@const isSelected = selection.isSelected(item.id)}
             <li
-              class={`px-2.5 py-1.5 text-xs transition-colors md:grid md:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] md:items-center md:gap-2 ${
+              class={`px-2.5 py-1.5 text-xs transition-colors lg:grid lg:grid-cols-[1.75rem_minmax(0,2fr)_minmax(0,1.1fr)_minmax(0,1.1fr)_6.5rem_5.5rem] lg:items-center lg:gap-2 ${
                 isSelected ? 'bg-violet-500/12' : 'hover:bg-[var(--brand-soft)]/35'
               } ${isArtifactSelectable(item) ? 'cursor-pointer' : ''}`}
               data-testid="downloads-artifact-row"
@@ -793,7 +788,7 @@
               onpointerenter={() => selection.handleRowPointerEnter(item.id)}
             >
               <!-- Checkbox + Filename (row 1 on narrow, col 1-2 on desktop) -->
-              <div class="flex items-center gap-2 md:contents">
+              <div class="flex items-center gap-2 lg:contents">
                 <input
                   type="checkbox"
                   class="shrink-0"
@@ -813,15 +808,15 @@
               </div>
 
               <!-- Origin + Media + Status + Action (compact row 2 on narrow, cols 3-6 on desktop) -->
-              <div class="mt-1 flex flex-wrap items-center justify-between gap-2 pl-6 md:contents">
-                <div class="flex min-w-0 items-center gap-1.5 md:block">
+              <div class="mt-1 flex flex-wrap items-center justify-between gap-2 pl-6 lg:contents">
+                <div class="flex min-w-0 items-center gap-1.5 lg:block">
                   <span class="badge !text-[10px]">{item.profile || '-'}</span>
-                  <div class="muted truncate text-[10px] md:mt-0.5" title={item.worker || 'local'}>
+                  <div class="muted truncate text-[10px] lg:mt-0.5" title={item.worker || 'local'}>
                     {item.worker || 'local'}
                   </div>
                 </div>
 
-                <div class="flex items-center gap-1.5 md:block">
+                <div class="flex items-center gap-1.5 lg:block">
                   <b class="font-mono text-xs">{formatBytes(item.actual_downloaded_bytes ?? item.expected_media_bytes ?? item.json_bytes)}</b>
                   <div class="muted text-[10px]">
                     {item.message_count ?? '?'} pesan · {item.media_count ?? '?'} media

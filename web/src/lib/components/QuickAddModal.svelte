@@ -125,7 +125,7 @@
 
       <!-- Compact Wrapping Category Bar (no horizontal scrollbar on narrow/medium viewports) -->
       <div
-        class="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--line)] bg-[var(--surface-soft)]/30 px-2.5 py-1.5 lg:hidden"
+        class="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--line)] bg-[var(--surface-soft)]/30 px-2 py-1 lg:hidden"
         role="tablist"
         aria-label="Pilih jenis job"
       >
@@ -136,7 +136,7 @@
             type="button"
             role="tab"
             aria-selected={selected}
-            class={`flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold transition-colors ${
+            class={`flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-bold transition-colors ${
               selected
                 ? 'border-sky-500/40 bg-sky-500/15 text-sky-600 dark:text-sky-300'
                 : 'border-transparent text-[var(--muted)] hover:bg-[var(--surface-soft)] hover:text-[var(--ink)]'
@@ -205,7 +205,7 @@
               }}
             />
           {:else}
-            <div class="flex min-h-0 flex-1 flex-col overflow-y-auto p-2.5 md:overflow-hidden sm:p-3">
+            <div class="flex min-h-0 flex-1 flex-col overflow-y-auto p-2.5 lg:overflow-hidden sm:p-3">
               {#if currentTabId === 'export'}
                 <ExportPage embedded={true} hideJobTable={true} onJobSubmitted={handleSubmitted} />
               {:else if currentTabId === 'downloads'}

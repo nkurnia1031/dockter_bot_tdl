@@ -31,11 +31,11 @@
   let containerClass = $derived(
     variant === 'violet'
       ? sticky
-        ? 'sticky bottom-2 z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-300 bg-violet-50/95 px-3 py-2 text-xs shadow-md backdrop-blur dark:border-violet-800 dark:bg-violet-950/95'
-        : 'flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-violet-50 px-3 py-2 text-xs dark:bg-violet-950'
+        ? 'sticky bottom-2 z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-300 bg-violet-50/95 px-3 py-1.5 text-xs shadow-md backdrop-blur dark:border-violet-800 dark:bg-violet-950/95'
+        : 'flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-violet-50 px-2.5 py-1.5 text-xs dark:bg-violet-950'
       : sticky
-        ? 'sticky bottom-2 z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50/95 px-3 py-2 text-xs shadow-md backdrop-blur dark:border-sky-800 dark:bg-sky-950/95'
-        : 'flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-sky-50 px-3 py-2 text-xs dark:bg-sky-950'
+        ? 'sticky bottom-2 z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50/95 px-3 py-1.5 text-xs shadow-md backdrop-blur dark:border-sky-800 dark:bg-sky-950/95'
+        : 'flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-sky-50 px-2.5 py-1.5 text-xs dark:bg-sky-950'
   );
 </script>
 
@@ -53,7 +53,7 @@
       {#if showClear && onclear}
         <button
           type="button"
-          class="button px-2.5 py-1 text-xs"
+          class="button !min-h-0 !px-2 !py-1 text-xs"
           {disabled}
           onclick={onclear}
         >

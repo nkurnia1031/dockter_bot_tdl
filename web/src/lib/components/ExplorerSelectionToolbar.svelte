@@ -26,7 +26,7 @@
   <div class="flex flex-wrap items-center gap-1.5">
     <button
       type="button"
-      class="button px-2 py-1 text-xs {allPageSelected ? '' : 'secondary'}"
+      class="button !min-h-0 !px-2 !py-1 text-xs {allPageSelected ? '' : 'secondary'}"
       aria-pressed={allPageSelected}
       disabled={disabled || pageSelectableCount <= 0}
       onclick={ontogglepage}
@@ -35,7 +35,7 @@
     </button>
     <button
       type="button"
-      class="button px-2 py-1 text-xs {allMatchingSelected ? '' : 'secondary'}"
+      class="button !min-h-0 !px-2 !py-1 text-xs {allMatchingSelected ? '' : 'secondary'}"
       aria-pressed={allMatchingSelected}
       disabled={disabled || allMatchingCount <= 0}
       onclick={ontoggleall}

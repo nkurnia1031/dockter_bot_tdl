@@ -1040,7 +1040,7 @@
   onblur={stopActiveDragSelect}
 />
 
-<div class={embedded ? 'flex min-h-0 flex-1 flex-col gap-2 overflow-hidden' : 'space-y-3'}>
+<div class={embedded ? 'flex flex-col gap-2 lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'space-y-3'}>
 {#if !embedded}
 <header class="flex flex-wrap items-center justify-between gap-2">
   <div class="min-w-0 flex-1">
@@ -1069,7 +1069,7 @@
       <TargetPicker purpose="storage" requireProfile={false} requiresVerification={false} readinessRuntime={provider==='telegram'?'storage':'rclone_storage'} allowDisabledWorkerSelection bind:worker onWorkerChange={handleWorkerChange} />
     </div>
   {/if}
-  {#if provider==='rclone' && selectedRcloneRemote}
+  {#if !embedded && provider==='rclone' && selectedRcloneRemote}
     <span class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-soft)] px-2.5 py-1 text-xs font-bold">
       <Cloud size={13} class="text-[var(--brand)]"/>
       <span>{selectedRcloneRemote}</span>
@@ -1182,11 +1182,59 @@
 
 {#if provider==='rclone'}
 <section
-  class={`card flex flex-col overflow-hidden ${embedded ? 'min-h-0 flex-1' : 'h-[calc(100dvh-16rem)] min-h-[360px]'}`}
+  class={`card flex flex-col ${embedded ? 'lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'h-[calc(100dvh-16rem)] min-h-[360px] overflow-hidden'}`}
   aria-label="Browser rclone"
 >
   <!-- Pinned Rclone Top Toolbar -->
-  <div class="shrink-0 space-y-2 border-b border-[var(--line)] px-3 py-2.5">
+  <div class={`shrink-0 border-b border-[var(--line)] ${embedded ? 'space-y-1.5 px-2.5 py-2' : 'space-y-2 px-3 py-2.5'}`}>
+    {#if embedded}
+      <!-- Compact single-row Rclone header + cloud selector for modal -->
+      <div class="flex flex-wrap items-center gap-1.5">
+        <div class="inline-flex shrink-0 rounded-lg border border-[var(--line)] p-0.5" role="tablist" aria-label="Tampilan rclone">
+          <button type="button" role="tab" aria-selected={rcloneView==='active'} class={`rounded-md px-2 py-0.5 text-xs font-bold ${rcloneView==='active'?'bg-[var(--brand-soft)] text-[var(--brand)]':'muted'}`} onclick={openRcloneActive}>Remote</button>
+          <button type="button" role="tab" aria-selected={rcloneView==='trash'} class={`rounded-md px-2 py-0.5 text-xs font-bold ${rcloneView==='trash'?'bg-[var(--brand-soft)] text-[var(--brand)]':'muted'}`} onclick={openRcloneTrash}>Trash</button>
+        </div>
+        <select
+          class="field !min-h-0 min-w-[160px] flex-1 !py-1 text-xs"
+          aria-label="Pilih cloud Rclone"
+          value={selectedRcloneRemote}
+          disabled={!rcloneWorkerAvailable || rcloneRemotesLoading || !rcloneRemotes.length}
+          onchange={(e) => selectRcloneRemote(e.currentTarget.value)}
+        >
+          {#if !rcloneRemotes.length}
+            <option value="">{rcloneRemotesLoading ? 'Memuat daftar cloud…' : 'Remote default'}</option>
+          {:else}
+            {#each rcloneRemotes as remoteItem (remoteItem.name)}
+              <option value={remoteItem.name}>{remoteItem.name} — {rcloneTypeLabel(remoteItem.type)}</option>
+            {/each}
+          {/if}
+        </select>
+        <button
+          type="button"
+          class="button secondary !min-h-0 !px-2 !py-1 text-xs"
+          disabled={!rcloneWorkerAvailable || rcloneRemotesLoading}
+          onclick={() => loadRcloneRemotes(worker)}
+          title="Muat ulang daftar cloud Rclone"
+        >
+          <RefreshCw size={13} class={rcloneRemotesLoading ? 'animate-spin' : ''}/>Muat cloud
+        </button>
+        {#if rcloneView==='active' && (selectedRcloneRemoteInfo?.type || '').toLowerCase() === 'ftp'}
+          <button
+            type="button"
+            class="button secondary !min-h-0 !px-2 !py-1 text-xs"
+            disabled={!rcloneWorkerAvailable || remoteLoading || remoteSummaryLoading}
+            onclick={() => void loadRcloneSummaries(worker, rclonePath, selectedRcloneRemote)}
+            title="Hitung ukuran dan jumlah file folder FTP ini"
+          >
+            <RefreshCw size={13} class={remoteSummaryLoading ? 'animate-spin' : ''}/>{remoteSummaryLoading ? 'Menghitung...' : 'Hitung ukuran'}
+          </button>
+        {/if}
+        {#if rcloneView==='active'}
+          <button type="button" class="button secondary !min-h-0 !px-2 !py-1 text-xs" disabled={!rcloneWorkerAvailable || rcloneMutationSubmitting} onclick={() => {newFolderName='';createOpen=true}}><CirclePlus size={13}/>Folder baru</button>
+          <button type="button" class="button !min-h-0 !px-2 !py-1 text-xs" disabled={!rcloneWorkerAvailable} onclick={startUpload}><CloudUpload size={13}/>Upload ke folder ini</button>
+        {/if}
+      </div>
+    {:else}
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex min-w-0 flex-wrap items-center gap-2">
         <h2 class="text-sm font-black sm:text-base">Remote rclone</h2>
@@ -1260,6 +1308,7 @@
         </div>
       {/if}
     </div>
+    {/if}
 
     {#if rcloneReadiness.status !== 'ready'}<p class="rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800 dark:bg-amber-950 dark:text-amber-100">Hasil scan rclone: {rcloneReadiness.reason_code || rcloneReadiness.status}. Daftar remote akan menguji command rclone aktual.</p>{/if}
     {#if rcloneView==='trash' && !remoteData.trash_supported}
@@ -1329,7 +1378,7 @@
         <ExplorerPagination
           pagination={rcloneSelection.pagination}
           pageSizeOptions={[10, 25, 50, 100]}
-          showJumpToPage
+          showJumpToPage={!embedded}
           showNavWhenSinglePage={false}
           testId="rclone-pagination"
           onpagechange={rcloneSelection.setPage}
@@ -1340,7 +1389,7 @@
   </div>
 
   <!-- Internally Scrollable Rclone File List -->
-  <div class="min-h-0 flex-1 overflow-y-auto p-2.5">
+  <div class={embedded ? 'min-h-[240px] max-h-[55vh] flex-1 overflow-y-auto p-2.5 lg:min-h-0 lg:max-h-none' : 'min-h-0 flex-1 overflow-y-auto p-2.5'}>
     <div
       class={`divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] ${rcloneSelection.dragging ? 'select-none' : ''}`}
       role="list"
@@ -1430,14 +1479,14 @@
   </div>
 </section>
 {:else if provider==='transfer'}
-<div class={embedded ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : ''}>
+<div class={embedded ? 'flex flex-col lg:min-h-0 lg:flex-1 lg:overflow-hidden' : ''}>
   <StorageTransferPanel {embedded} {onJobSubmitted} />
 </div>
 {:else if provider==='rclone-config' && !embedded}
 <RcloneConfigManager {worker} />
 {:else if provider==='telegram'}
-<section class={`card flex flex-col overflow-hidden ${embedded ? 'min-h-0 flex-1' : 'h-[calc(100dvh-16rem)] min-h-[360px]'}`}>
-  <div class="flex min-h-0 flex-1 flex-col xl:grid xl:grid-cols-[195px_minmax(0,1fr)]">
+<section class={`card flex flex-col ${embedded ? 'lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'h-[calc(100dvh-16rem)] min-h-[360px] overflow-hidden'}`}>
+  <div class={`flex flex-col xl:grid xl:grid-cols-[195px_minmax(0,1fr)] ${embedded ? 'lg:min-h-0 lg:flex-1' : 'min-h-0 flex-1'}`}>
     <aside class="shrink-0 border-b border-[var(--line)] bg-[var(--surface-soft)] px-3 py-1.5 xl:border-b-0 xl:border-r xl:bg-[var(--panel)] xl:p-3">
       <b class="mb-2 hidden text-xs font-extrabold uppercase tracking-wide xl:block">Storage</b>
       <nav class="flex gap-1.5 overflow-x-auto text-xs xl:block xl:space-y-1 xl:overflow-visible xl:text-sm" aria-label="Navigasi Storage">
@@ -1448,9 +1497,9 @@
       </nav>
     </aside>
 
-    <main class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+    <main class={`flex min-w-0 flex-col ${embedded ? 'lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'min-h-0 flex-1 overflow-hidden'}`}>
       <!-- Pinned Telegram Top Toolbar -->
-      <div class="shrink-0 space-y-2 border-b border-[var(--line)] px-3 py-2.5">
+      <div class={`shrink-0 border-b border-[var(--line)] ${embedded ? 'space-y-1.5 px-2.5 py-2' : 'space-y-2 px-3 py-2.5'}`}>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex min-w-0 items-center gap-1 overflow-x-auto">
             <button type="button" class="button ghost !min-h-0 !px-2 !py-1 text-xs sm:text-sm" onclick={() => openFolder(null)}>Drive</button>
@@ -1516,7 +1565,7 @@
             <ExplorerPagination
               pagination={telegramSelection.pagination}
               pageSizeOptions={[10, 25, 50, 100]}
-              showJumpToPage
+              showJumpToPage={!embedded}
               showNavWhenSinglePage={false}
               testId="telegram-pagination"
               onpagechange={telegramSelection.setPage}
@@ -1527,7 +1576,7 @@
       </div>
 
       <!-- Internally Scrollable Telegram File Grid / List -->
-      <div class="min-h-0 flex-1 overflow-y-auto p-3" role="region" aria-label="Isi folder storage" ondragover={(e)=>e.preventDefault()} ondrop={(e)=>dropOnFolder(e,folderId)}>
+      <div class={embedded ? 'min-h-[240px] max-h-[55vh] flex-1 overflow-y-auto p-2.5 lg:min-h-0 lg:max-h-none' : 'min-h-0 flex-1 overflow-y-auto p-2.5'} role="region" aria-label="Isi folder storage" ondragover={(e)=>e.preventDefault()} ondrop={(e)=>dropOnFolder(e,folderId)}>
         <div class="mb-2 flex items-center justify-between gap-2 sm:hidden">
           <h2 class="text-sm font-black">{currentName}</h2>
           <span class="muted text-xs">{data.total_folders} folder · {data.total_items} file</span>
@@ -1698,7 +1747,7 @@
   {:else if rcloneReadiness.status !== 'ready'}
     <p class="rounded-xl bg-amber-50 p-2.5 text-xs text-amber-900 sm:text-sm">Scan terakhir rclone: {rcloneReadiness.reason_code || rcloneReadiness.status}. Download tetap mencoba command rclone aktual.</p>
   {/if}
-  <div class="mt-2.5"><p class="mb-1.5 text-xs font-bold sm:text-sm">Folder tujuan di /workspace</p><WorkspaceExplorer bind:selected={downloadDestinationFolders} single compact={true} {worker}/></div>
+  <div class="mt-2.5 flex max-h-80 flex-col"><p class="mb-1.5 text-xs font-bold sm:text-sm">Folder tujuan di /workspace</p><WorkspaceExplorer bind:selected={downloadDestinationFolders} single compact={true} {worker}/></div>
   <label class={`mt-2.5 flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--line)] p-2.5 text-xs sm:text-sm ${!workerPublicUrl ? 'opacity-50' : ''}`}>
     <input type="checkbox" bind:checked={publishPublicLinks} disabled={!workerPublicUrl}/>
     <span><b>Buat link publik tanpa kedaluwarsa</b><small class="muted mt-0.5 block">Satu link per file berhasil. Atur domain HTTPS worker di Pengaturan Worker terlebih dahulu. Link dapat dicabut dari daftar di halaman Storage.</small></span>
@@ -1741,7 +1790,7 @@
 </Modal>
 
 <Modal class="themed-modal" transition={modalMotion} transitionParams={{ y: 10, duration: 220 }} open={uploadOpen} onclose={() => uploadOpen=false} title="Upload folder workspace" size="lg">
-  <p class="muted mb-2.5 text-xs sm:text-sm">{provider==='telegram'?'Upload akan mencoba profil lokal worker ini.':'Upload akan menjalankan command rclone pada worker ini.'} Semua subfolder sumber dipertahankan.</p><TargetPicker purpose="storage" requireProfile={false} requiresVerification={false} readinessRuntime={provider==='telegram'?'storage':'rclone_storage'} bind:worker onWorkerChange={handleWorkerChange}/><div class="mt-2.5"><WorkspaceExplorer bind:selected={workspaceFolders} single compact={true} {worker}/></div>
+  <p class="muted mb-2.5 text-xs sm:text-sm">{provider==='telegram'?'Upload akan mencoba profil lokal worker ini.':'Upload akan menjalankan command rclone pada worker ini.'} Semua subfolder sumber dipertahankan.</p><TargetPicker purpose="storage" requireProfile={false} requiresVerification={false} readinessRuntime={provider==='telegram'?'storage':'rclone_storage'} bind:worker onWorkerChange={handleWorkerChange}/><div class="mt-2.5 flex max-h-80 flex-col"><WorkspaceExplorer bind:selected={workspaceFolders} single compact={true} {worker}/></div>
   <div class="mt-2.5 grid gap-2.5 sm:grid-cols-2">
     {#if provider==='telegram'}
       <label class="text-xs font-bold sm:text-sm">Tujuan<select class="field !min-h-0 mt-1 !py-1.5 text-xs sm:text-sm" bind:value={destinationId}><option value={null}>My Drive</option>{#each folderOptions as folder}<option value={folder.id}>{folder.path}</option>{/each}</select></label>

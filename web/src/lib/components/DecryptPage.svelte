@@ -668,7 +668,7 @@
   </header>
 {/if}
 
-<div class={`${embedded ? '' : 'mt-5'} grid min-h-0 flex-1 gap-3 md:grid-cols-[1.05fr_.95fr]`}>
+<div class={`${embedded ? 'lg:overflow-hidden lg:grid-rows-[minmax(0,1fr)]' : 'mt-5'} grid min-h-0 flex-1 gap-3 md:grid-cols-[1.05fr_.95fr]`}>
   <section class="card flex min-h-0 flex-col gap-2 overflow-y-auto p-3" aria-labelledby="decrypt-title">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <h2 id="decrypt-title" class="text-sm font-extrabold">Safelink Dekripsi</h2>
@@ -702,7 +702,7 @@
 
       {#if plaintextLink}
         <a
-          class="block h-24 overflow-y-auto break-all rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] p-2.5 font-mono text-xs leading-5 text-sky-700 underline decoration-sky-500/50 underline-offset-4 hover:text-sky-900 dark:text-sky-300 dark:hover:text-sky-100"
+          class="block min-h-[84px] flex-1 overflow-y-auto break-all rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] p-2.5 font-mono text-xs leading-5 text-sky-700 underline decoration-sky-500/50 underline-offset-4 hover:text-sky-900 dark:text-sky-300 dark:hover:text-sky-100"
           href={plaintextLink}
           target="_blank"
           rel="noopener noreferrer"
@@ -733,7 +733,7 @@
         </div>
         {#if decryptHistoryError}<p class="text-xs text-rose-700 dark:text-rose-300" role="alert">{decryptHistoryError}</p>{/if}
         {#if decryptHistory.length}
-          <div class="max-h-36 space-y-1.5 overflow-y-auto pr-0.5">
+          <div class="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
             {#each decryptHistory as item (item.id)}
               <button
                 class={`block w-full rounded-lg border px-2.5 py-1.5 text-left ${selectedDecryptHistoryId === item.id ? 'border-violet-400 bg-[var(--brand-soft)]/30' : 'border-[var(--line)] bg-[var(--panel-strong)]'}`}
@@ -781,7 +781,7 @@
     <p class="muted flex items-start gap-1.5 text-[11px] leading-4"><ShieldCheck size={13} class="mt-0.5 shrink-0"/>Dekripsi di browser; hasil tersimpan terenkripsi di riwayat, input terenkripsi tidak dikirim.</p>
   </section>
 
-  <section class="card flex min-h-0 flex-col gap-2 p-3" aria-labelledby="getlink-title">
+  <section class="card flex min-h-0 flex-col gap-2 overflow-y-auto p-3" aria-labelledby="getlink-title">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
         <h2 id="getlink-title" class="text-sm font-extrabold">Getlink</h2>

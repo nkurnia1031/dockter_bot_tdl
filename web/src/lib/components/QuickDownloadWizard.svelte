@@ -1202,7 +1202,7 @@
 
 {#snippet wizardContent()}
   {#if embedded && step !== 'input'}
-    <div class="border-b border-[var(--line)] bg-[var(--surface-soft)]/40 px-4 py-2 text-xs">
+    <div class="shrink-0 border-b border-[var(--line)] bg-[var(--surface-soft)]/40 px-3 py-1.5 text-xs">
       <div class="font-extrabold">
         {#if step === 'select'}
           Langkah 1/2 · Pilih file ({batchMode ? `Batch Multi-Link (${batchReadyItems.length} file siap)` : activeProvider ? providerDisplayLabel(activeProvider) : ''})
@@ -1220,7 +1220,7 @@
     </div>
   {/if}
 
-  <div class="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 text-xs">
+  <div class={`flex min-h-0 flex-1 flex-col gap-2.5 p-3 text-xs ${step === 'destination' ? 'overflow-y-auto lg:overflow-hidden' : 'overflow-y-auto'}`}>
     {#if step === 'input'}
       <label class="block space-y-1">
         <span class="flex flex-wrap items-center justify-between gap-2">
@@ -1233,7 +1233,7 @@
         </span>
         <textarea
           bind:this={urlInputEl}
-          rows={3}
+          rows={embedded ? 5 : 3}
           class="field w-full resize-y font-mono text-xs leading-relaxed"
           placeholder={"https://xapd.online/d/...\nhttps://1024terabox.com/s/... (1 URL per baris untuk unduh massal)"}
           aria-label="URL sumber unduhan cepat"
@@ -1343,12 +1343,12 @@
                 </div>
               </div>
 
-              <div class="flex flex-wrap items-center gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <div class="relative flex-1 min-w-[10rem]">
-                  <Search size={13} class="muted pointer-events-none absolute left-2.5 top-2.5" />
+                  <Search size={13} class="muted pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2" />
                   <input
                     type="search"
-                    class="field w-full !pl-8 text-xs"
+                    class="field !min-h-0 w-full !py-1 !pl-8 text-xs"
                     placeholder="Cari file batch…"
                     aria-label="Cari file batch"
                     value={batchSelection.query}
@@ -1357,7 +1357,7 @@
                 </div>
                 {#if batchHasKnownSizes}
                   <select
-                    class="field !w-36 text-xs"
+                    class="field !min-h-0 !w-36 !py-1 text-xs"
                     aria-label="Filter ukuran batch"
                     value={batchSelection.sizeFilter}
                     onchange={(event) => batchSelection.setSizeFilter(event.currentTarget.value as ExplorerSizeFilter)}
@@ -1369,7 +1369,7 @@
                   </select>
                 {/if}
                 <select
-                  class="field !w-40 text-xs"
+                  class="field !min-h-0 !w-40 !py-1 text-xs"
                   aria-label="Urutkan batch"
                   value={batchSelection.sortMode}
                   onchange={(event) => batchSelection.setSortMode(event.currentTarget.value as ExplorerSortMode)}
@@ -1384,24 +1384,27 @@
               {#if !batchSelection.visibleEntries.length}
                 <p class="muted p-4 text-center">Tidak ada file yang cocok.</p>
               {:else}
-                <ExplorerPagination
-                  pagination={batchSelection.pagination}
-                  showJumpToPage
-                  testId="quick-batch-pagination"
-                  onpagechange={batchSelection.setPage}
-                />
-
-                <ExplorerSelectionToolbar
-                  pageSelectableCount={batchSelection.pageSelectableEntries.length}
-                  allMatchingCount={batchSelection.selectableEntries.length}
-                  allPageSelected={batchSelection.allPageSelected}
-                  allMatchingSelected={batchSelection.allVisibleSelected}
-                  ontogglepage={batchSelection.toggleSelectCurrentPage}
-                  ontoggleall={batchSelection.toggleSelectAllMatching}
-                />
+                <div class="flex flex-wrap items-center justify-between gap-1.5">
+                  <ExplorerSelectionToolbar
+                    pageSelectableCount={batchSelection.pageSelectableEntries.length}
+                    allMatchingCount={batchSelection.selectableEntries.length}
+                    allPageSelected={batchSelection.allPageSelected}
+                    allMatchingSelected={batchSelection.allVisibleSelected}
+                    showHint={false}
+                    ontogglepage={batchSelection.toggleSelectCurrentPage}
+                    ontoggleall={batchSelection.toggleSelectAllMatching}
+                  />
+                  <ExplorerPagination
+                    pagination={batchSelection.pagination}
+                    showJumpToPage={!embedded}
+                    showNavWhenSinglePage={false}
+                    testId="quick-batch-pagination"
+                    onpagechange={batchSelection.setPage}
+                  />
+                </div>
 
                 <ul
-                  class={`max-h-56 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)] ${batchSelection.dragging ? 'select-none' : ''}`}
+                  class={`min-h-[200px] max-h-[46vh] flex-1 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)] ${batchSelection.dragging ? 'select-none' : ''}`}
                 >
                   {#each batchSelection.pageEntries as entry (entry.id)}
                     {@const item = entry.raw!}
@@ -1409,7 +1412,7 @@
                     <li
                       data-testid="quick-batch-row"
                       data-selected={isSelected ? 'true' : 'false'}
-                      class="flex cursor-pointer items-center gap-2.5 px-3 py-2 transition-colors {isSelected
+                      class="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 transition-colors {isSelected
                         ? 'bg-sky-50/75 dark:bg-sky-950/35'
                         : 'hover:bg-[var(--surface-soft)]/50'}"
                       onpointerdown={(event) => batchSelection.handleRowPointerDown(entry.id, event)}
@@ -1541,12 +1544,12 @@
                 </div>
               </div>
 
-              <div class="flex flex-wrap items-center gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <div class="relative flex-1 min-w-[10rem]">
-                  <Search size={13} class="muted pointer-events-none absolute left-2.5 top-2.5" />
+                  <Search size={13} class="muted pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2" />
                   <input
                     type="search"
-                    class="field w-full !pl-8 text-xs"
+                    class="field !min-h-0 w-full !py-1 !pl-8 text-xs"
                     placeholder="Cari file…"
                     aria-label="Cari file pratinjau"
                     value={ariaSelection.query}
@@ -1555,7 +1558,7 @@
                 </div>
                 {#if ariaHasKnownSizes}
                   <select
-                    class="field !w-36 text-xs"
+                    class="field !min-h-0 !w-36 !py-1 text-xs"
                     aria-label="Filter ukuran pratinjau"
                     value={ariaSelection.sizeFilter}
                     onchange={(event) => ariaSelection.setSizeFilter(event.currentTarget.value as ExplorerSizeFilter)}
@@ -1567,7 +1570,7 @@
                   </select>
                 {/if}
                 <select
-                  class="field !w-40 text-xs"
+                  class="field !min-h-0 !w-40 !py-1 text-xs"
                   aria-label="Urutkan pratinjau"
                   value={ariaSelection.sortMode}
                   onchange={(event) => ariaSelection.setSortMode(event.currentTarget.value as ExplorerSortMode)}
@@ -1582,25 +1585,26 @@
               {#if !ariaSelection.visibleEntries.length}
                 <p class="muted p-4 text-center">Tidak ada file yang cocok.</p>
               {:else}
-                <ExplorerPagination
-                  pagination={ariaSelection.pagination}
-                  showJumpToPage
-                  testId="quick-aria-pagination"
-                  onpagechange={ariaSelection.setPage}
-                />
-
-                <ExplorerSelectionToolbar
-                  pageSelectableCount={ariaSelection.pageSelectableEntries.length}
-                  allMatchingCount={ariaSelection.selectableEntries.length}
-                  allPageSelected={ariaSelection.allPageSelected}
-                  allMatchingSelected={ariaSelection.allVisibleSelected}
-                  ontogglepage={ariaSelection.toggleSelectCurrentPage}
-                  ontoggleall={ariaSelection.toggleSelectAllMatching}
-                />
+                <div class="flex flex-wrap items-center justify-between gap-1.5">
+                  <ExplorerSelectionToolbar
+                    pageSelectableCount={ariaSelection.pageSelectableEntries.length}
+                    allMatchingCount={ariaSelection.selectableEntries.length}
+                    allPageSelected={ariaSelection.allPageSelected}
+                    allMatchingSelected={ariaSelection.allVisibleSelected}
+                    showHint={!embedded}
+                    ontogglepage={ariaSelection.toggleSelectCurrentPage}
+                    ontoggleall={ariaSelection.toggleSelectAllMatching}
+                  />
+                  <ExplorerPagination
+                    pagination={ariaSelection.pagination}
+                    showJumpToPage={!embedded}
+                    testId="quick-aria-pagination"
+                    onpagechange={ariaSelection.setPage}
+                  />
+                </div>
 
                 <ul
-                  class="max-h-64 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)]"
-                  class:select-none={ariaSelection.dragging}
+                  class={`min-h-[200px] max-h-[46vh] flex-1 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)] ${ariaSelection.dragging ? 'select-none' : ''}`}
                 >
                   {#each ariaSelection.pageEntries as entry (entry.id)}
                     {@const f = entry.raw!}
@@ -1657,12 +1661,12 @@
                 {/each}
               </div>
 
-              <div class="flex flex-wrap items-center gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <div class="relative flex-1 min-w-[10rem]">
-                  <Search size={13} class="muted pointer-events-none absolute left-2.5 top-2.5" />
+                  <Search size={13} class="muted pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2" />
                   <input
                     type="search"
-                    class="field w-full !pl-8 text-xs"
+                    class="field !min-h-0 w-full !py-1 !pl-8 text-xs"
                     placeholder="Cari file di share…"
                     aria-label="Cari file share"
                     value={shareSelection.query}
@@ -1670,7 +1674,7 @@
                   />
                 </div>
                 <select
-                  class="field !w-36 text-xs"
+                  class="field !min-h-0 !w-36 !py-1 text-xs"
                   aria-label="Filter ukuran share"
                   value={shareSelection.sizeFilter}
                   onchange={(event) => shareSelection.setSizeFilter(event.currentTarget.value as ExplorerSizeFilter)}
@@ -1681,7 +1685,7 @@
                   <option value="large">&gt; 1 GiB</option>
                 </select>
                 <select
-                  class="field !w-40 text-xs"
+                  class="field !min-h-0 !w-40 !py-1 text-xs"
                   aria-label="Urutkan file share"
                   value={shareSelection.sortMode}
                   onchange={(event) => shareSelection.setSortMode(event.currentTarget.value as ExplorerSortMode)}
@@ -1696,25 +1700,26 @@
               {#if !shareSelection.visibleEntries.length}
                 <p class="muted p-4 text-center">Tidak ada item yang cocok.</p>
               {:else}
-                <ExplorerPagination
-                  pagination={shareSelection.pagination}
-                  showJumpToPage
-                  testId="quick-share-pagination"
-                  onpagechange={shareSelection.setPage}
-                />
-
-                <ExplorerSelectionToolbar
-                  pageSelectableCount={shareSelection.pageSelectableEntries.length}
-                  allMatchingCount={shareSelection.selectableEntries.length}
-                  allPageSelected={shareSelection.allPageSelected}
-                  allMatchingSelected={shareSelection.allVisibleSelected}
-                  ontogglepage={shareSelection.toggleSelectCurrentPage}
-                  ontoggleall={shareSelection.toggleSelectAllMatching}
-                />
+                <div class="flex flex-wrap items-center justify-between gap-1.5">
+                  <ExplorerSelectionToolbar
+                    pageSelectableCount={shareSelection.pageSelectableEntries.length}
+                    allMatchingCount={shareSelection.selectableEntries.length}
+                    allPageSelected={shareSelection.allPageSelected}
+                    allMatchingSelected={shareSelection.allVisibleSelected}
+                    showHint={!embedded}
+                    ontogglepage={shareSelection.toggleSelectCurrentPage}
+                    ontoggleall={shareSelection.toggleSelectAllMatching}
+                  />
+                  <ExplorerPagination
+                    pagination={shareSelection.pagination}
+                    showJumpToPage={!embedded}
+                    testId="quick-share-pagination"
+                    onpagechange={shareSelection.setPage}
+                  />
+                </div>
 
                 <ul
-                  class="max-h-60 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)]"
-                  class:select-none={shareSelection.dragging}
+                  class={`min-h-[200px] max-h-[46vh] flex-1 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)] ${shareSelection.dragging ? 'select-none' : ''}`}
                 >
                   {#each shareSelection.pageEntries as item (item.id)}
                     {@const entry = item.raw!}
@@ -1779,7 +1784,7 @@
             {/if}
           </div>
 
-          <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.15fr_.85fr]">
+          <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.15fr_.85fr] lg:grid-rows-[minmax(0,1fr)]">
             <div class="flex min-h-0 flex-col gap-1.5">
               {#if destWorker}
                 <span class="block text-[11px] font-bold">Folder Workspace tujuan</span>
@@ -1794,7 +1799,7 @@
               {/if}
             </div>
 
-            <div class="flex flex-col gap-2.5">
+            <div class="flex min-h-0 flex-col gap-2 overflow-y-auto pr-0.5">
               <label class="block space-y-1">
                 <span class="text-[11px] font-bold">Worker tujuan</span>
                 <select
@@ -1875,7 +1880,7 @@
         {/if}
       </div>
 
-      <footer class="flex items-center justify-between gap-2 border-t border-[var(--line)] px-4 py-3">
+      <footer class={`flex shrink-0 items-center justify-between gap-2 border-t border-[var(--line)] ${embedded ? 'px-3 py-2' : 'px-4 py-3'}`}>
         <div>
           {#if step === 'select'}
             <button type="button" class="button secondary text-xs" onclick={() => { step = 'input'; }}>

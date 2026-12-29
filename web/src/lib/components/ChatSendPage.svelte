@@ -143,7 +143,7 @@
   {/if}
 </svelte:head>
 
-<div class={embedded ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'space-y-5'}>
+<div class={embedded ? 'flex flex-col lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'space-y-5'}>
   {#if !embedded}
     <header class="flex flex-wrap items-start gap-3">
       <div class="grid size-11 shrink-0 place-items-center rounded-2xl bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><MessageCircle size={22}/></div>
@@ -156,60 +156,78 @@
 
   <section
     class={embedded
-      ? 'flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--panel-strong)] p-3'
+      ? 'flex flex-col lg:min-h-0 lg:flex-1 lg:overflow-hidden'
       : 'flex max-h-[calc(100dvh-11.5rem)] min-h-[26rem] flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-3.5 sm:p-4'}
   >
     <nav
-      class="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--line)] pb-2 text-xs"
+      class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-2 text-xs"
       aria-label="Langkah wizard Kirim ke Chat"
       data-testid="chat-send-wizard-steps"
     >
-      <button
-        type="button"
-        class={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-bold transition-colors ${
-          wizardStep === 1
-            ? 'border-violet-500/40 bg-violet-500/15 text-violet-700 dark:text-violet-300'
-            : 'border-transparent text-[var(--muted)] hover:bg-[var(--surface-soft)] hover:text-[var(--ink)]'
-        }`}
-        aria-current={wizardStep === 1 ? 'step' : undefined}
-        onclick={goToStep1}
-      >
-        <span>1. Pilih Worker &amp; Folder</span>
-      </button>
-      <ChevronRight size={14} class="muted shrink-0" />
-      <button
-        type="button"
-        class={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-bold transition-colors disabled:opacity-50 ${
-          wizardStep === 2
-            ? 'border-violet-500/40 bg-violet-500/15 text-violet-700 dark:text-violet-300'
-            : 'border-transparent text-[var(--muted)] hover:bg-[var(--surface-soft)] hover:text-[var(--ink)]'
-        }`}
-        aria-current={wizardStep === 2 ? 'step' : undefined}
-        disabled={!canAdvanceToStep2}
-        onclick={goToStep2}
-      >
-        <span>2. Profil, Chat &amp; Kirim</span>
-      </button>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          class={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-bold transition-colors ${
+            wizardStep === 1
+              ? 'border-violet-500/40 bg-violet-500/15 text-violet-700 dark:text-violet-300'
+              : 'border-transparent text-[var(--muted)] hover:bg-[var(--surface-soft)] hover:text-[var(--ink)]'
+          }`}
+          aria-current={wizardStep === 1 ? 'step' : undefined}
+          onclick={goToStep1}
+        >
+          <span>1. Pilih Worker &amp; Folder</span>
+        </button>
+        <ChevronRight size={14} class="muted shrink-0" />
+        <button
+          type="button"
+          class={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-bold transition-colors disabled:opacity-50 ${
+            wizardStep === 2
+              ? 'border-violet-500/40 bg-violet-500/15 text-violet-700 dark:text-violet-300'
+              : 'border-transparent text-[var(--muted)] hover:bg-[var(--surface-soft)] hover:text-[var(--ink)]'
+          }`}
+          aria-current={wizardStep === 2 ? 'step' : undefined}
+          disabled={!canAdvanceToStep2}
+          onclick={goToStep2}
+        >
+          <span>2. Profil, Chat &amp; Kirim</span>
+        </button>
+      </div>
+      {#if embedded && wizardStep === 1}
+        <label class="flex items-center gap-1.5 text-xs font-bold">
+          <span class="shrink-0 text-[var(--muted)]">Worker</span>
+          <select
+            class="field !min-h-0 !w-auto max-w-[200px] !py-1 text-xs font-semibold"
+            value={worker}
+            onchange={(event) => changeWorker(event.currentTarget.value)}
+            disabled={submitting}
+          >
+            <option value="" disabled>Pilih worker</option>
+            {#each availableWorkers as item}<option value={item.name}>{item.name}</option>{/each}
+          </select>
+        </label>
+      {/if}
     </nav>
 
     {#if wizardStep === 1}
-      <div class="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden pt-2.5">
-        <div class="shrink-0 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] px-3 py-2">
-          <label class="flex items-center gap-2 text-xs font-bold">
-            <span class="shrink-0 text-[var(--muted)]">Worker</span>
-            <select
-              class="field !min-h-0 !py-1 text-xs font-semibold"
-              value={worker}
-              onchange={(event) => changeWorker(event.currentTarget.value)}
-              disabled={submitting}
-            >
-              <option value="" disabled>Pilih worker</option>
-              {#each availableWorkers as item}<option value={item.name}>{item.name}</option>{/each}
-            </select>
-          </label>
-        </div>
+      <div class={`flex flex-col gap-2 pt-2 ${embedded ? 'lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'min-h-0 flex-1 overflow-hidden'}`}>
+        {#if !embedded}
+          <div class="shrink-0 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] px-3 py-2">
+            <label class="flex items-center gap-2 text-xs font-bold">
+              <span class="shrink-0 text-[var(--muted)]">Worker</span>
+              <select
+                class="field !min-h-0 !py-1 text-xs font-semibold"
+                value={worker}
+                onchange={(event) => changeWorker(event.currentTarget.value)}
+                disabled={submitting}
+              >
+                <option value="" disabled>Pilih worker</option>
+                {#each availableWorkers as item}<option value={item.name}>{item.name}</option>{/each}
+              </select>
+            </label>
+          </div>
+        {/if}
 
-        <div class="flex min-h-0 flex-1 flex-col">
+        <div class={`flex flex-col ${embedded ? 'lg:min-h-0 lg:flex-1' : 'min-h-0 flex-1'}`}>
           <WorkspaceExplorer
             single={false}
             compact={true}
@@ -270,7 +288,7 @@
           {:else if !profiles.length}
             <p class="muted text-xs">Worker belum melaporkan profil lokal.</p>
           {:else}
-            <div class="grid max-h-36 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-3">
+            <div class="grid max-h-56 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-3">
               {#each profiles as profile (profile.name)}
                 <label
                   class={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-xs transition-colors ${

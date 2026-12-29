@@ -232,7 +232,7 @@
   });
 </script>
 
-<div class={hideJobTable ? 'flex h-full min-h-0 flex-1 flex-col gap-2.5' : 'flex flex-col gap-2.5'}>
+<div class={hideJobTable ? 'flex min-h-0 flex-1 flex-col gap-2 lg:overflow-hidden' : 'flex flex-col gap-2.5'}>
 {#if !embedded}
 <header class="flex shrink-0 flex-wrap items-center justify-between gap-3">
   <div class="flex items-center gap-2.5">
@@ -257,15 +257,17 @@
 </div>
 
 {#if activeTab === 'standard'}
-<div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.15fr_.85fr]">
-  <section class="card flex min-h-0 flex-col gap-2.5 p-3">
-    <div class="flex shrink-0 items-center gap-2">
-      <div class="grid size-7 shrink-0 place-items-center rounded-lg bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><Plus size={16}/></div>
-      <div>
-        <h2 class="text-sm font-extrabold leading-tight">Export baru</h2>
-        <p class="muted text-[11px]">Start ID dapat dioverride saat diperlukan.</p>
+<div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.15fr_.85fr] lg:grid-rows-[minmax(0,1fr)]">
+  <section class="card flex min-h-0 flex-col gap-2 overflow-y-auto p-3">
+    {#if !embedded}
+      <div class="flex shrink-0 items-center gap-2">
+        <div class="grid size-7 shrink-0 place-items-center rounded-lg bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><Plus size={16}/></div>
+        <div>
+          <h2 class="text-sm font-extrabold leading-tight">Export baru</h2>
+          <p class="muted text-[11px]">Start ID dapat dioverride saat diperlukan.</p>
+        </div>
       </div>
-    </div>
+    {/if}
 
     <div class="grid gap-2 sm:grid-cols-2">
       <label class="block text-xs font-bold">
@@ -347,7 +349,7 @@
       </div>
       <span class="badge shrink-0">{sources.length} source</span>
     </div>
-    <div class={`min-h-0 flex-1 divide-y divide-[var(--line)] overflow-y-auto ${hideJobTable ? '' : 'max-h-[340px]'}`}>
+    <div class={`min-h-[200px] flex-1 divide-y divide-[var(--line)] overflow-y-auto lg:min-h-0 ${hideJobTable ? '' : 'max-h-[340px]'}`}>
       {#each sources as source}
         <article class="group flex items-center justify-between gap-2 px-2.5 py-1.5 transition-colors hover:bg-[var(--brand-soft)]/30">
           <button type="button" class="min-w-0 flex-1 text-left" onclick={() => choose(source.chat_ref)}>
@@ -367,7 +369,7 @@
   </section>
 </div>
 {:else}
-<section class="card flex min-h-0 flex-1 flex-col gap-2.5 p-3" aria-label="Export Lanjutan">
+<section class="card flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3" aria-label="Export Lanjutan">
   <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
     <div class="flex items-center gap-2">
       <div class="grid size-7 shrink-0 place-items-center rounded-lg bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-200"><CalendarRange size={16}/></div>

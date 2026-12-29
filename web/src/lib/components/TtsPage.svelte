@@ -185,8 +185,8 @@
   </header>
 {/if}
 
-<div class={`${embedded ? '' : 'mt-5'} grid min-h-0 flex-1 gap-3 md:grid-cols-[1.35fr_.65fr]`}>
-  <section class="card flex min-h-0 flex-col gap-2 p-3" aria-labelledby="tts-create-title">
+<div class={`${embedded ? 'lg:overflow-hidden lg:grid-rows-[minmax(0,1fr)]' : 'mt-5'} grid min-h-0 flex-1 gap-3 md:grid-cols-[1.25fr_.75fr]`}>
+  <section class="card flex min-h-0 flex-col gap-2 overflow-y-auto p-3" aria-labelledby="tts-create-title">
     <div class="flex flex-wrap items-baseline justify-between gap-2">
       <h2 id="tts-create-title" class="text-sm font-extrabold">Buat audio</h2>
       <span class="muted text-[11px]">Maks. 100.000 karakter · monitor hanya judul, progres &amp; status</span>
@@ -235,26 +235,48 @@
     </form>
   </section>
 
-  <section class="card flex min-h-0 flex-col gap-2.5 p-3" aria-label="Pengaturan & Worker TTS">
-    <div class="shrink-0 border-b border-[var(--line)] pb-2.5">
-      <div class="flex flex-wrap items-center justify-between gap-1.5">
-        <h2 class="text-sm font-extrabold">Chat tujuan MP3</h2>
-        <span class={`badge ${chatConfigured ? 'succeeded' : ''}`}>{chatConfigured ? 'ID tersimpan' : 'Belum diatur'}</span>
-      </div>
-      <p class="muted mt-0.5 text-[11px]">Khusus pengiriman TTS. Nilai tersimpan tidak ditampilkan kembali.</p>
-      <div class="mt-2 flex flex-wrap items-end gap-1.5">
-        <label class="min-w-0 flex-1 text-xs font-semibold">ID chat Telegram
-          <input class="field mt-1 !px-2.5 !py-1.5 text-xs" bind:value={chatDraft} autocomplete="off" placeholder="-100123456789 · @iyear · https://t.me/iyear" />
-        </label>
-        <div class="flex shrink-0 gap-1.5">
-          <button class="button !min-h-0 !px-2.5 !py-1.5 text-xs" onclick={() => saveChatId()} disabled={chatSaving || !chatDraft.trim()}>{chatSaving ? 'Menyimpan...' : 'Simpan ID chat'}</button>
-          {#if chatConfigured}<button class="button secondary !min-h-0 !px-2.5 !py-1.5 text-xs" onclick={() => saveChatId(true)} disabled={chatSaving}>Hapus</button>{/if}
+  <section class="card flex min-h-0 flex-col gap-2.5 overflow-y-auto p-3" aria-label="Pengaturan & Worker TTS">
+    {#if embedded}
+      <details class="shrink-0 rounded-lg border border-[var(--line)] bg-[var(--surface-soft)]/50 px-2.5 py-2" open={!chatConfigured}>
+        <summary class="flex cursor-pointer list-none flex-wrap items-center justify-between gap-1.5 text-xs font-extrabold select-none">
+          <span>Chat tujuan MP3</span>
+          <span class={`badge ${chatConfigured ? 'succeeded' : ''}`}>{chatConfigured ? 'ID tersimpan' : 'Belum diatur'}</span>
+        </summary>
+        <div class="mt-2 border-t border-[var(--line)] pt-2">
+          <div class="flex flex-wrap items-end gap-1.5">
+            <label class="min-w-0 flex-1 text-xs font-semibold">ID chat Telegram
+              <input class="field !min-h-0 mt-1 !px-2 !py-1 text-xs" bind:value={chatDraft} autocomplete="off" placeholder="-100123456789 · @iyear · https://t.me/iyear" />
+            </label>
+            <div class="flex shrink-0 gap-1.5">
+              <button type="button" class="button !min-h-0 !px-2 !py-1 text-xs" onclick={() => saveChatId()} disabled={chatSaving || !chatDraft.trim()}>{chatSaving ? 'Menyimpan...' : 'Simpan ID chat'}</button>
+              {#if chatConfigured}<button type="button" class="button secondary !min-h-0 !px-2 !py-1 text-xs" onclick={() => saveChatId(true)} disabled={chatSaving}>Hapus</button>{/if}
+            </div>
+          </div>
+          {#if chatError}<p role="alert" class="mt-1.5 text-xs text-rose-600">{chatError}</p>{/if}
+          {#if chatMessage}<p role="status" class="mt-1.5 text-xs text-emerald-700 dark:text-emerald-300">{chatMessage}</p>{/if}
         </div>
+      </details>
+    {:else}
+      <div class="shrink-0 border-b border-[var(--line)] pb-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-1.5">
+          <h2 class="text-sm font-extrabold">Chat tujuan MP3</h2>
+          <span class={`badge ${chatConfigured ? 'succeeded' : ''}`}>{chatConfigured ? 'ID tersimpan' : 'Belum diatur'}</span>
+        </div>
+        <p class="muted mt-0.5 text-[11px]">Khusus pengiriman TTS. Nilai tersimpan tidak ditampilkan kembali.</p>
+        <div class="mt-2 flex flex-wrap items-end gap-1.5">
+          <label class="min-w-0 flex-1 text-xs font-semibold">ID chat Telegram
+            <input class="field mt-1 !px-2.5 !py-1.5 text-xs" bind:value={chatDraft} autocomplete="off" placeholder="-100123456789 · @iyear · https://t.me/iyear" />
+          </label>
+          <div class="flex shrink-0 gap-1.5">
+            <button type="button" class="button !min-h-0 !px-2.5 !py-1.5 text-xs" onclick={() => saveChatId()} disabled={chatSaving || !chatDraft.trim()}>{chatSaving ? 'Menyimpan...' : 'Simpan ID chat'}</button>
+            {#if chatConfigured}<button type="button" class="button secondary !min-h-0 !px-2.5 !py-1.5 text-xs" onclick={() => saveChatId(true)} disabled={chatSaving}>Hapus</button>{/if}
+          </div>
+        </div>
+        {#if chatError}<p role="alert" class="mt-1.5 text-xs text-rose-600">{chatError}</p>{/if}
+        {#if chatMessage}<p role="status" class="mt-1.5 text-xs text-emerald-700 dark:text-emerald-300">{chatMessage}</p>{/if}
+        <p class="muted mt-1 text-[11px]">ID numeric, username, link publik t.me, atau nomor telepon internasional.</p>
       </div>
-      {#if chatError}<p role="alert" class="mt-1.5 text-xs text-rose-600">{chatError}</p>{/if}
-      {#if chatMessage}<p role="status" class="mt-1.5 text-xs text-emerald-700 dark:text-emerald-300">{chatMessage}</p>{/if}
-      <p class="muted mt-1 text-[11px]">ID numeric, username, link publik t.me, atau nomor telepon internasional.</p>
-    </div>
+    {/if}
 
     <div class="flex min-h-0 flex-1 flex-col">
       <div class="flex shrink-0 items-center justify-between gap-2">
@@ -270,7 +292,7 @@
         {#if workers.length === 0}<p class="muted mt-2 text-xs">Belum ada worker terdaftar.</p>{/if}
         {#if workers.length > 0 && activeWorkers.length === 0}<p class="mt-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-100">Belum ada worker aktif untuk menerima job TTS.</p>{/if}
         {#if workers.length > 0}
-          <div class="mt-2 min-h-0 max-h-56 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
+          <div class="mt-2 min-h-[120px] flex-1 space-y-1.5 overflow-y-auto pr-0.5">
             {#each workers as option (option.name)}
               <div class="rounded-lg border border-[var(--line)] bg-[var(--panel)] px-2.5 py-1.5 text-xs">
                 <div class="flex items-center justify-between gap-2">

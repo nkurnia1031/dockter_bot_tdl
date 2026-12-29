@@ -587,7 +587,7 @@
 <section
   class={`flex flex-col gap-2.5 ${
     embedded
-      ? 'min-h-0 flex-1 overflow-hidden'
+      ? 'lg:min-h-0 lg:flex-1 lg:overflow-hidden'
       : 'md:h-[calc(100dvh-16rem)] md:min-h-[360px] md:overflow-hidden'
   }`}
 >
@@ -633,7 +633,7 @@
 
   {#if wizardStep === 1}
     <!-- Step 1: Pilih Sumber -->
-    <div class="card flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-3">
+    <div class={`card flex flex-col gap-2 p-3 ${embedded ? 'lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'min-h-0 flex-1 overflow-hidden'}`}>
       <!-- Compact top bar -->
       <div class="flex shrink-0 flex-wrap items-center gap-1.5">
         <h2 class="mr-1 text-sm font-extrabold">Sumber</h2>
@@ -718,7 +718,7 @@
           />
           <ExplorerPagination
             pagination={sourceSelection.pagination}
-            showJumpToPage
+            showJumpToPage={!embedded}
             showNavWhenSinglePage={false}
             pageSizeOptions={SOURCE_PAGE_SIZE_OPTIONS}
             testId="transfer-source-pagination"
@@ -729,7 +729,7 @@
       {/if}
 
       <!-- Scrollable item list -->
-      <div class={`min-h-0 flex-1 overflow-y-auto rounded-xl border border-[var(--line)] ${embedded ? '' : 'max-h-60 md:max-h-none'}`}>
+      <div class={`flex-1 overflow-y-auto rounded-xl border border-[var(--line)] ${embedded ? 'min-h-[200px] max-h-[50vh] lg:min-h-0 lg:max-h-none' : 'min-h-0 max-h-60 md:max-h-none'}`}>
         {#if srcLoading}
           <p class="muted p-3 text-xs">Memuat sumber…</p>
         {:else if !srcItems.length}
@@ -805,7 +805,7 @@
     </div>
   {:else}
     <!-- Step 2: Tujuan & Mode Transfer -->
-    <div class="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
+    <div class={`flex flex-col gap-2.5 ${embedded ? 'lg:min-h-0 lg:flex-1 lg:overflow-hidden' : 'min-h-0 flex-1 overflow-hidden'}`}>
       <!-- Compact source selection summary strip -->
       <div
         data-testid="transfer-step2-summary"
@@ -822,9 +822,9 @@
       </div>
 
       <!-- Compact 2-column grid -->
-      <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.05fr_.95fr]">
+      <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-[1.05fr_.95fr] lg:grid-rows-[minmax(0,1fr)]">
         <!-- Left: Pilih Tujuan -->
-        <div class="card flex min-h-0 flex-col gap-2 overflow-hidden p-3">
+        <div class={`card flex flex-col gap-2 p-3 ${embedded ? 'lg:min-h-0 lg:overflow-hidden' : 'min-h-0 overflow-hidden'}`}>
           <div class="flex shrink-0 flex-wrap items-center justify-between gap-1.5">
             <h2 class="text-sm font-extrabold">Pilih Tujuan</h2>
             <div class="inline-flex rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] p-0.5 text-xs">
@@ -863,7 +863,7 @@
 
           {#if dstError}<p role="alert" class="shrink-0 rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 dark:bg-rose-950 dark:text-rose-200">{dstError}</p>{/if}
 
-          <div class="min-h-0 max-h-48 flex-1 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)]">
+          <div class={`flex-1 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)] ${embedded ? 'min-h-[160px] max-h-[45vh] lg:min-h-0 lg:max-h-none' : 'min-h-0 max-h-48 md:max-h-none'}`}>
             {#if dstLoading}
               <p class="muted p-3 text-xs">Memuat folder tujuan…</p>
             {:else if !dstItems.filter((i) => i.is_dir).length}

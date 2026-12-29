@@ -301,8 +301,8 @@
     </details>
   </section>
 
-  <div class="grid min-h-0 flex-1 gap-3 md:grid-cols-2">
-    <section class="card flex min-h-0 flex-col gap-2 p-3" aria-labelledby="backup-diagnostics-title">
+  <div class="grid shrink-0 gap-3 md:grid-cols-2">
+    <section class="card flex flex-col gap-2 p-3" aria-labelledby="backup-diagnostics-title">
       <div>
         <h2 id="backup-diagnostics-title" class="text-sm font-extrabold">Diagnosis TDL worker</h2>
         <p class="muted mt-0.5 text-[11px]">Pemeriksaan identitas pada lane Download dan Export tanpa mengubah sesi.</p>
@@ -334,7 +334,7 @@
       {#if diagnosticMessage}<p class="rounded-lg bg-[var(--brand-soft)] px-2.5 py-1.5 text-xs" role="status">{diagnosticMessage}</p>{/if}
 
       {#if diagnostics}
-        <div class="min-h-0 max-h-48 flex-1 overflow-y-auto rounded-xl border border-[var(--line)] p-2.5">
+        <div class="max-h-80 overflow-y-auto rounded-xl border border-[var(--line)] p-2.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
               <p class="text-xs font-bold">{diagnostics.worker} / {diagnostics.profile} · {diagnostics.ready ? 'Kedua sesi lolos' : 'Ada sesi yang gagal'}</p>
@@ -362,7 +362,7 @@
       {/if}
     </section>
 
-    <section class="card flex min-h-0 flex-col gap-2 p-3" aria-labelledby="backup-verify-title">
+    <section class="card flex flex-col gap-2 p-3" aria-labelledby="backup-verify-title">
       <div>
         <h2 id="backup-verify-title" class="text-sm font-extrabold">Verifikasi sesi dari channel</h2>
         <p class="muted mt-0.5 text-[11px]">Cocokkan caption worker, run, dan part dari channel, ekstrak dua sesi TDL profil terpilih, lalu uji tanpa mengubah file di channel.</p>
@@ -387,7 +387,7 @@
       {#if verificationMessage}<p class="rounded-lg bg-[var(--brand-soft)] px-2.5 py-1.5 text-xs" role="status">{verificationMessage}</p>{/if}
 
       {#if verificationJob}
-        <div class="min-h-0 max-h-48 flex-1 overflow-y-auto rounded-xl border border-[var(--line)] p-2.5">
+        <div class="max-h-80 overflow-y-auto rounded-xl border border-[var(--line)] p-2.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
               <p class="text-xs font-bold">Job verifikasi · {verificationJob.worker} / {verificationJob.profile}</p>
@@ -452,12 +452,13 @@
     </section>
   </div>
 
+  {#if !embedded}
   <details class="card shrink-0 px-3 py-2">
     <summary class="flex cursor-pointer items-center justify-between gap-2 text-xs font-bold select-none">
       <span>Riwayat run backup <span class="muted font-normal">({(data.items || []).length})</span></span>
     </summary>
     <div class="responsive-card-table mt-2 max-h-60 overflow-auto border-t border-[var(--line)] pt-2">
-      <table class="mobile-card-table w-full min-w-[760px] text-left text-xs">
+      <table class="mobile-card-table w-full min-w-[600px] text-left text-xs">
         <thead class="border-b border-[var(--line)] text-[11px] uppercase text-[var(--muted)]">
           <tr><th class="py-2">Node</th><th>Run ID lengkap</th><th>Status</th><th>Mulai</th><th>Selesai</th><th>Error</th></tr>
         </thead>
@@ -478,6 +479,7 @@
       </table>
     </div>
   </details>
+  {/if}
 </div>
 
 {#if !embedded}
