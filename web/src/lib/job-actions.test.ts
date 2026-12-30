@@ -6,6 +6,8 @@ const mockPost = vi.hoisted(() => vi.fn());
 vi.mock('$lib/api', () => ({ api: mockApi, post: mockPost }));
 
 import {
+  buildBatchQuickDownloadOpenOptions,
+  collectBatchQuickDownloadTargets,
   controlAria2LinkTask,
   getlinkQuickDownloadTarget,
   isGatewayJobRetryable,
@@ -56,6 +58,29 @@ describe('job-actions dispatcher', () => {
     // Rejects Getlink intermediates and arbitrary non-resolver URLs
     expect(getlinkQuickDownloadTarget('https://droplink.co/abc')).toBeNull();
     expect(getlinkQuickDownloadTarget('https://example.org/blog-post')).toBeNull();
+  });
+
+  it('deduplicates Getlink download targets and builds single vs batch QuickDownload options', () => {
+    const slice = getlinkQuickDownloadTarget('https://cdn.slicedrive.my.id/#/J1027Hi.mp4');
+    const ucdrive = getlinkQuickDownloadTarget('https://uc-share.com/s/0c37e741dd974');
+
+    expect(collectBatchQuickDownloadTargets([null, undefined, slice, slice, ucdrive])).toEqual([
+      slice,
+      ucdrive,
+    ]);
+    expect(buildBatchQuickDownloadOpenOptions([null, undefined])).toBeNull();
+    expect(buildBatchQuickDownloadOpenOptions([slice, slice])).toEqual({
+      url: 'https://cdn.slicedrive.my.id/#/J1027Hi.mp4',
+      provider: 'slicedrive',
+      autoInspect: true,
+      onQueued: undefined,
+    });
+    expect(buildBatchQuickDownloadOpenOptions([slice, ucdrive])).toEqual({
+      url: 'https://cdn.slicedrive.my.id/#/J1027Hi.mp4\nhttps://uc-share.com/s/0c37e741dd974',
+      provider: 'auto',
+      autoInspect: true,
+      onQueued: undefined,
+    });
   });
 
   it('routes retries to provider-specific endpoints and attaches Idempotency-Key for chat_send and safelink_resolve', async () => {

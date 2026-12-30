@@ -5,7 +5,12 @@
   import { Check, ChevronLeft, ChevronRight, Clipboard, Download, KeyRound, RotateCcw, ShieldCheck, Trash2, Link, RefreshCw, XCircle } from '@lucide/svelte';
   import { api } from '$lib/api';
   import { gatewayMode } from '$lib/gateway-mode.svelte';
-  import { getlinkQuickDownloadTarget, type GetlinkQuickDownloadTarget } from '$lib/job-actions';
+  import {
+    buildBatchQuickDownloadOpenOptions,
+    collectBatchQuickDownloadTargets,
+    getlinkQuickDownloadTarget,
+    type GetlinkQuickDownloadTarget,
+  } from '$lib/job-actions';
   import { quickDownload, type QuickDownloadResult } from '$lib/quick-download.svelte';
 
   let {
@@ -163,6 +168,56 @@
     }
   }
 
+  let selectedGetlinkTargetsById = $state<Record<string, GetlinkQuickDownloadTarget>>({});
+
+  const pageDownloadableGetlinks = $derived(
+    getlinkHistory.flatMap((item) => {
+      if (item.status !== 'succeeded') return [];
+      const target = getlinkQuickDownloadTarget(item.final_url);
+      return target ? [{ id: item.id, target }] : [];
+    })
+  );
+
+  const selectedGetlinkTargets = $derived(
+    collectBatchQuickDownloadTargets(Object.values(selectedGetlinkTargetsById))
+  );
+
+  const allPageGetlinksSelected = $derived(
+    pageDownloadableGetlinks.length > 0 &&
+      pageDownloadableGetlinks.every((entry) => Boolean(selectedGetlinkTargetsById[entry.id]))
+  );
+
+  function toggleGetlinkSelection(id: string, target: GetlinkQuickDownloadTarget) {
+    if (selectedGetlinkTargetsById[id]) {
+      const next = { ...selectedGetlinkTargetsById };
+      delete next[id];
+      selectedGetlinkTargetsById = next;
+    } else {
+      selectedGetlinkTargetsById = { ...selectedGetlinkTargetsById, [id]: target };
+    }
+  }
+
+  function togglePageGetlinkSelection() {
+    if (!pageDownloadableGetlinks.length) return;
+    if (allPageGetlinksSelected) {
+      const next = { ...selectedGetlinkTargetsById };
+      for (const entry of pageDownloadableGetlinks) {
+        delete next[entry.id];
+      }
+      selectedGetlinkTargetsById = next;
+      return;
+    }
+    const next = { ...selectedGetlinkTargetsById };
+    for (const entry of pageDownloadableGetlinks) {
+      next[entry.id] = entry.target;
+    }
+    selectedGetlinkTargetsById = next;
+  }
+
+  function clearGetlinkSelection() {
+    selectedGetlinkTargetsById = {};
+  }
+
   function openQuickDownloadTarget(target: GetlinkQuickDownloadTarget) {
     quickDownload.open({
       url: target.url,
@@ -173,6 +228,16 @@
         void loadGetlinkHistory(getlinkHistoryPage);
       },
     });
+  }
+
+  function openBatchQuickDownload() {
+    const options = buildBatchQuickDownloadOpenOptions(selectedGetlinkTargets, (result) => {
+      teraboxQueuedNotice = result;
+      clearGetlinkSelection();
+      void loadGetlinkHistory(getlinkHistoryPage);
+    });
+    if (!options) return;
+    quickDownload.open(options);
   }
 
   function teraboxStatusInfo(info: GetlinkJobItem['terabox_download']): { label: string; className: string } | null {
@@ -878,6 +943,37 @@
           <h3 class="font-extrabold">Riwayat Getlink</h3>
           <p class="muted mt-0.5 text-xs">{getlinkHistory.length} dari {getlinkHistoryTotal} riwayat tersimpan</p>
         </div>
+        {#if pageDownloadableGetlinks.length > 0 || selectedGetlinkTargets.length > 0}
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#if pageDownloadableGetlinks.length > 0}
+              <label class="flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--surface-soft)] px-2.5 py-1 text-xs font-semibold">
+                <input
+                  type="checkbox"
+                  aria-label="Pilih semua hasil Getlink halaman ini"
+                  checked={allPageGetlinksSelected}
+                  onchange={togglePageGetlinkSelection}
+                />
+                <span>Pilih halaman ({pageDownloadableGetlinks.length})</span>
+              </label>
+            {/if}
+            {#if selectedGetlinkTargets.length > 0}
+              <button
+                type="button"
+                class="button !min-h-0 !px-2.5 !py-1 text-xs"
+                onclick={openBatchQuickDownload}
+              >
+                <Download size={13}/>Download Batch ({selectedGetlinkTargets.length})
+              </button>
+              <button
+                type="button"
+                class="button secondary !min-h-0 !px-2 !py-1 text-xs"
+                onclick={clearGetlinkSelection}
+              >
+                Bersihkan
+              </button>
+            {/if}
+          </div>
+        {/if}
       </div>
       {#if getlinkHistoryError}<p class="mt-3 text-sm text-rose-700 dark:text-rose-300" role="alert">{getlinkHistoryError}</p>{/if}
       {#if getlinkHistory.length}
@@ -889,6 +985,14 @@
             <article class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)] p-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                  {#if downloadTarget}
+                    <input
+                      type="checkbox"
+                      aria-label={`Pilih hasil Getlink ${downloadTarget.url}`}
+                      checked={Boolean(selectedGetlinkTargetsById[item.id])}
+                      onchange={() => toggleGetlinkSelection(item.id, downloadTarget)}
+                    />
+                  {/if}
                   <span class={getlinkStatusBadgeClass(item.status)}>{getlinkStatusLabel(item.status)}</span>
                   {#if tbBadge}
                     <span class={tbBadge.className}>{tbBadge.label}</span>

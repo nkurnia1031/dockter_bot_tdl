@@ -13,8 +13,10 @@
   import { gatewayMode } from '$lib/gateway-mode.svelte';
   import {
     archiveGatewayJob,
+    buildBatchQuickDownloadOpenOptions,
     cancelGatewayJob,
     cancelGetlinkJob,
+    collectBatchQuickDownloadTargets,
     controlAria2LinkTask,
     pauseGatewayJob,
     purgeGatewayJob,
@@ -143,6 +145,13 @@
   const checkedRetryable = $derived(checkedItems.filter((item) => item.retryable));
   const checkedArchivable = $derived(checkedItems.filter((item) => item.canArchive));
   const checkedRemovable = $derived(checkedItems.filter((item) => item.canRemove || item.canPurge));
+  const checkedDownloadableGetlinks = $derived(
+    collectBatchQuickDownloadTargets(
+      checkedItems
+        .filter((item) => item.source === 'getlink')
+        .map((item) => item.quickDownloadTarget)
+    )
+  );
 
   const allPageChecked = $derived(
     pageItems.length > 0 && pageItems.every((item) => checkedUids.includes(item.uid))
@@ -435,6 +444,16 @@
         void refreshAll({ quiet: true, force: true });
       },
     });
+  }
+
+  function triggerBulkDownload() {
+    const options = buildBatchQuickDownloadOpenOptions(checkedDownloadableGetlinks, (res) => {
+      checkedUids = [];
+      showNotice(`Unduhan batch ${res.count} item masuk ke ${res.worker}.`);
+      void refreshAll({ quiet: true, force: true });
+    });
+    if (!options) return;
+    quickDownload.open(options);
   }
 
   function handleRetryShareDownload(item: ActivityItem) {
@@ -738,6 +757,11 @@
         <span class="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] font-bold text-sky-600 dark:text-sky-300">
           {checkedItems.length} dipilih
         </span>
+        {#if checkedDownloadableGetlinks.length > 0}
+          <button type="button" class="button primary !min-h-0 !px-2.5 !py-1 text-xs" onclick={triggerBulkDownload}>
+            <Download size={12} />Download Batch ({checkedDownloadableGetlinks.length})
+          </button>
+        {/if}
         {#if checkedStoppable.length > 0}
           <button type="button" class="button danger !min-h-0 !px-2.5 !py-1 text-xs" onclick={triggerBulkStop}>
             <Square size={12} />Stop ({checkedStoppable.length})

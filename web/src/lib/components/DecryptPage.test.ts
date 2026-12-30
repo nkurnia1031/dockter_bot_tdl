@@ -317,5 +317,17 @@ describe('Decrypt page shortlink resolver', () => {
     expect(quickDownload.initialUrl).toBe(tribunUrl);
     expect(quickDownload.initialProvider).toBe('vidoy');
     quickDownload.close();
+
+    // Mass-select all downloadable Getlink results on page -> Download Batch (2)
+    const selectPageCheckbox = screen.getByRole('checkbox', { name: 'Pilih semua hasil Getlink halaman ini' });
+    await fireEvent.click(selectPageCheckbox);
+    const batchBtn = await screen.findByRole('button', { name: /Download Batch \(2\)/ });
+    await fireEvent.click(batchBtn);
+
+    expect(quickDownload.isOpen).toBe(true);
+    expect(quickDownload.initialProvider).toBe('auto');
+    expect(quickDownload.autoInspect).toBe(true);
+    expect(quickDownload.initialUrl).toBe(`${sliceUrl}\n${tribunUrl}`);
+    quickDownload.close();
   });
 });

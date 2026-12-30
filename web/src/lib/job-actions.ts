@@ -1,6 +1,8 @@
 import { api, post } from '$lib/api';
 import {
   detectQuickDownloadProvider,
+  type QuickDownloadOpenOptions,
+  type QuickDownloadResult,
   type ResolvedProvider,
 } from '$lib/quick-download.svelte';
 
@@ -122,6 +124,49 @@ export function getlinkQuickDownloadTarget(
     return null;
   }
   return null;
+}
+
+/**
+ * Deduplicates non-null Getlink Quick Download targets by URL while preserving order.
+ */
+export function collectBatchQuickDownloadTargets(
+  targets: ReadonlyArray<GetlinkQuickDownloadTarget | null | undefined>
+): GetlinkQuickDownloadTarget[] {
+  const seen = new Set<string>();
+  const unique: GetlinkQuickDownloadTarget[] = [];
+  for (const target of targets) {
+    if (!target || !target.url || seen.has(target.url)) continue;
+    seen.add(target.url);
+    unique.push(target);
+  }
+  return unique;
+}
+
+/**
+ * Builds QuickDownloadOpenOptions for one or more Getlink download targets.
+ * Multiple targets join into newline-separated URLs with provider='auto' so
+ * QuickDownloadWizard automatically launches Multi-Link Batch Mode.
+ */
+export function buildBatchQuickDownloadOpenOptions(
+  targets: ReadonlyArray<GetlinkQuickDownloadTarget | null | undefined>,
+  onQueued?: (result: QuickDownloadResult) => void
+): QuickDownloadOpenOptions | null {
+  const unique = collectBatchQuickDownloadTargets(targets);
+  if (!unique.length) return null;
+  if (unique.length === 1) {
+    return {
+      url: unique[0].url,
+      provider: unique[0].provider,
+      autoInspect: true,
+      onQueued,
+    };
+  }
+  return {
+    url: unique.map((item) => item.url).join('\n'),
+    provider: 'auto',
+    autoInspect: true,
+    onQueued,
+  };
 }
 
 export function isGatewayJobActive(job: GatewayJobLike): boolean {

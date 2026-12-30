@@ -149,8 +149,7 @@ function makeFixtures() {
   return { activeGatewayJobs, terminalGatewayJobs, aria2Tasks, getlinkHistory };
 }
 
-function setupDefaultMocks() {
-  const fx = makeFixtures();
+function setupDefaultMocks(fx = makeFixtures()) {
 
   mockApiConditional.mockImplementation(async (path: string) => {
     if (path.includes('status=queued,dispatched,running,paused')) {
@@ -369,5 +368,52 @@ describe('Unified ActivityManager (#245–#251)', () => {
     // Toggle Arsip checkbox reveals archived job
     await fireEvent.click(screen.getByLabelText('Arsip'));
     expect(await screen.findByText(/Export selesai/)).toBeTruthy();
+  });
+
+  it('shows Download Batch action when mass-selecting Getlink results that resolved to download providers', async () => {
+    const fx = makeFixtures();
+    const ucUrl = 'https://uc-share.com/s/0c37e741dd974';
+    fx.getlinkHistory.push(
+      {
+        id: 'gl-ok-uc',
+        status: 'succeeded',
+        target_url: 'https://droplink.co/uc',
+        final_url: ucUrl,
+        created_at: '2026-12-28T17:12:00Z',
+        updated_at: '2026-12-28T17:12:05Z',
+        finished_at: '2026-12-28T17:12:05Z',
+      },
+      {
+        id: 'gl-ok-non-dl',
+        status: 'succeeded',
+        target_url: 'https://droplink.co/blog',
+        final_url: 'https://example.org/not-a-provider',
+        created_at: '2026-12-28T17:11:00Z',
+        updated_at: '2026-12-28T17:11:05Z',
+        finished_at: '2026-12-28T17:11:05Z',
+      }
+    );
+    setupDefaultMocks(fx);
+    render(ActivityManager);
+    await screen.findByText('https://cdn.slicedrive.my.id/#/J1027Hi.mp4');
+
+    // Selecting only non-downloadable / failed Getlink rows does NOT show Download Batch
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih https://example.org/not-a-provider' }));
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih https://droplink.co/broken' }));
+    expect(screen.queryByRole('button', { name: /Download Batch/ })).toBeNull();
+
+    // Selecting 2 downloadable Getlink rows (SliceDrive + UC Drive) shows Download Batch (2)
+    await fireEvent.click(screen.getByRole('checkbox', { name: 'Pilih https://cdn.slicedrive.my.id/#/J1027Hi.mp4' }));
+    await fireEvent.click(screen.getByRole('checkbox', { name: `Pilih ${ucUrl}` }));
+
+    const batchBtn = await screen.findByRole('button', { name: /Download Batch \(2\)/ });
+    await fireEvent.click(batchBtn);
+
+    expect(quickDownload.isOpen).toBe(true);
+    expect(quickDownload.initialProvider).toBe('auto');
+    expect(quickDownload.autoInspect).toBe(true);
+    expect(quickDownload.initialUrl).toBe(
+      `https://cdn.slicedrive.my.id/#/J1027Hi.mp4\n${ucUrl}`
+    );
   });
 });
