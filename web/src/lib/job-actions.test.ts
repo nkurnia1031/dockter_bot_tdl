@@ -40,6 +40,11 @@ describe('job-actions dispatcher', () => {
       provider: 'vidoy',
       serviceLabel: 'Vidoy',
     });
+    expect(getlinkQuickDownloadTarget('https://xapd.online/f/xkctaehoy5o?p=1')).toEqual({
+      url: 'https://xapd.online/f/xkctaehoy5o?p=1',
+      provider: 'vidoy',
+      serviceLabel: 'Vidoy',
+    });
     expect(getlinkQuickDownloadTarget('https://cdn.slicedrive.my.id/#/J1027Hi.mp4')).toEqual({
       url: 'https://cdn.slicedrive.my.id/#/J1027Hi.mp4',
       provider: 'slicedrive',

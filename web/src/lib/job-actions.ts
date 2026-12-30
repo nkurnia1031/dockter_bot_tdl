@@ -10,7 +10,6 @@ export type GatewayJobLike = Record<string, any>;
 export type Aria2LinkAction = 'pause' | 'resume' | 'cancel' | 'remove' | 'retry' | 'route';
 export type PikpakAction = 'pause' | 'resume' | 'cancel';
 
-const VIDOY_EMBED_HOST_RE = /^(?:www\.)?(?:tribunvideo\.com|twgd\.online|xapd\.online)$/i;
 const SLICEDRIVE_HOST_RE = /^(?:[a-z0-9-]+\.)*slicedrive\.my\.id$/i;
 const EXTRA_TERABOX_HOSTS = new Set([
   'dm.1024tera.com',
@@ -105,16 +104,8 @@ export function getlinkQuickDownloadTarget(
   if (provider === 'ucdrive') {
     return { url, provider: 'ucdrive', serviceLabel: 'UC Drive' };
   }
-  if (VIDOY_EMBED_HOST_RE.test(host)) {
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    if (
-      segments.length >= 2 &&
-      ['e', 'd'].includes(segments[segments.length - 2].toLowerCase()) &&
-      segments[segments.length - 1]
-    ) {
-      return { url, provider: 'vidoy', serviceLabel: 'Vidoy' };
-    }
-    return null;
+  if (provider === 'vidoy') {
+    return { url, provider: 'vidoy', serviceLabel: 'Vidoy' };
   }
   if (SLICEDRIVE_HOST_RE.test(host)) {
     const fragmentId = parsed.hash.replace(/^#\/?/, '').trim();

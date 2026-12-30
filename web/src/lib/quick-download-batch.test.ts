@@ -297,4 +297,61 @@ describe('quick-download-batch', () => {
       },
     ]);
   });
+
+  it('detects Vidoy folder (/f/<id>) URLs and routes multi-file Vidoy albums to folders while 1-file Vidoy enters ready', () => {
+    expect(detectQuickDownloadProvider('https://xapd.online/f/xkctaehoy5o?p=1')).toBe('vidoy');
+    expect(detectQuickDownloadProvider('https://tribunvideo.com/f/abc123')).toBe('vidoy');
+    expect(detectQuickDownloadProvider('https://twgd.online/f/xyz789')).toBe('vidoy');
+
+    const { ready, folders, failed } = classifyAriaPreviewItems(
+      [
+        { url: 'https://xapd.online/d/m630njbaaoif', provider: 'vidoy' },
+        { url: 'https://xapd.online/f/xkctaehoy5o?p=1', provider: 'vidoy' },
+      ],
+      [
+        {
+          source_index: 0,
+          kind: 'resolved_direct',
+          title: 'single-clip.mp4',
+          files: [
+            {
+              item_id: 'm630njbaaoif',
+              file_name: 'single-clip.mp4',
+              size_bytes: 5242880,
+              direct_url: 'https://cdn.example/single-clip.mp4',
+              headers: { Referer: 'https://xapd.online/' },
+            },
+          ],
+        },
+        {
+          source_index: 1,
+          kind: 'album',
+          title: 'Vidoy Folder',
+          files: [
+            { item_id: 'v1', file_name: 'clip-1.mp4', size_bytes: 1024000 },
+            { item_id: 'v2', file_name: 'clip-2.mp4', size_bytes: 2048000 },
+          ],
+        },
+      ]
+    );
+
+    expect(failed).toEqual([]);
+    expect(ready).toHaveLength(1);
+    expect(ready[0]).toMatchObject({
+      channel: 'aria2',
+      provider: 'vidoy',
+      sourceUrl: 'https://xapd.online/d/m630njbaaoif',
+      fileName: 'single-clip.mp4',
+      size: 5242880,
+      directUrl: 'https://cdn.example/single-clip.mp4',
+    });
+    expect(folders).toEqual([
+      {
+        url: 'https://xapd.online/f/xkctaehoy5o?p=1',
+        provider: 'vidoy',
+        reason: 'Folder / Album (2 file)',
+        itemCount: 2,
+      },
+    ]);
+  });
 });

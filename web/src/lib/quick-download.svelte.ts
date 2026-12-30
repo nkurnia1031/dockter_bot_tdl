@@ -98,7 +98,7 @@ export function detectQuickDownloadProvider(rawUrl: string): ResolvedProvider | 
     const segments = parsed.pathname.split('/').filter(Boolean);
     if (
       segments.length >= 2 &&
-      ['e', 'd'].includes(segments[segments.length - 2].toLowerCase()) &&
+      ['e', 'd', 'f'].includes(segments[segments.length - 2].toLowerCase()) &&
       segments[segments.length - 1]
     ) {
       return 'vidoy';

@@ -712,6 +712,22 @@ class Aria2BunkrLinks:
                     "files": result["files"],
                     "error": "",
                 }
+            if (
+                resolver_hint == "vidoy"
+                and self.vidoy_resolver.is_folder_url(source, allow_any_host=True)
+            ) or (
+                resolver_hint == "auto" and self.vidoy_resolver.is_folder_url(source)
+            ):
+                result = self.vidoy_resolver.preview_folder(
+                    source, allow_any_host=(resolver_hint == "vidoy")
+                )
+                return {
+                    "source_index": index,
+                    "kind": result["kind"],
+                    "title": result["title"],
+                    "files": result["files"],
+                    "error": "",
+                }
             if resolver_hint == "vidoy":
                 resolved = self.vidoy_resolver.resolve_any(source)
                 return self._resolved_preview_item(index, resolved)
@@ -921,6 +937,120 @@ class Aria2BunkrLinks:
                                 results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": "FILE_CONFLICT"})
                             except Exception as exc:
                                 results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": self._reason(exc)})
+                elif (
+                    resolver_hint == "vidoy"
+                    and self.vidoy_resolver.is_folder_url(source, allow_any_host=True)
+                ) or (
+                    resolver_hint == "auto" and self.vidoy_resolver.is_folder_url(source)
+                ):
+                    allow_any_host = resolver_hint == "vidoy"
+                    clean_folder = self.vidoy_resolver.normalize_folder_source(
+                        source, allow_any_host=allow_any_host
+                    )
+                    folder_host = (urlsplit(clean_folder).hostname or "").lower().rstrip(".")
+                    if str(index) in resolved_items:
+                        selected_entry = selections.get(str(index))
+                        if selected_entry is not None:
+                            if not isinstance(selected_entry, list):
+                                raise BunkrLinkError("Pilihan item tidak valid.")
+                            if not selected_entry:
+                                results.append({"source_index": index, "status": "skipped", "reason_code": "NO_ITEMS_SELECTED"})
+                                continue
+                        pre = resolved_items[str(index)]
+                        if not isinstance(pre, dict):
+                            raise BunkrLinkError("Data item terpecahkan tidak valid.")
+                        direct_url = self._validate_direct_url(pre.get("direct_url"))
+                        clean_headers = self._sanitize_headers(pre.get("headers"))
+                        name = self._safe_component(
+                            pre.get("file_name") or Path(urlsplit(direct_url).path).name or "download"
+                        )
+                        item_id = str(pre.get("item_id") or "").strip()
+                        pre_source = str(pre.get("source_url") or "").strip()
+                        if pre_source and self.vidoy_resolver.is_supported_url(pre_source):
+                            safe_item_source = self.vidoy_resolver.normalize_source(pre_source)
+                        elif item_id and _ID.fullmatch(item_id):
+                            safe_item_source = urlunsplit(("https", folder_host, f"/d/{item_id}", "", ""))
+                        else:
+                            safe_item_source = ""
+                        results.append(self._enqueue_direct_with_conflict(
+                            direct_url=direct_url,
+                            file_name=name,
+                            source_url=safe_item_source,
+                            item_id=item_id,
+                            directory=base_dir,
+                            route=route,
+                            tor_available=tor_available,
+                            source_index=index,
+                            headers=clean_headers,
+                        ))
+                    else:
+                        result = self.vidoy_resolver.preview_folder(
+                            source, allow_any_host=allow_any_host
+                        )
+                        album_name = str(result["title"]) if result["kind"] == "album" else ""
+                        public_files = result["files"]
+                        selected = selections.get(str(index), [item["item_id"] for item in public_files])
+                        if not isinstance(selected, list):
+                            raise BunkrLinkError("Pilihan item album tidak valid.")
+                        selected_ids = {str(value) for value in selected}
+                        chosen = [item for item in public_files if str(item["item_id"]) in selected_ids]
+                        if result["kind"] == "resolved_direct":
+                            chosen = [public_files[0]] if selected_ids else []
+                        if not chosen:
+                            results.append({"source_index": index, "status": "skipped", "reason_code": "NO_ITEMS_SELECTED"})
+                            continue
+                        for item in chosen:
+                            try:
+                                if result["kind"] == "resolved_direct" and item.get("direct_url"):
+                                    direct_url = self._validate_direct_url(item.get("direct_url"))
+                                    clean_headers = self._sanitize_headers(item.get("headers"))
+                                    file_name = str(item.get("file_name") or "download")
+                                    item_id = str(item.get("item_id") or "")
+                                    item_source_url = str(item.get("source_url") or "")
+                                else:
+                                    item_src = str(item.get("source_url") or "").strip()
+                                    if item_src:
+                                        try:
+                                            resolved = (
+                                                self.vidoy_resolver.resolve_any(item_src)
+                                                if allow_any_host
+                                                else self.vidoy_resolver.resolve(item_src)
+                                            )
+                                        except VidoyEmbedError:
+                                            resolved = self.vidoy_resolver.resolve_folder_item(
+                                                clean_folder,
+                                                str(item["item_id"]),
+                                                allow_any_host=allow_any_host,
+                                            )
+                                    else:
+                                        resolved = self.vidoy_resolver.resolve_folder_item(
+                                            clean_folder,
+                                            str(item["item_id"]),
+                                            allow_any_host=allow_any_host,
+                                        )
+                                    direct_url = resolved.direct_url
+                                    clean_headers = self._sanitize_headers(resolved.headers)
+                                    file_name = resolved.file_name
+                                    item_id = resolved.item_id
+                                    item_source_url = resolved.source_url
+                                target_dir = self._workspace_directory(
+                                    str(base_dir / self._safe_component(album_name)) if album_name else str(base_dir),
+                                    create=True,
+                                )
+                                results.append(self._enqueue_direct_with_conflict(
+                                    direct_url=direct_url,
+                                    file_name=file_name,
+                                    source_url=item_source_url,
+                                    item_id=item_id,
+                                    album_name=album_name,
+                                    directory=target_dir,
+                                    route=route,
+                                    tor_available=tor_available,
+                                    source_index=index,
+                                    headers=clean_headers,
+                                ))
+                            except Exception as exc:
+                                results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": self._reason(exc)})
                 elif resolver_hint in {"vidoy", "slicedrive"} or (
                     resolver_hint == "auto" and (embed_resolver := self._match_embed_resolver(source)) is not None
                 ):
@@ -1066,6 +1196,7 @@ class Aria2BunkrLinks:
         file_name: str,
         source_url: str = "",
         item_id: str,
+        album_name: str = "",
         directory: Path,
         route: str,
         tor_available: bool,
@@ -1078,7 +1209,7 @@ class Aria2BunkrLinks:
                 file_name=file_name,
                 source_url=source_url,
                 item_id=item_id,
-                album_name="",
+                album_name=album_name,
                 directory=directory,
                 kind="direct",
                 route=route,

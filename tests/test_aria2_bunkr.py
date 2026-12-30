@@ -1857,5 +1857,148 @@ class UCDriveAria2LinksTests(unittest.TestCase):
         self.assertEqual(Path(row_b["destination"]).parent.name, "UC Album")
 
 
+class VidoyFolderAria2LinksTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.rpc = FakeRpc()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _build_resolver(self, requests_log: list[httpx.Request]) -> VidoyEmbedResolver:
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests_log.append(request)
+            host = request.url.host
+            path = request.url.path
+            if host == "xapd.online" and path == "/f/multiFolder":
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<html><head><title>📂 Petualangan Roni</title></head><body>"
+                        "<h1>Petualangan Roni</h1>"
+                        '<div class="file-grid">'
+                        '<article class="drive-file-card">'
+                        '<a href="/d/vidA" class="thumb-link" aria-label="Ep1.mp4">'
+                        '<img src="https://i.xapd.online/image/vidA.jpg"></a>'
+                        '<a href="/d/vidA" class="file-name" title="Ep1.mp4">Ep1.mp4</a>'
+                        "</article>"
+                        '<article class="drive-file-card">'
+                        '<a href="/d/vidB" class="thumb-link" aria-label="Ep2.mp4">'
+                        '<img src="https://i.xapd.online/image/vidB.jpg"></a>'
+                        '<a href="/d/vidB" class="file-name" title="Ep2.mp4">Ep2.mp4</a>'
+                        "</article>"
+                        "</div></body></html>"
+                    ),
+                )
+            if host == "xapd.online" and path == "/f/soloFolder":
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<html><body><h1>Solo</h1>"
+                        '<div class="file-grid">'
+                        '<article class="drive-file-card">'
+                        '<a href="/d/vidSolo" class="thumb-link" aria-label="Solo.mp4">'
+                        '<img src="https://i.xapd.online/image/vidSolo.jpg"></a>'
+                        '<a href="/d/vidSolo" class="file-name" title="Solo.mp4">Solo.mp4</a>'
+                        "</article>"
+                        "</div></body></html>"
+                    ),
+                )
+            if host == "xapd.online" and path in {"/d/vidA", "/d/vidB", "/d/vidSolo"}:
+                vid = path.split("/")[-1]
+                return httpx.Response(
+                    200,
+                    text=(
+                        f"<html><head><title>{vid}.mp4</title></head><body>"
+                        f'<video><source src="https://mp4-01.overfetch.video/s/sig/999/i/{vid}?token=secret" '
+                        'type="video/mp4"/></video></body></html>'
+                    ),
+                )
+            if host == "mp4-01.overfetch.video":
+                return httpx.Response(206, content=b"\x00", headers={"Content-Range": "bytes 0-0/12345"})
+            self.fail(f"unexpected request: {request.url}")
+
+        return VidoyEmbedResolver(
+            client_factory=lambda **kw: httpx.Client(transport=httpx.MockTransport(handler), **kw),
+        )
+
+    def test_preview_selective_enqueue_single_fast_path_and_retry(self):
+        requests_log: list[httpx.Request] = []
+        vidoy_resolver = self._build_resolver(requests_log)
+        links = Aria2BunkrLinks(
+            workspace_root=self.workspace,
+            state_root=self.root / "database",
+            rpc=self.rpc,
+            resolver=FakeResolver(),
+            vidoy_resolver=vidoy_resolver,
+            tor_ready=lambda: True,
+            clock=lambda: 1000.0,
+        )
+
+        # 1. Multi-file folder preview -> kind="album"
+        preview_multi = links.preview({"sources": ["https://xapd.online/f/multiFolder?p=1"]})
+        item = preview_multi["items"][0]
+        self.assertEqual(item["kind"], "album")
+        self.assertEqual(item["title"], "Petualangan Roni")
+        self.assertEqual([f["item_id"] for f in item["files"]], ["vidA", "vidB"])
+
+        # 2. Selective enqueue of chosen item_id ("vidB" only)
+        enq_multi = links.enqueue({
+            "sources": ["https://xapd.online/f/multiFolder?p=1"],
+            "selections": {"0": ["vidB"]},
+            "directory": str(self.workspace),
+            "route": "non",
+        })
+        self.assertEqual(len(enq_multi["items"]), 1)
+        self.assertEqual(enq_multi["items"][0]["status"], "queued")
+        gid_b = enq_multi["items"][0]["gid"]
+        row_b = links.store.get(gid_b)
+        self.assertEqual(row_b["source_url"], "https://xapd.online/d/vidB")
+        self.assertEqual(row_b["item_id"], "vidB")
+        self.assertEqual(Path(row_b["destination"]).parent.name, "Petualangan Roni")
+
+        # 3. Retry of enqueued video task re-resolves cleanly via /d/vidB
+        links.cancel(gid_b)
+        self.rpc.status[gid_b]["status"] = "error"
+        retried = links.retry(gid_b)
+        self.assertEqual(retried["status"], "queued")
+        self.assertNotEqual(retried["gid"], gid_b)
+        self.assertIsNone(links.store.get(gid_b))
+        retried_row = links.store.get(retried["gid"])
+        self.assertEqual(retried_row["source_url"], "https://xapd.online/d/vidB")
+        self.assertEqual(Path(retried_row["destination"]).parent.name, "Petualangan Roni")
+
+        # 4. 1-file folder preview -> resolved_direct + pre-resolved enqueue avoids extra HTTP calls
+        preview_solo = links.preview({"sources": ["https://xapd.online/f/soloFolder"]})
+        solo_item = preview_solo["items"][0]
+        self.assertEqual(solo_item["kind"], "resolved_direct")
+        f0 = solo_item["files"][0]
+        calls_after_solo_preview = len(requests_log)
+
+        enq_solo = links.enqueue({
+            "sources": ["https://xapd.online/f/soloFolder?p=1"],
+            "selections": {"0": ["vidSolo"]},
+            "directory": str(self.workspace),
+            "route": "non",
+            "resolved_items": {
+                "0": {
+                    "direct_url": f0["direct_url"],
+                    "file_name": f0["file_name"],
+                    "item_id": f0["item_id"],
+                    "source_url": f0["source_url"],
+                    "headers": f0["headers"],
+                }
+            },
+        })
+        self.assertEqual(enq_solo["items"][0]["status"], "queued")
+        self.assertEqual(len(requests_log), calls_after_solo_preview)
+        row_solo = links.store.get(enq_solo["items"][0]["gid"])
+        self.assertEqual(row_solo["source_url"], "https://xapd.online/d/vidSolo")
+        self.assertEqual(row_solo["item_id"], "vidSolo")
+
+
 if __name__ == "__main__":
     unittest.main()

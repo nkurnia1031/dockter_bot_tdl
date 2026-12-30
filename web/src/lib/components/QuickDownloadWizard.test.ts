@@ -34,6 +34,7 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
     expect(detectQuickDownloadProvider('https://mypikpak.com/s/demo')).toBe('pikpak');
     expect(detectQuickDownloadProvider('https://1024terabox.com/s/1demo')).toBe('terabox');
     expect(detectQuickDownloadProvider('https://xapd.online/d/m630njbaaoif')).toBe('vidoy');
+    expect(detectQuickDownloadProvider('https://xapd.online/f/xkctaehoy5o?p=1')).toBe('vidoy');
     expect(detectQuickDownloadProvider('https://tribunvideo.com/e/syw9founo976')).toBe('vidoy');
     expect(detectQuickDownloadProvider('https://cdn.slicedrive.my.id/#/J1027Hi.mp4')).toBe('slicedrive');
     expect(detectQuickDownloadProvider('https://uc-share.com/s/0c37e741dd974')).toBe('ucdrive');
@@ -828,5 +829,101 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
     expect(await screen.findByText('ep1.mp4')).toBeTruthy();
     expect(screen.getByText('ep2.mp4')).toBeTruthy();
     expect(screen.getByRole('button', { name: /Lanjut/ })).toBeTruthy();
+  });
+
+  it('shows multi-file selector for single-URL Vidoy folder (/f/<id>) and enqueues selected item_ids', async () => {
+    let enqueuePayload: Record<string, unknown> | null = null;
+    mockApi.mockImplementation(async (path: string, init?: { body?: string }) => {
+      if (path === '/workers') {
+        return {
+          items: [
+            { name: 'bot.utama.naufix.space', enabled: true },
+            { name: 'bot.worker2.naufix.space', enabled: true },
+          ],
+        };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/preview') {
+        return {
+          items: [
+            {
+              source_index: 0,
+              kind: 'album',
+              title: 'Vidoy Folder Demo',
+              files: [
+                {
+                  item_id: 'vid-a',
+                  file_name: 'folder-clip-1.mp4',
+                  size_bytes: 1048576,
+                  thumbnail_url: 'https://img.example/1.jpg',
+                },
+                {
+                  item_id: 'vid-b',
+                  file_name: 'folder-clip-2.mp4',
+                  size_bytes: 2097152,
+                  thumbnail_url: 'https://img.example/2.jpg',
+                },
+                {
+                  item_id: 'vid-c',
+                  file_name: 'folder-clip-3.mp4',
+                  size_bytes: 3145728,
+                  thumbnail_url: 'https://img.example/3.jpg',
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (path === '/workers/bot.worker2.naufix.space/aria2/links/enqueue') {
+        enqueuePayload = init?.body ? JSON.parse(init.body) : null;
+        return {
+          items: [
+            { status: 'queued', file_name: 'folder-clip-1.mp4' },
+            { status: 'queued', file_name: 'folder-clip-3.mp4' },
+          ],
+        };
+      }
+      return { items: [] };
+    });
+
+    const onQueued = vi.fn();
+    render(QuickDownloadWizard);
+    quickDownload.open({
+      url: 'https://xapd.online/f/xkctaehoy5o?p=1',
+      autoInspect: true,
+      onQueued,
+    });
+
+    // Stays on Step 1 multi-file selector (does not skip straight to destination)
+    expect(await screen.findByText('folder-clip-1.mp4')).toBeTruthy();
+    expect(screen.getByText('folder-clip-2.mp4')).toBeTruthy();
+    expect(screen.getByText('folder-clip-3.mp4')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Lanjut/ })).toBeTruthy();
+    expect(screen.queryByLabelText('Worker tujuan unduhan')).toBeNull();
+
+    // Deselect folder-clip-2.mp4 so only vid-a and vid-c are enqueued
+    await fireEvent.click(screen.getByLabelText('Pilih file folder-clip-2.mp4'));
+    expect(screen.getByTestId('quick-aria-selection-bar').textContent).toContain('2 file dipilih');
+
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut/ }));
+    await fireEvent.change(await screen.findByLabelText('Worker tujuan unduhan'), {
+      target: { value: 'bot.worker2.naufix.space' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
+
+    await waitFor(() =>
+      expect(onQueued).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: 'vidoy',
+          worker: 'bot.worker2.naufix.space',
+          count: 2,
+        })
+      )
+    );
+    expect(enqueuePayload).toEqual({
+      sources: ['https://xapd.online/f/xkctaehoy5o?p=1'],
+      selections: { '0': ['vid-a', 'vid-c'] },
+      directory: '/workspace',
+      route: 'non',
+    });
   });
 });

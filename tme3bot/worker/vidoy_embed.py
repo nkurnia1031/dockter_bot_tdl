@@ -6,10 +6,11 @@ import html
 import ipaddress
 import re
 import socket
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -23,6 +24,12 @@ _DIRECT_FILE_EXTS = frozenset({
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".avif", ".pdf", ".epub",
 })
 _GENERIC_MAX_HTML_BYTES = 262_144
+_MAX_FOLDER_HTML_BYTES = 512 * 1024
+_MAX_FOLDER_PAGES = 50
+_MAX_FOLDER_DEPTH = 4
+_MAX_FOLDER_FILES = 500
+_MAX_FOLDER_REQUESTS = 100
+_LEADING_EMOJI = re.compile(r"^[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\s]+")
 _EMBED_ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 _JS_UNICODE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _META_REFRESH_URL = re.compile(r'(?:^|;)\s*url\s*=\s*["\']?(https?://[^"\'\s;>]+)', re.I)
@@ -138,6 +145,7 @@ def _require_embed_url(
         parsed.scheme.lower() != "https"
         or not host
         or not host_ok
+        or "@" in parsed.netloc
         or parsed.username
         or parsed.password
         or port not in (None, 443)
@@ -184,7 +192,7 @@ class VidoyEmbedResolver:
             or port not in (None, 80, 443)
         ):
             return False
-        if self.is_supported_url(raw):
+        if self.is_supported_url(raw) or self.is_folder_url(raw):
             return False
         if not _is_public_host_lexical(host):
             return False
@@ -220,6 +228,43 @@ class VidoyEmbedResolver:
             raise VidoyEmbedError("Format URL embed harus /e/<id> atau /d/<id>.")
         prefix = parts[-2].lower()
         return urlunsplit(("https", host, f"/{prefix}/{parts[-1]}", "", ""))
+
+    @staticmethod
+    def normalize_folder_source(value: object, *, allow_any_host: bool = False) -> str:
+        raw = str(value or "").strip()
+        if len(raw) > 4096:
+            raise VidoyEmbedError("URL terlalu panjang.")
+        try:
+            parsed = urlsplit(raw)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            port = parsed.port
+        except ValueError as exc:
+            raise VidoyEmbedError("URL folder Vidoy tidak valid.") from exc
+        host_ok = bool(_VIDOY_EMBED_HOST.fullmatch(host)) or (
+            allow_any_host and _is_public_host_lexical(host)
+        )
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not host
+            or not host_ok
+            or "@" in parsed.netloc
+            or parsed.username
+            or parsed.password
+            or port not in (None, 80, 443)
+        ):
+            raise VidoyEmbedError("Host folder Vidoy tidak didukung.")
+        parts = [part for part in parsed.path.split("/") if part]
+        if len(parts) < 2 or parts[-2].lower() != "f" or not _EMBED_ID.fullmatch(parts[-1]):
+            raise VidoyEmbedError("Format URL folder Vidoy harus /f/<id>.")
+        return urlunsplit(("https", host, f"/f/{parts[-1]}", "", ""))
+
+    @staticmethod
+    def is_folder_url(value: object, *, allow_any_host: bool = False) -> bool:
+        try:
+            VidoyEmbedResolver.normalize_folder_source(value, allow_any_host=allow_any_host)
+            return True
+        except VidoyEmbedError:
+            return False
 
     def _client(self, *, timeout: float = 20.0):
         return self.client_factory(
@@ -652,3 +697,403 @@ class VidoyEmbedResolver:
                 )
         except Exception:
             return None
+
+    def _fetch_folder_page(
+        self,
+        client: Any,
+        url: str,
+        *,
+        allowed_hosts: set[str] | None = None,
+        referer: str = "",
+    ) -> tuple[str, str]:
+        current = url
+        req_headers = {"Referer": referer} if referer else {}
+        for _ in range(5):
+            try:
+                if hasattr(client, "stream"):
+                    with client.stream("GET", current, headers=req_headers) as response:
+                        status = int(response.status_code)
+                        location = str(response.headers.get("location") or "").strip()
+                        content_type = str(response.headers.get("content-type") or "").lower()
+                        html_text = ""
+                        if status < 400 and status not in {301, 302, 303, 307, 308}:
+                            if content_type and "text/html" not in content_type and "application/xhtml" not in content_type:
+                                raise VidoyEmbedError("URL bukan halaman folder HTML Vidoy.")
+                            chunks: list[bytes] = []
+                            total = 0
+                            for chunk in response.iter_bytes():
+                                chunks.append(chunk)
+                                total += len(chunk)
+                                if total >= _MAX_FOLDER_HTML_BYTES:
+                                    break
+                            html_text = b"".join(chunks)[:_MAX_FOLDER_HTML_BYTES].decode(
+                                "utf-8", errors="replace"
+                            )
+                else:
+                    response = client.get(current, headers=req_headers)
+                    status = int(response.status_code)
+                    location = str(response.headers.get("location") or "").strip()
+                    content_type = str(response.headers.get("content-type") or "").lower()
+                    if (
+                        status < 400
+                        and status not in {301, 302, 303, 307, 308}
+                        and content_type
+                        and "text/html" not in content_type
+                        and "application/xhtml" not in content_type
+                    ):
+                        raise VidoyEmbedError("URL bukan halaman folder HTML Vidoy.")
+                    html_text = str(response.text or "")[:_MAX_FOLDER_HTML_BYTES]
+            except VidoyEmbedError:
+                raise
+            except Exception as exc:
+                raise VidoyEmbedError("Gagal menghubungi halaman folder Vidoy.") from exc
+            if status in {301, 302, 303, 307, 308}:
+                if not location:
+                    raise VidoyEmbedError("Redirect halaman folder Vidoy tidak valid.")
+                next_url = _require_embed_url(
+                    urljoin(current, location),
+                    message="Redirect halaman folder Vidoy mengarah ke host tidak diizinkan.",
+                    allowed_hosts=allowed_hosts,
+                )
+                req_headers = {"Referer": f"{self._origin(current)}/"}
+                current = next_url
+                continue
+            if status >= 400:
+                raise VidoyEmbedError(f"Halaman folder Vidoy mengembalikan HTTP {status}.")
+            return current, html_text
+        raise VidoyEmbedError("Terlalu banyak redirect pada halaman folder Vidoy.")
+
+    @staticmethod
+    def _extract_folder_thumbnail(page_url: str, raw_src: str) -> str:
+        raw = str(raw_src or "").strip()
+        if not raw:
+            return ""
+        candidate = urljoin(page_url, raw)
+        if len(candidate) > 4096:
+            return ""
+        try:
+            parsed = urlsplit(candidate)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            port = parsed.port
+        except ValueError:
+            return ""
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not host
+            or "@" in parsed.netloc
+            or parsed.username
+            or parsed.password
+            or port not in (None, 80, 443)
+        ):
+            return ""
+        if not _is_public_host_lexical(host):
+            return ""
+        if parsed.path.lower().endswith("/blank.jpg"):
+            return ""
+        return candidate
+
+    @staticmethod
+    def _extract_folder_item_url(
+        page_url: str,
+        raw_href: str,
+        *,
+        allowed_hosts: set[str] | None,
+    ) -> tuple[str, str] | None:
+        href = str(raw_href or "").strip()
+        if not href:
+            return None
+        candidate = urljoin(page_url, href)
+        try:
+            parsed = urlsplit(candidate)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            port = parsed.port
+        except ValueError:
+            return None
+        host_ok = bool(_VIDOY_EMBED_HOST.fullmatch(host)) or (
+            allowed_hosts is not None and host in allowed_hosts
+        )
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not host
+            or not host_ok
+            or "@" in parsed.netloc
+            or parsed.username
+            or parsed.password
+            or port not in (None, 80, 443)
+        ):
+            return None
+        parts = [part for part in parsed.path.split("/") if part]
+        if len(parts) < 2 or parts[-2].lower() not in {"d", "e"} or not _EMBED_ID.fullmatch(parts[-1]):
+            return None
+        prefix = parts[-2].lower()
+        item_id = parts[-1]
+        clean_url = urlunsplit(("https", host, f"/{prefix}/{item_id}", "", ""))
+        return item_id, clean_url
+
+    def _parse_folder_page(
+        self,
+        page_url: str,
+        html_text: str,
+        *,
+        folder_id: str,
+        current_page: int,
+        allow_any_host: bool,
+        allowed_hosts: set[str] | None,
+    ) -> tuple[str, list[dict[str, str]], list[tuple[str, str]], bool]:
+        soup = BeautifulSoup(html_text, "html.parser")
+
+        raw_title = ""
+        h1 = soup.find("h1")
+        if h1 is not None:
+            raw_title = h1.get_text(" ", strip=True)
+        if not raw_title and soup.title is not None:
+            raw_title = _LEADING_EMOJI.sub("", soup.title.get_text(" ", strip=True)).strip()
+        folder_title = _safe_name(raw_title, folder_id)
+
+        subfolders: list[tuple[str, str]] = []
+        seen_sub_ids: set[str] = set()
+        for anchor in soup.select(".folder-row a[href]"):
+            candidate = urljoin(page_url, str(anchor.get("href") or "").strip())
+            try:
+                sub_url = self.normalize_folder_source(candidate, allow_any_host=allow_any_host)
+                _require_embed_url(
+                    sub_url,
+                    message="Host subfolder Vidoy tidak diizinkan.",
+                    allowed_hosts=allowed_hosts,
+                )
+            except VidoyEmbedError:
+                continue
+            sub_id = [part for part in urlsplit(sub_url).path.split("/") if part][-1]
+            if sub_id not in seen_sub_ids:
+                seen_sub_ids.add(sub_id)
+                subfolders.append((sub_url, sub_id))
+
+        items: list[dict[str, str]] = []
+        page_seen_ids: set[str] = set()
+        cards = soup.select(".file-grid article.drive-file-card") or soup.select("article.drive-file-card")
+        if cards:
+            for card in cards:
+                thumb_link = card.select_one("a.thumb-link[href]")
+                name_link = card.select_one("a.file-name[href]")
+                candidate_links = [
+                    link
+                    for link in (name_link, thumb_link, *card.find_all("a", href=True))
+                    if link is not None
+                ]
+                extracted: tuple[str, str] | None = None
+                for link in candidate_links:
+                    extracted = self._extract_folder_item_url(
+                        page_url,
+                        str(link.get("href") or ""),
+                        allowed_hosts=allowed_hosts,
+                    )
+                    if extracted is not None:
+                        break
+                if extracted is None:
+                    continue
+                item_id, item_source_url = extracted
+                if item_id in page_seen_ids:
+                    continue
+                page_seen_ids.add(item_id)
+                img = thumb_link.find("img") if thumb_link is not None else card.find("img")
+                raw_name = ""
+                if name_link is not None:
+                    raw_name = str(name_link.get("title") or "").strip() or name_link.get_text(" ", strip=True)
+                if not raw_name and thumb_link is not None:
+                    raw_name = str(thumb_link.get("aria-label") or "").strip()
+                if not raw_name and img is not None:
+                    raw_name = str(img.get("alt") or "").strip()
+                file_name = _safe_name(raw_name, f"{item_id}.mp4")
+                raw_thumb = ""
+                if img is not None:
+                    raw_thumb = str(
+                        img.get("src") or img.get("data-src") or img.get("data-original") or ""
+                    ).strip()
+                thumbnail_url = self._extract_folder_thumbnail(page_url, raw_thumb)
+                items.append({
+                    "item_id": item_id,
+                    "source_url": item_source_url,
+                    "file_name": file_name,
+                    "thumbnail_url": thumbnail_url,
+                })
+        else:
+            anchors = soup.select(".file-grid a[href]") or soup.find_all("a", href=True)
+            for anchor in anchors:
+                extracted = self._extract_folder_item_url(
+                    page_url,
+                    str(anchor.get("href") or ""),
+                    allowed_hosts=allowed_hosts,
+                )
+                if extracted is None:
+                    continue
+                item_id, item_source_url = extracted
+                if item_id in page_seen_ids:
+                    continue
+                page_seen_ids.add(item_id)
+                img = anchor.find("img")
+                raw_name = (
+                    str(anchor.get("title") or "").strip()
+                    or str(anchor.get("aria-label") or "").strip()
+                    or anchor.get_text(" ", strip=True)
+                    or (str(img.get("alt") or "").strip() if img is not None else "")
+                )
+                file_name = _safe_name(raw_name, f"{item_id}.mp4")
+                raw_thumb = (
+                    str(img.get("src") or img.get("data-src") or img.get("data-original") or "").strip()
+                    if img is not None
+                    else ""
+                )
+                thumbnail_url = self._extract_folder_thumbnail(page_url, raw_thumb)
+                items.append({
+                    "item_id": item_id,
+                    "source_url": item_source_url,
+                    "file_name": file_name,
+                    "thumbnail_url": thumbnail_url,
+                })
+
+        next_page_str = str(current_page + 1)
+        has_next_page = False
+        pagination_links = soup.select("nav.drive-pagination a[href]") or soup.select("a.page-btn[href]")
+        for link in pagination_links:
+            candidate = urljoin(page_url, str(link.get("href") or "").strip())
+            try:
+                parsed_next = urlsplit(candidate)
+            except ValueError:
+                continue
+            parts_next = [part for part in parsed_next.path.split("/") if part]
+            if len(parts_next) >= 2 and parts_next[-2].lower() == "f" and parts_next[-1] == folder_id:
+                params = parse_qs(parsed_next.query, keep_blank_values=False)
+                if next_page_str in params.get("p", []):
+                    has_next_page = True
+                    break
+
+        return folder_title, items, subfolders, has_next_page
+
+    def preview_folder(self, source: object, *, allow_any_host: bool = False) -> dict[str, Any]:
+        clean = self.normalize_folder_source(source, allow_any_host=allow_any_host)
+        parsed = urlsplit(clean)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        root_folder_id = [part for part in parsed.path.split("/") if part][-1]
+        if allow_any_host and not _VIDOY_EMBED_HOST.fullmatch(host):
+            if not self.public_host_checker(host):
+                raise VidoyEmbedError("Host folder Vidoy tidak diizinkan.")
+            allowed_hosts: set[str] | None = self._allowed_hosts_for(host, check_dns=True)
+        else:
+            allowed_hosts = None
+
+        queue: deque[tuple[str, str, int]] = deque([(clean, root_folder_id, 0)])
+        queued_folders: set[str] = {root_folder_id}
+        visited_folders: set[str] = set()
+        seen_items: dict[str, dict[str, str]] = {}
+        root_title = ""
+        fetched_requests = 0
+
+        with self._client() as client:
+            while queue and len(seen_items) < _MAX_FOLDER_FILES and fetched_requests < _MAX_FOLDER_REQUESTS:
+                folder_url, folder_id, depth = queue.popleft()
+                if folder_id in visited_folders:
+                    continue
+                visited_folders.add(folder_id)
+                for page in range(1, _MAX_FOLDER_PAGES + 1):
+                    if fetched_requests >= _MAX_FOLDER_REQUESTS:
+                        break
+                    fetched_requests += 1
+                    page_url = f"{folder_url}?p={page}"
+                    final_page_url, html_text = self._fetch_folder_page(
+                        client,
+                        page_url,
+                        allowed_hosts=allowed_hosts,
+                    )
+                    page_title, page_items, page_subfolders, has_next_page = self._parse_folder_page(
+                        final_page_url,
+                        html_text,
+                        folder_id=folder_id,
+                        current_page=page,
+                        allow_any_host=allow_any_host,
+                        allowed_hosts=allowed_hosts,
+                    )
+                    if depth == 0 and page == 1 and not root_title:
+                        root_title = page_title
+                    added_on_page = 0
+                    for item in page_items:
+                        if item["item_id"] not in seen_items:
+                            seen_items[item["item_id"]] = item
+                            added_on_page += 1
+                            if len(seen_items) >= _MAX_FOLDER_FILES:
+                                break
+                    if depth < _MAX_FOLDER_DEPTH:
+                        for sub_url, sub_id in page_subfolders:
+                            if sub_id not in visited_folders and sub_id not in queued_folders:
+                                queued_folders.add(sub_id)
+                                queue.append((sub_url, sub_id, depth + 1))
+                    if (
+                        len(seen_items) >= _MAX_FOLDER_FILES
+                        or fetched_requests >= _MAX_FOLDER_REQUESTS
+                        or not has_next_page
+                        or (page > 1 and added_on_page == 0)
+                    ):
+                        break
+
+        files = list(seen_items.values())
+        if not files:
+            raise VidoyEmbedError("Folder Vidoy tidak memiliki video yang dapat diunduh.")
+        if len(files) == 1:
+            only = files[0]
+            try:
+                resolved = (
+                    self.resolve_any(only["source_url"])
+                    if allow_any_host
+                    else self.resolve(only["source_url"])
+                )
+            except VidoyEmbedError:
+                resolved = self.resolve_folder_item(
+                    clean,
+                    only["item_id"],
+                    allow_any_host=allow_any_host,
+                )
+            return {
+                "kind": "resolved_direct",
+                "title": resolved.file_name,
+                "files": [{
+                    "item_id": resolved.item_id,
+                    "source_url": resolved.source_url,
+                    "file_name": resolved.file_name,
+                    "size_bytes": resolved.size_bytes,
+                    "thumbnail_url": resolved.thumbnail_url or only["thumbnail_url"],
+                    "direct_url": resolved.direct_url,
+                    "headers": dict(resolved.headers),
+                }],
+            }
+        return {
+            "kind": "album",
+            "title": root_title or _safe_name("", root_folder_id),
+            "files": [
+                {
+                    "item_id": item["item_id"],
+                    "source_url": item["source_url"],
+                    "file_name": item["file_name"],
+                    "size_bytes": None,
+                    "thumbnail_url": item["thumbnail_url"],
+                }
+                for item in files
+            ],
+        }
+
+    def resolve_folder_item(
+        self,
+        folder_source: object,
+        item_id: str,
+        *,
+        allow_any_host: bool = False,
+    ) -> ResolvedDirectFile:
+        clean_folder = self.normalize_folder_source(folder_source, allow_any_host=allow_any_host)
+        clean_item_id = str(item_id or "").strip()
+        if not _EMBED_ID.fullmatch(clean_item_id):
+            raise VidoyEmbedError("Identitas video Vidoy tidak valid.")
+        host = (urlsplit(clean_folder).hostname or "").lower().rstrip(".")
+        d_url = urlunsplit(("https", host, f"/d/{clean_item_id}", "", ""))
+        e_url = urlunsplit(("https", host, f"/e/{clean_item_id}", "", ""))
+        try:
+            return self.resolve_any(d_url) if allow_any_host else self.resolve(d_url)
+        except VidoyEmbedError:
+            return self.resolve_any(e_url) if allow_any_host else self.resolve(e_url)
