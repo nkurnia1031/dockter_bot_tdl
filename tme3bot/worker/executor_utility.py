@@ -347,7 +347,9 @@ class UtilityExecutorMixin:
             return result
         finally:
             try:
-                workspace_root = self._workspace_root_resolved()
+                workspace_root = Path(
+                    getattr(self.config, "utility_workspace_root", "/workspace")
+                ).resolve()
             except Exception:
                 workspace_root = None
             if workspace_root is not None:

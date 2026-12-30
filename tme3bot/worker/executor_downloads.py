@@ -223,7 +223,9 @@ class DownloadExecutorMixin:
                     )
                 else:
                     result = runtime.download_service.download_pending_exports()
-            workspace_root = self._workspace_root_resolved()
+            workspace_root = Path(
+                getattr(self.config, "utility_workspace_root", "/workspace")
+            ).resolve()
             for item in result.results:
                 ensure_workspace_permissions(
                     item.download_dir, workspace_root=workspace_root

@@ -4392,7 +4392,11 @@ class StorageExecutorMixin:
                                 target.unlink(missing_ok=True)
                                 raise
                         ensure_workspace_permissions(
-                            target, workspace_root=self._workspace_root_resolved(), recursive=False
+                            target,
+                            workspace_root=Path(
+                                getattr(self.config, "utility_workspace_root", "/workspace")
+                            ).resolve(),
+                            recursive=False,
                         )
                         actual_size = target.stat().st_size
                         completed_bytes += actual_size
