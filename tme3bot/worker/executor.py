@@ -3477,14 +3477,84 @@ class WorkerJobExecutor(
                     )
                     command_terminal_status = "failed"
                 else:
+                    completed_progress: dict[str, Any] = {
+                        "phase": "completed",
+                        "indeterminate": False,
+                        "finished_at": utc_now().isoformat(),
+                    }
+                    if kind == "storage_transfer" and isinstance(result, dict):
+                        summary = (
+                            result.get("summary")
+                            if isinstance(result.get("summary"), dict)
+                            else {}
+                        )
+                        total_legs = int(
+                            summary.get("total_legs") or result.get("total") or 0
+                        )
+                        succeeded_legs = int(summary.get("succeeded_legs") or 0)
+                        skipped_legs = int(summary.get("skipped_duplicate_legs") or 0)
+                        failed_legs = int(summary.get("failed_legs") or 0)
+                        done_legs = (
+                            min(total_legs, succeeded_legs + skipped_legs)
+                            if total_legs
+                            else (succeeded_legs + skipped_legs)
+                        )
+                        completed_progress["message"] = (
+                            str(result.get("message") or "").strip()
+                            or (
+                                f"Transfer selesai: {succeeded_legs} berhasil, "
+                                f"{skipped_legs} duplikat, {failed_legs} gagal"
+                            )
+                        )
+                        completed_progress["overall"] = {
+                            "current": done_legs,
+                            "total": total_legs,
+                            "percent": 100,
+                            "unit": "legs",
+                        }
+                        completed_progress["counters"] = {
+                            "succeeded": succeeded_legs,
+                            "failed": failed_legs,
+                            "skipped": skipped_legs,
+                        }
+                    elif kind in {"storage_upload", "storage_download"} and isinstance(result, dict):
+                        total_items = int(result.get("total") or 0)
+                        succeeded_items = int(result.get("succeeded") or 0)
+                        skipped_items_count = int(result.get("skipped") or 0)
+                        raw_failed = result.get("failed")
+                        failed_items_count = (
+                            len(raw_failed)
+                            if isinstance(raw_failed, list)
+                            else int(raw_failed or 0)
+                        )
+                        done_items = (
+                            min(total_items, succeeded_items + skipped_items_count)
+                            if total_items
+                            else (succeeded_items + skipped_items_count)
+                        )
+                        provider_label = str(result.get("provider") or "").strip() or kind
+                        completed_progress["message"] = (
+                            f"{provider_label} selesai: {succeeded_items} berhasil, "
+                            f"{skipped_items_count} dilewati, {failed_items_count} gagal"
+                        )
+                        completed_progress["overall"] = {
+                            "current": done_items,
+                            "total": total_items,
+                            "percent": 100,
+                            "unit": "files",
+                            "files_current": done_items,
+                            "files_total": total_items,
+                        }
+                        completed_progress["counters"] = {
+                            "succeeded": succeeded_items,
+                            "failed": failed_items_count,
+                            "skipped": skipped_items_count,
+                        }
                     self.publisher.emit(
                         job_id,
                         "succeeded",
                         "completed",
-                        progress={
-                            "phase": "completed",
-                            "finished_at": utc_now().isoformat(),
-                        },
+                        progress=completed_progress,
                         result={"value": json_value(result)},
                     )
                     command_terminal_status = "succeeded"

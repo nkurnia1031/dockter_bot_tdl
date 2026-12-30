@@ -2872,6 +2872,16 @@ class StorageExecutorMixin:
                     if relative in verified_paths:
                         if relative in copy_candidate_paths and relative not in copied_paths:
                             mark_skipped(record)
+                            if transfer_mode == "move":
+                                item["verified_name_size"] = True
+                                if self._job_cancelled(job_id):
+                                    item["cleanup_status"] = "retained_cancelled"
+                                    persist_record(record, "skipped")
+                                else:
+                                    item["cleanup_status"] = self._storage_move_cleanup(
+                                        record["path"], root, item.get("source_identity") or {}
+                                    )
+                                    persist_record(record, "skipped")
                             continue
                         item.update(
                             verified_name_size=True,

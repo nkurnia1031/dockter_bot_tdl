@@ -426,7 +426,7 @@ class StorageUploadBatchTests(unittest.TestCase):
         persisted = {item["path"]: item for item in self.store.storage_upload_items("storage-command")}
         self.assertEqual(persisted["already-there.bin"]["status"], "skipped")
 
-    def test_rclone_move_keeps_source_when_ignore_existing_skips_target(self):
+    def test_rclone_move_deletes_source_when_ignore_existing_skips_verified_target(self):
         self._add_files("raced.bin")
         _FakeRcloneRunner.instances = []
         _FakeRcloneRunner.behavior = {
@@ -442,8 +442,9 @@ class StorageUploadBatchTests(unittest.TestCase):
         item = result["items"][0]
         self.assertEqual(item["status"], "skipped")
         self.assertEqual(item["reason_code"], "STORAGE_TARGET_EXISTS")
-        self.assertEqual(item["cleanup_status"], "retained_existing_target")
-        self.assertTrue((self.workspace / "raced.bin").exists())
+        self.assertTrue(item["verified_name_size"])
+        self.assertEqual(item["cleanup_status"], "deleted")
+        self.assertFalse((self.workspace / "raced.bin").exists())
 
     def test_move_skip_retains_replacement_during_telegram_preflight(self):
         for durable in (False, True):
