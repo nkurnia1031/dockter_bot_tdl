@@ -1876,6 +1876,7 @@ class VidoyFolderAria2LinksTests(unittest.TestCase):
             if host == "xapd.online" and path == "/f/multiFolder":
                 return httpx.Response(
                     200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
                     text=(
                         "<html><head><title>📂 Petualangan Roni</title></head><body>"
                         "<h1>Petualangan Roni</h1>"
@@ -1896,6 +1897,7 @@ class VidoyFolderAria2LinksTests(unittest.TestCase):
             if host == "xapd.online" and path == "/f/soloFolder":
                 return httpx.Response(
                     200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
                     text=(
                         "<html><body><h1>Solo</h1>"
                         '<div class="file-grid">'

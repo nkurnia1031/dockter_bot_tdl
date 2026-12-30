@@ -133,6 +133,7 @@ class VidoyFolderResolverTests(unittest.TestCase):
                 if page == "1":
                     return httpx.Response(
                         200,
+                        headers={"Content-Type": "text/html; charset=utf-8"},
                         text=_folder_page_html(
                             title="📂 Petualangan Roni",
                             h1="Petualangan Roni",
@@ -143,6 +144,7 @@ class VidoyFolderResolverTests(unittest.TestCase):
                 if page == "2":
                     return httpx.Response(
                         200,
+                        headers={"Content-Type": "text/html; charset=utf-8"},
                         text=_folder_page_html(
                             title="📂 Petualangan Roni",
                             h1="Petualangan Roni",
@@ -177,6 +179,7 @@ class VidoyFolderResolverTests(unittest.TestCase):
             if request.url.host == "xapd.online" and request.url.path == "/f/rootA":
                 return httpx.Response(
                     200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
                     text=_folder_page_html(
                         title="📂 Root Folder",
                         cards=[_card_html("v1", "Part 1.mp4")],
@@ -187,6 +190,7 @@ class VidoyFolderResolverTests(unittest.TestCase):
                 # Circular link back to rootA + duplicate v1 + new v2
                 return httpx.Response(
                     200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
                     text=_folder_page_html(
                         h1="Sub B",
                         cards=[_card_html("v1", "Part 1.mp4"), _card_html("v2", "Part 2.mp4")],
@@ -210,6 +214,7 @@ class VidoyFolderResolverTests(unittest.TestCase):
             if request.url.host == "xapd.online" and request.url.path == "/f/solo1":
                 return httpx.Response(
                     200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
                     text=_folder_page_html(
                         h1="Solo Folder",
                         cards=[_card_html("onlyvid", "solo_clip.mp4", thumb="https://i.xapd.online/image/onlyvid.jpg")],
@@ -218,6 +223,7 @@ class VidoyFolderResolverTests(unittest.TestCase):
             if request.url.host == "xapd.online" and request.url.path == "/d/onlyvid":
                 return httpx.Response(
                     200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
                     text=_embed_player_html(
                         "onlyvid",
                         "solo_clip.mp4",
@@ -249,7 +255,11 @@ class VidoyFolderResolverTests(unittest.TestCase):
 
     def test_preview_folder_empty_raises_vidoy_embed_error(self):
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, text=_folder_page_html(h1="Empty Folder", cards=[]))
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                text=_folder_page_html(h1="Empty Folder", cards=[]),
+            )
 
         resolver = VidoyEmbedResolver(
             client_factory=lambda **kw: httpx.Client(transport=httpx.MockTransport(handler), **kw),
@@ -340,8 +350,8 @@ class VidoyFolderResolverTests(unittest.TestCase):
             if folder_id == "rootcap":
                 subs = [(f"/f/sub_{i}", f"Sub {i}") for i in range(150)]
                 cards = [
-                    ("cap_v1", "cap_v1.mp4", "https://i.xapd.online/image/1.jpg"),
-                    ("cap_v2", "cap_v2.mp4", "https://i.xapd.online/image/2.jpg"),
+                    _card_html("cap_v1", "cap_v1.mp4", thumb="https://i.xapd.online/image/1.jpg"),
+                    _card_html("cap_v2", "cap_v2.mp4", thumb="https://i.xapd.online/image/2.jpg"),
                 ]
                 return httpx.Response(
                     200,
