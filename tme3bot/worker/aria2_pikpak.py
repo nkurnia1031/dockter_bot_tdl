@@ -27,6 +27,7 @@ from tme3bot.pikpak import (
     PIKPAK_TASK_ACTIONS,
     sanitize_pikpak_component,
 )
+from tme3bot.workspace_permissions import ensure_workspace_permissions
 
 LOGGER = logging.getLogger(__name__)
 
@@ -588,6 +589,7 @@ class Aria2PikpakDownloads:
             self._yandex_hls_runner = YandexHlsFallbackRunner(
                 tor_proxy_url=self.tor_proxy_url,
                 on_update=self._on_yandex_hls_update,
+                workspace_root=self.workspace_root,
             )
         return self._yandex_hls_runner
 
@@ -646,6 +648,7 @@ class Aria2PikpakDownloads:
             if not resolved.is_dir():
                 raise PikpakDownloadError("Path folder tujuan bertabrakan dengan file.")
             current = resolved
+        ensure_workspace_permissions(current, workspace_root=workspace, recursive=False)
         return current
 
     def _resolve_target_subdir(self, base_dir: Path, relative_dir: str) -> tuple[Path, str]:
@@ -666,6 +669,7 @@ class Aria2PikpakDownloads:
             if not resolved.is_dir():
                 raise PikpakDownloadError("Path subfolder tujuan bertabrakan dengan file.")
             current = resolved
+        ensure_workspace_permissions(current, workspace_root=workspace, recursive=False)
         return current, "/".join(segments)
 
     def _insert_skipped(

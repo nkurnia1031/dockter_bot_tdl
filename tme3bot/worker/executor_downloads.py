@@ -22,6 +22,9 @@ from .executor_support import (
     LOGGER,
 )
 
+from tme3bot.workspace_permissions import ensure_workspace_permissions
+
+
 class DownloadExecutorMixin:
 
     def _download(self, command: dict[str, Any]) -> Any:
@@ -220,7 +223,11 @@ class DownloadExecutorMixin:
                     )
                 else:
                     result = runtime.download_service.download_pending_exports()
+            workspace_root = self._workspace_root()
             for item in result.results:
+                ensure_workspace_permissions(
+                    item.download_dir, workspace_root=workspace_root
+                )
                 self.publisher.emit(
                     str(command["job_id"]),
                     "running",

@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from tme3bot.workspace_permissions import ensure_workspace_permissions
+
 from tme3bot.yandex_disk import YandexDiskClient, YandexUpstreamError, is_allowed_yandex_url
 
 
@@ -172,11 +174,15 @@ class YandexHlsFallbackRunner:
         tor_proxy_url: Callable[[], str | None] | None = None,
         on_update: Callable[[str, dict[str, Any]], None],
         ffmpeg_runner: Callable[[list[str], threading.Event, Callable[[int], None]], int] | None = None,
+        workspace_root: Path | None = None,
     ) -> None:
         self._client = client or YandexDiskClient()
         self._tor_proxy_url = tor_proxy_url or (lambda: None)
         self._on_update = on_update
         self._ffmpeg_runner = ffmpeg_runner or _default_ffmpeg_runner
+        self._workspace_root = workspace_root or Path(
+            os.environ.get("UTILITY_WORKSPACE_ROOT", "/workspace")
+        )
         self._queue: queue.Queue[_HlsJob | None] = queue.Queue()
         self._lock = threading.Lock()
         self._queued_or_active: set[str] = set()
@@ -467,6 +473,9 @@ class YandexHlsFallbackRunner:
             return
 
         os.replace(part_path, final_path)
+        ensure_workspace_permissions(
+            final_path, workspace_root=self._workspace_root, recursive=False
+        )
         final_size = final_path.stat().st_size
         self._on_update(
             job.task_key,

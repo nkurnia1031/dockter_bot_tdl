@@ -98,6 +98,36 @@ def archive_password_candidates(filepath: Path, supplied_password: str | None) -
     return candidates
 
 
+def _normalize_extracted_permissions(output: Path) -> None:
+    if os.name != "posix" or output.is_symlink():
+        return
+    try:
+        os.chmod(output, 0o777)
+    except OSError:
+        pass
+    for dirpath, dirnames, filenames in os.walk(output, followlinks=False):
+        base = Path(dirpath)
+        kept: list[str] = []
+        for dirname in dirnames:
+            sub = base / dirname
+            if sub.is_symlink():
+                continue
+            kept.append(dirname)
+            try:
+                os.chmod(sub, 0o777)
+            except OSError:
+                pass
+        dirnames[:] = kept
+        for filename in filenames:
+            item = base / filename
+            if item.is_symlink():
+                continue
+            try:
+                os.chmod(item, 0o666)
+            except OSError:
+                pass
+
+
 def _create_unique_output_directory(filepath: Path) -> Path:
     base = filepath.parent / get_extract_folder_name(filepath.name)
     candidate = base
@@ -621,7 +651,7 @@ def _attempt_archive(
         and not unclassified_failure
     )
     if complete:
-        output.chmod(0o755)
+        _normalize_extracted_permissions(output)
         return ArchiveAttempt(
             succeeded=True,
             output=output,
@@ -637,7 +667,7 @@ def _attempt_archive(
             failed_members=tuple(sorted(unresolved_members)),
             unclassified_failure=unclassified_failure,
         )
-    output.chmod(0o755)
+    _normalize_extracted_permissions(output)
     return ArchiveAttempt(
         succeeded=True,
         output=output,

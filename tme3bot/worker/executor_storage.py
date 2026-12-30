@@ -61,6 +61,8 @@ from typing import (
     Any,
 )
 
+from tme3bot.workspace_permissions import ensure_workspace_permissions
+
 from .executor_support import (
     LOGGER,
     JobOwnerCommandCallback,
@@ -4382,13 +4384,16 @@ class StorageExecutorMixin:
                         except OSError:
                             # Exclusive creation is a safe fallback on filesystems
                             # that do not support hard links.
-                            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
                             try:
                                 with os.fdopen(descriptor, "wb") as output, stage_file.open("rb") as source:
                                     shutil.copyfileobj(source, output, length=1024 * 1024)
                             except Exception:
                                 target.unlink(missing_ok=True)
                                 raise
+                        ensure_workspace_permissions(
+                            target, workspace_root=self._workspace_root(), recursive=False
+                        )
                         actual_size = target.stat().st_size
                         completed_bytes += actual_size
                         succeeded += 1
@@ -6284,6 +6289,7 @@ class StorageExecutorMixin:
             def download_to_local(self, remote: str, remote_path: str, local_path: Path) -> None:
                 local_path.parent.mkdir(parents=True, exist_ok=True)
                 self._run_transfer(["copyto", f"{remote}:{remote_path}", str(local_path)], file_name=Path(remote_path).name)
+                ensure_workspace_permissions(local_path, workspace_root=workspace_root, recursive=False)
 
             def upload_from_local(self, local_path: Path, remote: str, remote_path: str) -> None:
                 size = local_path.stat().st_size if local_path.exists() else None

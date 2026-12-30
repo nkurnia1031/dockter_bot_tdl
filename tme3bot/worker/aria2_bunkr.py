@@ -24,6 +24,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from tme3bot.database_paths import ensure_private_directory
+from tme3bot.workspace_permissions import ensure_workspace_permissions
 from tme3bot.worker.slicedrive_embed import (
     SliceDriveError,
     SliceDriveResolver,
@@ -1223,6 +1224,7 @@ class Aria2BunkrLinks:
                     next_dir.mkdir(exist_ok=True)
                     current = next_dir.resolve(strict=True)
                     current.relative_to(root)
+                ensure_workspace_permissions(current, workspace_root=root, recursive=False)
                 resolved = current
             else:
                 resolved = candidate.resolve(strict=True)

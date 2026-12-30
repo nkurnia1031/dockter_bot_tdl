@@ -23,6 +23,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from tme3bot.database_paths import ensure_private_directory
+from tme3bot.workspace_permissions import ensure_workspace_permissions
 from tme3bot.worker.aria2_bunkr import (
     Aria2BunkrLinks,
     BunkrLinkError,
@@ -142,6 +143,7 @@ class Aria2Runtime:
         destination = self.download_root.resolve(strict=True)
         if not destination.is_relative_to(root):
             raise ValueError("Aria2 destination must stay within Workspace.")
+        ensure_workspace_permissions(destination, workspace_root=root, recursive=False)
 
         secret = self._ensure_secret()
         ensure_private_directory(self.tor_proxy_token_file.parent)
@@ -207,14 +209,19 @@ class Aria2Runtime:
         )
         cookie_relay.start()
         try:
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+            }
+            if os.name == "posix":
+                popen_kwargs["umask"] = 0o000
             process = subprocess.Popen(
                 ["aria2c", f"--conf-path={self.config_file}", "--daemon=false"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
+                **popen_kwargs,
             )
         except Exception:
             cookie_relay.close()

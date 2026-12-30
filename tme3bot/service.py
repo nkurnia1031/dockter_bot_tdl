@@ -26,6 +26,7 @@ from tme3bot.tdl import (
 )
 from tme3bot.tdl_output import parse_speed_bps
 from tme3bot.url_parser import ParsedTme3Url, parse_tme3_url, slugify_label
+from tme3bot.workspace_permissions import ensure_workspace_permissions
 
 LOGGER = logging.getLogger(__name__)
 _STALLED_ITEM_RE = re.compile(r":(\d+)\s*->\s*")
@@ -512,6 +513,10 @@ class BatchDownloadService:
                         # event instead of silently moving on to another JSON.
                         raise
                     continue
+                finally:
+                    ensure_workspace_permissions(
+                        download_dir, workspace_root=self.config.download_root
+                    )
 
                 if delete_json_on_success:
                     export_json.unlink()

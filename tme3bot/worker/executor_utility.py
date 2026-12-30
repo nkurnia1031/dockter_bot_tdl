@@ -14,6 +14,8 @@ from typing import (
     Any,
 )
 
+from tme3bot.workspace_permissions import ensure_workspace_permissions
+
 from .executor_support import (
     _utility_progress_message,
     json_value,
@@ -344,5 +346,12 @@ class UtilityExecutorMixin:
             )
             return result
         finally:
+            try:
+                workspace_root = self._workspace_root()
+            except Exception:
+                workspace_root = None
+            if workspace_root is not None:
+                for folder in folders:
+                    ensure_workspace_permissions(folder, workspace_root=workspace_root)
             with self._lock:
                 self._utility_runners.pop(job_id, None)
