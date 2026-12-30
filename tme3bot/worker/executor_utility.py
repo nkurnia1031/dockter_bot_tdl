@@ -347,7 +347,7 @@ class UtilityExecutorMixin:
             return result
         finally:
             try:
-                workspace_root = self._workspace_root()
+                workspace_root = self._workspace_root_resolved()
             except Exception:
                 workspace_root = None
             if workspace_root is not None:

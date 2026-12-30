@@ -19,9 +19,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
-from tme3bot.workspace_permissions import ensure_workspace_permissions, Protocol
+from tme3bot.workspace_permissions import ensure_workspace_permissions
 
 from tme3bot.application.storage_transfer import (
     TRANSFER_STAGING_DIRNAME,
