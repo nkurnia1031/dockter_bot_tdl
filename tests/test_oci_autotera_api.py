@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from tme3bot.api.backend import create_backend_app
+from tme3bot.api.backend import BackendContext, create_backend_app
 
 
 class _FakeAuth:
@@ -21,14 +21,20 @@ class _FakeAuth:
 
 
 def _make_client(state_file: Path) -> TestClient:
-    context = SimpleNamespace(
+    context = BackendContext(
         config=SimpleNamespace(
             gateway_mode="full",
             state_file=state_file,
             web_cors_origins=(),
             cookie_secure=False,
         ),
+        control_plane=None,
         auth=_FakeAuth(),
+        profile_manager=None,
+        storage_catalog=None,
+        worker_registry=None,
+        utility_folders=None,
+        utility_settings=None,
     )
     app = create_backend_app(context)
     return TestClient(app)
