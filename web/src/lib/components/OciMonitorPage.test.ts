@@ -170,8 +170,8 @@ describe('OciMonitorPage', () => {
     });
 
     render(OciMonitorPage);
-    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(1));
-    expect(screen.getByText('Lihat detail error terakhir')).toBeTruthy();
+    await vi.waitFor(() => expect(screen.getByText('Lihat detail error terakhir')).toBeTruthy());
+    expect(mockApi).toHaveBeenCalledTimes(1);
     expect(screen.getByText('ServiceUnavailable 503')).toBeTruthy();
 
     await vi.advanceTimersByTimeAsync(15_000);
@@ -186,8 +186,8 @@ describe('OciMonitorPage', () => {
     document.dispatchEvent(new Event('visibilitychange'));
     mockApi.mockRejectedValueOnce(new Error('temporary glitch'));
     await vi.advanceTimersByTimeAsync(15_000);
-    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(3));
-    expect(screen.getByRole('alert')).toBeTruthy();
+    await vi.waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
+    expect(mockApi).toHaveBeenCalledTimes(3);
     expect(screen.getByText('worker-2-12 ↔ worker-4-24')).toBeTruthy();
   });
 
