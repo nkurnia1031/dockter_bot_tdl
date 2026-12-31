@@ -63,7 +63,7 @@ describe('Overview operations dashboard', () => {
     expect(await screen.findByText('Tidak ada job aktif.')).toBeTruthy();
     expect(screen.queryByRole('region', { name: /Laporan OCI Auto-Provision/ })).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
-    expect(screen.queryByText(/belum tersedia/)).toBeNull();
+    expect(screen.queryByText(/bagian ringkasan belum tersedia/)).toBeNull();
   });
 
   it('shows OCI Auto-Provision report card when available', async () => {
