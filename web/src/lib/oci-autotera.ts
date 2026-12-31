@@ -3,6 +3,7 @@ export type OciAutoteraAttempt = {
   time: string;
   duration_s?: number;
   target?: string;
+  spec_label?: string;
   ocpus?: number;
   memory_in_gbs?: number;
   status: string;
@@ -16,8 +17,29 @@ export type OciAutoteraInstance = {
   shape?: string;
   ocpus?: number;
   memory_in_gbs?: number;
+  boot_volume_size_in_gbs?: number;
+  image?: string;
   public_ip?: string;
   time_created?: string;
+};
+
+export type OciAutoteraTargetState = {
+  name: string;
+  label?: string;
+  ocpus?: number;
+  memory_in_gbs?: number;
+  boot_volume_size_in_gbs?: number;
+  image?: string;
+  status?: string;
+  active?: boolean;
+  attempts?: number;
+  capacity_full_count?: number;
+  rate_limited_count?: number;
+  error_count?: number;
+  last_attempt_at?: string | null;
+  last_note?: string;
+  last_error?: string;
+  instance?: OciAutoteraInstance | null;
 };
 
 export type OciAutoteraReport = {
@@ -26,12 +48,15 @@ export type OciAutoteraReport = {
   active?: boolean;
   display_name?: string;
   shape?: string;
+  image?: string;
+  boot_volume_size_in_gbs?: number;
   ocpus?: number;
   memory_in_gbs?: number;
   targets?: string[];
   current_target?: string | null;
   next_target?: string | null;
   attempts_by_target?: Record<string, number>;
+  target_states?: Record<string, OciAutoteraTargetState>;
   region?: string;
   availability_domain?: string;
   sleep_seconds?: number;

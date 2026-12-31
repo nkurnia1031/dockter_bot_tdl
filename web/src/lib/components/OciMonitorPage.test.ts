@@ -13,6 +13,7 @@ describe('OciMonitorPage', () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -24,83 +25,117 @@ describe('OciMonitorPage', () => {
     expect(mockApi).toHaveBeenCalledWith('/runtime/oci-autotera');
   });
 
-  it('renders alternating 2C/12G and 4C/24G progress and filters attempts by target', async () => {
+  it('renders independent worker-2-12 and worker-4-24 cards, one succeeded while the other keeps running, and filters attempts', async () => {
     mockApi.mockResolvedValue({
       available: true,
       status: 'CAPACITY_FULL',
       active: true,
-      display_name: 'instance-20261230-1937',
+      display_name: 'worker-2-12 & worker-4-24',
       shape: 'VM.Standard.A1.Flex',
-      ocpus: 2,
-      memory_in_gbs: 12,
-      targets: ['2C/12G', '4C/24G'],
-      current_target: '2C/12G',
-      next_target: '4C/24G',
-      attempts_by_target: { '2C/12G': 3, '4C/24G': 2 },
+      image: 'Canonical Ubuntu 24.04 aarch64',
+      boot_volume_size_in_gbs: 50,
+      targets: ['worker-2-12', 'worker-4-24'],
+      current_target: 'worker-4-24',
+      next_target: 'worker-4-24',
+      attempts_by_target: { 'worker-2-12': 3, 'worker-4-24': 4 },
+      target_states: {
+        'worker-2-12': {
+          name: 'worker-2-12',
+          label: '2C/12G',
+          ocpus: 2,
+          memory_in_gbs: 12,
+          boot_volume_size_in_gbs: 50,
+          image: 'Canonical Ubuntu 24.04 aarch64',
+          status: 'SUCCEEDED',
+          active: false,
+          attempts: 3,
+          capacity_full_count: 2,
+          rate_limited_count: 0,
+          error_count: 0,
+          last_note: 'Instance worker-2-12 berhasil dibuat! Target ini berhenti otomatis.',
+          instance: {
+            id: 'ocid1.instance.oc1.ap-osaka-1.worker212',
+            display_name: 'worker-2-12',
+            state: 'RUNNING',
+            ocpus: 2,
+            memory_in_gbs: 12,
+            public_ip: '129.225.21.12',
+            time_created: '2026-12-31T17:10:00+00:00',
+          },
+        },
+        'worker-4-24': {
+          name: 'worker-4-24',
+          label: '4C/24G',
+          ocpus: 4,
+          memory_in_gbs: 24,
+          boot_volume_size_in_gbs: 50,
+          image: 'Canonical Ubuntu 24.04 aarch64',
+          status: 'CAPACITY_FULL',
+          active: true,
+          attempts: 4,
+          capacity_full_count: 4,
+          rate_limited_count: 0,
+          error_count: 0,
+          last_note: 'OutOfHostCapacity di AP-OSAKA-1-AD-1',
+          instance: null,
+        },
+      },
       region: 'ap-osaka-1',
       availability_domain: 'AP-OSAKA-1-AD-1',
       sleep_seconds: 90,
       started_at: '2026-12-31T15:56:03+00:00',
-      updated_at: '2026-12-31T17:05:00+00:00',
-      next_attempt_at: '2026-12-31T17:06:30+00:00',
-      total_attempts: 5,
-      capacity_full_count: 5,
+      updated_at: '2026-12-31T17:12:00+00:00',
+      next_attempt_at: '2026-12-31T17:13:30+00:00',
+      total_attempts: 7,
+      capacity_full_count: 6,
       rate_limited_count: 0,
       error_count: 0,
-      last_note: '[2C/12G] OutOfHostCapacity di AP-OSAKA-1-AD-1',
+      last_note: '[worker-4-24] OutOfHostCapacity di AP-OSAKA-1-AD-1',
       last_error: '',
-      instance: null,
       recent_attempts: [
-        { attempt: 5, time: '2026-12-31T17:05:00+00:00', duration_s: 4, target: '2C/12G', ocpus: 2, memory_in_gbs: 12, status: 'CAPACITY_FULL', note: 'OutOfHostCapacity' },
-        { attempt: 4, time: '2026-12-31T17:03:20+00:00', duration_s: 5, target: '4C/24G', ocpus: 4, memory_in_gbs: 24, status: 'CAPACITY_FULL', note: 'OutOfHostCapacity' },
+        { attempt: 7, time: '2026-12-31T17:12:00+00:00', duration_s: 4, target: 'worker-4-24', spec_label: '4C/24G', ocpus: 4, memory_in_gbs: 24, status: 'CAPACITY_FULL', note: 'OutOfHostCapacity' },
+        { attempt: 6, time: '2026-12-31T17:10:00+00:00', duration_s: 28, target: 'worker-2-12', spec_label: '2C/12G', ocpus: 2, memory_in_gbs: 12, status: 'SUCCEEDED', note: 'Instance worker-2-12 berhasil dibuat!' },
       ],
     });
 
     render(OciMonitorPage);
 
-    expect(await screen.findByText('2C/12G ↔ 4C/24G')).toBeTruthy();
-    expect(screen.getByText('Menunggu kapasitas')).toBeTruthy();
-    expect(screen.getByText('5x')).toBeTruthy();
-    expect(screen.getByText('2C/12G: 3x · 4C/24G: 2x')).toBeTruthy();
-    expect(screen.getByText('#5')).toBeTruthy();
-    expect(screen.getByText('#4')).toBeTruthy();
+    expect(await screen.findByText('worker-2-12 ↔ worker-4-24')).toBeTruthy();
+    expect(screen.getByText('2C/12G · BERHENTI')).toBeTruthy();
+    expect(screen.getByText('4C/24G · AKTIF BERJALAN')).toBeTruthy();
+    expect(screen.getByText('129.225.21.12')).toBeTruthy();
+    expect(screen.getByText('ocid1.instance.oc1.ap-osaka-1.worker212')).toBeTruthy();
+    expect(screen.getByText('worker-2-12: 3x · worker-4-24: 4x')).toBeTruthy();
+    expect(screen.getByText('#7')).toBeTruthy();
+    expect(screen.getByText('#6')).toBeTruthy();
 
-    await fireEvent.click(screen.getByRole('button', { name: '4C/24G' }));
-    expect(screen.queryByText('#5')).toBeNull();
-    expect(screen.getByText('#4')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'worker-4-24' }));
+    expect(screen.getByText('#7')).toBeTruthy();
+    expect(screen.queryByText('#6')).toBeNull();
 
-    await fireEvent.click(screen.getByRole('button', { name: '2C/12G' }));
-    expect(screen.getByText('#5')).toBeTruthy();
-    expect(screen.queryByText('#4')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'worker-2-12' }));
+    expect(screen.getByText('#6')).toBeTruthy();
+    expect(screen.queryByText('#7')).toBeNull();
   });
 
-  it('renders created instance details and stops polling once runner is inactive', async () => {
+  it('stops polling once all targets are inactive', async () => {
     vi.useFakeTimers();
     mockApi.mockResolvedValue({
       available: true,
       status: 'SUCCEEDED',
       active: false,
-      display_name: 'instance-20261230-1937',
-      shape: 'VM.Standard.A1.Flex',
-      ocpus: 2,
-      memory_in_gbs: 12,
-      targets: ['2C/12G', '4C/24G'],
-      current_target: '2C/12G',
-      next_target: null,
+      display_name: 'worker-2-12 & worker-4-24',
+      targets: ['worker-2-12', 'worker-4-24'],
       total_attempts: 9,
-      capacity_full_count: 8,
+      capacity_full_count: 7,
       rate_limited_count: 0,
       error_count: 0,
-      updated_at: '2026-12-31T17:10:00+00:00',
+      updated_at: '2026-12-31T17:20:00+00:00',
       instance: {
         id: 'ocid1.instance.oc1.ap-osaka-1.created',
-        display_name: 'instance-20261230-1937',
+        display_name: 'worker-2-12',
         state: 'RUNNING',
-        shape: 'VM.Standard.A1.Flex',
-        ocpus: 2,
-        memory_in_gbs: 12,
         public_ip: '129.225.99.88',
-        time_created: '2026-12-31T17:10:00+00:00',
       },
       recent_attempts: [],
     });
@@ -108,7 +143,6 @@ describe('OciMonitorPage', () => {
     render(OciMonitorPage);
 
     expect(await screen.findByText('129.225.99.88')).toBeTruthy();
-    expect(screen.getByText('ocid1.instance.oc1.ap-osaka-1.created')).toBeTruthy();
     expect(mockApi).toHaveBeenCalledTimes(1);
 
     await vi.advanceTimersByTimeAsync(45_000);
@@ -118,15 +152,15 @@ describe('OciMonitorPage', () => {
   it('polls every 15s while active and visible, pauses when hidden, and keeps last report on transient error', async () => {
     vi.useFakeTimers();
     let hidden = false;
-    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
     mockApi.mockResolvedValue({
       available: true,
       status: 'TRANSIENT_ERROR',
       active: true,
-      display_name: 'instance-20261230-1937',
-      targets: ['2C/12G', '4C/24G'],
-      current_target: '2C/12G',
-      next_target: '4C/24G',
+      display_name: 'worker-2-12 & worker-4-24',
+      targets: ['worker-2-12', 'worker-4-24'],
+      current_target: 'worker-2-12',
+      next_target: 'worker-4-24',
       total_attempts: 2,
       capacity_full_count: 1,
       rate_limited_count: 0,
@@ -154,7 +188,7 @@ describe('OciMonitorPage', () => {
     await vi.advanceTimersByTimeAsync(15_000);
     await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(3));
     expect(screen.getByRole('alert')).toBeTruthy();
-    expect(screen.getByText('2C/12G ↔ 4C/24G')).toBeTruthy();
+    expect(screen.getByText('worker-2-12 ↔ worker-4-24')).toBeTruthy();
   });
 
   it('shows error alert when backend request fails', async () => {
