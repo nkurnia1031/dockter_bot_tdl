@@ -23,7 +23,7 @@
   let lastFetched = $state<Date | null>(null);
 
   const targets = $derived(
-    report?.targets?.length ? report.targets : ['worker-2-12', 'worker-4-24']
+    report?.targets?.length ? report.targets : ['worker-4-24']
   );
 
   const targetCards = $derived.by<OciAutoteraTargetState[]>(() => {
@@ -98,7 +98,7 @@
     <div>
       <p class="eyebrow">MONITOR · AUTO-PROVISION</p>
       <h1>OCI Monitor</h1>
-      <p class="muted">Pantau percobaan auto-provision <strong>worker-2-12</strong> (2C/12G) dan <strong>worker-4-24</strong> (4C/24G) secara bergantian di bot.utama. Jika salah satu berhasil, target tersebut otomatis berhenti sementara target satunya tetap berjalan.</p>
+      <p class="muted">Pantau percobaan auto-provision OCI A1.Flex langsung dari bot.utama tanpa notifikasi Telegram. Target yang berhasil dibuat otomatis berhenti.</p>
     </div>
     <div class="heading-actions">
       <label class="auto-toggle">
