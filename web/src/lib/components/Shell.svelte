@@ -27,7 +27,8 @@
   const navigationGroups: Array<{ label: string; links: NavigationLink[] }> = [
     { label: 'Monitor', links: [
       { href: '/', label: 'Ringkasan', icon: LayoutDashboard },
-      { href: '/activity/', label: 'Aktivitas', icon: Activity }
+      { href: '/activity/', label: 'Aktivitas', icon: Activity },
+      { href: '/oci/', label: 'OCI Monitor', icon: Server }
     ] },
     { label: 'Transfer', links: [
       { href: '/storage/', label: 'Storage', icon: HardDrive },

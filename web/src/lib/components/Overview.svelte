@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api } from '$lib/api';
   import { gatewayMode } from '$lib/gateway-mode.svelte';
+  import { ociStatusMeta, type OciAutoteraReport } from '$lib/oci-autotera';
   import {
     ArrowUpRight, Clock3, Database, RefreshCw, Server, TriangleAlert
   } from '@lucide/svelte';
@@ -20,40 +21,6 @@
   type WorkerMetric = { worker: string; status: string; active_jobs?: number; enabled?: boolean };
   type WorkerReadiness = { name: string; status: 'success' | 'failed' | 'disabled' | 'unknown'; checked_at?: string; health_status?: string };
   type ReadinessCell = { worker: string; runtime: string; status: string; profile?: string | null };
-  type OciAutoteraAttempt = { attempt: number; time: string; duration_s?: number; status: string; note?: string };
-  type OciAutoteraInstance = {
-    id?: string;
-    display_name?: string;
-    state?: string;
-    shape?: string;
-    ocpus?: number;
-    memory_in_gbs?: number;
-    public_ip?: string;
-    time_created?: string;
-  };
-  type OciAutoteraReport = {
-    available: boolean;
-    status?: string;
-    active?: boolean;
-    display_name?: string;
-    shape?: string;
-    ocpus?: number;
-    memory_in_gbs?: number;
-    region?: string;
-    availability_domain?: string;
-    sleep_seconds?: number;
-    started_at?: string;
-    updated_at?: string;
-    next_attempt_at?: string | null;
-    total_attempts?: number;
-    capacity_full_count?: number;
-    rate_limited_count?: number;
-    error_count?: number;
-    last_note?: string;
-    last_error?: string;
-    instance?: OciAutoteraInstance | null;
-    recent_attempts?: OciAutoteraAttempt[];
-  };
 
   let loading = $state(false);
   let loaded = $state(false);
@@ -137,22 +104,6 @@
     if (['failed', 'not_ready'].includes(status)) return 'status-failed';
     if (status === 'disabled') return 'status-neutral';
     return 'status-warning';
-  }
-
-  const ociStatusMap: Record<string, { label: string; cls: string }> = {
-    SUCCEEDED: { label: 'Instance dibuat', cls: 'status-ready' },
-    ALREADY_EXISTS: { label: 'Instance aktif', cls: 'status-ready' },
-    RUNNING: { label: 'Mencoba request', cls: 'status-running' },
-    CAPACITY_FULL: { label: 'Menunggu kapasitas', cls: 'status-warning' },
-    RATE_LIMITED: { label: 'Jeda rate limit', cls: 'status-warning' },
-    TRANSIENT_ERROR: { label: 'Error sementara', cls: 'status-warning' },
-    TIMEOUT: { label: 'Timeout, retry', cls: 'status-warning' },
-    ERROR: { label: 'Perlu perhatian', cls: 'status-failed' },
-    STOPPED: { label: 'Dihentikan', cls: 'status-neutral' },
-  };
-
-  function ociStatusMeta(status?: string): { label: string; cls: string } {
-    return ociStatusMap[status || ''] || { label: status || 'Tidak diketahui', cls: 'status-warning' };
   }
 
   async function refresh() {
@@ -297,8 +248,8 @@
       <div class="oci-meta-grid">
         <div class="oci-stat">
           <span class="metric-label">Spesifikasi</span>
-          <strong>{ociReport.shape || 'VM.Standard.A1.Flex'}</strong>
-          <span class="muted">{ociReport.ocpus ?? 4} OCPU · {ociReport.memory_in_gbs ?? 24} GB · {ociReport.availability_domain || ociReport.region || 'ap-osaka-1'}</span>
+          <strong>{ociReport.targets?.length ? ociReport.targets.join(' ↔ ') : `${ociReport.ocpus ?? 4}C/${ociReport.memory_in_gbs ?? 24}G`}</strong>
+          <span class="muted">{ociReport.shape || 'VM.Standard.A1.Flex'} · {ociReport.availability_domain || ociReport.region || 'ap-osaka-1'}</span>
         </div>
         <div class="oci-stat">
           <span class="metric-label">Percobaan</span>
@@ -313,7 +264,7 @@
         <div class="oci-stat">
           <span class="metric-label">Jadwal berikutnya</span>
           <strong>{ociReport.active && ociReport.next_attempt_at ? displayTime(ociReport.next_attempt_at) : (ociReport.instance ? 'Selesai (auto-stop)' : 'Tidak aktif')}</strong>
-          <span class="muted">Jeda {ociReport.sleep_seconds ?? 90} detik · tanpa notif Telegram</span>
+          <span class="muted">{ociReport.active && ociReport.next_target ? `Target berikut: ${ociReport.next_target}` : `Jeda ${ociReport.sleep_seconds ?? 90} detik · tanpa notif Telegram`}</span>
         </div>
       </div>
 
@@ -341,12 +292,13 @@
                 <span class="oci-attempt-num">#{item.attempt}</span>
                 <time class="muted">{displayTime(item.time)}</time>
                 <span class="status-pill {ociStatusMeta(item.status).cls}">{item.status}</span>
-                <span class="oci-attempt-note">{item.note || '—'}{#if item.duration_s !== undefined} ({item.duration_s}s){/if}</span>
+                <span class="oci-attempt-note">{item.target ? `[${item.target}] ` : ''}{item.note || '—'}{#if item.duration_s !== undefined} ({item.duration_s}s){/if}</span>
               </div>
             {/each}
           </div>
         </details>
       {/if}
+      <a class="panel-link" href="/oci/">Buka halaman OCI Monitor <ArrowUpRight size={14}/></a>
     </section>
   {/if}
 

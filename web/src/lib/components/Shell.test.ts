@@ -50,7 +50,7 @@ describe('Shell operations layout', () => {
       expect(screen.getByRole('heading', { name: group })).toBeTruthy();
     }
     for (const destination of [
-      'Ringkasan', 'Aktivitas', 'Storage', 'Export & Download', 'AriaNg', 'PikPak',
+      'Ringkasan', 'Aktivitas', 'OCI Monitor', 'Storage', 'Export & Download', 'AriaNg', 'PikPak',
       'Dekripsi', 'Profil / Vault', 'Workers', 'Pengaturan', 'Pengembangan'
     ]) {
       expect(screen.getAllByRole('link').some((link) => link.textContent?.trim() === destination)).toBe(true);
