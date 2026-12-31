@@ -11,13 +11,19 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from tme3bot.api.backend import BackendContext, create_backend_app
+from tme3bot.domain.models import Actor, DomainError
 
 
 class _FakeAuth:
-    def authenticate_token(self, token: str):
+    def decode_access(self, token: str):
         if token == "valid-token":
-            return SimpleNamespace(telegram_user_id=1, profile="default", role="operator")
-        return None
+            return {"telegram_user_id": 1}
+        raise DomainError("UNAUTHORIZED", "Invalid token", status_code=401)
+
+
+class _FakeControlPlane:
+    def actor(self, user_id: int) -> Actor:
+        return Actor(telegram_user_id=user_id, profile="default")
 
 
 def _make_client(state_file: Path) -> TestClient:
@@ -28,7 +34,7 @@ def _make_client(state_file: Path) -> TestClient:
             web_cors_origins=(),
             cookie_secure=False,
         ),
-        control_plane=None,
+        control_plane=_FakeControlPlane(),
         auth=_FakeAuth(),
         profile_manager=None,
         storage_catalog=None,
