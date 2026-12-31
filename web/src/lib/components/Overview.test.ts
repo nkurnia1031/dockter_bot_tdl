@@ -24,6 +24,7 @@ describe('Overview operations dashboard', () => {
         workers: [{ name: 'local', status: 'success' }],
         cells: [{ worker: 'local', profile: 'default', runtime: 'tts_helper', status: 'ready' }]
       } };
+      if (path === '/runtime/oci-autotera') return { available: false };
       throw new Error(`Unexpected API request: ${path}`);
     });
   });
@@ -42,18 +43,82 @@ describe('Overview operations dashboard', () => {
     expect(screen.getByText('TDL_DOWNLOAD_FAILED')).toBeTruthy();
     expect(screen.getByText('local · default · TTS runtime siap')).toBeTruthy();
     expect(screen.getByRole('link', { name: /Lihat semua aktivitas/ })).toBeTruthy();
-    expect(mockApi).toHaveBeenCalledTimes(5);
+    expect(screen.queryByRole('region', { name: /Laporan OCI Auto-Provision/ })).toBeNull();
+    expect(mockApi).toHaveBeenCalledTimes(6);
+  });
+
+  it('keeps overview healthy when optional OCI Auto-Provision endpoint fails', async () => {
+    mockApi.mockImplementation(async (path: string) => {
+      if (path === '/dashboard/summary') return { jobs: { active: 0, failed: 0 }, profile: 'default', worker: 'local' };
+      if (path.includes('status=queued')) return { items: [] };
+      if (path.includes('status=failed')) return { items: [] };
+      if (path === '/jobs/metrics?scope=global') return { workers: [] };
+      if (path === '/profiles/local') return { runtime_readiness: { workers: [], cells: [] } };
+      if (path === '/runtime/oci-autotera') throw new Error('Network unavailable');
+      throw new Error(`Unexpected API request: ${path}`);
+    });
+
+    render(Overview);
+
+    expect(await screen.findByText('Tidak ada job aktif.')).toBeTruthy();
+    expect(screen.queryByRole('region', { name: /Laporan OCI Auto-Provision/ })).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(/belum tersedia/)).toBeNull();
+  });
+
+  it('shows OCI Auto-Provision report card when available', async () => {
+    mockApi.mockImplementation(async (path: string) => {
+      if (path === '/dashboard/summary') return { jobs: { active: 0, failed: 0 }, profile: 'default', worker: 'local' };
+      if (path.includes('status=queued')) return { items: [] };
+      if (path.includes('status=failed')) return { items: [] };
+      if (path === '/jobs/metrics?scope=global') return { workers: [] };
+      if (path === '/profiles/local') return { runtime_readiness: { workers: [], cells: [] } };
+      if (path === '/runtime/oci-autotera') return {
+        available: true,
+        status: 'SUCCEEDED',
+        active: false,
+        display_name: 'instance-20261230-1937',
+        shape: 'VM.Standard.A1.Flex',
+        ocpus: 4,
+        memory_in_gbs: 24,
+        availability_domain: 'AP-OSAKA-1-AD-1',
+        total_attempts: 12,
+        capacity_full_count: 11,
+        rate_limited_count: 0,
+        error_count: 0,
+        updated_at: '2026-12-31T16:00:00Z',
+        last_note: 'Instance berhasil dibuat!',
+        instance: {
+          id: 'ocid1.instance.oc1.ap-osaka-1.example',
+          public_ip: '129.225.10.20',
+          state: 'RUNNING',
+        },
+        recent_attempts: [
+          { attempt: 12, time: '2026-12-31T16:00:00Z', duration_s: 28, status: 'SUCCEEDED', note: 'Instance berhasil dibuat!' }
+        ]
+      };
+      throw new Error(`Unexpected API request: ${path}`);
+    });
+
+    render(Overview);
+
+    expect(await screen.findByRole('region', { name: /Laporan OCI Auto-Provision/ })).toBeTruthy();
+    expect(screen.getByText('OCI instance-20261230-1937')).toBeTruthy();
+    expect(screen.getByText('Instance dibuat')).toBeTruthy();
+    expect(screen.getByText('129.225.10.20')).toBeTruthy();
+    expect(screen.getByText('ocid1.instance.oc1.ap-osaka-1.example')).toBeTruthy();
+    expect(screen.getByText('Riwayat 1 percobaan terbaru')).toBeTruthy();
   });
 
   it('refreshes only on operator action and does not poll the overview', async () => {
     vi.useFakeTimers();
     render(Overview);
-    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(5));
+    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(6));
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(mockApi).toHaveBeenCalledTimes(5);
+    expect(mockApi).toHaveBeenCalledTimes(6);
 
     await fireEvent.click(screen.getByRole('button', { name: 'Muat ulang ringkasan' }));
-    await waitFor(() => expect(mockApi).toHaveBeenCalledTimes(10));
+    await waitFor(() => expect(mockApi).toHaveBeenCalledTimes(12));
   });
 
   it('shows cached remote health in Lite without probing local profile readiness', async () => {
@@ -67,6 +132,7 @@ describe('Overview operations dashboard', () => {
         { name: 'remote-1', enabled: true, health_status: 'ready' },
         { name: 'local', enabled: true, health_status: 'unknown' },
       ] };
+      if (path === '/runtime/oci-autotera') return { available: false };
       throw new Error(`Unexpected API request in Lite: ${path}`);
     });
 
@@ -90,20 +156,21 @@ describe('Overview operations dashboard', () => {
       if (path.includes('status=failed')) return { items: [] };
       if (path === '/jobs/metrics?scope=global') return { workers: [{ worker: 'remote-1', status: active ? 'busy' : 'idle', active_jobs: active ? 1 : 0, enabled: true }] };
       if (path === '/workers') return { items: [{ name: 'remote-1', enabled: true, health_status: 'ready' }] };
+      if (path === '/runtime/oci-autotera') return { available: false };
       throw new Error(`Unexpected API request in Lite: ${path}`);
     });
     render(Overview);
-    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(5));
+    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(6));
 
     await vi.advanceTimersByTimeAsync(10_000);
-    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(10));
+    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(12));
     expect(screen.getByText('download · remote-1')).toBeTruthy();
 
     active = false;
     await vi.advanceTimersByTimeAsync(10_000);
-    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(15));
+    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(18));
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(mockApi).toHaveBeenCalledTimes(15);
+    expect(mockApi).toHaveBeenCalledTimes(18);
   });
 
   it('pauses Lite refresh while the document is hidden and resumes when visible', async () => {
@@ -117,21 +184,22 @@ describe('Overview operations dashboard', () => {
       if (path.includes('status=failed')) return { items: [] };
       if (path === '/jobs/metrics?scope=global') return { workers: [{ worker: 'remote-1', status: 'busy', active_jobs: 1, enabled: true }] };
       if (path === '/workers') return { items: [{ name: 'remote-1', enabled: true, health_status: 'ready' }] };
+      if (path === '/runtime/oci-autotera') return { available: false };
       throw new Error(`Unexpected API request in Lite: ${path}`);
     });
     render(Overview);
-    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(5));
+    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(6));
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(mockApi).toHaveBeenCalledTimes(5);
+    expect(mockApi).toHaveBeenCalledTimes(6);
 
     hidden = false;
     document.dispatchEvent(new Event('visibilitychange'));
     await vi.advanceTimersByTimeAsync(10_000);
-    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(10));
+    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(12));
 
     hidden = true;
     document.dispatchEvent(new Event('visibilitychange'));
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(mockApi).toHaveBeenCalledTimes(10);
+    expect(mockApi).toHaveBeenCalledTimes(12);
   });
 });

@@ -3,7 +3,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import logging
+import os
 import re
 import secrets
 import threading
@@ -12,6 +14,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, Query, Request, Response
@@ -811,6 +814,30 @@ def create_backend_app(context: BackendContext) -> FastAPI:
     @app.get("/api/v1/runtime/mode", response_model=RuntimeModeResponse)
     def runtime_mode():
         return {"mode": getattr(context.config, "gateway_mode", "full")}
+
+    @app.get("/api/v1/runtime/oci-autotera")
+    def oci_autotera_status(actor=Depends(current_actor)):
+        del actor
+        explicit = os.getenv("OCI_AUTOTERA_REPORT_FILE", "").strip()
+        if explicit:
+            report_path = Path(explicit).expanduser()
+        else:
+            state_file = getattr(context.config, "state_file", None)
+            if state_file:
+                report_path = Path(state_file).expanduser().parent / "oci_autotera_report.json"
+            else:
+                report_path = Path("/data/oci_autotera_report.json")
+        if report_path.is_symlink() or not report_path.is_file():
+            return {"available": False}
+        try:
+            if report_path.stat().st_size > 256 * 1024:
+                return {"available": False}
+            payload = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"available": False}
+        if not isinstance(payload, dict):
+            return {"available": False}
+        return {**payload, "available": True}
 
     @app.get("/api/v1/diagnostics/database-compaction")
     def database_compaction_status(actor=Depends(current_actor)):

@@ -20,6 +20,40 @@
   type WorkerMetric = { worker: string; status: string; active_jobs?: number; enabled?: boolean };
   type WorkerReadiness = { name: string; status: 'success' | 'failed' | 'disabled' | 'unknown'; checked_at?: string; health_status?: string };
   type ReadinessCell = { worker: string; runtime: string; status: string; profile?: string | null };
+  type OciAutoteraAttempt = { attempt: number; time: string; duration_s?: number; status: string; note?: string };
+  type OciAutoteraInstance = {
+    id?: string;
+    display_name?: string;
+    state?: string;
+    shape?: string;
+    ocpus?: number;
+    memory_in_gbs?: number;
+    public_ip?: string;
+    time_created?: string;
+  };
+  type OciAutoteraReport = {
+    available: boolean;
+    status?: string;
+    active?: boolean;
+    display_name?: string;
+    shape?: string;
+    ocpus?: number;
+    memory_in_gbs?: number;
+    region?: string;
+    availability_domain?: string;
+    sleep_seconds?: number;
+    started_at?: string;
+    updated_at?: string;
+    next_attempt_at?: string | null;
+    total_attempts?: number;
+    capacity_full_count?: number;
+    rate_limited_count?: number;
+    error_count?: number;
+    last_note?: string;
+    last_error?: string;
+    instance?: OciAutoteraInstance | null;
+    recent_attempts?: OciAutoteraAttempt[];
+  };
 
   let loading = $state(false);
   let loaded = $state(false);
@@ -31,6 +65,7 @@
   let workers = $state<WorkerMetric[]>([]);
   let workerReadiness = $state<WorkerReadiness[]>([]);
   let readiness = $state<ReadinessCell[]>([]);
+  let ociReport = $state<OciAutoteraReport | null>(null);
   let lastUpdated = $state<Date | null>(null);
   let pageVisible = $state(true);
   const isLite = $derived($gatewayMode === 'lite');
@@ -104,6 +139,22 @@
     return 'status-warning';
   }
 
+  const ociStatusMap: Record<string, { label: string; cls: string }> = {
+    SUCCEEDED: { label: 'Instance dibuat', cls: 'status-ready' },
+    ALREADY_EXISTS: { label: 'Instance aktif', cls: 'status-ready' },
+    RUNNING: { label: 'Mencoba request', cls: 'status-running' },
+    CAPACITY_FULL: { label: 'Menunggu kapasitas', cls: 'status-warning' },
+    RATE_LIMITED: { label: 'Jeda rate limit', cls: 'status-warning' },
+    TRANSIENT_ERROR: { label: 'Error sementara', cls: 'status-warning' },
+    TIMEOUT: { label: 'Timeout, retry', cls: 'status-warning' },
+    ERROR: { label: 'Perlu perhatian', cls: 'status-failed' },
+    STOPPED: { label: 'Dihentikan', cls: 'status-neutral' },
+  };
+
+  function ociStatusMeta(status?: string): { label: string; cls: string } {
+    return ociStatusMap[status || ''] || { label: status || 'Tidak diketahui', cls: 'status-warning' };
+  }
+
   async function refresh() {
     loading = true;
     error = '';
@@ -111,13 +162,17 @@
     const readinessRequest = isLite
       ? api<{ items?: Array<{ name: string; enabled?: boolean; health_status?: string; health_checked_at?: string }> }>('/workers')
       : api<{ runtime_readiness?: { workers?: WorkerReadiness[]; cells?: ReadinessCell[] } }>('/profiles/local');
-    const results = await Promise.allSettled([
-      api<Record<string, unknown>>('/dashboard/summary'),
-      api<{ items: Job[] }>(`/jobs?status=queued,dispatched,running,paused&limit=${isLite ? 30 : 6}`),
-      api<{ items: Job[] }>(`/jobs?status=failed&limit=${isLite ? 30 : 5}`),
-      api<{ workers: WorkerMetric[] }>('/jobs/metrics?scope=global'),
-      readinessRequest
-    ] as const);
+    const [results, ociResult] = await Promise.all([
+      Promise.allSettled([
+        api<Record<string, unknown>>('/dashboard/summary'),
+        api<{ items: Job[] }>(`/jobs?status=queued,dispatched,running,paused&limit=${isLite ? 30 : 6}`),
+        api<{ items: Job[] }>(`/jobs?status=failed&limit=${isLite ? 30 : 5}`),
+        api<{ workers: WorkerMetric[] }>('/jobs/metrics?scope=global'),
+        readinessRequest
+      ] as const),
+      api<OciAutoteraReport>('/runtime/oci-autotera').catch(() => null),
+    ]);
+    ociReport = ociResult && ociResult.available ? ociResult : null;
     const problems = results.flatMap((result, index) => result.status === 'rejected' ? [`Bagian ${index + 1} gagal dimuat`] : []);
     if (results[0].status === 'fulfilled') summary = results[0].value;
     if (results[1].status === 'fulfilled') activeJobs = (results[1].value.items || []).filter((job) => !isLite || job.kind !== 'backup_node').slice(0, 6);
@@ -229,6 +284,72 @@
     </article>
   </section>
 
+  {#if ociReport?.available}
+    <section class="panel oci-panel" aria-label="Laporan OCI Auto-Provision">
+      <header class="panel-heading">
+        <div>
+          <p class="eyebrow">AUTO-PROVISION · BOT.UTAMA</p>
+          <h2>OCI {ociReport.display_name || 'A1.Flex'}</h2>
+        </div>
+        <span class="status-pill {ociStatusMeta(ociReport.status).cls}">{ociStatusMeta(ociReport.status).label}</span>
+      </header>
+
+      <div class="oci-meta-grid">
+        <div class="oci-stat">
+          <span class="metric-label">Spesifikasi</span>
+          <strong>{ociReport.shape || 'VM.Standard.A1.Flex'}</strong>
+          <span class="muted">{ociReport.ocpus ?? 4} OCPU · {ociReport.memory_in_gbs ?? 24} GB · {ociReport.availability_domain || ociReport.region || 'ap-osaka-1'}</span>
+        </div>
+        <div class="oci-stat">
+          <span class="metric-label">Percobaan</span>
+          <strong>{ociReport.total_attempts ?? 0}x</strong>
+          <span class="muted">{ociReport.capacity_full_count ?? 0} penuh · {ociReport.rate_limited_count ?? 0} rate-limit · {ociReport.error_count ?? 0} error</span>
+        </div>
+        <div class="oci-stat">
+          <span class="metric-label">Update terakhir</span>
+          <strong>{displayTime(ociReport.updated_at)}</strong>
+          <span class="muted">{ociReport.last_note || '—'}</span>
+        </div>
+        <div class="oci-stat">
+          <span class="metric-label">Jadwal berikutnya</span>
+          <strong>{ociReport.active && ociReport.next_attempt_at ? displayTime(ociReport.next_attempt_at) : (ociReport.instance ? 'Selesai (auto-stop)' : 'Tidak aktif')}</strong>
+          <span class="muted">Jeda {ociReport.sleep_seconds ?? 90} detik · tanpa notif Telegram</span>
+        </div>
+      </div>
+
+      {#if ociReport.instance}
+        <div class="oci-instance-box">
+          <div><span class="metric-label">Public IP</span><strong>{ociReport.instance.public_ip || '(cek OCI Console)'}</strong></div>
+          <div><span class="metric-label">State</span><strong>{ociReport.instance.state || 'RUNNING'}</strong></div>
+          <div class="oci-ocid"><span class="metric-label">Instance OCID</span><code>{ociReport.instance.id || '—'}</code></div>
+        </div>
+      {/if}
+
+      {#if ociReport.last_error && !ociReport.instance}
+        <details class="oci-history oci-error-details">
+          <summary>Lihat detail error terakhir</summary>
+          <div class="oci-error-box">{ociReport.last_error}</div>
+        </details>
+      {/if}
+
+      {#if ociReport.recent_attempts?.length}
+        <details class="oci-history">
+          <summary>Riwayat {ociReport.recent_attempts.length} percobaan terbaru</summary>
+          <div class="oci-attempts-list">
+            {#each ociReport.recent_attempts as item (item.attempt)}
+              <div class="oci-attempt-row">
+                <span class="oci-attempt-num">#{item.attempt}</span>
+                <time class="muted">{displayTime(item.time)}</time>
+                <span class="status-pill {ociStatusMeta(item.status).cls}">{item.status}</span>
+                <span class="oci-attempt-note">{item.note || '—'}{#if item.duration_s !== undefined} ({item.duration_s}s){/if}</span>
+              </div>
+            {/each}
+          </div>
+        </details>
+      {/if}
+    </section>
+  {/if}
+
   <section class="panel failure-panel">
     <header class="panel-heading"><div><p class="eyebrow">PERLU DILIHAT</p><h2>Kegagalan terbaru</h2></div><span class="count-badge count-danger"><TriangleAlert size={13}/>{failedJobs.length}</span></header>
     {#if failedJobs.length}
@@ -300,10 +421,29 @@
   .failure-row:hover { background: var(--panel-soft); }
   .failure-message { overflow: hidden; color: var(--danger); font-family: "SFMono-Regular", Consolas, monospace; font-size: .58rem; text-overflow: ellipsis; white-space: nowrap; }
   .failure-row time { font-family: "SFMono-Regular", Consolas, monospace; font-size: .55rem; white-space: nowrap; }
+  .oci-meta-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .65rem; padding: .75rem .9rem; border-bottom: 1px solid color-mix(in srgb, var(--line) 75%, transparent); }
+  .oci-stat { display: grid; min-width: 0; align-content: start; gap: .2rem; }
+  .oci-stat strong { overflow: hidden; color: var(--ink); font-size: .74rem; text-overflow: ellipsis; white-space: nowrap; }
+  .oci-stat .muted { overflow: hidden; font-size: .57rem; text-overflow: ellipsis; white-space: nowrap; }
+  .oci-instance-box { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: .8rem; padding: .68rem .9rem; border-bottom: 1px solid color-mix(in srgb, var(--success) 25%, var(--line)); background: color-mix(in srgb, var(--success) 7%, var(--panel)); }
+  .oci-instance-box > div { display: grid; gap: .16rem; min-width: 0; }
+  .oci-instance-box strong { color: var(--success); font-size: .76rem; }
+  .oci-ocid code { overflow: hidden; color: var(--ink); font-family: "SFMono-Regular", Consolas, monospace; font-size: .6rem; text-overflow: ellipsis; white-space: nowrap; }
+  .oci-error-details summary { color: var(--danger); }
+  .oci-error-box { margin-top: .45rem; padding: .55rem .7rem; border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--line)); border-radius: 8px; background: color-mix(in srgb, var(--danger) 6%, var(--panel)); color: var(--danger); font-family: "SFMono-Regular", Consolas, monospace; font-size: .58rem; white-space: pre-wrap; word-break: break-word; }
+  .oci-history { padding: .5rem .9rem .65rem; }
+  .oci-history summary { cursor: pointer; color: var(--brand); font-size: .62rem; font-weight: 700; user-select: none; }
+  .oci-attempts-list { display: grid; gap: .35rem; margin-top: .55rem; max-height: 220px; overflow-y: auto; }
+  .oci-attempt-row { display: grid; grid-template-columns: 38px 110px auto minmax(0, 1fr); align-items: center; gap: .5rem; padding: .35rem .45rem; border: 1px solid color-mix(in srgb, var(--line) 70%, transparent); border-radius: 8px; background: var(--panel-soft); font-size: .58rem; }
+  .oci-attempt-num { color: var(--muted); font-family: "SFMono-Regular", Consolas, monospace; font-weight: 700; }
+  .oci-attempt-note { overflow: hidden; color: var(--ink); text-overflow: ellipsis; white-space: nowrap; }
   .overview-foot { display: flex; justify-content: space-between; gap: .6rem; color: var(--muted-dim); font-family: "SFMono-Regular", Consolas, monospace; font-size: .55rem; }
   .overview-foot span { display: inline-flex; align-items: center; gap: .3rem; }
-  @media (max-width: 1050px) { .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 1050px) { .summary-grid, .oci-meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @media (max-width: 760px) {
+    .oci-instance-box { grid-template-columns: 1fr; gap: .45rem; }
+    .oci-attempt-row { grid-template-columns: 34px auto 1fr; }
+    .oci-attempt-note { grid-column: 1 / -1; }
     .overview-page { gap: .7rem; }
     .page-heading { align-items: flex-start; }
     .page-heading h1 { font-size: 1.42rem; }
