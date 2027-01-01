@@ -19,6 +19,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import urllib.error
+import urllib.request
 from urllib.parse import urljoin, urlsplit
 
 DEFAULT_PROXY_BYPASS = "*.b-cdn.net;*.digitaloceanspaces.com;fonts.googleapis.com;fonts.gstatic.com"
@@ -512,19 +515,115 @@ _JS_FETCH_B64 = """async (u) => {
 }"""
 
 
-def _try_tier2_hls_download(
+_HLS_DIRECT_WORKERS = 12
+
+
+def download_hls_segments_direct(
+    *,
+    segment_urls: list[str],
+    segment_names: list[str],
+    output_dir: Path,
+    headers: dict[str, str] | None = None,
+    max_workers: int = _HLS_DIRECT_WORKERS,
+    timeout_sec: float = 20.0,
+    is_cancelled: Callable[[], bool] | None = None,
+    on_segment_done: Callable[[int, int, int], None] | None = None,
+) -> int | None:
+    """Download HLS segments directly in Python threads. Returns total bytes or None to signal fallback."""
+    def check_cancelled() -> bool:
+        return is_cancelled is not None and is_cancelled()
+
+    if check_cancelled():
+        raise RuntimeError("Dibatalkan oleh pengguna.")
+    if not segment_urls or len(segment_urls) != len(segment_names):
+        return None
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    req_headers = dict(headers or {})
+    total_count = len(segment_urls)
+    done_count = 0
+    total_bytes = 0
+    abort_ev = threading.Event()
+
+    def record_segment(idx: int, data: bytes) -> None:
+        nonlocal done_count, total_bytes
+        (output_dir / segment_names[idx]).write_bytes(data)
+        done_count += 1
+        total_bytes += len(data)
+        if on_segment_done is not None:
+            on_segment_done(done_count, total_count, total_bytes)
+
+    def fetch_one(url: str, *, retries: int = 3) -> bytes | None:
+        for attempt in range(retries):
+            if abort_ev.is_set() or check_cancelled():
+                abort_ev.set()
+                return None
+            try:
+                req = urllib.request.Request(url, headers=req_headers)
+                with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403, 404, 410):
+                    return None
+            except Exception:
+                pass
+            if attempt >= retries - 1 or abort_ev.wait(0.4 * (attempt + 1)):
+                return None
+        return None
+
+    # Probe segment 0 first so 403/TLS-blocked hosts fall back to Tier 2 immediately
+    first_data = fetch_one(segment_urls[0], retries=3)
+    if check_cancelled():
+        raise RuntimeError("Dibatalkan oleh pengguna.")
+    if first_data is None:
+        return None
+    record_segment(0, first_data)
+
+    if total_count == 1:
+        return total_bytes
+
+    remaining = list(range(1, total_count))
+    pool = ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(remaining))))
+    future_map = {pool.submit(fetch_one, segment_urls[idx]): idx for idx in remaining}
+    aborted = False
+    try:
+        for fut in as_completed(future_map):
+            if check_cancelled():
+                aborted = True
+                abort_ev.set()
+                raise RuntimeError("Dibatalkan oleh pengguna.")
+            idx = future_map[fut]
+            data = fut.result()
+            if data is None:
+                aborted = True
+                abort_ev.set()
+                if check_cancelled():
+                    raise RuntimeError("Dibatalkan oleh pengguna.")
+                return None
+            record_segment(idx, data)
+    finally:
+        if aborted:
+            pool.shutdown(wait=False, cancel_futures=True)
+        else:
+            pool.shutdown(wait=True)
+
+    return total_bytes
+
+def _try_hls_download(
     *,
     page: Any,
+    page_url: str,
     captured_m3u8: list[tuple[str, str]],
     captured_keys: dict[str, bytes],
+    captured_seg_headers: dict[str, str],
     hls_dir: Path,
     width: int,
     height: int,
     video_duration: float,
     is_cancelled: Callable[[], bool],
     emit: Callable[..., None],
-) -> tuple[Path, float, int] | None:
-    """Attempt Tier-2 in-browser parallel HLS fetch. Returns (local_m3u8, duration, bytes) or None."""
+) -> tuple[Path, float, int, str] | None:
+    """Attempt Tier-1 direct parallel HLS download, falling back to Tier-2 in-browser fetch."""
     media_url = ""
     media_text = ""
 
@@ -569,7 +668,6 @@ def _try_tier2_hls_download(
               const v = document.querySelector('video');
               if (v) {
                 try { v.pause(); } catch (e) {}
-                try { v.removeAttribute('src'); v.load(); } catch (e) {}
               }
             }"""
         )
@@ -584,7 +682,7 @@ def _try_tier2_hls_download(
         height=height,
         duration=round(total_dur, 1),
         percent=0.0,
-        message=f"Tier-2 HLS: mengunduh {len(segments)} segmen paralel...",
+        message=f"Menyiapkan {len(segments)} segmen HLS...",
     )
 
     key_map: dict[str, str] = {}
@@ -617,6 +715,71 @@ def _try_tier2_hls_download(
         ext = ".m4s" if ".m4s" in urlsplit(seg_url).path.lower() else ".ts"
         seg_names.append(f"seg_{idx:05d}{ext}")
 
+    total_segs = len(segments)
+    page_parts = urlsplit(page_url)
+    default_origin = f"{page_parts.scheme}://{page_parts.netloc}" if page_parts.scheme and page_parts.netloc else ""
+    direct_headers: dict[str, str] = {
+        "User-Agent": captured_seg_headers.get("user-agent") or DEFAULT_USER_AGENT,
+    }
+    referer = captured_seg_headers.get("referer") or (f"{default_origin}/" if default_origin else "")
+    if referer:
+        direct_headers["Referer"] = referer
+    origin = captured_seg_headers.get("origin") or default_origin
+    if origin:
+        direct_headers["Origin"] = origin
+    if captured_seg_headers.get("cookie"):
+        direct_headers["Cookie"] = captured_seg_headers["cookie"]
+
+    emit(
+        state="recording",
+        width=width,
+        height=height,
+        duration=round(total_dur, 1),
+        percent=0.0,
+        message=f"Tier-1 HLS: mengunduh {total_segs} segmen paralel...",
+    )
+
+    def on_tier1_progress(done: int, count: int, nbytes: int) -> None:
+        if done == count or done == 1 or done % _HLS_CONCURRENCY == 0:
+            pct = round(min(99.0, (done / count) * 100.0), 1)
+            cur_time = round(total_dur * (done / count), 1) if total_dur > 0 else 0.0
+            emit(
+                state="recording",
+                current_time=cur_time,
+                duration=round(total_dur, 1),
+                percent=pct,
+                size_bytes=nbytes,
+                message=f"Tier-1 HLS: {done}/{count} segmen ({nbytes / 1048576:.1f} MB)...",
+            )
+
+    tier1_bytes = download_hls_segments_direct(
+        segment_urls=segments,
+        segment_names=seg_names,
+        output_dir=hls_dir,
+        headers=direct_headers,
+        is_cancelled=is_cancelled,
+        on_segment_done=on_tier1_progress,
+    )
+    def finalize_playlist(nbytes: int, mode: str) -> tuple[Path, float, int, str]:
+        local_m3u8 = hls_dir / "local.m3u8"
+        local_m3u8.write_text(
+            rewrite_hls_playlist_local(media_text, media_url, key_map, map_map, seg_names),
+            encoding="utf-8",
+        )
+        return local_m3u8, total_dur, nbytes, mode
+
+    if tier1_bytes is not None:
+        return finalize_playlist(tier1_bytes, "hls_tier1")
+
+    # Tier-1 blocked or failed: fall back cleanly to Tier-2 in-browser parallel fetch()
+    emit(
+        state="recording",
+        width=width,
+        height=height,
+        duration=round(total_dur, 1),
+        percent=0.0,
+        message=f"Tier-2 HLS: mengunduh {total_segs} segmen lewat browser...",
+    )
     total_bytes = [0]
 
     def write_hls_seg(seg_idx: int, b64_data: str) -> int:
@@ -627,7 +790,6 @@ def _try_tier2_hls_download(
 
     page.expose_function("__writeHlsSeg", write_hls_seg)
 
-    total_segs = len(segments)
     done_segs = 0
     for start in range(0, total_segs, _HLS_CONCURRENCY):
         if is_cancelled():
@@ -677,12 +839,7 @@ def _try_tier2_hls_download(
             message=f"Tier-2 HLS: {done_segs}/{total_segs} segmen ({total_bytes[0] / 1048576:.1f} MB)...",
         )
 
-    local_m3u8 = hls_dir / "local.m3u8"
-    local_m3u8.write_text(
-        rewrite_hls_playlist_local(media_text, media_url, key_map, map_map, seg_names),
-        encoding="utf-8",
-    )
-    return local_m3u8, total_dur, total_bytes[0]
+    return finalize_playlist(total_bytes[0], "hls_tier2")
 
 
 def record_web_video(
@@ -736,9 +893,10 @@ def record_web_video(
     height = 0
     video_duration = 0.0
     stopped_by = "ended"
-    tier2_m3u8: Path | None = None
+    hls_m3u8: Path | None = None
     captured_m3u8: list[tuple[str, str]] = []
     captured_keys: dict[str, bytes] = {}
+    captured_seg_headers: dict[str, str] = {}
     use_standby = _standby_enabled()
 
     try:
@@ -784,6 +942,14 @@ def record_web_video(
                                 raw = resp.body()
                                 if 8 <= len(raw) <= 64:
                                     captured_keys[u] = raw
+                        elif not captured_seg_headers and (
+                            urlsplit(u).path.lower().endswith((".ts", ".m4s", ".aac"))
+                            or "mp2t" in ct
+                        ):
+                            req_h = resp.request.all_headers()
+                            for hkey in ("referer", "origin", "user-agent", "cookie"):
+                                if req_h.get(hkey):
+                                    captured_seg_headers[hkey] = str(req_h[hkey])
                     except Exception:
                         pass
 
@@ -870,12 +1036,14 @@ def record_web_video(
                         f"(cek akses/cookie untuk {redact_url_for_log(clean_url)})."
                     )
 
-                # Try Tier-2 in-browser parallel HLS download before falling back to captureStream
+                # Try Hybrid HLS (Tier-1 direct -> Tier-2 in-browser) before captureStream fallback
                 if captured_m3u8:
-                    tier2_res = _try_tier2_hls_download(
+                    hls_res = _try_hls_download(
                         page=page,
+                        page_url=clean_url,
                         captured_m3u8=captured_m3u8,
                         captured_keys=captured_keys,
+                        captured_seg_headers=captured_seg_headers,
                         hls_dir=hls_dir,
                         width=width,
                         height=height,
@@ -883,13 +1051,13 @@ def record_web_video(
                         is_cancelled=is_cancelled,
                         emit=emit,
                     )
-                    if tier2_res is not None:
-                        tier2_m3u8, tier2_dur, tier2_bytes = tier2_res
-                        video_duration = tier2_dur or video_duration
-                        bytes_written[0] = tier2_bytes
-                        stopped_by = "hls_tier2"
+                    if hls_res is not None:
+                        hls_m3u8, hls_dur, hls_bytes, hls_mode = hls_res
+                        video_duration = hls_dur or video_duration
+                        bytes_written[0] = hls_bytes
+                        stopped_by = hls_mode
 
-                if tier2_m3u8 is None:
+                if hls_m3u8 is None:
                     # Seek to 0 and wait for playback to resume cleanly before starting MediaRecorder
                     page.evaluate(
                         """() => {
@@ -1052,9 +1220,9 @@ def record_web_video(
         ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         out_mp4 = output_dir / f"{prefix}-{ts}.mp4"
 
-        if tier2_m3u8 is not None and tier2_m3u8.is_file():
+        if hls_m3u8 is not None and hls_m3u8.is_file():
             emit(state="remuxing", message="Meremux segmen HLS ke MP4 (lossless)...")
-            remux_hls_to_mp4(tier2_m3u8, out_mp4)
+            remux_hls_to_mp4(hls_m3u8, out_mp4)
         else:
             if not tmp_webm.is_file() or tmp_webm.stat().st_size < 1024:
                 raise RuntimeError("Hasil capture kosong (0 bytes).")

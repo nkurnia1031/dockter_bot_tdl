@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import threading
 import time
@@ -404,6 +405,111 @@ class WebRecorderServerAndGatewayTest(unittest.TestCase):
         finally:
             os.environ.pop("WEB_RECORDER_WORKSPACE_WORKER", None)
 
+
+class WebRecorderTier1DirectDownloadTest(unittest.TestCase):
+    def setUp(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.received_headers: list[dict[str, str]] = []
+        self.payloads = {
+            "/seg-0.ts": b"SEG0" * 512,
+            "/seg-1.ts": b"SEG1" * 768,
+            "/seg-2.ts": b"SEG2" * 256,
+        }
+        self.status_overrides: dict[str, int] = {}
+        test_case = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                test_case.received_headers.append(
+                    {k.lower(): v for k, v in self.headers.items()}
+                )
+                override = test_case.status_overrides.get(self.path)
+                if override is not None:
+                    self.send_response(override)
+                    self.end_headers()
+                    return
+                body = test_case.payloads.get(self.path)
+                if body is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.urls = [f"{self.base_url}/seg-{i}.ts" for i in range(3)]
+        self.names = [f"seg_{i:05d}.ts" for i in range(3)]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="test-tier1-"))
+
+    def tearDown(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_downloads_segments_in_parallel_with_headers_and_progress(self) -> None:
+        from tme3bot.web_recorder.engine import download_hls_segments_direct
+
+        progress_events: list[tuple[int, int, int]] = []
+        total = download_hls_segments_direct(
+            segment_urls=self.urls,
+            segment_names=self.names,
+            output_dir=self.tmp_dir,
+            headers={
+                "User-Agent": "TestBrave/1.0",
+                "Referer": "https://origin.example/watch",
+                "Origin": "https://origin.example",
+                "Cookie": "sid=test-cookie",
+            },
+            max_workers=3,
+            on_segment_done=lambda done, count, nbytes: progress_events.append((done, count, nbytes)),
+        )
+
+        expected_total = sum(len(v) for v in self.payloads.values())
+        self.assertEqual(total, expected_total)
+        for idx, name in enumerate(self.names):
+            self.assertEqual((self.tmp_dir / name).read_bytes(), self.payloads[f"/seg-{idx}.ts"])
+        self.assertEqual(len(progress_events), 3)
+        self.assertEqual(progress_events[-1], (3, 3, expected_total))
+        self.assertTrue(all(h.get("referer") == "https://origin.example/watch" for h in self.received_headers))
+        self.assertTrue(all(h.get("origin") == "https://origin.example" for h in self.received_headers))
+        self.assertTrue(all(h.get("cookie") == "sid=test-cookie" for h in self.received_headers))
+        self.assertTrue(all(h.get("user-agent") == "TestBrave/1.0" for h in self.received_headers))
+
+    def test_returns_none_on_http_403_to_signal_tier2_fallback(self) -> None:
+        from tme3bot.web_recorder.engine import download_hls_segments_direct
+
+        self.status_overrides["/seg-0.ts"] = 403
+        result = download_hls_segments_direct(
+            segment_urls=self.urls,
+            segment_names=self.names,
+            output_dir=self.tmp_dir,
+            headers={"User-Agent": "TestBrave/1.0"},
+            max_workers=3,
+        )
+
+        self.assertIsNone(result)
+        self.assertEqual(len(self.received_headers), 1)
+
+    def test_raises_cancelled_immediately_when_cancel_requested(self) -> None:
+        from tme3bot.web_recorder.engine import download_hls_segments_direct
+
+        with self.assertRaisesRegex(RuntimeError, "Dibatalkan"):
+            download_hls_segments_direct(
+                segment_urls=self.urls[:2],
+                segment_names=self.names[:2],
+                output_dir=self.tmp_dir,
+                is_cancelled=lambda: True,
+            )
+        self.assertEqual(len(self.received_headers), 0)
 
 if __name__ == "__main__":
     unittest.main()
