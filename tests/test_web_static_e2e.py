@@ -32,6 +32,7 @@ ROUTE_TITLES = {
     "/profiles/": "Profil / Vault",
     "/profiles/vault/": "Vault profil",
     "/workers/": "Workers",
+    "/oci/": "OCI Monitor",
     "/settings/": "Pengaturan",
     "/development/": "Pengembangan",
 }
