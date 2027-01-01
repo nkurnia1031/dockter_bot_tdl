@@ -1878,7 +1878,7 @@ class Aria2BunkrLinks:
         self.store.update(gid, route=mode, status="paused", reason_code="")
         return {"gid": gid, "route": mode, "status": "paused"}
 
-    def resume(self, gid: str) -> dict[str, Any]:
+    def resume(self, gid: str, *, optional_cookie: str = "") -> dict[str, Any]:
         row = self._require_managed_gid(gid)
         if row.get("kind") == "virtuavixen":
             if str(row.get("status") or "").lower() != "paused":
@@ -1915,6 +1915,7 @@ class Aria2BunkrLinks:
                     source_url=source_url,
                     destination=destination,
                     proxy_url=proxy_url,
+                    optional_cookie=optional_cookie,
                 )
                 if accepted:
                     break
@@ -2011,7 +2012,7 @@ class Aria2BunkrLinks:
         self.store.delete(gid)
         return {"gid": gid, "removed": True, "file_name": str(row.get("file_name") or "")}
 
-    def retry(self, gid: str) -> dict[str, Any]:
+    def retry(self, gid: str, *, optional_cookie: str = "") -> dict[str, Any]:
         row = self._require_managed_gid(gid)
         stored_status = str(row.get("status") or "").lower()
         if stored_status in {"resolving", "held", "refreshing"}:
@@ -2057,6 +2058,7 @@ class Aria2BunkrLinks:
                     directory=target_dir,
                     route=route,
                     proxy_url=proxy_url,
+                    optional_cookie=optional_cookie,
                 )
             except FileExistsError as exc:
                 raise BunkrLinkError(str(exc) or "File tujuan sudah ada di workspace.") from exc

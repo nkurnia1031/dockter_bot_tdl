@@ -29,6 +29,7 @@ from tme3bot.infrastructure.getlink_job_store import SqliteGetlinkJobStore
 from tme3bot.infrastructure.pikpak_store import SqlitePikpakAccountStore
 from tme3bot.pikpak import PIKPAK_DRIVE_BASE_URL, PikpakAccountService, PikpakClient
 from tme3bot.infrastructure.terabox_store import SqliteTeraBoxSessionStore
+from tme3bot.infrastructure.virtuavixen_store import SqliteVirtuaVixenSessionStore
 from tme3bot.infrastructure.yandex_store import SqliteYandexSessionStore
 from tme3bot.terabox import TeraBoxClient, TeraBoxShareService
 from tme3bot.yandex_disk import (
@@ -167,6 +168,10 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         YandexDiskClient(),
     )
     yandex_captcha_proxy = YandexCaptchaProxyManager(yandex_share_service)
+    virtuavixen_session_store = SqliteVirtuaVixenSessionStore(
+        config.storage_db_file,
+        config.state_file.parent / "virtuavixen" / "virtuavixen.key",
+    )
     runtime_settings_store.seed_once(
         "backend-runtime-json-env-v1",
         legacy_runtime_values,
@@ -480,6 +485,7 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         terabox_share_service=terabox_share_service,
         yandex_share_service=yandex_share_service,
         yandex_captcha_proxy=yandex_captcha_proxy,
+        virtuavixen_session_store=virtuavixen_session_store,
         rclone_config_manager=rclone_config_manager,
     )
     return context, scheduler

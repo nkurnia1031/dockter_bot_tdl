@@ -593,16 +593,17 @@ class Aria2Runtime:
         return self.bunkr_links.tasks()
 
     def bunkr_link_task_control(self, gid: str, action: str, payload: object = None) -> dict[str, Any]:
+        optional_cookie = str(payload.get("optional_cookie") or "") if isinstance(payload, dict) else ""
         if action == "pause":
             return self.bunkr_links.pause(gid)
         if action == "resume":
-            return self.bunkr_links.resume(gid)
+            return self.bunkr_links.resume(gid, optional_cookie=optional_cookie)
         if action == "cancel":
             return self.bunkr_links.cancel(gid)
         if action == "remove":
             return self.bunkr_links.remove(gid)
         if action == "retry":
-            return self.bunkr_links.retry(gid)
+            return self.bunkr_links.retry(gid, optional_cookie=optional_cookie)
         if action == "route":
             route = payload.get("route") if isinstance(payload, dict) else None
             return self.bunkr_links.set_route(gid, route)

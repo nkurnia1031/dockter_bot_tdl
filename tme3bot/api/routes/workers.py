@@ -8,6 +8,7 @@ import time
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 from fastapi import Depends, File, Form, Header, Response, UploadFile
 from tme3bot.api.schemas import (
@@ -3214,6 +3215,108 @@ def register_workers(app, context, *, current_actor):
             raise DomainError("ARIA2_LINK_RESPONSE_INVALID", "Worker memberikan respons Links yang tidak valid.", status_code=502)
         return result
 
+    def _is_virtuavixen_request(body: dict) -> bool:
+        if not isinstance(body, dict):
+            return False
+        resolver = str(body.get("resolver") or "").strip().lower()
+        if resolver == "virtuavixen":
+            return True
+        if resolver and resolver != "auto":
+            return False
+        raw_sources = body.get("sources")
+        candidates: list[str] = []
+        if isinstance(raw_sources, str):
+            candidates.extend(line.strip() for line in raw_sources.splitlines() if line.strip())
+        elif isinstance(raw_sources, list):
+            for entry in raw_sources:
+                if isinstance(entry, str):
+                    candidates.extend(line.strip() for line in entry.splitlines() if line.strip())
+        for candidate in candidates:
+            try:
+                parts = urlsplit(candidate)
+                scheme = (parts.scheme or "").strip().lower()
+                host = (parts.hostname or "").strip().lower().rstrip(".")
+            except ValueError:
+                continue
+            if scheme in {"http", "https"} and host in {"virtuavixen.com", "www.virtuavixen.com"}:
+                return True
+        return False
+
+    def _with_saved_virtuavixen_cookie(body: dict) -> tuple[dict, bool]:
+        if str(body.get("optional_cookie") or "").strip():
+            return body, False
+        if not _is_virtuavixen_request(body):
+            return body, False
+        store = getattr(context, "virtuavixen_session_store", None)
+        if store is None:
+            return body, False
+        saved = store.get_cookie()
+        if not saved:
+            return body, False
+        return {**body, "optional_cookie": saved}, True
+
+    def _maybe_mark_virtuavixen_replacement(result: Any, injected: bool) -> None:
+        if not injected or not isinstance(result, dict):
+            return
+        store = getattr(context, "virtuavixen_session_store", None)
+        if store is None:
+            return
+        items = result.get("items")
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            blob = " ".join(
+                str(item.get(key) or "")
+                for key in ("reason_code", "reason_message", "error", "message")
+            ).lower()
+            if "virtuavixen_access_denied" in blob or "login required" in blob or ("virtuavixen" in blob and "403" in blob):
+                store.mark_needs_replacement()
+                return
+
+    @app.get("/api/v1/aria2/links/virtuavixen/session")
+    def get_virtuavixen_session(actor=Depends(current_actor)):
+        del actor
+        store = getattr(context, "virtuavixen_session_store", None)
+        if store is None:
+            return {"configured": False, "needs_replacement": False}
+        return store.status()
+
+    @app.put("/api/v1/aria2/links/virtuavixen/session")
+    def save_virtuavixen_session(body: dict, actor=Depends(current_actor)):
+        del actor
+        store = getattr(context, "virtuavixen_session_store", None)
+        if store is None:
+            raise DomainError(
+                "VIRTUAVIXEN_STORE_UNAVAILABLE",
+                "Penyimpanan sesi VirtuaVixen belum tersedia.",
+                status_code=503,
+            )
+        if not isinstance(body, dict) or "cookie" not in body:
+            raise DomainError(
+                "VIRTUAVIXEN_COOKIE_INVALID",
+                "Cookie VirtuaVixen wajib diisi.",
+                status_code=422,
+            )
+        try:
+            store.save(body.get("cookie"))
+        except ValueError as exc:
+            raise DomainError(
+                "VIRTUAVIXEN_COOKIE_INVALID",
+                str(exc) or "Cookie VirtuaVixen tidak valid.",
+                status_code=422,
+            ) from None
+        return store.status()
+
+    @app.delete("/api/v1/aria2/links/virtuavixen/session")
+    def delete_virtuavixen_session(actor=Depends(current_actor)):
+        del actor
+        store = getattr(context, "virtuavixen_session_store", None)
+        if store is not None:
+            store.delete()
+        return {"configured": False, "needs_replacement": False}
+
     @app.post("/api/v1/workers/{name}/aria2/links/preview")
     def aria2_links_preview(name: str, body: dict, actor=Depends(current_actor)):
         del actor
@@ -3229,14 +3332,20 @@ def register_workers(app, context, *, current_actor):
                 raise ValueError
         except (TypeError, ValueError):
             raise DomainError("ARIA2_LINK_REQUEST_INVALID", "Daftar URL terlalu besar.", status_code=422) from None
-        return aria2_links_dispatch(name, "aria2_links_preview", body)
+        payload_out, injected = _with_saved_virtuavixen_cookie(body)
+        result = aria2_links_dispatch(name, "aria2_links_preview", payload_out)
+        _maybe_mark_virtuavixen_replacement(result, injected)
+        return result
 
     @app.post("/api/v1/workers/{name}/aria2/links/enqueue")
     def aria2_links_enqueue(name: str, body: dict, actor=Depends(current_actor)):
         del actor
         if not isinstance(body, dict) or len(json.dumps(body, separators=(",", ":")).encode("utf-8")) > 256 * 1024:
             raise DomainError("ARIA2_LINK_REQUEST_INVALID", "Permintaan Links tidak valid atau terlalu besar.", status_code=422)
-        return aria2_links_dispatch(name, "aria2_links_enqueue", body)
+        payload_out, injected = _with_saved_virtuavixen_cookie(body)
+        result = aria2_links_dispatch(name, "aria2_links_enqueue", payload_out)
+        _maybe_mark_virtuavixen_replacement(result, injected)
+        return result
 
     @app.get("/api/v1/aria2/links/tasks")
     def aria2_links_tasks_all(actor=Depends(current_actor)):
@@ -3313,9 +3422,19 @@ def register_workers(app, context, *, current_actor):
             raise DomainError("ARIA2_TASK_ID_INVALID", "ID task Aria2 tidak valid.", status_code=422)
         if action not in {"pause", "route", "resume", "cancel", "remove", "retry"}:
             raise DomainError("ARIA2_TASK_ACTION_INVALID", "Aksi task Aria2 tidak dikenal.", status_code=404)
-        payload = body or {}
+        payload = dict(body) if isinstance(body, dict) else {}
         if action == "route" and (set(payload) != {"route"} or payload.get("route") not in {"non", "tor"}):
             raise DomainError("ARIA2_TASK_ROUTE_INVALID", "Mode jaringan tidak valid.", status_code=422)
+        if (
+            str(gid or "").lower().startswith("vv-")
+            and action in {"resume", "retry"}
+            and not str(payload.get("optional_cookie") or "").strip()
+        ):
+            store = getattr(context, "virtuavixen_session_store", None)
+            if store is not None:
+                saved = store.get_cookie()
+                if saved:
+                    payload = {**payload, "optional_cookie": saved}
         return aria2_links_dispatch(name, "aria2_link_task_control", gid, action, payload)
 
     @app.get("/api/v1/aria2-ui/{name}/{asset_path:path}")

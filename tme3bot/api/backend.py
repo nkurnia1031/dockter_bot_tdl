@@ -134,6 +134,7 @@ class BackendContext:
     terabox_share_service: Any = None
     yandex_share_service: Any = None
     yandex_captcha_proxy: Any = None
+    virtuavixen_session_store: Any = None
     rclone_config_manager: Any = None
 
 
@@ -532,6 +533,7 @@ def create_backend_app(context: BackendContext) -> FastAPI:
             or request.url.path.startswith("/api/v1/auth/device/")
             or request.url.path == "/api/v1/activity"
             or request.url.path.startswith("/api/v1/pikpak")
+            or "/aria2/links/" in request.url.path
         )
         if sensitive_request:
             # Pydantic versions that include rejected input in error details

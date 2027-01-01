@@ -2183,9 +2183,10 @@ class VirtuaVixenAria2LinksTests(unittest.TestCase):
             routed = links.set_route(gid_solo, "tor")
             self.assertEqual(routed["route"], "tor")
 
-            resumed = links.resume(gid_solo)
+            resumed = links.resume(gid_solo, optional_cookie="vv_resume=resume_secret_cookie")
             self.assertEqual(resumed["status"], "waiting")
             self.assertEqual(runner.enqueued[-1]["proxy_url"], "http://aria2:test-proxy-token@tts-1:8118")
+            self.assertEqual(runner.enqueued[-1]["optional_cookie"], "vv_resume=resume_secret_cookie")
 
             # 7. Cancel -> retry -> remove
             cancelled = links.cancel(gid_solo)
@@ -2193,10 +2194,11 @@ class VirtuaVixenAria2LinksTests(unittest.TestCase):
             solo_cancelled = next(t for t in links.list_tasks()["items"] if t["gid"] == gid_solo)
             self.assertTrue(solo_cancelled["retryable"])
 
-            retried = links.retry(gid_solo)
+            retried = links.retry(gid_solo, optional_cookie="vv_retry=retry_secret_cookie")
             new_gid = retried["gid"]
             self.assertNotEqual(new_gid, gid_solo)
             self.assertTrue(new_gid.startswith("vv-"))
+            self.assertEqual(runner.enqueued[-1]["optional_cookie"], "vv_retry=retry_secret_cookie")
             self.assertIsNone(links.store.get(gid_solo))
 
             links.cancel(new_gid)
@@ -2211,6 +2213,8 @@ class VirtuaVixenAria2LinksTests(unittest.TestCase):
             # 9. SQLite must NEVER persist cookies or signed stream-loader.php URLs
             db_bytes = (self.root / "database" / "aria2-link-tasks.sqlite3").read_bytes()
             self.assertNotIn(b"super_secret_cookie", db_bytes)
+            self.assertNotIn(b"resume_secret_cookie", db_bytes)
+            self.assertNotIn(b"retry_secret_cookie", db_bytes)
             self.assertNotIn(b"stream-loader.php", db_bytes)
             self.assertNotIn(b"topsecret", db_bytes)
         finally:
