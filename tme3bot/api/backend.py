@@ -533,6 +533,7 @@ def create_backend_app(context: BackendContext) -> FastAPI:
             or request.url.path.startswith("/api/v1/auth/device/")
             or request.url.path == "/api/v1/activity"
             or request.url.path.startswith("/api/v1/pikpak")
+            or request.url.path.startswith("/api/v1/web-recorder")
         )
         if sensitive_request:
             # Pydantic versions that include rejected input in error details

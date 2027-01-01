@@ -76,12 +76,25 @@ class WebRecorderServerAndGatewayTest(unittest.TestCase):
         self.workspace = Path(self._tmp.name)
         self.started_ev = threading.Event()
         self.release_ev = threading.Event()
+        self.runner_calls: list[dict[str, object]] = []
+        self.fail_next = False
 
         def fake_runner(**kwargs):
+            self.runner_calls.append(
+                {
+                    "url": kwargs["url"],
+                    "cookies_raw": kwargs["cookies_raw"],
+                    "output_dir": kwargs["output_dir"],
+                    "use_tor": kwargs["use_tor"],
+                }
+            )
             on_progress = kwargs["on_progress"]
             cancel_event = kwargs["cancel_event"]
             on_progress({"state": "recording", "title": "Demo Clip", "width": 1280, "height": 720, "duration": 60.0})
             self.started_ev.set()
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("Simulasi gagal merekam.")
             while not self.release_ev.wait(timeout=0.05):
                 if cancel_event.is_set():
                     raise RuntimeError("Dibatalkan oleh pengguna.")
@@ -129,6 +142,15 @@ class WebRecorderServerAndGatewayTest(unittest.TestCase):
         self.server.server_close()
         self._tmp.cleanup()
 
+    def _wait_for_job_state(self, job_id: str, expected_state: str) -> dict:
+        for _ in range(60):
+            st = self.api.get("/api/v1/web-recorder/status").json()
+            for item in st["jobs"]:
+                if item["id"] == job_id and item["state"] == expected_state:
+                    return item
+            time.sleep(0.05)
+        self.fail(f"Job {job_id} did not reach state {expected_state!r}")
+
     def test_submit_progress_and_complete_redacts_query_and_cookies(self) -> None:
         res = self.api.post(
             "/api/v1/web-recorder/jobs",
@@ -149,16 +171,12 @@ class WebRecorderServerAndGatewayTest(unittest.TestCase):
         self.assertTrue(self.started_ev.wait(timeout=3.0))
         self.release_ev.set()
 
-        for _ in range(40):
-            st = self.api.get("/api/v1/web-recorder/status").json()
-            if st["jobs"] and st["jobs"][0]["state"] == "completed":
-                break
-            time.sleep(0.05)
+        done_job = self._wait_for_job_state(job["id"], "completed")
+        self.assertEqual(done_job["filename"], "Demo_Clip.mp4")
 
         st = self.api.get("/api/v1/web-recorder/status").json()
         self.assertTrue(st["available"])
         self.assertEqual(st["jobs"][0]["state"], "completed")
-        self.assertEqual(st["jobs"][0]["filename"], "Demo_Clip.mp4")
 
         # Completed jobs must reject cancel with HTTP 409
         cancel_done = self.api.post(f"/api/v1/web-recorder/jobs/{job['id']}/cancel")
@@ -176,23 +194,134 @@ class WebRecorderServerAndGatewayTest(unittest.TestCase):
         cancel_res = self.api.post(f"/api/v1/web-recorder/jobs/{job_id}/cancel")
         self.assertEqual(cancel_res.status_code, 200)
 
-        for _ in range(40):
-            st = self.api.get("/api/v1/web-recorder/status").json()
-            if st["jobs"] and st["jobs"][0]["state"] == "cancelled":
-                break
-            time.sleep(0.05)
+        cancelled = self._wait_for_job_state(job_id, "cancelled")
+        self.assertEqual(cancelled["state"], "cancelled")
 
-        st = self.api.get("/api/v1/web-recorder/status").json()
-        self.assertEqual(st["jobs"][0]["state"], "cancelled")
+    def test_retry_failed_and_cancelled_preserves_cookies_and_blocks_active(self) -> None:
+        # 1. Submit an active job with cookies and verify retry returns 409 while active
+        res = self.api.post(
+            "/api/v1/web-recorder/jobs",
+            json={
+                "url": "https://example.com/watch/retry-me?sig=secret123",
+                "output_subdir": "/workspace/movies",
+                "cookies": "sid=top-secret-cookie",
+                "use_tor": False,
+            },
+        )
+        self.assertEqual(res.status_code, 202)
+        first_job = res.json()["job"]
+        first_id = first_job["id"]
+        self.assertEqual(first_job["output_subdir"], "movies")
+        self.assertTrue(self.started_ev.wait(timeout=3.0))
 
-    def test_rejects_invalid_url_and_traversal(self) -> None:
+        active_retry = self.api.post(f"/api/v1/web-recorder/jobs/{first_id}/retry")
+        self.assertEqual(active_retry.status_code, 409)
+
+        # Cancel it so we can retry a cancelled job
+        self.assertEqual(self.api.post(f"/api/v1/web-recorder/jobs/{first_id}/cancel").status_code, 200)
+        self._wait_for_job_state(first_id, "cancelled")
+
+        # 2. Retry the cancelled job and make this attempt fail
+        self.started_ev.clear()
+        self.fail_next = True
+        retry_res = self.api.post(f"/api/v1/web-recorder/jobs/{first_id}/retry")
+        self.assertEqual(retry_res.status_code, 202)
+        second_job = retry_res.json()["job"]
+        second_id = second_job["id"]
+        self.assertNotEqual(second_id, first_id)
+        self.assertTrue(second_job["has_cookies"])
+        self.assertEqual(second_job["output_subdir"], "movies")
+        self.assertNotIn("top-secret-cookie", json.dumps(second_job))
+        self.assertNotIn("secret123", json.dumps(second_job))
+
+        self._wait_for_job_state(second_id, "failed")
+        self.assertEqual(len(self.runner_calls), 2)
+        self.assertEqual(self.runner_calls[1]["cookies_raw"], "sid=top-secret-cookie")
+        self.assertEqual(self.runner_calls[1]["url"], "https://example.com/watch/retry-me?sig=secret123")
+        self.assertEqual(self.runner_calls[1]["output_dir"], (self.workspace / "movies").resolve())
+
+        # 3. Retry the failed job and let it complete
+        self.started_ev.clear()
+        self.release_ev.set()
+        retry_failed_res = self.api.post(f"/api/v1/web-recorder/jobs/{second_id}/retry")
+        self.assertEqual(retry_failed_res.status_code, 202)
+        third_id = retry_failed_res.json()["job"]["id"]
+        self._wait_for_job_state(third_id, "completed")
+        self.assertEqual(len(self.runner_calls), 3)
+        self.assertEqual(self.runner_calls[2]["cookies_raw"], "sid=top-secret-cookie")
+
+        # Unknown job returns 404
+        missing_retry = self.api.post("/api/v1/web-recorder/jobs/nonexistent/retry")
+        self.assertEqual(missing_retry.status_code, 404)
+
+    def test_remove_job_blocks_active_and_deletes_terminal(self) -> None:
+        res = self.api.post(
+            "/api/v1/web-recorder/jobs",
+            json={"url": "https://example.com/watch/remove-me", "cookies": "sid=clean-me", "use_tor": False},
+        )
+        self.assertEqual(res.status_code, 202)
+        job_id = res.json()["job"]["id"]
+        self.assertTrue(self.started_ev.wait(timeout=3.0))
+
+        # Active job cannot be removed
+        active_del = self.api.delete(f"/api/v1/web-recorder/jobs/{job_id}")
+        self.assertEqual(active_del.status_code, 409)
+
+        # Complete the job, then remove it
+        self.release_ev.set()
+        self._wait_for_job_state(job_id, "completed")
+
+        del_res = self.api.delete(f"/api/v1/web-recorder/jobs/{job_id}")
+        self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(del_res.json(), {"removed": True, "id": job_id})
+        self.assertNotIn(job_id, self.store._retry_params)
+
+        # Removing again returns 404
+        del_again = self.api.delete(f"/api/v1/web-recorder/jobs/{job_id}")
+        self.assertEqual(del_again.status_code, 404)
+
+        # Failed and cancelled jobs can also be removed
+        self.started_ev.clear()
+        self.fail_next = True
+        fail_res = self.api.post(
+            "/api/v1/web-recorder/jobs",
+            json={"url": "https://example.com/watch/fail-remove", "use_tor": False},
+        )
+        fail_id = fail_res.json()["job"]["id"]
+        self._wait_for_job_state(fail_id, "failed")
+        self.assertEqual(self.api.delete(f"/api/v1/web-recorder/jobs/{fail_id}").status_code, 200)
+
+        self.started_ev.clear()
+        self.release_ev.clear()
+        cancel_submit = self.api.post(
+            "/api/v1/web-recorder/jobs",
+            json={"url": "https://example.com/watch/cancel-remove", "use_tor": False},
+        )
+        cancel_id = cancel_submit.json()["job"]["id"]
+        self.assertTrue(self.started_ev.wait(timeout=3.0))
+        self.assertEqual(self.api.post(f"/api/v1/web-recorder/jobs/{cancel_id}/cancel").status_code, 200)
+        self._wait_for_job_state(cancel_id, "cancelled")
+        self.assertEqual(self.api.delete(f"/api/v1/web-recorder/jobs/{cancel_id}").status_code, 200)
+
+    def test_rejects_invalid_url_and_normalizes_or_rejects_output_paths(self) -> None:
         bad_url = self.api.post("/api/v1/web-recorder/jobs", json={"url": "file:///etc/passwd"})
         self.assertEqual(bad_url.status_code, 400)
-        bad_dir = self.api.post(
+
+        for bad_path in ("../escape", "/etc/passwd", "/workspace/../etc", "/workspace2/movies"):
+            bad_dir = self.api.post(
+                "/api/v1/web-recorder/jobs",
+                json={"url": "https://example.com/v", "output_subdir": bad_path},
+            )
+            self.assertEqual(bad_dir.status_code, 400, f"Expected 400 for {bad_path!r}")
+            self.assertEqual(bad_dir.json()["code"], "WEB_RECORDER_INVALID_OUTPUT")
+
+        self.release_ev.set()
+        ok_ws = self.api.post(
             "/api/v1/web-recorder/jobs",
-            json={"url": "https://example.com/v", "output_subdir": "../escape"},
+            json={"url": "https://example.com/v", "output_subdir": "/workspace/movies"},
         )
-        self.assertEqual(bad_dir.status_code, 400)
+        self.assertEqual(ok_ws.status_code, 202)
+        self.assertEqual(ok_ws.json()["job"]["output_subdir"], "movies")
 
 
 if __name__ == "__main__":

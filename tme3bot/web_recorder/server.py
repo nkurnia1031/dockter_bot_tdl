@@ -33,6 +33,14 @@ class JobCancelConflictError(RuntimeError):
     """Raised when attempting to cancel a job that has already completed."""
 
 
+class JobRetryConflictError(RuntimeError):
+    """Raised when attempting to retry a job that is still active."""
+
+
+class JobRemoveConflictError(RuntimeError):
+    """Raised when attempting to remove a job that is still active."""
+
+
 class WebRecorderJobStore:
     """In-memory job tracker + single-worker (or configurable) background runner."""
 
@@ -53,6 +61,7 @@ class WebRecorderJobStore:
         self._lock = threading.Lock()
         self._jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._cancel_events: dict[str, threading.Event] = {}
+        self._retry_params: dict[str, dict[str, Any]] = {}
 
     def _prune_locked(self) -> None:
         while len(self._jobs) > MAX_RETAINED_JOBS:
@@ -61,6 +70,7 @@ class WebRecorderJobStore:
                 break
             self._jobs.pop(oldest_id, None)
             self._cancel_events.pop(oldest_id, None)
+            self._retry_params.pop(oldest_id, None)
 
     def submit(
         self,
@@ -76,13 +86,16 @@ class WebRecorderJobStore:
     ) -> dict[str, Any]:
         clean_url = validate_http_url(url)
         output_dir = resolve_output_dir(self.workspace_root, output_subdir)
+        rel_subdir = str(output_dir.relative_to(self.workspace_root))
+        clean_stall_timeout = max(10, min(300, int(stall_timeout_sec)))
+        clean_max_duration = max(60, min(14400, int(max_duration_sec)))
         job_id = uuid.uuid4().hex[:12]
         cancel_ev = threading.Event()
         now = utc_now_iso()
         job: dict[str, Any] = {
             "id": job_id,
             "url": redact_url_for_log(clean_url),
-            "output_subdir": str(output_dir.relative_to(self.workspace_root)),
+            "output_subdir": rel_subdir,
             "use_tor": bool(use_tor),
             "has_cookies": bool(str(cookies or "").strip()),
             "state": "queued",
@@ -101,9 +114,20 @@ class WebRecorderJobStore:
             "created_at": now,
             "updated_at": now,
         }
+        retry_params: dict[str, Any] = {
+            "url": clean_url,
+            "output_subdir": rel_subdir,
+            "filename": filename,
+            "cookies": cookies,
+            "use_tor": bool(use_tor),
+            "proxy_bypass": proxy_bypass,
+            "stall_timeout_sec": clean_stall_timeout,
+            "max_duration_sec": clean_max_duration,
+        }
         with self._lock:
             self._jobs[job_id] = job
             self._cancel_events[job_id] = cancel_ev
+            self._retry_params[job_id] = retry_params
             self._prune_locked()
             snapshot = dict(job)
 
@@ -118,8 +142,8 @@ class WebRecorderJobStore:
                 "cookies": cookies,
                 "use_tor": bool(use_tor),
                 "proxy_bypass": bypass,
-                "stall_timeout_sec": max(10, min(300, int(stall_timeout_sec))),
-                "max_duration_sec": max(60, min(14400, int(max_duration_sec))),
+                "stall_timeout_sec": clean_stall_timeout,
+                "max_duration_sec": clean_max_duration,
                 "cancel_event": cancel_ev,
             },
             daemon=True,
@@ -204,6 +228,31 @@ class WebRecorderJobStore:
             job["message"] = "Membatalkan rekaman..."
             job["updated_at"] = utc_now_iso()
             return dict(job)
+
+    def retry_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job.get("state") in ACTIVE_STATES:
+                raise JobRetryConflictError("Job rekaman masih aktif dan tidak dapat dicoba ulang.")
+            saved = self._retry_params.get(job_id)
+            if saved is None:
+                return None
+            params = dict(saved)
+        return self.submit(**params)
+
+    def remove_job(self, job_id: str) -> bool | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job.get("state") in ACTIVE_STATES:
+                raise JobRemoveConflictError("Hentikan job rekaman terlebih dahulu sebelum menghapus.")
+            self._jobs.pop(job_id, None)
+            self._cancel_events.pop(job_id, None)
+            self._retry_params.pop(job_id, None)
+            return True
 
     def active_count(self) -> int:
         with self._lock:
@@ -341,6 +390,40 @@ def create_server(
                 self._send_json(HTTPStatus.OK, {"job": job})
                 return
 
+            if path.startswith("/jobs/") and path.endswith("/retry"):
+                job_id = path[len("/jobs/") : -len("/retry")].strip("/")
+                try:
+                    job = job_store.retry_job(job_id)
+                except JobRetryConflictError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
+                if job is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "job not found"})
+                    return
+                self._send_json(HTTPStatus.ACCEPTED, {"job": job})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+        def do_DELETE(self) -> None:
+            if not self._check_auth():
+                return
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            if path.startswith("/jobs/"):
+                job_id = path[len("/jobs/") :].strip("/")
+                if not job_id or "/" in job_id:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                    return
+                try:
+                    removed = job_store.remove_job(job_id)
+                except JobRemoveConflictError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
+                if removed is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "job not found"})
+                    return
+                self._send_json(HTTPStatus.OK, {"removed": True, "id": job_id})
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     return ThreadingHTTPServer((host, port), Handler)

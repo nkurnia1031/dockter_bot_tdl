@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 
@@ -63,4 +64,10 @@ class WebRecorderClient:
         return self._request("POST", "/jobs", payload)
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/jobs/{job_id}/cancel", {})
+        return self._request("POST", f"/jobs/{quote(str(job_id), safe='')}/cancel", {})
+
+    def retry_job(self, job_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/jobs/{quote(str(job_id), safe='')}/retry", {})
+
+    def remove_job(self, job_id: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/jobs/{quote(str(job_id), safe='')}")

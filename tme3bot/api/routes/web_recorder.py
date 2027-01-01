@@ -32,6 +32,38 @@ def _build_client(client_override: WebRecorderClient | None = None) -> WebRecord
     return WebRecorderClient(base_url, token=token)
 
 
+def _normalize_output_subdir(raw: str | None) -> str:
+    subdir = str(raw or "").strip().replace("\\", "/")
+    if not subdir:
+        return "web-recordings"
+    if ".." in subdir.split("/"):
+        raise DomainError(
+            "WEB_RECORDER_INVALID_OUTPUT",
+            "Folder output harus berada di dalam workspace.",
+            status_code=400,
+        )
+    if subdir.startswith("/"):
+        if subdir == "/workspace" or subdir.startswith("/workspace/"):
+            subdir = subdir[len("/workspace") :].strip("/")
+        else:
+            raise DomainError(
+                "WEB_RECORDER_INVALID_OUTPUT",
+                "Folder output harus berada di dalam workspace.",
+                status_code=400,
+            )
+    else:
+        subdir = subdir.strip("/")
+    clean_parts = [part for part in subdir.split("/") if part and part != "."]
+    return "/".join(clean_parts) or "web-recordings"
+
+
+def _validate_job_id(job_id: str) -> str:
+    clean_id = str(job_id or "").strip()
+    if not clean_id or not all(ch.isalnum() or ch in "_-" for ch in clean_id) or len(clean_id) > 64:
+        raise DomainError("WEB_RECORDER_INVALID_JOB", "ID job tidak valid.", status_code=400)
+    return clean_id
+
+
 def register_web_recorder_routes(
     app,
     *,
@@ -58,17 +90,11 @@ def register_web_recorder_routes(
         except ValueError as exc:
             raise DomainError("WEB_RECORDER_INVALID_URL", str(exc), status_code=400) from exc
 
-        subdir = str(body.output_subdir or "web-recordings").strip()
-        if ".." in subdir.replace("\\", "/").split("/"):
-            raise DomainError(
-                "WEB_RECORDER_INVALID_OUTPUT",
-                "Folder output harus berada di dalam workspace.",
-                status_code=400,
-            )
+        subdir = _normalize_output_subdir(body.output_subdir)
 
         payload: dict[str, Any] = {
             "url": clean_url,
-            "output_subdir": subdir or "web-recordings",
+            "output_subdir": subdir,
             "use_tor": body.use_tor,
             "stall_timeout_sec": body.stall_timeout_sec,
             "max_duration_sec": body.max_duration_sec,
@@ -92,11 +118,35 @@ def register_web_recorder_routes(
         actor: Actor = Depends(current_actor),
     ):
         del actor
-        clean_id = str(job_id or "").strip()
-        if not clean_id or "/" in clean_id or ".." in clean_id:
-            raise DomainError("WEB_RECORDER_INVALID_JOB", "ID job tidak valid.", status_code=400)
+        clean_id = _validate_job_id(job_id)
         client = _build_client(client_override)
         try:
             return client.cancel_job(clean_id)
+        except WebRecorderClientError as exc:
+            raise DomainError("WEB_RECORDER_ERROR", str(exc), status_code=exc.status_code) from exc
+
+    @app.post("/api/v1/web-recorder/jobs/{job_id}/retry", status_code=202)
+    def web_recorder_retry(
+        job_id: str,
+        actor: Actor = Depends(current_actor),
+    ):
+        del actor
+        clean_id = _validate_job_id(job_id)
+        client = _build_client(client_override)
+        try:
+            return client.retry_job(clean_id)
+        except WebRecorderClientError as exc:
+            raise DomainError("WEB_RECORDER_ERROR", str(exc), status_code=exc.status_code) from exc
+
+    @app.delete("/api/v1/web-recorder/jobs/{job_id}")
+    def web_recorder_remove(
+        job_id: str,
+        actor: Actor = Depends(current_actor),
+    ):
+        del actor
+        clean_id = _validate_job_id(job_id)
+        client = _build_client(client_override)
+        try:
+            return client.remove_job(clean_id)
         except WebRecorderClientError as exc:
             raise DomainError("WEB_RECORDER_ERROR", str(exc), status_code=exc.status_code) from exc

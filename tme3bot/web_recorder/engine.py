@@ -76,9 +76,19 @@ def sanitize_filename(title: str, fallback: str = "web-recording") -> str:
 def resolve_output_dir(workspace_root: str | Path, subdir: str = "web-recordings") -> Path:
     """Resolve output directory strictly inside workspace_root via resolve() + relative_to()."""
     root = Path(workspace_root).resolve()
-    rel = str(subdir or "web-recordings").strip().lstrip("/")
-    if not rel:
-        rel = "web-recordings"
+    raw = str(subdir or "web-recordings").strip().replace("\\", "/")
+    if ".." in raw.split("/"):
+        raise ValueError("Folder output harus berada di dalam workspace.")
+    if raw.startswith("/"):
+        root_str = str(root).rstrip("/")
+        if raw.rstrip("/") == root_str:
+            rel = "web-recordings"
+        elif raw.startswith(f"{root_str}/"):
+            rel = raw[len(root_str) + 1 :].strip("/") or "web-recordings"
+        else:
+            raise ValueError("Folder output harus berada di dalam workspace.")
+    else:
+        rel = raw.strip("/") or "web-recordings"
     candidate = (root / rel).resolve()
     try:
         candidate.relative_to(root)

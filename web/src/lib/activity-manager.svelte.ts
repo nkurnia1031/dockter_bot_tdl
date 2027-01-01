@@ -26,7 +26,7 @@ export type ActivityTabId =
   | 'resolver'
   | 'system';
 
-export type ActivitySource = 'gateway' | 'aria2' | 'getlink';
+export type ActivitySource = 'gateway' | 'aria2' | 'getlink' | 'web_recorder';
 export type ActivityStatusFilter = 'all' | 'active' | 'failed' | 'succeeded' | 'cancelled' | 'archived';
 
 export type Aria2LinkTaskRecord = {
@@ -74,6 +74,29 @@ export type GetlinkJobRecord = {
   yandex_download?: GetlinkShareDownloadInfo | null;
 };
 
+export type WebRecorderJobRecord = {
+  id: string;
+  url: string;
+  output_subdir: string;
+  use_tor: boolean;
+  has_cookies: boolean;
+  state: string;
+  title: string;
+  current_time: number;
+  duration: number;
+  percent: number;
+  width: number;
+  height: number;
+  size_bytes: number;
+  output_file: string;
+  filename: string;
+  stopped_by: string;
+  message: string;
+  error: string;
+  created_at: string;
+  updated_at: string;
+};
+
 export type ActivityItem = {
   uid: string;
   id: string;
@@ -117,6 +140,7 @@ export type ActivityItem = {
   gatewayJob?: GatewayJobLike;
   aria2Task?: Aria2LinkTaskRecord;
   getlinkJob?: GetlinkJobRecord;
+  webRecorderJob?: WebRecorderJobRecord;
 };
 
 export type ActivityTabDef = {
@@ -137,6 +161,7 @@ export const ACTIVITY_TABS: readonly ActivityTabDef[] = [
 
 const ACTIVE_ARIA2_STATUSES = new Set(['active', 'waiting', 'refreshing', 'paused', 'held']);
 const ACTIVE_GETLINK_STATUSES = new Set(['queued', 'running']);
+const ACTIVE_WEB_RECORDER_STATUSES = new Set(['queued', 'opening', 'starting_player', 'recording', 'remuxing']);
 
 export function classifyGatewayKind(kind: string): Exclude<ActivityTabId, 'all' | 'active'> {
   if (kind === 'download' || kind === 'pikpak_download') return 'downloads';
@@ -493,6 +518,133 @@ export function normalizeGetlinkJob(job: GetlinkJobRecord): ActivityItem {
   };
 }
 
+export function formatRecorderDuration(sec: number): string {
+  const total = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function webRecorderStatusMeta(state: string): { label: string; badgeClass: string } {
+  switch (state) {
+    case 'queued':
+      return { label: 'Antre', badgeClass: 'badge queued' };
+    case 'opening':
+      return { label: 'Membuka', badgeClass: 'badge running' };
+    case 'starting_player':
+      return { label: 'Memutar', badgeClass: 'badge running' };
+    case 'recording':
+      return { label: 'Merekam', badgeClass: 'badge running' };
+    case 'remuxing':
+      return { label: 'Remux MP4', badgeClass: 'badge running' };
+    case 'completed':
+      return { label: 'Selesai', badgeClass: 'badge succeeded' };
+    case 'cancelled':
+      return { label: 'Dibatalkan', badgeClass: 'badge cancelled' };
+    case 'failed':
+      return { label: 'Gagal', badgeClass: 'badge failed' };
+    default:
+      return { label: state || 'Tidak diketahui', badgeClass: 'badge queued' };
+  }
+}
+
+export function normalizeWebRecorderJob(job: WebRecorderJobRecord): ActivityItem {
+  const state = String(job.state || 'queued').toLowerCase();
+  const isActive = ACTIVE_WEB_RECORDER_STATUSES.has(state);
+  const isSucceeded = state === 'completed';
+  const isFailed = state === 'failed';
+  const isCancelled = state === 'cancelled';
+  const meta = webRecorderStatusMeta(state);
+
+  const progressPercent = Number.isFinite(job.percent)
+    ? Math.min(100, Math.max(0, job.percent))
+    : undefined;
+
+  const progressParts: string[] = [];
+  if (job.duration > 0) {
+    progressParts.push(`${formatRecorderDuration(job.current_time)} / ${formatRecorderDuration(job.duration)}`);
+  } else if (job.current_time > 0) {
+    progressParts.push(formatRecorderDuration(job.current_time));
+  }
+  if (progressPercent !== undefined && (job.duration > 0 || progressPercent > 0)) {
+    progressParts.push(`${Math.round(progressPercent)}%`);
+  }
+  if (job.size_bytes > 0) {
+    progressParts.push(formatBytes(job.size_bytes));
+  }
+  const progressText =
+    progressParts.length > 0 ? progressParts.join(' · ') : (job.message || job.error || meta.label);
+
+  const subdir = String(job.output_subdir || '').replace(/^\/+|\/+$/g, '');
+  const baseDir = subdir ? `/workspace/${subdir}` : '/workspace';
+  const subtitle = job.filename ? `${baseDir}/${job.filename}` : baseDir;
+  const title = job.title || job.filename || job.url;
+
+  const extraBadges: string[] = [
+    job.use_tor ? 'Tor' : 'Direct',
+    ...(job.width > 0 && job.height > 0 ? [`${job.width}x${job.height}`] : []),
+  ];
+
+  return {
+    uid: `web_recorder:${job.id}`,
+    id: job.id,
+    source: 'web_recorder',
+    kind: 'web_recorder',
+    category: 'downloads',
+    sourceLabel: 'Rekam Web',
+    title,
+    subtitle,
+    status: state,
+    statusLabel: meta.label,
+    badgeClass: meta.badgeClass,
+    extraBadges,
+    isActive,
+    isFailed,
+    isSucceeded,
+    isCancelled,
+    archived: false,
+    progressPercent,
+    progressText,
+    speedBps: 0,
+    etaSeconds: null,
+    worker: 'web-recorder',
+    profile: '',
+    route: job.use_tor ? 'tor' : 'non',
+    createdAtMs: parseIsoMs(job.created_at),
+    updatedAtMs: parseIsoMs(job.updated_at || job.created_at),
+    retryable: isFailed || isCancelled,
+    canPause: false,
+    canResume: false,
+    canCancel: isActive,
+    canRemove: !isActive,
+    canArchive: false,
+    canRestore: false,
+    canPurge: false,
+    needsReconcile: false,
+    hasLog: false,
+    quickDownloadTarget: null,
+    shareDownload: null,
+    searchText: [
+      job.id,
+      'web_recorder',
+      'rekam web',
+      title,
+      job.filename,
+      job.url,
+      job.output_subdir,
+      job.message,
+      job.error,
+      job.use_tor ? 'tor' : 'direct',
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase(),
+    webRecorderJob: job,
+  };
+}
+
 export function filterAndSortActivityItems(
   items: ActivityItem[],
   opts: {
@@ -578,7 +730,7 @@ export async function fetchUnifiedActivitySnapshot(opts: {
     jobPaths.push('/jobs?scope=global&view=summary&status=succeeded,failed,cancelled&limit=100&offset=0');
   }
 
-  const [jobResponses, metrics, aria2Result, getlinkActive, getlinkHistory] = await Promise.all([
+  const [jobResponses, metrics, aria2Result, getlinkActive, getlinkHistory, webRecorderJobs] = await Promise.all([
     Promise.all(jobPaths.map((p) => jobMonitor.fetchJobs(p, { quiet }))),
     isLite
       ? Promise.resolve(null)
@@ -618,6 +770,9 @@ export async function fetchUnifiedActivitySnapshot(opts: {
     api<{ items?: GetlinkJobRecord[] }>('/decrypt/getlink/jobs?scope=history&limit=50&offset=0', { quiet: true })
       .then((res) => (Array.isArray(res?.items) ? res.items : []))
       .catch(() => [] as GetlinkJobRecord[]),
+    api<{ available?: boolean; jobs?: WebRecorderJobRecord[] }>('/web-recorder/status', { quiet: true })
+      .then((res) => (res?.available !== false && Array.isArray(res?.jobs) ? res.jobs : []))
+      .catch(() => [] as WebRecorderJobRecord[]),
   ]);
 
   const seenGw = new Set<string>();
@@ -643,8 +798,17 @@ export async function fetchUnifiedActivitySnapshot(opts: {
     getlinkItems.push(normalizeGetlinkJob(raw));
   }
 
+  const seenWr = new Set<string>();
+  const webRecorderItems: ActivityItem[] = [];
+  for (const raw of webRecorderJobs) {
+    const id = String(raw?.id || '');
+    if (!id || seenWr.has(id)) continue;
+    seenWr.add(id);
+    webRecorderItems.push(normalizeWebRecorderJob(raw));
+  }
+
   return {
-    items: [...gwItems, ...aria2Items, ...getlinkItems],
+    items: [...gwItems, ...aria2Items, ...getlinkItems, ...webRecorderItems],
     metrics,
     unavailableWorkers: aria2Result.unavailable,
   };

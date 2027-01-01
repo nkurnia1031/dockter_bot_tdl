@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api } from '$lib/api';
-  import type { ActivityItem } from '$lib/activity-manager.svelte';
+  import { formatRecorderDuration, type ActivityItem } from '$lib/activity-manager.svelte';
   import {
     controlAria2LinkTask,
     controlPikpakTask,
@@ -667,6 +667,65 @@
               <summary class="cursor-pointer font-bold text-[11px]">Cuplikan Log Error Getlink</summary>
               <pre class="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-[10px]">{gl.error_log}</pre>
             </details>
+          {/if}
+        </div>
+      {:else if current.source === 'web_recorder' && current.webRecorderJob}
+        {@const rec = current.webRecorderJob}
+        {@const recSubdir = String(rec.output_subdir || '').replace(/^\/+|\/+$/g, '')}
+        {@const recBasePath = recSubdir ? `/workspace/${recSubdir}` : '/workspace'}
+        {@const recTargetPath = rec.filename ? `${recBasePath}/${rec.filename}` : recBasePath}
+        <div class="space-y-2">
+          <div class="rounded-xl border border-[var(--line)] p-2.5 text-[11px]">
+            <div class="flex items-center justify-between gap-2">
+              <span class="muted text-[10px] font-bold uppercase">URL Video</span>
+              <button type="button" class="button secondary !px-2 !py-0.5 text-[10px]" onclick={() => void copyValue(rec.url)}>
+                <Clipboard size={11} />{copiedText === rec.url ? 'Tersalin' : 'Salin URL'}
+              </button>
+            </div>
+            <p class="mt-0.5 break-all font-mono">{rec.url}</p>
+          </div>
+
+          <dl class="grid grid-cols-2 gap-2 rounded-xl border border-[var(--line)] p-2.5 text-[11px]">
+            <div class="col-span-2">
+              <dt class="muted text-[10px]">Path Tujuan</dt>
+              <dd class="break-all font-mono text-[10px]">{recTargetPath}</dd>
+            </div>
+            <div>
+              <dt class="muted text-[10px]">Resolusi</dt>
+              <dd class="font-mono font-semibold">{rec.width > 0 && rec.height > 0 ? `${rec.width}x${rec.height}` : '—'}</dd>
+            </div>
+            <div>
+              <dt class="muted text-[10px]">Durasi &amp; Progres</dt>
+              <dd class="font-mono font-semibold">
+                {rec.duration > 0
+                  ? `${formatRecorderDuration(rec.current_time)} / ${formatRecorderDuration(rec.duration)}`
+                  : rec.current_time > 0
+                    ? formatRecorderDuration(rec.current_time)
+                    : '—'}{Number.isFinite(rec.percent) ? ` (${Math.round(Math.min(100, Math.max(0, rec.percent)))}%)` : ''}
+              </dd>
+            </div>
+            <div>
+              <dt class="muted text-[10px]">Ukuran</dt>
+              <dd class="font-mono font-semibold">{rec.size_bytes > 0 ? formatBytes(rec.size_bytes) : '—'}</dd>
+            </div>
+            <div>
+              <dt class="muted text-[10px]">Rute Jaringan</dt>
+              <dd class="font-semibold">{rec.use_tor ? 'Tor Split-Proxy' : 'Direct'}</dd>
+            </div>
+          </dl>
+
+          {#if rec.message}
+            <div class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/40 p-2.5 text-[11px]">
+              <div class="muted text-[10px] font-bold uppercase">Status / Pesan</div>
+              <p class="mt-0.5 break-words">{rec.message}</p>
+            </div>
+          {/if}
+
+          {#if rec.error}
+            <div class="rounded-xl border border-rose-300/70 bg-rose-50/70 p-2.5 text-rose-900 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-200">
+              <div class="font-bold">Detail Error Rekam Web</div>
+              <p class="mt-0.5 break-words font-mono text-[11px]">{rec.error}</p>
+            </div>
           {/if}
         </div>
       {/if}

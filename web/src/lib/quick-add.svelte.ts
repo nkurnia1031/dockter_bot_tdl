@@ -6,6 +6,7 @@ import {
 
 export type QuickAddTabId =
   | 'url'
+  | 'web_recorder'
   | 'export'
   | 'downloads'
   | 'quick_mode'
@@ -33,6 +34,14 @@ export const QUICK_ADD_TABS: readonly QuickAddTabDef[] = [
     description: 'Direct, Bunkr, Tribunvideo, SliceDrive, UC Drive, TeraBox, Yandex, PikPak, GetLink',
     href: '/aria2/',
     liteSupported: false,
+  },
+  {
+    id: 'web_recorder',
+    label: 'Rekam Web',
+    shortLabel: 'Rekam Web',
+    description: 'Rekam stream <video> via headless Brave ke Workspace',
+    href: '/web-recorder/',
+    liteSupported: true,
   },
   {
     id: 'export',

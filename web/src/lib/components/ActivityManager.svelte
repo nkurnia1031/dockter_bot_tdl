@@ -7,6 +7,7 @@
     fetchUnifiedActivitySnapshot,
     filterAndSortActivityItems,
     type ActivityItem,
+    type ActivitySource,
     type ActivityStatusFilter,
     type ActivityTabId,
   } from '$lib/activity-manager.svelte';
@@ -16,16 +17,19 @@
     buildBatchQuickDownloadOpenOptions,
     cancelGatewayJob,
     cancelGetlinkJob,
+    cancelWebRecorderJob,
     collectBatchQuickDownloadTargets,
     controlAria2LinkTask,
     pauseGatewayJob,
     purgeGatewayJob,
+    removeWebRecorderJob,
     restoreGatewayJob,
     resumeGatewayJob,
     retryConfirmationMessage,
     retryGatewayJob,
     retryGetlinkJob,
     retryShareDownloadJob,
+    retryWebRecorderJob,
   } from '$lib/job-actions';
   import { jobMonitor } from '$lib/job-monitor.svelte';
   import { formatDuration } from '$lib/job-progress';
@@ -299,6 +303,8 @@
     if (typeof window === 'undefined') return;
     if (source === 'aria2') {
       window.dispatchEvent(new CustomEvent('tme3:aria2-tasks-changed'));
+    } else if (source === 'web_recorder') {
+      window.dispatchEvent(new CustomEvent('tme3:web-recorder-changed'));
     } else {
       window.dispatchEvent(new CustomEvent('tme3:jobs-changed'));
     }
@@ -345,6 +351,7 @@
         if (item.source === 'gateway') await cancelGatewayJob(item.id);
         else if (item.source === 'aria2') await controlAria2LinkTask(item.worker, item.id, 'cancel');
         else if (item.source === 'getlink') await cancelGetlinkJob(item.id);
+        else if (item.source === 'web_recorder') await cancelWebRecorderJob(item.id);
         showNotice('Permintaan berhenti dikirim.');
         notifyGlobalMutation(item.source);
         await refreshAll({ quiet: true, force: true });
@@ -383,19 +390,35 @@
         async () => { await retryGetlinkJob(item.id); },
         'Job Getlink dimasukkan kembali ke antrean.'
       );
+    } else if (item.source === 'web_recorder') {
+      void runSingleAction(
+        item,
+        async () => { await retryWebRecorderJob(item.id); },
+        'Job Rekam Web dimasukkan kembali ke antrean.'
+      );
     }
   }
 
   function handleRemove(item: ActivityItem) {
-    if (item.source !== 'aria2') return;
-    void runSingleAction(
-      item,
-      async () => {
-        await controlAria2LinkTask(item.worker, item.id, 'remove');
-        if (selectedUid === item.uid) selectedUid = '';
-      },
-      'Task Aria2 dihapus dari daftar.'
-    );
+    if (item.source === 'aria2') {
+      void runSingleAction(
+        item,
+        async () => {
+          await controlAria2LinkTask(item.worker, item.id, 'remove');
+          if (selectedUid === item.uid) selectedUid = '';
+        },
+        'Task Aria2 dihapus dari daftar.'
+      );
+    } else if (item.source === 'web_recorder') {
+      void runSingleAction(
+        item,
+        async () => {
+          await removeWebRecorderJob(item.id);
+          if (selectedUid === item.uid) selectedUid = '';
+        },
+        'Job Rekam Web dihapus dari daftar.'
+      );
+    }
   }
 
   function handleArchive(item: ActivityItem) {
@@ -477,17 +500,21 @@
       run: async () => {
         let ok = 0;
         let fail = 0;
+        const mutatedSources = new Set<ActivitySource>();
         for (const item of targets) {
           try {
             if (item.source === 'gateway') await cancelGatewayJob(item.id);
             else if (item.source === 'aria2') await controlAria2LinkTask(item.worker, item.id, 'cancel');
             else if (item.source === 'getlink') await cancelGetlinkJob(item.id);
+            else if (item.source === 'web_recorder') await cancelWebRecorderJob(item.id);
+            mutatedSources.add(item.source);
             ok += 1;
           } catch {
             fail += 1;
           }
         }
         checkedUids = [];
+        for (const src of mutatedSources) notifyGlobalMutation(src);
         showNotice(`Stop bulk: ${ok} berhasil${fail ? `, ${fail} gagal` : ''}.`);
         await refreshAll({ quiet: true, force: true });
       },
@@ -504,17 +531,21 @@
       run: async () => {
         let ok = 0;
         let fail = 0;
+        const mutatedSources = new Set<ActivitySource>();
         for (const item of targets) {
           try {
             if (item.source === 'gateway' && item.gatewayJob) await retryGatewayJob(item.gatewayJob);
             else if (item.source === 'aria2') await controlAria2LinkTask(item.worker, item.id, 'retry');
             else if (item.source === 'getlink') await retryGetlinkJob(item.id);
+            else if (item.source === 'web_recorder') await retryWebRecorderJob(item.id);
+            mutatedSources.add(item.source);
             ok += 1;
           } catch {
             fail += 1;
           }
         }
         checkedUids = [];
+        for (const src of mutatedSources) notifyGlobalMutation(src);
         showNotice(`Retry bulk: ${ok} berhasil${fail ? `, ${fail} gagal` : ''}.`);
         await refreshAll({ quiet: true, force: true });
       },
@@ -557,16 +588,20 @@
       run: async () => {
         let ok = 0;
         let fail = 0;
+        const mutatedSources = new Set<ActivitySource>();
         for (const item of targets) {
           try {
             if (item.source === 'gateway') await purgeGatewayJob(item.id);
             else if (item.source === 'aria2') await controlAria2LinkTask(item.worker, item.id, 'remove');
+            else if (item.source === 'web_recorder') await removeWebRecorderJob(item.id);
+            mutatedSources.add(item.source);
             ok += 1;
           } catch {
             fail += 1;
           }
         }
         checkedUids = [];
+        for (const src of mutatedSources) notifyGlobalMutation(src);
         showNotice(`Hapus bulk: ${ok} berhasil${fail ? `, ${fail} gagal` : ''}.`);
         await refreshAll({ quiet: true, force: true });
       },
@@ -713,6 +748,7 @@
     };
     window.addEventListener('tme3:jobs-changed', onMutation);
     window.addEventListener('tme3:aria2-tasks-changed', onMutation);
+    window.addEventListener('tme3:web-recorder-changed', onMutation);
     window.addEventListener('tme3:data-mutated', onMutation);
     window.addEventListener('tme3:job-finished', onMutation);
     document.addEventListener('visibilitychange', onVisibility);
@@ -723,6 +759,7 @@
       releaseMonitor();
       window.removeEventListener('tme3:jobs-changed', onMutation);
       window.removeEventListener('tme3:aria2-tasks-changed', onMutation);
+      window.removeEventListener('tme3:web-recorder-changed', onMutation);
       window.removeEventListener('tme3:data-mutated', onMutation);
       window.removeEventListener('tme3:job-finished', onMutation);
       document.removeEventListener('visibilitychange', onVisibility);

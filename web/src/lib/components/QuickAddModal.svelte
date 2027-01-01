@@ -7,6 +7,7 @@
     type QuickAddTabId,
   } from '$lib/quick-add.svelte';
   import QuickDownloadWizard from './QuickDownloadWizard.svelte';
+  import WebRecorderPage from './WebRecorderPage.svelte';
   import ExportPage from './ExportPage.svelte';
   import DownloadsPage from './DownloadsPage.svelte';
   import QuickModePage from './QuickModePage.svelte';
@@ -26,6 +27,7 @@
     Link2,
     MessageCircle,
     Plus,
+    Video,
     Volume2,
     Wrench,
     X,
@@ -46,6 +48,7 @@
   function iconForTab(id: QuickAddTabId) {
     switch (id) {
       case 'url': return Link2;
+      case 'web_recorder': return Video;
       case 'export': return FileDown;
       case 'downloads': return Boxes;
       case 'quick_mode': return Zap;
@@ -207,7 +210,9 @@
             />
           {:else}
             <div class="flex min-h-0 flex-1 flex-col overflow-y-auto p-2.5 lg:overflow-hidden sm:p-3">
-              {#if currentTabId === 'export'}
+              {#if currentTabId === 'web_recorder'}
+                <WebRecorderPage embedded={true} onSubmitted={handleSubmitted} />
+              {:else if currentTabId === 'export'}
                 <ExportPage embedded={true} hideJobTable={true} onJobSubmitted={handleSubmitted} />
               {:else if currentTabId === 'downloads'}
                 <DownloadsPage embedded={true} hideJobTable={true} onJobSubmitted={handleSubmitted} />

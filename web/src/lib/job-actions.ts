@@ -357,3 +357,23 @@ export async function retryGetlinkJob(jobId: string): Promise<unknown> {
 export async function retryShareDownloadJob(downloadJobId: string): Promise<unknown> {
   return api(`/pikpak/jobs/${encodeURIComponent(downloadJobId)}/retry`, { method: 'POST' });
 }
+
+export async function cancelWebRecorderJob(jobId: string): Promise<unknown> {
+  return api(`/web-recorder/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function retryWebRecorderJob(jobId: string): Promise<unknown> {
+  return api(`/web-recorder/jobs/${encodeURIComponent(jobId)}/retry`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function removeWebRecorderJob(jobId: string): Promise<unknown> {
+  return api(`/web-recorder/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+  });
+}

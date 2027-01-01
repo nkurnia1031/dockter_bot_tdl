@@ -41,10 +41,12 @@ describe('quick-add store & Safelink detector (#252, #253)', () => {
     const fullTabs = getAvailableQuickAddTabs(false);
     const liteTabs = getAvailableQuickAddTabs(true);
 
-    expect(fullTabs).toHaveLength(10);
+    expect(fullTabs).toHaveLength(11);
+    expect(fullTabs.some((t) => t.id === 'web_recorder')).toBe(true);
     expect(defaultQuickAddTab(false)).toBe('url');
 
     expect(liteTabs.some((t) => t.id === 'url')).toBe(false);
+    expect(liteTabs.some((t) => t.id === 'web_recorder')).toBe(true);
     expect(liteTabs.some((t) => t.id === 'export')).toBe(true);
     expect(liteTabs.some((t) => t.id === 'storage')).toBe(true);
     expect(defaultQuickAddTab(true)).toBe('export');

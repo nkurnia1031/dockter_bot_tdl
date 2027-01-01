@@ -416,4 +416,124 @@ describe('Unified ActivityManager (#245–#251)', () => {
       `https://cdn.slicedrive.my.id/#/J1027Hi.mp4\n${ucUrl}`
     );
   });
+
+  it('integrates Web Recorder jobs in Unduhan tab with Quick Inspector, Detail Modal, and Cancel/Retry/Remove actions', async () => {
+    const fx = makeFixtures();
+    const webRecorderJobs = [
+      {
+        id: 'wr-rec-1',
+        url: 'https://video.example.com/watch/live-1',
+        output_subdir: 'web-recordings',
+        use_tor: true,
+        has_cookies: false,
+        state: 'recording',
+        title: 'Live Stream Demo',
+        current_time: 80,
+        duration: 600,
+        percent: 13.3,
+        width: 1920,
+        height: 1080,
+        size_bytes: 13_002_342,
+        output_file: '/workspace/web-recordings/live-stream-demo.mp4',
+        filename: 'live-stream-demo.mp4',
+        stopped_by: '',
+        message: 'Merekam segmen video…',
+        error: '',
+        created_at: '2026-12-28T10:10:00Z',
+        updated_at: '2026-12-28T10:12:00Z',
+      },
+      {
+        id: 'wr-fail-2',
+        url: 'https://video.example.com/watch/broken-2',
+        output_subdir: 'web-recordings',
+        use_tor: false,
+        has_cookies: true,
+        state: 'failed',
+        title: 'Broken Stream',
+        current_time: 12,
+        duration: 300,
+        percent: 4,
+        width: 1280,
+        height: 720,
+        size_bytes: 1_048_576,
+        output_file: '',
+        filename: 'broken-stream.mp4',
+        stopped_by: '',
+        message: '',
+        error: 'HLS manifest 403 Forbidden',
+        created_at: '2026-12-28T09:30:00Z',
+        updated_at: '2026-12-28T09:31:00Z',
+      },
+    ];
+
+    setupDefaultMocks(fx);
+    const baseImpl = mockApi.getMockImplementation()!;
+    mockApi.mockImplementation(async (path: string, init?: RequestInit) => {
+      const method = (init?.method || 'GET').toUpperCase();
+      if (path === '/web-recorder/status' && method === 'GET') {
+        return { available: true, tor_ready: true, active_jobs: 1, jobs: webRecorderJobs };
+      }
+      return baseImpl(path, init);
+    });
+
+    render(ActivityManager);
+
+    // Switch to Unduhan (downloads) tab
+    await screen.findByText('Live Stream Demo');
+    await fireEvent.click(screen.getByRole('tab', { name: /Unduhan/ }));
+
+    const activeRow = screen.getByText('Live Stream Demo').closest('tr')!;
+    const failedRow = screen.getByText('Broken Stream').closest('tr')!;
+    expect(within(activeRow).getByText('Rekam Web')).toBeTruthy();
+    expect(within(activeRow).getByText('Merekam')).toBeTruthy();
+    expect(within(failedRow).getByText('Rekam Web')).toBeTruthy();
+    expect(within(failedRow).getByText('Gagal')).toBeTruthy();
+
+    // Single-click opens Quick Inspector with Web Recorder details
+    await fireEvent.click(activeRow);
+    const inspector = await screen.findByTestId('activity-inspector-drawer');
+    expect(within(inspector).getByText('https://video.example.com/watch/live-1')).toBeTruthy();
+    expect(within(inspector).getAllByText('/workspace/web-recordings/live-stream-demo.mp4').length).toBeGreaterThanOrEqual(2);
+    expect(within(inspector).getAllByText('1920x1080').length).toBeGreaterThanOrEqual(2);
+    expect(within(inspector).getByText('01:20 / 10:00 (13%)')).toBeTruthy();
+    expect(within(inspector).getByText('12.4 MB')).toBeTruthy();
+    expect(within(inspector).getByText('Tor Split-Proxy')).toBeTruthy();
+    expect(within(inspector).getByText('Merekam segmen video…')).toBeTruthy();
+
+    // Open Detail Modal for failed job -> verifies error details rendered
+    await fireEvent.click(within(failedRow).getByRole('button', { name: 'Report Broken Stream' }));
+    const detailModal = await screen.findByTestId('activity-detail-modal');
+    expect(within(detailModal).getByText('HLS manifest 403 Forbidden')).toBeTruthy();
+    expect(within(detailModal).getByText('Direct')).toBeTruthy();
+    await fireEvent.click(within(detailModal).getByRole('button', { name: 'Tutup modal report' }));
+
+    // Cancel active Web Recorder job (requires confirmation modal)
+    await fireEvent.click(within(activeRow).getByRole('button', { name: 'Hentikan Live Stream Demo' }));
+    const confirmModal = await screen.findByTestId('activity-confirm-modal');
+    await fireEvent.click(within(confirmModal).getByRole('button', { name: 'Hentikan' }));
+    await waitFor(() =>
+      expect(mockApi).toHaveBeenCalledWith(
+        '/web-recorder/jobs/wr-rec-1/cancel',
+        expect.objectContaining({ method: 'POST', body: '{}' })
+      )
+    );
+
+    // Retry failed Web Recorder job
+    await fireEvent.click(within(failedRow).getByRole('button', { name: 'Retry Broken Stream' }));
+    await waitFor(() =>
+      expect(mockApi).toHaveBeenCalledWith(
+        '/web-recorder/jobs/wr-fail-2/retry',
+        expect.objectContaining({ method: 'POST', body: '{}' })
+      )
+    );
+
+    // Remove failed Web Recorder job
+    await fireEvent.click(within(failedRow).getByRole('button', { name: 'Hapus Broken Stream' }));
+    await waitFor(() =>
+      expect(mockApi).toHaveBeenCalledWith(
+        '/web-recorder/jobs/wr-fail-2',
+        expect.objectContaining({ method: 'DELETE' })
+      )
+    );
+  });
 });
