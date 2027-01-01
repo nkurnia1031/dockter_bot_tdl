@@ -43,7 +43,6 @@
     type CloudShareInspectResponseLike,
   } from '$lib/quick-download-batch';
   import { detectSafelinkEncryptedInput } from '$lib/quick-add.svelte';
-  import VirtuaVixenSessionManager from './VirtuaVixenSessionManager.svelte';
   import WorkspaceExplorer from './WorkspaceExplorer.svelte';
   import {
     AlertTriangle,
@@ -187,12 +186,6 @@
         ? detectedProvider
         : manualProvider
   );
-  const showVirtuaVixenCookie = $derived(
-    manualProvider === 'virtuavixen' ||
-      effectiveProvider === 'virtuavixen' ||
-      activeProvider === 'virtuavixen' ||
-      (isMultiUrlInput && batchProviderSummary.some((s) => s.provider === 'virtuavixen'))
-  );
 
   // Flattened Aria2 preview files (for Direct / Bunkr)
   const flatAriaFiles = $derived.by(() => {
@@ -239,8 +232,7 @@
       (provider !== 'direct' &&
         provider !== 'vidoy' &&
         provider !== 'slicedrive' &&
-        provider !== 'ucdrive' &&
-        provider !== 'virtuavixen') ||
+        provider !== 'ucdrive') ||
       items.length !== 1
     ) {
       return false;
@@ -258,8 +250,7 @@
     (activeProvider === 'direct' ||
       activeProvider === 'vidoy' ||
       activeProvider === 'slicedrive' ||
-      activeProvider === 'ucdrive' ||
-      activeProvider === 'virtuavixen') &&
+      activeProvider === 'ucdrive') &&
       flatAriaFiles.length === 1
   );
   const isResolvedSingleDirect = $derived(
@@ -750,13 +741,6 @@
         }
       }
       if (!allKeys.length) {
-        if (
-          provider === 'virtuavixen' &&
-          firstErr &&
-          /virtuavixen_access_denied|login required|\b403\b/i.test(firstErr)
-        ) {
-          window.dispatchEvent(new Event('tme3:virtuavixen-session-invalid'));
-        }
         inspectError = firstErr || 'Tidak ada file yang ditemukan dari URL tersebut.';
         return;
       }
@@ -1321,7 +1305,6 @@
                 <option value="vidoy">Vidoy / Embed Video (Resolver)</option>
                 <option value="slicedrive">SliceDrive (Resolver)</option>
                 <option value="ucdrive">UC Drive (Resolver)</option>
-                <option value="virtuavixen">VirtuaVixen (HLS / Model)</option>
                 <option value="bunkr">Bunkr (Aria2 Links)</option>
                 <option value="direct">Direct URL (Aria2 Links)</option>
                 <option value="pikpak">PikPak Share</option>
@@ -1331,10 +1314,6 @@
               </select>
             </label>
           </div>
-
-          {#if showVirtuaVixenCookie}
-            <VirtuaVixenSessionManager compact />
-          {/if}
 
           {#if !isMultiUrlInput && effectiveProvider === 'getlink'}
             <p class="rounded-xl border border-amber-300 bg-amber-50 p-3 text-amber-900 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200">

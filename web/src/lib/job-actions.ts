@@ -55,7 +55,7 @@ function cleanHttpUrl(rawUrl: string | null | undefined): string {
 /**
  * Returns a Quick Download target when `rawUrl` belongs to any registered
  * download/resolver service (TeraBox, Yandex Disk, PikPak, Bunkr,
- * Tribunvideo/twgd, SliceDrive, UC Drive, or VirtuaVixen).
+ * Tribunvideo/twgd, SliceDrive, or UC Drive).
  */
 export function getlinkQuickDownloadTarget(
   rawUrl: string | null | undefined
@@ -103,9 +103,6 @@ export function getlinkQuickDownloadTarget(
   }
   if (provider === 'ucdrive') {
     return { url, provider: 'ucdrive', serviceLabel: 'UC Drive' };
-  }
-  if (provider === 'virtuavixen') {
-    return { url, provider: 'virtuavixen', serviceLabel: 'VirtuaVixen' };
   }
   if (provider === 'vidoy') {
     return { url, provider: 'vidoy', serviceLabel: 'Vidoy' };

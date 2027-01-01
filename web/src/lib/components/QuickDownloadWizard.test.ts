@@ -4,11 +4,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 const mockGoto = vi.hoisted(() => vi.fn());
 const mockApi = vi.hoisted(() => vi.fn());
 const mockPost = vi.hoisted(() => vi.fn());
-const mockPut = vi.hoisted(() => vi.fn());
-const mockRemove = vi.hoisted(() => vi.fn());
 
 vi.mock('$app/navigation', () => ({ goto: mockGoto }));
-vi.mock('$lib/api', () => ({ api: mockApi, post: mockPost, put: mockPut, remove: mockRemove }));
+vi.mock('$lib/api', () => ({ api: mockApi, post: mockPost }));
 vi.mock('./WorkspaceExplorer.svelte', () => ({ default: () => null }));
 
 import QuickDownloadWizard from './QuickDownloadWizard.svelte';
@@ -19,8 +17,6 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
     mockGoto.mockReset().mockResolvedValue(undefined);
     mockApi.mockReset();
     mockPost.mockReset();
-    mockPut.mockReset();
-    mockRemove.mockReset();
     quickDownload.close();
   });
 
@@ -928,142 +924,6 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
       selections: { '0': ['vid-a', 'vid-c'] },
       directory: '/workspace',
       route: 'non',
-    });
-  });
-
-  it('supports VirtuaVixen detection, persistent session manager (GET/PUT), and multi-file model staying on Step 1', async () => {
-    const previewPayloads: Record<string, unknown>[] = [];
-    const enqueuePayloads: Record<string, unknown>[] = [];
-    let sessionConfigured = false;
-    mockApi.mockImplementation(async (path: string, init?: { body?: string }) => {
-      if (path === '/workers') {
-        return {
-          items: [
-            { name: 'bot.utama.naufix.space', enabled: true },
-            { name: 'bot.worker2.naufix.space', enabled: true },
-          ],
-        };
-      }
-      if (path === '/aria2/links/virtuavixen/session') {
-        return { configured: sessionConfigured, needs_replacement: false };
-      }
-      if (path === '/workers/bot.utama.naufix.space/aria2/links/preview') {
-        const body = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
-        previewPayloads.push(body);
-        const src = String((body.sources as string[] | undefined)?.[0] || '');
-        if (src.includes('/model/')) {
-          return {
-            items: [
-              {
-                source_index: 0,
-                kind: 'album',
-                title: 'Petualangan Roni',
-                files: [
-                  { item_id: 'vv-ep1', file_name: 'roni-ep1.mp4', size_bytes: 1048576 },
-                  { item_id: 'vv-ep2', file_name: 'roni-ep2.mp4', size_bytes: 2097152 },
-                ],
-              },
-            ],
-          };
-        }
-        return {
-          items: [
-            {
-              source_index: 0,
-              kind: 'resolved_direct',
-              title: 'roni-arc-1.mp4',
-              files: [
-                {
-                  item_id: 'vv-single',
-                  source_url: src,
-                  file_name: 'roni-arc-1.mp4',
-                  size_bytes: 8388608,
-                  direct_url: 'https://cdn.virtuavixen.com/hls/arc1/master.m3u8',
-                  headers: { Referer: 'https://virtuavixen.com/' },
-                },
-              ],
-            },
-          ],
-        };
-      }
-      if (path.endsWith('/aria2/links/enqueue')) {
-        const body = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
-        enqueuePayloads.push(body);
-        return { items: [{ status: 'queued', file_name: 'roni-arc-1.mp4' }] };
-      }
-      return { items: [] };
-    });
-    mockPut.mockImplementation(async (path: string) => {
-      if (path === '/aria2/links/virtuavixen/session') {
-        sessionConfigured = true;
-        return { configured: true, needs_replacement: false };
-      }
-      return {};
-    });
-
-    const onQueued = vi.fn();
-    render(QuickDownloadWizard);
-    quickDownload.open({ onQueued });
-
-    // Dropdown includes VirtuaVixen (HLS / Model) option; session manager is hidden initially
-    const providerSelect = (await screen.findByLabelText('Pilih provider manual')) as HTMLSelectElement;
-    const vvOption = Array.from(providerSelect.options).find((o) => o.value === 'virtuavixen');
-    expect(vvOption?.textContent).toBe('VirtuaVixen (HLS / Model)');
-    expect(screen.queryByText('Sesi VirtuaVixen')).toBeNull();
-
-    // 1. Single video URL renders VirtuaVixenSessionManager, loads status, saves cookie via PUT
-    await fireEvent.input(screen.getByLabelText('URL sumber unduhan cepat'), {
-      target: { value: 'https://virtuavixen.com/roni-adventure-hospital-arc-1-demo/' },
-    });
-    await screen.findByText('Belum diset');
-    expect(mockApi).toHaveBeenCalledWith('/aria2/links/virtuavixen/session', { quiet: true });
-
-    const cookieInput = (await screen.findByLabelText('Cookie VirtuaVixen')) as HTMLInputElement;
-    expect(cookieInput.type).toBe('password');
-    expect(cookieInput.getAttribute('autocomplete')).toBe('off');
-    await fireEvent.input(cookieInput, { target: { value: '  wordpress_logged_in_xyz=secret  ' } });
-    await fireEvent.click(screen.getByRole('button', { name: 'Simpan' }));
-
-    await waitFor(() =>
-      expect(mockPut).toHaveBeenCalledWith('/aria2/links/virtuavixen/session', {
-        cookie: 'wordpress_logged_in_xyz=secret',
-      })
-    );
-    await screen.findByText('Tersimpan');
-
-    await fireEvent.click(screen.getByRole('button', { name: /Periksa & Pilih/ }));
-
-    // Single resolved_direct video skips straight to Step 2 Destination; Gateway injects saved cookie automatically
-    await screen.findByLabelText('Worker tujuan unduhan');
-    expect(screen.getByText('roni-arc-1.mp4')).toBeTruthy();
-    expect(previewPayloads[0]).toEqual({
-      sources: ['https://virtuavixen.com/roni-adventure-hospital-arc-1-demo/'],
-    });
-
-    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
-    await waitFor(() =>
-      expect(onQueued).toHaveBeenCalledWith(
-        expect.objectContaining({ provider: 'virtuavixen', count: 1 })
-      )
-    );
-    expect(enqueuePayloads[0]).toEqual(
-      expect.objectContaining({
-        sources: ['https://virtuavixen.com/roni-adventure-hospital-arc-1-demo/'],
-      })
-    );
-    expect(enqueuePayloads[0]).not.toHaveProperty('optional_cookie');
-
-    // 2. Multi-file model page stays on Step 1 file selector
-    quickDownload.open({
-      url: 'https://virtuavixen.com/model/petualangan-roni/',
-      autoInspect: true,
-    });
-    expect(await screen.findByText('roni-ep1.mp4')).toBeTruthy();
-    expect(screen.getByText('roni-ep2.mp4')).toBeTruthy();
-    expect(screen.getByRole('button', { name: /Lanjut/ })).toBeTruthy();
-    expect(screen.queryByLabelText('Worker tujuan unduhan')).toBeNull();
-    expect(previewPayloads[1]).toEqual({
-      sources: ['https://virtuavixen.com/model/petualangan-roni/'],
     });
   });
 });

@@ -196,7 +196,6 @@
                         res.provider === 'vidoy' ||
                         res.provider === 'slicedrive' ||
                         res.provider === 'ucdrive' ||
-                        res.provider === 'virtuavixen' ||
                         res.provider === 'bunkr'
                       ? 'tme3:aria2-tasks-changed'
                       : 'tme3:jobs-changed';

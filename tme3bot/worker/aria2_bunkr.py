@@ -38,12 +38,6 @@ from tme3bot.worker.vidoy_embed import (
     VidoyEmbedError,
     VidoyEmbedResolver,
 )
-from tme3bot.worker.virtuavixen_hls import (
-    VirtuaVixenError,
-    VirtuaVixenHlsRunner,
-    VirtuaVixenResolver,
-    hls_output_mp4_path,
-)
 
 
 _BUNKR_HOST = re.compile(r"^(?:[a-z0-9-]+\.)*bunkrr?\.[a-z]{2,}(?:\.[a-z]{2,})?$", re.I)
@@ -55,7 +49,6 @@ _ALLOWED_ARIA2_HEADERS = {
 }
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 _GID = re.compile(r"^[0-9a-fA-F]{16}$")
-_VV_GID = re.compile(r"^vv-[0-9a-fA-F]{12}$")
 _JS_VAR = re.compile(r"var\s+(\w+)\s*=\s*(\".*?\"|'.*?'|[^;]+);", re.S)
 _JS_UNICODE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _HTTP_ERROR = re.compile(r"(?:HTTP\s*)?(?:status\s*)?(401|403)\b", re.I)
@@ -450,10 +443,8 @@ class BunkrTaskStore:
                     source_port INTEGER NOT NULL DEFAULT 443,
                     expected_etag TEXT NOT NULL DEFAULT '',
                     expected_last_modified TEXT NOT NULL DEFAULT '',
-                    completed_length INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL,
                     reason_code TEXT NOT NULL DEFAULT '',
-                    reason_message TEXT NOT NULL DEFAULT '',
                     refresh_attempts INTEGER NOT NULL DEFAULT 0,
                     retry_at REAL NOT NULL DEFAULT 0,
                     updated_at REAL NOT NULL
@@ -481,14 +472,6 @@ class BunkrTaskStore:
                 connection.execute(
                     "ALTER TABLE aria2_link_tasks ADD COLUMN expected_last_modified TEXT NOT NULL DEFAULT ''"
                 )
-            if "completed_length" not in columns:
-                connection.execute(
-                    "ALTER TABLE aria2_link_tasks ADD COLUMN completed_length INTEGER NOT NULL DEFAULT 0"
-                )
-            if "reason_message" not in columns:
-                connection.execute(
-                    "ALTER TABLE aria2_link_tasks ADD COLUMN reason_message TEXT NOT NULL DEFAULT ''"
-                )
         self.path.chmod(0o600)
 
     def reserve(self, row: dict[str, Any], *, destination_exists: bool) -> str:
@@ -500,9 +483,7 @@ class BunkrTaskStore:
                 (row["destination"],),
             ).fetchone()
             if destination_exists or (
-                current
-                and current["status"]
-                in {"resolving", "queued", "waiting", "active", "paused", "refreshing", "held"}
+                current and current["status"] in {"resolving", "queued", "active", "paused", "refreshing", "held"}
             ):
                 connection.rollback()
                 raise FileExistsError("FILE_CONFLICT")
@@ -544,8 +525,7 @@ class BunkrTaskStore:
 
     def update(self, gid: str, **values: Any) -> None:
         allowed = {
-            "route", "expected_size", "range_supported", "completed_length", "status",
-            "reason_code", "reason_message", "file_name", "destination",
+            "route", "expected_size", "range_supported", "status", "reason_code",
             "expected_etag", "expected_last_modified", "refresh_attempts", "retry_at", "updated_at",
         }
         patch = {key: value for key, value in values.items() if key in allowed}
@@ -617,8 +597,6 @@ class Aria2BunkrLinks:
         vidoy_resolver: VidoyEmbedResolver | None = None,
         slicedrive_resolver: SliceDriveResolver | None = None,
         ucdrive_resolver: UCDriveResolver | None = None,
-        virtuavixen_resolver: VirtuaVixenResolver | None = None,
-        virtuavixen_hls_runner: VirtuaVixenHlsRunner | None = None,
         clock: Callable[[], float] = time.time,
     ):
         self.workspace_root = Path(workspace_root)
@@ -630,10 +608,6 @@ class Aria2BunkrLinks:
         self.vidoy_resolver = vidoy_resolver or VidoyEmbedResolver()
         self.slicedrive_resolver = slicedrive_resolver or SliceDriveResolver()
         self.ucdrive_resolver = ucdrive_resolver or UCDriveResolver()
-        self.virtuavixen_resolver = virtuavixen_resolver or VirtuaVixenResolver()
-        self._virtuavixen_hls_runner = virtuavixen_hls_runner
-        self._owns_virtuavixen_runner = False
-        self._virtuavixen_progress: dict[str, dict[str, Any]] = {}
         self.clock = clock
         self.store = BunkrTaskStore(self.state_root / "aria2-link-tasks.sqlite3")
         self._lock = threading.RLock()
@@ -641,69 +615,6 @@ class Aria2BunkrLinks:
         self._stopped_scan_interval_seconds = 60.0
         self._tor_health_checked_at = 0.0
         self._tor_health_cache: bool | None = None
-
-    def _get_virtuavixen_runner(self) -> VirtuaVixenHlsRunner:
-        with self._lock:
-            if self._virtuavixen_hls_runner is None:
-                self._virtuavixen_hls_runner = VirtuaVixenHlsRunner(
-                    resolver=self.virtuavixen_resolver,
-                    on_update=self._on_virtuavixen_update,
-                    workspace_root=self.workspace_root,
-                )
-                self._owns_virtuavixen_runner = True
-            return self._virtuavixen_hls_runner
-
-    def _on_virtuavixen_update(self, gid: str, fields: dict[str, Any]) -> None:
-        if not gid:
-            return
-        incoming_status = str(fields.get("status") or "").lower()
-        existing = self.store.get(gid)
-        existing_status = str(existing.get("status") or "").lower() if isinstance(existing, dict) else ""
-        if existing_status in {"paused", "removed"} and incoming_status in {"", "active", "waiting"}:
-            return
-        store_patch: dict[str, Any] = {}
-        if "status" in fields:
-            store_patch["status"] = str(fields["status"] or "")
-        if "reason_code" in fields:
-            store_patch["reason_code"] = str(fields["reason_code"] or "")
-        if "reason_message" in fields:
-            store_patch["reason_message"] = redact_sensitive_urls_in_text(
-                fields["reason_message"]
-            )[:300]
-        if "completed_length" in fields:
-            store_patch["completed_length"] = _as_nonnegative_int(fields["completed_length"])
-        if "total_length" in fields:
-            store_patch["expected_size"] = _as_nonnegative_int(fields["total_length"])
-        if "file_name" in fields and fields["file_name"]:
-            store_patch["file_name"] = str(fields["file_name"])
-        if "destination" in fields and fields["destination"]:
-            store_patch["destination"] = str(fields["destination"])
-        with self._lock:
-            entry = dict(self._virtuavixen_progress.get(gid) or {})
-            if "completed_length" in fields:
-                entry["completed_bytes"] = _as_nonnegative_int(fields["completed_length"])
-            if "total_length" in fields:
-                entry["total_bytes"] = _as_nonnegative_int(fields["total_length"])
-            if "download_speed" in fields:
-                entry["speed_bytes_per_second"] = _as_nonnegative_int(fields["download_speed"])
-            if "reason_message" in fields:
-                entry["reason_message"] = store_patch["reason_message"]
-            self._virtuavixen_progress[gid] = entry
-        if store_patch:
-            try:
-                self.store.update(gid, **store_patch)
-            except Exception:
-                pass
-
-    def close(self) -> None:
-        with self._lock:
-            runner = self._virtuavixen_hls_runner
-            owns = self._owns_virtuavixen_runner
-            if owns:
-                self._virtuavixen_hls_runner = None
-                self._owns_virtuavixen_runner = False
-        if runner is not None and owns:
-            runner.close()
 
     def _tor_available(self, *, force: bool = False) -> bool:
         now = self.clock()
@@ -755,7 +666,7 @@ class Aria2BunkrLinks:
         if raw is None or str(raw).strip() == "":
             return "auto"
         hint = str(raw).strip().lower()
-        if hint not in {"auto", "direct", "vidoy", "slicedrive", "bunkr", "ucdrive", "virtuavixen"}:
+        if hint not in {"auto", "direct", "vidoy", "slicedrive", "bunkr", "ucdrive"}:
             raise BunkrLinkError("Mode resolver tidak valid.")
         return hint
 
@@ -777,14 +688,7 @@ class Aria2BunkrLinks:
             "error": "",
         }
 
-    def _preview_one(
-        self,
-        index: int,
-        source: str,
-        resolver_hint: str,
-        *,
-        optional_cookie: str = "",
-    ) -> dict[str, Any]:
+    def _preview_one(self, index: int, source: str, resolver_hint: str) -> dict[str, Any]:
         try:
             parts = urlsplit(source)
             host = (parts.hostname or "").lower()
@@ -801,17 +705,6 @@ class Aria2BunkrLinks:
                 resolver_hint == "auto" and self.ucdrive_resolver.is_supported_url(source)
             ):
                 result = self.ucdrive_resolver.preview(source)
-                return {
-                    "source_index": index,
-                    "kind": result["kind"],
-                    "title": result["title"],
-                    "files": result["files"],
-                    "error": "",
-                }
-            if resolver_hint == "virtuavixen" or (
-                resolver_hint == "auto" and self.virtuavixen_resolver.is_supported_url(source)
-            ):
-                result = self.virtuavixen_resolver.preview(source, cookie=optional_cookie)
                 return {
                     "source_index": index,
                     "kind": result["kind"],
@@ -869,10 +762,7 @@ class Aria2BunkrLinks:
         except Exception as exc:
             message = (
                 str(exc)
-                if isinstance(
-                    exc,
-                    (BunkrLinkError, VidoyEmbedError, SliceDriveError, UCDriveError, VirtuaVixenError),
-                )
+                if isinstance(exc, (BunkrLinkError, VidoyEmbedError, SliceDriveError, UCDriveError))
                 else "Link tidak dapat diperiksa."
             )
             return {"source_index": index, "kind": "error", "title": "", "files": [], "error": message}
@@ -880,25 +770,12 @@ class Aria2BunkrLinks:
     def preview(self, payload: object) -> dict[str, Any]:
         sources = self._sources(payload)
         resolver_hint = self._parse_resolver_hint(payload)
-        optional_cookie = (
-            str(payload.get("optional_cookie") or "").strip() if isinstance(payload, dict) else ""
-        )
         if len(sources) == 1:
-            return {
-                "items": [
-                    self._preview_one(0, sources[0], resolver_hint, optional_cookie=optional_cookie)
-                ]
-            }
+            return {"items": [self._preview_one(0, sources[0], resolver_hint)]}
         max_workers = min(6, len(sources))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = [
-                pool.submit(
-                    self._preview_one,
-                    index,
-                    source,
-                    resolver_hint,
-                    optional_cookie=optional_cookie,
-                )
+                pool.submit(self._preview_one, index, source, resolver_hint)
                 for index, source in enumerate(sources)
             ]
             items = [future.result() for future in futures]
@@ -906,7 +783,7 @@ class Aria2BunkrLinks:
 
     def enqueue(self, payload: object) -> dict[str, Any]:
         required_keys = {"sources", "selections", "directory", "route"}
-        allowed_keys = required_keys | {"resolved_items", "resolver", "optional_cookie"}
+        allowed_keys = required_keys | {"resolved_items", "resolver"}
         if (
             not isinstance(payload, dict)
             or not required_keys.issubset(payload)
@@ -915,7 +792,6 @@ class Aria2BunkrLinks:
             raise BunkrLinkError("Format permintaan Links tidak valid.")
         sources = self._sources({"sources": payload.get("sources")})
         resolver_hint = self._parse_resolver_hint(payload)
-        optional_cookie = str(payload.get("optional_cookie") or "").strip()
         selections = payload.get("selections")
         if not isinstance(selections, dict):
             raise BunkrLinkError("Pilihan item album tidak valid.")
@@ -1061,58 +937,6 @@ class Aria2BunkrLinks:
                                 results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": "FILE_CONFLICT"})
                             except Exception as exc:
                                 results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": self._reason(exc)})
-                elif resolver_hint == "virtuavixen" or (
-                    resolver_hint == "auto" and self.virtuavixen_resolver.is_supported_url(source)
-                ):
-                    if route == "tor" and not tor_available:
-                        results.append({
-                            "source_index": index,
-                            "status": "failed",
-                            "reason_code": "ARIA2_TOR_UNAVAILABLE",
-                        })
-                        continue
-                    proxy_url = self.tor_proxy_url() if route == "tor" else None
-                    result = self.virtuavixen_resolver.preview(
-                        source,
-                        cookie=optional_cookie,
-                        proxy_url=proxy_url,
-                    )
-                    album_name = str(result["title"]) if result["kind"] == "album" else ""
-                    public_files = result["files"]
-                    selected = selections.get(str(index), [item["item_id"] for item in public_files])
-                    if not isinstance(selected, list):
-                        raise BunkrLinkError("Pilihan item album tidak valid.")
-                    selected_ids = {str(value) for value in selected}
-                    chosen = [item for item in public_files if str(item["item_id"]) in selected_ids]
-                    if result["kind"] == "resolved_direct":
-                        chosen = [public_files[0]] if selected_ids else []
-                    if not chosen:
-                        results.append({"source_index": index, "status": "skipped", "reason_code": "NO_ITEMS_SELECTED"})
-                        continue
-                    for item in chosen:
-                        try:
-                            target_dir = self._workspace_directory(
-                                str(base_dir / self._safe_component(album_name)) if album_name else str(base_dir),
-                                create=True,
-                            )
-                            item_source_url = self.virtuavixen_resolver.normalize_source(
-                                item.get("source_url") or source
-                            )
-                            results.append(self._enqueue_virtuavixen_one(
-                                source_url=item_source_url,
-                                item_id=str(item.get("item_id") or ""),
-                                file_name=str(item.get("file_name") or "video.mp4"),
-                                album_name=album_name,
-                                directory=target_dir,
-                                route=route,
-                                proxy_url=proxy_url,
-                                optional_cookie=optional_cookie,
-                                source_index=index,
-                            ))
-                        except FileExistsError:
-                            results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": "FILE_CONFLICT"})
-                        except Exception as exc:
-                            results.append({"source_index": index, "file_name": str(item["file_name"]), "status": "failed", "reason_code": self._reason(exc)})
                 elif (
                     resolver_hint == "vidoy"
                     and self.vidoy_resolver.is_folder_url(source, allow_any_host=True)
@@ -1599,71 +1423,9 @@ class Aria2BunkrLinks:
             raise BunkrLinkError("Kirim 1 sampai 100 URL per batch.")
         return values
 
-    def _enqueue_virtuavixen_one(
-        self,
-        *,
-        source_url: str,
-        item_id: str,
-        file_name: str,
-        album_name: str,
-        directory: Path,
-        route: str,
-        proxy_url: str | None = None,
-        optional_cookie: str = "",
-        source_index: int = -1,
-    ) -> dict[str, Any]:
-        safe_name = hls_output_mp4_path(Path(self._safe_component(file_name))).name
-        destination = directory / safe_name
-        task_key = self.store.reserve({
-            "kind": "virtuavixen",
-            "source_url": source_url,
-            "item_id": item_id,
-            "album_name": album_name,
-            "file_name": safe_name,
-            "destination": str(destination),
-            "route": route,
-            "expected_size": None,
-            "range_supported": False,
-            "source_scheme": "https",
-            "source_port": 443,
-        }, destination_exists=destination.exists() or destination.is_symlink())
-        gid = f"vv-{uuid.uuid4().hex[:12]}"
-        try:
-            self.store.set_gid(task_key, gid, status="waiting", reason_code="")
-            runner = self._get_virtuavixen_runner()
-            accepted = runner.enqueue(
-                gid=gid,
-                source_url=source_url,
-                destination=destination,
-                proxy_url=proxy_url,
-                optional_cookie=optional_cookie,
-            )
-            if not accepted:
-                raise RuntimeError("VIRTUAVIXEN_ENQUEUE_FAILED")
-        except Exception:
-            with self.store._connect() as connection:
-                connection.execute(
-                    "UPDATE aria2_link_tasks SET status='failed', reason_code='VIRTUAVIXEN_ENQUEUE_FAILED', updated_at=? WHERE task_key=?",
-                    (self.clock(), task_key),
-                )
-            raise
-        result: dict[str, Any] = {
-            "file_name": safe_name,
-            "gid": gid,
-            "status": "waiting",
-            "route": route,
-            "reason_code": "",
-        }
-        if source_index >= 0:
-            result["source_index"] = source_index
-        return result
-
     @staticmethod
     def _reason(exc: Exception) -> str:
-        if isinstance(
-            exc,
-            (BunkrLinkError, VidoyEmbedError, SliceDriveError, UCDriveError, VirtuaVixenError),
-        ):
+        if isinstance(exc, (BunkrLinkError, VidoyEmbedError, SliceDriveError, UCDriveError)):
             text = str(exc)
             if text.startswith("ARIA2_TOR_UNAVAILABLE"):
                 return "ARIA2_TOR_UNAVAILABLE"
@@ -1681,60 +1443,6 @@ class Aria2BunkrLinks:
             gid = str(row.get("gid") or "")
             stored_status = str(row.get("status") or "")
             kind = str(row.get("kind") or "")
-            if kind == "virtuavixen":
-                with self._lock:
-                    live_progress = dict(self._virtuavixen_progress.get(gid) or {})
-                completed_bytes = max(
-                    _as_nonnegative_int(row.get("completed_length")),
-                    _as_nonnegative_int(live_progress.get("completed_bytes")),
-                )
-                total_bytes = max(
-                    _as_nonnegative_int(row.get("expected_size")),
-                    _as_nonnegative_int(live_progress.get("total_bytes")),
-                )
-                if stored_status == "complete" and completed_bytes == 0:
-                    dest_raw = str(row.get("destination") or "").strip()
-                    if dest_raw:
-                        try:
-                            root = self.workspace_root.resolve(strict=True)
-                            dest = Path(dest_raw)
-                            if not dest.is_symlink():
-                                resolved_dest = dest.resolve(strict=True)
-                                resolved_dest.relative_to(root)
-                                if resolved_dest.is_file():
-                                    completed_bytes = resolved_dest.stat().st_size
-                                    total_bytes = max(total_bytes, completed_bytes)
-                        except (OSError, ValueError):
-                            pass
-                reason_message = redact_sensitive_urls_in_text(
-                    str(row.get("reason_message") or live_progress.get("reason_message") or "")
-                )[:300]
-                result.append({
-                    "gid": gid,
-                    "kind": kind,
-                    "file_name": row["file_name"],
-                    "status": stored_status,
-                    "completed_bytes": completed_bytes,
-                    "total_bytes": total_bytes,
-                    "speed_bytes_per_second": _as_nonnegative_int(
-                        live_progress.get("speed_bytes_per_second")
-                    ),
-                    "error_code": "",
-                    "error_message": reason_message if stored_status in {"error", "failed"} else "",
-                    "path": str(row.get("destination") or ""),
-                    "reason_code": str(row.get("reason_code") or ""),
-                    "reason_message": reason_message,
-                    "refresh_attempts": 0,
-                    "retry_after_seconds": 0,
-                    "route": str(row["route"]),
-                    "route_change_allowed": stored_status == "paused",
-                    "retryable": bool(
-                        stored_status in {"error", "failed", "removed"}
-                        and str(row.get("source_url") or "").strip()
-                    ),
-                    "updated_at": float(row.get("updated_at") or 0),
-                })
-                continue
             status: dict[str, Any] = {}
             gid_not_found = False
             if gid:
@@ -1829,43 +1537,16 @@ class Aria2BunkrLinks:
             })
         return {"items": result}
 
-    list_tasks = tasks
-
     def pause(self, gid: str) -> dict[str, Any]:
-        row = self._require_managed_gid(gid)
-        if row.get("kind") == "virtuavixen":
-            stored_status = str(row.get("status") or "").lower()
-            if stored_status in {"complete", "error", "failed", "removed"}:
-                raise BunkrLinkError("Task sudah selesai atau berhenti dan tidak dapat dijeda.")
-            if self._virtuavixen_hls_runner is not None:
-                self._virtuavixen_hls_runner.cancel(gid, paused=True)
-            self.store.update(
-                gid,
-                status="paused",
-                reason_code="OPERATOR_PAUSED",
-                reason_message="Dijeda operator.",
-            )
-            return {"gid": gid, "status": "paused"}
+        self._require_managed_gid(gid)
         result = self.rpc("pause", gid)
         return {"gid": gid, "status": str(result or "paused")}
 
     def set_route(self, gid: str, route: object) -> dict[str, Any]:
-        row = self._require_managed_gid(gid)
+        self._require_managed_gid(gid)
         mode = str(route or "").lower()
         if mode not in {"non", "tor"}:
             raise BunkrLinkError("Mode jaringan tidak valid.")
-        if row.get("kind") == "virtuavixen":
-            if str(row.get("status") or "").lower() != "paused":
-                raise BunkrLinkError("Jeda task sebelum mengganti mode jaringan.")
-            if mode == "tor" and not self._tor_available(force=True):
-                self.store.update(
-                    gid,
-                    status="paused",
-                    reason_code="ARIA2_TOR_UNAVAILABLE",
-                )
-                raise BunkrLinkError("ARIA2_TOR_UNAVAILABLE: layanan Tor worker belum siap.")
-            self.store.update(gid, route=mode, status="paused", reason_code="", reason_message="")
-            return {"gid": gid, "route": mode, "status": "paused"}
         status = self.rpc("tellStatus", gid, ["gid", "status"])
         if not isinstance(status, dict) or status.get("status") != "paused":
             raise BunkrLinkError("Jeda task sebelum mengganti mode jaringan.")
@@ -1878,55 +1559,12 @@ class Aria2BunkrLinks:
         self.store.update(gid, route=mode, status="paused", reason_code="")
         return {"gid": gid, "route": mode, "status": "paused"}
 
-    def resume(self, gid: str, *, optional_cookie: str = "") -> dict[str, Any]:
-        row = self._require_managed_gid(gid)
-        if row.get("kind") == "virtuavixen":
-            if str(row.get("status") or "").lower() != "paused":
-                raise BunkrLinkError("Task tidak sedang dijeda.")
-            route = str(row.get("route") or "non").lower()
-            proxy_url: str | None = None
-            if route == "tor":
-                if not self._tor_available(force=True):
-                    self.store.update(gid, status="paused", reason_code="ARIA2_TOR_UNAVAILABLE")
-                    raise BunkrLinkError("ARIA2_TOR_UNAVAILABLE: layanan Tor worker belum siap.")
-                try:
-                    proxy_url = self.tor_proxy_url()
-                except BunkrLinkError:
-                    self.store.update(gid, status="paused", reason_code="ARIA2_TOR_UNAVAILABLE")
-                    raise
-            source_url = str(row.get("source_url") or "").strip()
-            if not source_url:
-                raise BunkrLinkError("Task VirtuaVixen tidak memiliki URL sumber yang valid.")
-            dest_raw = str(row.get("destination") or "").strip()
-            target_dir = self._workspace_directory(
-                str(Path(dest_raw).parent) if dest_raw else str(self.workspace_root),
-                create=True,
-            )
-            safe_name = self._safe_component(
-                Path(dest_raw).name if dest_raw else str(row.get("file_name") or "download.mp4")
-            )
-            destination = target_dir / safe_name
-            runner = self._get_virtuavixen_runner()
-            self.store.update(gid, status="waiting", reason_code="", reason_message="")
-            accepted = False
-            for _ in range(20):
-                accepted = runner.enqueue(
-                    gid=gid,
-                    source_url=source_url,
-                    destination=destination,
-                    proxy_url=proxy_url,
-                    optional_cookie=optional_cookie,
-                )
-                if accepted:
-                    break
-                time.sleep(0.05)
-            if not accepted:
-                self.store.update(gid, status="paused", reason_code="OPERATOR_PAUSED")
-                raise BunkrLinkError("Task VirtuaVixen masih berhenti; coba lanjutkan sebentar lagi.")
-            return {"gid": gid, "status": "waiting"}
+    def resume(self, gid: str) -> dict[str, Any]:
+        self._require_managed_gid(gid)
         status = self.rpc("tellStatus", gid, ["gid", "status"])
         if not isinstance(status, dict) or status.get("status") != "paused":
             raise BunkrLinkError("Task tidak sedang dijeda.")
+        row = self.store.get(gid) or {}
         route = str(row.get("route") or "non")
         try:
             options = self.route_options_for(route)
@@ -1941,18 +1579,6 @@ class Aria2BunkrLinks:
     def cancel(self, gid: str) -> dict[str, Any]:
         row = self._require_managed_gid(gid)
         stored_status = str(row.get("status") or "").lower()
-        if row.get("kind") == "virtuavixen":
-            if stored_status == "complete":
-                raise BunkrLinkError("Task sudah selesai dan tidak dapat dibatalkan.")
-            if self._virtuavixen_hls_runner is not None:
-                self._virtuavixen_hls_runner.cancel(gid, paused=False)
-            self.store.update(
-                gid,
-                status="removed",
-                reason_code="CANCELLED_BY_OPERATOR",
-                reason_message="Dibatalkan operator.",
-            )
-            return {"gid": gid, "status": "removed"}
         live_status = ""
         try:
             status = self.rpc("tellStatus", gid, ["gid", "status"])
@@ -1979,16 +1605,6 @@ class Aria2BunkrLinks:
     def remove(self, gid: str) -> dict[str, Any]:
         row = self._require_managed_gid(gid)
         stored_status = str(row.get("status") or "").lower()
-        if row.get("kind") == "virtuavixen":
-            if stored_status in {"resolving", "held", "refreshing", "queued", "active", "waiting", "paused"} or (
-                self._virtuavixen_hls_runner is not None
-                and self._virtuavixen_hls_runner.is_managed(gid)
-            ):
-                raise BunkrLinkError("Hentikan task terlebih dahulu sebelum menghapus dari daftar.")
-            self.store.delete(gid)
-            with self._lock:
-                self._virtuavixen_progress.pop(gid, None)
-            return {"gid": gid, "removed": True, "file_name": str(row.get("file_name") or "")}
         if stored_status in {"resolving", "held", "refreshing"}:
             raise BunkrLinkError("Hentikan task terlebih dahulu sebelum menghapus dari daftar.")
         live_status = ""
@@ -2012,62 +1628,11 @@ class Aria2BunkrLinks:
         self.store.delete(gid)
         return {"gid": gid, "removed": True, "file_name": str(row.get("file_name") or "")}
 
-    def retry(self, gid: str, *, optional_cookie: str = "") -> dict[str, Any]:
+    def retry(self, gid: str) -> dict[str, Any]:
         row = self._require_managed_gid(gid)
         stored_status = str(row.get("status") or "").lower()
         if stored_status in {"resolving", "held", "refreshing"}:
             raise BunkrLinkError("Task masih sedang diproses atau disegarkan otomatis.")
-        kind = str(row.get("kind") or "direct")
-        if kind == "virtuavixen":
-            if stored_status not in {"error", "failed", "removed"}:
-                raise BunkrLinkError("Hanya task yang gagal atau dibatalkan yang dapat dicoba ulang.")
-            source_url = str(row.get("source_url") or "").strip()
-            if not source_url:
-                raise BunkrLinkError("Task ini tidak menyimpan URL sumber aman untuk dicoba ulang otomatis.")
-            dest_raw = str(row.get("destination") or "").strip()
-            target_dir = self._workspace_directory(
-                str(Path(dest_raw).parent) if dest_raw else str(self.workspace_root),
-                create=True,
-            )
-            route = str(row.get("route") or "non").lower()
-            if route not in {"non", "tor"}:
-                route = "non"
-            proxy_url: str | None = None
-            if route == "tor":
-                if not self._tor_available(force=True):
-                    raise BunkrLinkError("ARIA2_TOR_UNAVAILABLE: layanan Tor worker belum siap.")
-                proxy_url = self.tor_proxy_url()
-            if dest_raw:
-                try:
-                    root = self.workspace_root.resolve(strict=True)
-                    dest = hls_output_mp4_path(Path(dest_raw))
-                    part_file = dest.with_name(f".{dest.stem}.part.mp4")
-                    if part_file.exists() and not part_file.is_symlink():
-                        resolved_part = part_file.resolve(strict=True)
-                        resolved_part.relative_to(root)
-                        if resolved_part.is_file():
-                            resolved_part.unlink(missing_ok=True)
-                except (OSError, ValueError):
-                    pass
-            try:
-                enqueued = self._enqueue_virtuavixen_one(
-                    source_url=source_url,
-                    item_id=str(row.get("item_id") or ""),
-                    file_name=str(row.get("file_name") or "video.mp4"),
-                    album_name=str(row.get("album_name") or ""),
-                    directory=target_dir,
-                    route=route,
-                    proxy_url=proxy_url,
-                    optional_cookie=optional_cookie,
-                )
-            except FileExistsError as exc:
-                raise BunkrLinkError(str(exc) or "File tujuan sudah ada di workspace.") from exc
-            new_gid = str(enqueued.get("gid") or "")
-            if new_gid and new_gid != gid:
-                self.store.delete(gid)
-                with self._lock:
-                    self._virtuavixen_progress.pop(gid, None)
-            return enqueued
         live_status = ""
         try:
             status = self.rpc("tellStatus", gid, ["gid", "status"])
@@ -2090,6 +1655,7 @@ class Aria2BunkrLinks:
         if route not in {"non", "tor"}:
             route = "non"
         tor_available = route != "tor" or self._tor_available(force=True)
+        kind = str(row.get("kind") or "direct")
         item_id = str(row.get("item_id") or "")
         album_name = str(row.get("album_name") or "")
         file_name = str(row.get("file_name") or "download")
@@ -2167,10 +1733,9 @@ class Aria2BunkrLinks:
         return enqueued
 
     def _require_managed_gid(self, gid: str) -> dict[str, Any]:
-        raw = str(gid or "")
-        if not (_GID.fullmatch(raw) or _VV_GID.fullmatch(raw)):
+        if not _GID.fullmatch(str(gid or "")):
             raise BunkrLinkError("Task Aria2 tidak valid.")
-        row = self.store.get(raw)
+        row = self.store.get(gid)
         if row is None:
             raise BunkrLinkError("Task tidak dikelola melalui tab Links ini.")
         return row
@@ -2181,45 +1746,10 @@ class Aria2BunkrLinks:
     def tick(self, recovery_store: Any | None = None) -> None:
         """Refresh expired Bunkr URLs without creating another Aria2 task."""
         now = self.clock()
-        all_rows = self.store.tasks()
-        vv_runner = self._virtuavixen_hls_runner
-        vv_stale_seconds = 120.0
-        vv_rows = [row for row in all_rows if row.get("kind") == "virtuavixen"]
-
-        def _row_age(row: dict[str, Any]) -> float:
-            try:
-                return max(0.0, now - float(row.get("updated_at") or 0.0))
-            except (TypeError, ValueError):
-                return vv_stale_seconds
-
-        has_fresh_active_vv = any(
-            str(row.get("status") or "").lower() == "active"
-            and _row_age(row) < vv_stale_seconds
-            for row in vv_rows
-        )
-        for row in vv_rows:
-            gid = str(row.get("gid") or "")
-            status = str(row.get("status") or "").lower()
-            if not gid or status not in {"active", "waiting"}:
-                continue
-            if vv_runner is not None:
-                if vv_runner.is_managed(gid):
-                    continue
-            else:
-                if _row_age(row) < vv_stale_seconds:
-                    continue
-                if status == "waiting" and has_fresh_active_vv:
-                    continue
-            self.store.update(
-                gid,
-                status="error",
-                reason_code="VIRTUAVIXEN_WORKER_RESTARTED",
-                reason_message="Worker restart saat unduhan HLS berjalan; silakan coba ulang.",
-            )
         managed_rows = {
             str(row.get("gid")): row
-            for row in all_rows
-            if row.get("gid") and row.get("kind") != "virtuavixen"
+            for row in self.store.tasks()
+            if row.get("gid")
         }
         bunkr_rows = {
             gid: row for gid, row in managed_rows.items()

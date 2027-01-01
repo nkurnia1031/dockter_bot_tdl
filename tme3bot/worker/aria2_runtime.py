@@ -285,7 +285,6 @@ class Aria2Runtime:
                 process.stdout.close()
             for signal_number, handler in previous_handlers.items():
                 signal.signal(signal_number, handler)
-            self.bunkr_links.close()
             cookie_relay.close()
 
     @staticmethod
@@ -593,17 +592,16 @@ class Aria2Runtime:
         return self.bunkr_links.tasks()
 
     def bunkr_link_task_control(self, gid: str, action: str, payload: object = None) -> dict[str, Any]:
-        optional_cookie = str(payload.get("optional_cookie") or "") if isinstance(payload, dict) else ""
         if action == "pause":
             return self.bunkr_links.pause(gid)
         if action == "resume":
-            return self.bunkr_links.resume(gid, optional_cookie=optional_cookie)
+            return self.bunkr_links.resume(gid)
         if action == "cancel":
             return self.bunkr_links.cancel(gid)
         if action == "remove":
             return self.bunkr_links.remove(gid)
         if action == "retry":
-            return self.bunkr_links.retry(gid, optional_cookie=optional_cookie)
+            return self.bunkr_links.retry(gid)
         if action == "route":
             route = payload.get("route") if isinstance(payload, dict) else None
             return self.bunkr_links.set_route(gid, route)
