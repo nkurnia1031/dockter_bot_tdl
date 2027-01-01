@@ -109,5 +109,22 @@ class WorkspacePermissionsTests(unittest.TestCase):
             os.umask(previous)
 
 
+    def test_idempotent_when_permissions_already_normalized_preserves_ctime(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_root:
+            workspace = Path(raw_root) / "workspace"
+            workspace.mkdir(mode=0o755)
+            folder = workspace / "biasa"
+            folder.mkdir()
+            sample = folder / "clip.mp4"
+            sample.write_bytes(b"video")
+
+            ensure_workspace_permissions(folder, workspace_root=workspace)
+            ctime_before = sample.lstat().st_ctime_ns
+
+            updated_second = ensure_workspace_permissions(folder, workspace_root=workspace)
+            self.assertEqual(updated_second, 0)
+            self.assertEqual(sample.lstat().st_ctime_ns, ctime_before)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -127,47 +127,47 @@ def main():
     processed_groups = {}
     unprocessed_groups = {key: value for key, value in data.items()}
     group_count = 1
-    
+    output_group_index = 1
+
     while unprocessed_groups:
         current_group_key = f'group_{group_count}'
         if current_group_key not in unprocessed_groups:
             break
 
         current_group = unprocessed_groups.pop(current_group_key)
+        group_count += 1
+        if not current_group['items']:
+            continue
+
         current_size = sum(item['size'] for item in current_group['items'])
-        
         print(f'Processing {current_group_key} with current size {current_size / (1024 * 1024 * 1024):.2f} GB')
 
         if current_size < (max_size - safety_buffer):
-            
             space_left = max_size - current_size
-          
-            
             print(f'{current_group_key} has {space_left / (1024 * 1024 * 1024):.2f} GB space left')
-            
             all_other_items = [item for group in unprocessed_groups.values() for item in group['items']]
-            
-            best_combination_files = find_best_combination(
-                all_other_items, space_left, close_enough=close_enough
-            )
-            best_combination_items = [item for item in all_other_items if item['file'] in best_combination_files]
 
-            if not best_combination_items:
-                print(f'No suitable items found for {current_group_key}. Stopping the loop.')
-                break
+            if all_other_items:
+                best_combination_files = find_best_combination(
+                    all_other_items, space_left, close_enough=close_enough
+                )
+                best_combination_items = [item for item in all_other_items if item['file'] in best_combination_files]
+                if best_combination_items:
+                    print(f'Adding {len(best_combination_items)} items to {current_group_key}')
+                    for item in best_combination_items:
+                        current_group['items'].append(item)
+                        for group in unprocessed_groups.values():
+                            if item in group['items']:
+                                group['items'].remove(item)
+                else:
+                    print(f'No suitable items found to top up {current_group_key}. Keeping group as-is.')
 
-            print(f'Adding {len(best_combination_items)} items to {current_group_key}')
-            for item in best_combination_items:
-                current_group['items'].append(item)
-                for group in unprocessed_groups.values():
-                    if item in group['items']:
-                        group['items'].remove(item)
-
+        out_key = f'group_{output_group_index}'
         current_group['total_size'] = sum(item['size'] for item in current_group['items']) / (1024 * 1024 * 1024)
-        processed_groups[current_group_key] = current_group
-        group_count += 1
+        processed_groups[out_key] = current_group
+        output_group_index += 1
 
-        print(f'{current_group_key} processed with total size {current_group["total_size"]:.2f} GB\n')
+        print(f'{out_key} processed with total size {current_group["total_size"]:.2f} GB\n')
 
     for group in processed_groups.values():
         for item in group['items']:

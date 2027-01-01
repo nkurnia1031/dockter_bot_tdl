@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 from tme3bot.utility import is_protected_workspace_path
@@ -12,7 +13,13 @@ WORKSPACE_FILE_MODE = 0o666
 
 
 def _safe_chmod(path: Path, mode: int) -> bool:
-    if path.is_symlink():
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    if stat.S_IMODE(st.st_mode) == mode:
         return False
     try:
         os.chmod(path, mode)
