@@ -2183,18 +2183,39 @@ class Aria2BunkrLinks:
         now = self.clock()
         all_rows = self.store.tasks()
         vv_runner = self._virtuavixen_hls_runner
-        for row in all_rows:
-            if row.get("kind") != "virtuavixen":
-                continue
+        vv_stale_seconds = 120.0
+        vv_rows = [row for row in all_rows if row.get("kind") == "virtuavixen"]
+
+        def _row_age(row: dict[str, Any]) -> float:
+            try:
+                return max(0.0, now - float(row.get("updated_at") or 0.0))
+            except (TypeError, ValueError):
+                return vv_stale_seconds
+
+        has_fresh_active_vv = any(
+            str(row.get("status") or "").lower() == "active"
+            and _row_age(row) < vv_stale_seconds
+            for row in vv_rows
+        )
+        for row in vv_rows:
             gid = str(row.get("gid") or "")
             status = str(row.get("status") or "").lower()
-            if gid and status in {"active", "waiting"} and (vv_runner is None or not vv_runner.is_managed(gid)):
-                self.store.update(
-                    gid,
-                    status="error",
-                    reason_code="VIRTUAVIXEN_WORKER_RESTARTED",
-                    reason_message="Worker restart saat unduhan HLS berjalan; silakan coba ulang.",
-                )
+            if not gid or status not in {"active", "waiting"}:
+                continue
+            if vv_runner is not None:
+                if vv_runner.is_managed(gid):
+                    continue
+            else:
+                if _row_age(row) < vv_stale_seconds:
+                    continue
+                if status == "waiting" and has_fresh_active_vv:
+                    continue
+            self.store.update(
+                gid,
+                status="error",
+                reason_code="VIRTUAVIXEN_WORKER_RESTARTED",
+                reason_message="Worker restart saat unduhan HLS berjalan; silakan coba ulang.",
+            )
         managed_rows = {
             str(row.get("gid")): row
             for row in all_rows

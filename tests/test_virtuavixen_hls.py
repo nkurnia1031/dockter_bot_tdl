@@ -576,6 +576,68 @@ class VirtuaVixenFfmpegAndRunnerTests(unittest.TestCase):
             finally:
                 runner.close()
 
+    def test_tick_without_local_vv_runner_preserves_fresh_active_and_queued_tasks_but_marks_stale(self):
+        from tme3bot.worker.aria2_bunkr import Aria2BunkrLinks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now_val = [1000.0]
+            svc = Aria2BunkrLinks(
+                workspace_root=root / "ws",
+                state_root=root / "state",
+                rpc=lambda method, *args: [],
+                clock=lambda: now_val[0],
+            )
+            k1 = svc.store.reserve(
+                {
+                    "kind": "virtuavixen",
+                    "source_url": "https://virtuavixen.com/v1/",
+                    "item_id": "v1",
+                    "album_name": "",
+                    "file_name": "v1.mp4",
+                    "destination": str(root / "ws" / "v1.mp4"),
+                    "route": "non",
+                },
+                destination_exists=False,
+            )
+            svc.store.set_gid(k1, "vv-active000001", status="active")
+            k2 = svc.store.reserve(
+                {
+                    "kind": "virtuavixen",
+                    "source_url": "https://virtuavixen.com/v2/",
+                    "item_id": "v2",
+                    "album_name": "",
+                    "file_name": "v2.mp4",
+                    "destination": str(root / "ws" / "v2.mp4"),
+                    "route": "non",
+                },
+                destination_exists=False,
+            )
+            svc.store.set_gid(k2, "vv-wait00000002", status="waiting")
+            # Simulate aria2 supervisor container (vv_runner is None) ticking while active task is fresh
+            active_ts = svc.store.get("vv-active000001")["updated_at"]
+            now_val[0] = active_ts + 30.0
+            svc.tick()
+            self.assertEqual(svc.store.get("vv-active000001")["status"], "active")
+            self.assertEqual(svc.store.get("vv-wait00000002")["status"], "waiting")
+
+            # Simulate waiting task older than 120s while active task is still fresh
+            with svc.store._connect() as conn:
+                conn.execute(
+                    "UPDATE aria2_link_tasks SET updated_at=? WHERE gid=?",
+                    (active_ts - 300.0, "vv-wait00000002"),
+                )
+            now_val[0] = active_ts + 20.0
+            svc.tick()
+            self.assertEqual(svc.store.get("vv-active000001")["status"], "active")
+            self.assertEqual(svc.store.get("vv-wait00000002")["status"], "waiting")
+
+            # Once active task itself becomes stale (>120s without progress), both are marked restarted
+            now_val[0] = active_ts + 200.0
+            svc.tick()
+            self.assertEqual(svc.store.get("vv-active000001")["reason_code"], "VIRTUAVIXEN_WORKER_RESTARTED")
+            self.assertEqual(svc.store.get("vv-wait00000002")["reason_code"], "VIRTUAVIXEN_WORKER_RESTARTED")
+
 
 if __name__ == "__main__":
     unittest.main()
