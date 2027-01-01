@@ -353,7 +353,7 @@ class UtilityExecutorMixin:
             except Exception:
                 workspace_root = None
             is_read_only_preview = (
-                utility == "flatten" and payload.get("flatten_action") == "preview"
+                utility_name == "flatten" and payload.get("flatten_action") == "preview"
             )
             if workspace_root is not None and not is_read_only_preview:
                 for folder in folders:
