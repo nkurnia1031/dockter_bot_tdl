@@ -4,6 +4,7 @@ services:
     build:
       context: .
       dockerfile: docker/web-recorder/Dockerfile
+    init: true
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
