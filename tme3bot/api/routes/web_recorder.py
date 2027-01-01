@@ -64,10 +64,46 @@ def _validate_job_id(job_id: str) -> str:
     return clean_id
 
 
+
+def _resolve_workspace_worker(context: Any = None) -> str:
+    explicit = os.getenv("WEB_RECORDER_WORKSPACE_WORKER", "").strip()
+    if explicit:
+        return explicit
+    if context is None:
+        return ""
+    registry = getattr(context, "worker_registry", None)
+    if registry is None:
+        return ""
+    try:
+        registered = registry.list()
+    except Exception:
+        return ""
+    if not isinstance(registered, dict):
+        return ""
+    enabled_names = [
+        str(name)
+        for name, record in registered.items()
+        if isinstance(record, dict) and record.get("enabled", True) is not False
+    ]
+    if not enabled_names:
+        return ""
+    config = getattr(context, "config", None)
+    bootstrap_endpoints = getattr(config, "worker_endpoints", None)
+    if isinstance(bootstrap_endpoints, dict):
+        for name in bootstrap_endpoints:
+            if name in enabled_names:
+                return str(name)
+    for preferred in ("worker-local", "local"):
+        if preferred in enabled_names:
+            return preferred
+    return enabled_names[0]
+
+
 def register_web_recorder_routes(
     app,
     *,
     current_actor,
+    context: Any = None,
     client_override: WebRecorderClient | None = None,
 ) -> None:
     @app.get("/api/v1/web-recorder/status")
@@ -75,9 +111,14 @@ def register_web_recorder_routes(
         del actor
         client = _build_client(client_override)
         try:
-            return client.status()
+            payload = client.status()
         except WebRecorderClientError as exc:
             raise DomainError("WEB_RECORDER_ERROR", str(exc), status_code=exc.status_code) from exc
+        if isinstance(payload, dict) and not payload.get("workspace_worker"):
+            workspace_worker = _resolve_workspace_worker(context)
+            if workspace_worker:
+                payload = {**payload, "workspace_worker": workspace_worker}
+        return payload
 
     @app.post("/api/v1/web-recorder/jobs", status_code=202)
     def web_recorder_submit(

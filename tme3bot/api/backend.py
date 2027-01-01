@@ -1410,6 +1410,7 @@ def create_backend_app(context: BackendContext) -> FastAPI:
     )
     register_web_recorder_routes(
         app,
+        context=context,
         current_actor=current_actor,
     )
     from tme3bot.api.routes.operations import register_operations

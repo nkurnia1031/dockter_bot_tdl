@@ -45,6 +45,7 @@
     tor_ready: boolean;
     active_jobs: number;
     jobs: RecorderJob[];
+    workspace_worker?: string;
     error?: string;
   };
 
@@ -100,6 +101,9 @@
       .filter(Boolean)
   );
   const effectiveSubdir = $derived(normalizeSubdir(outputSubdir) || 'web-recordings');
+  const effectiveWorkspaceWorker = $derived(
+    String(status?.workspace_worker || '').trim() || selectedWorker
+  );
 
   function normalizeSubdir(raw: string): string {
     const clean = String(raw || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
@@ -205,7 +209,11 @@
       );
       workers = enabled;
       if (!selectedWorker && enabled.length > 0) {
-        selectedWorker = enabled.find((item) => item.selected)?.name || enabled[0].name;
+        selectedWorker =
+          enabled.find((item) => {
+            const lower = item.name.trim().toLowerCase();
+            return lower === 'worker-local' || lower === 'local' || lower.includes('utama');
+          })?.name || enabled[0].name;
       }
     } catch {
       // Optional for workspace browsing; WorkspaceExplorer still works with default worker.
@@ -659,7 +667,7 @@
           <WorkspaceExplorer
             single={true}
             compact={true}
-            worker={selectedWorker}
+            worker={effectiveWorkspaceWorker}
             bind:selected={selectedFolders}
           />
         </div>
@@ -671,6 +679,11 @@
           <span class="rounded-md bg-[var(--surface-soft)] px-2 py-0.5 font-semibold">
             Rute: {useTor ? 'Tor Split-Proxy' : 'Direct'}
           </span>
+          {#if effectiveWorkspaceWorker}
+            <span class="rounded-md bg-[var(--surface-soft)] px-2 py-0.5 font-mono text-[11px] font-semibold">
+              Host: {effectiveWorkspaceWorker}
+            </span>
+          {/if}
           <span class="flex min-w-0 items-center gap-1 truncate font-mono text-[11px] font-semibold">
             <FolderOutput size={13} class="muted shrink-0" />
             <span class="truncate">/workspace/{effectiveSubdir}</span>

@@ -324,5 +324,30 @@ class WebRecorderServerAndGatewayTest(unittest.TestCase):
         self.assertEqual(ok_ws.json()["job"]["output_subdir"], "movies")
 
 
+    def test_resolve_workspace_worker_prefers_gateway_host_over_remote_workers(self) -> None:
+        import os
+        from types import SimpleNamespace
+        from tme3bot.api.routes.web_recorder import _resolve_workspace_worker
+
+        ctx = SimpleNamespace(
+            config=SimpleNamespace(
+                worker_endpoints={"bot.utama.naufix.space": "https://bot.utama.naufix.space"}
+            ),
+            worker_registry=SimpleNamespace(
+                list=lambda: {
+                    "bot.worker3.naufix.space": {"enabled": True},
+                    "bot.utama.naufix.space": {"enabled": True},
+                }
+            ),
+        )
+        self.assertEqual(_resolve_workspace_worker(ctx), "bot.utama.naufix.space")
+
+        os.environ["WEB_RECORDER_WORKSPACE_WORKER"] = "custom-host"
+        try:
+            self.assertEqual(_resolve_workspace_worker(ctx), "custom-host")
+        finally:
+            os.environ.pop("WEB_RECORDER_WORKSPACE_WORKER", None)
+
+
 if __name__ == "__main__":
     unittest.main()

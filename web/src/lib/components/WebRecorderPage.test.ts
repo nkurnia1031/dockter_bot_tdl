@@ -259,4 +259,48 @@ describe('WebRecorderPage', () => {
       });
     });
   });
+
+  it('pins WorkspaceExplorer to workspace_worker instead of profile-selected remote worker', async () => {
+    mockApi.mockImplementation(async (path: string) => {
+      if (path === '/web-recorder/status') {
+        return {
+          available: true,
+          tor_ready: true,
+          active_jobs: 0,
+          workspace_worker: 'bot.utama.naufix.space',
+          jobs: [],
+        };
+      }
+      if (path === '/workers') {
+        return {
+          items: [
+            { name: 'bot.worker3.naufix.space', enabled: true, selected: true },
+            { name: 'bot.utama.naufix.space', enabled: true, selected: false },
+          ],
+        };
+      }
+      if (path.startsWith('/utility/tree')) {
+        return {
+          path: '/workspace',
+          items: [{ name: 'web-recordings', path: '/workspace/web-recordings', kind: 'directory' }],
+        };
+      }
+      return {};
+    });
+
+    render(WebRecorderPage);
+    expect(await screen.findByText('Recorder Aktif')).toBeTruthy();
+
+    await fireEvent.input(screen.getByLabelText('URL Halaman Video (1 URL per baris)'), {
+      target: { value: 'https://example.com/video-3' },
+    });
+    await fireEvent.click(screen.getByRole('button', { name: /Lanjut: Folder Output/i }));
+
+    await waitFor(() => {
+      expect(mockApi).toHaveBeenCalledWith(
+        '/utility/tree?path=%2Fworkspace&worker=bot.utama.naufix.space'
+      );
+    });
+    expect(screen.getByText('Host: bot.utama.naufix.space')).toBeTruthy();
+  });
 });
