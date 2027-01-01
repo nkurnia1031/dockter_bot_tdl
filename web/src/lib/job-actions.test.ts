@@ -60,6 +60,19 @@ describe('job-actions dispatcher', () => {
       provider: 'ucdrive',
       serviceLabel: 'UC Drive',
     });
+    expect(getlinkQuickDownloadTarget('https://virtuavixen.com/model/petualangan-roni/')).toEqual({
+      url: 'https://virtuavixen.com/model/petualangan-roni/',
+      provider: 'virtuavixen',
+      serviceLabel: 'VirtuaVixen',
+    });
+    expect(
+      getlinkQuickDownloadTarget('https://virtuavixen.com/roni-adventure-hospital-arc-1-demo/')
+    ).toEqual({
+      url: 'https://virtuavixen.com/roni-adventure-hospital-arc-1-demo/',
+      provider: 'virtuavixen',
+      serviceLabel: 'VirtuaVixen',
+    });
+    expect(getlinkQuickDownloadTarget('https://virtuavixen.com/wp-admin/')).toBeNull();
     // Rejects Getlink intermediates and arbitrary non-resolver URLs
     expect(getlinkQuickDownloadTarget('https://droplink.co/abc')).toBeNull();
     expect(getlinkQuickDownloadTarget('https://example.org/blog-post')).toBeNull();

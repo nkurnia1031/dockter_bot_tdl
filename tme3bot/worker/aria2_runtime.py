@@ -285,6 +285,7 @@ class Aria2Runtime:
                 process.stdout.close()
             for signal_number, handler in previous_handlers.items():
                 signal.signal(signal_number, handler)
+            self.bunkr_links.close()
             cookie_relay.close()
 
     @staticmethod

@@ -7,7 +7,7 @@ import {
 
 export const MAX_BATCH_URLS = 50;
 
-export type Aria2BatchProvider = 'direct' | 'vidoy' | 'slicedrive' | 'ucdrive' | 'bunkr';
+export type Aria2BatchProvider = 'direct' | 'vidoy' | 'slicedrive' | 'ucdrive' | 'virtuavixen' | 'bunkr';
 export type CloudShareBatchProvider = 'terabox' | 'yandex' | 'pikpak';
 
 export type ParsedUrlBatch = {
@@ -108,6 +108,7 @@ export function isAria2Provider(provider: ResolvedProvider | null): provider is 
     provider === 'vidoy' ||
     provider === 'slicedrive' ||
     provider === 'ucdrive' ||
+    provider === 'virtuavixen' ||
     provider === 'bunkr'
   );
 }
@@ -126,6 +127,8 @@ export function shortProviderBadge(provider: ResolvedProvider): string {
       return 'SliceDrive';
     case 'ucdrive':
       return 'UC Drive';
+    case 'virtuavixen':
+      return 'VirtuaVixen';
     case 'bunkr':
       return 'Bunkr';
     case 'direct':
@@ -374,6 +377,7 @@ export function buildAriaBatchEnqueuePayload(
     directory: string;
     route: 'non' | 'tor';
     manualProvider: QuickDownloadProvider;
+    optionalCookie?: string;
   }
 ): Record<string, unknown> {
   const sources: string[] = [];
@@ -408,6 +412,10 @@ export function buildAriaBatchEnqueuePayload(
     isAria2Provider(options.manualProvider)
   ) {
     payload.resolver = options.manualProvider;
+  }
+  const trimmedCookie = String(options.optionalCookie || '').trim();
+  if (trimmedCookie) {
+    payload.optional_cookie = trimmedCookie;
   }
   if (Object.keys(resolvedItems).length > 0) {
     payload.resolved_items = resolvedItems;

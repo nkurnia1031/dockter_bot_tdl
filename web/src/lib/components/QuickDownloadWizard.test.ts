@@ -926,4 +926,119 @@ describe('QuickDownloadWizard (#209, #210, #211, #212)', () => {
       route: 'non',
     });
   });
+
+  it('supports VirtuaVixen detection, optional cookie input forwarding on preview & enqueue, and multi-file model staying on Step 1', async () => {
+    const previewPayloads: Record<string, unknown>[] = [];
+    const enqueuePayloads: Record<string, unknown>[] = [];
+    mockApi.mockImplementation(async (path: string, init?: { body?: string }) => {
+      if (path === '/workers') {
+        return {
+          items: [
+            { name: 'bot.utama.naufix.space', enabled: true },
+            { name: 'bot.worker2.naufix.space', enabled: true },
+          ],
+        };
+      }
+      if (path === '/workers/bot.utama.naufix.space/aria2/links/preview') {
+        const body = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        previewPayloads.push(body);
+        const src = String((body.sources as string[] | undefined)?.[0] || '');
+        if (src.includes('/model/')) {
+          return {
+            items: [
+              {
+                source_index: 0,
+                kind: 'album',
+                title: 'Petualangan Roni',
+                files: [
+                  { item_id: 'vv-ep1', file_name: 'roni-ep1.mp4', size_bytes: 1048576 },
+                  { item_id: 'vv-ep2', file_name: 'roni-ep2.mp4', size_bytes: 2097152 },
+                ],
+              },
+            ],
+          };
+        }
+        return {
+          items: [
+            {
+              source_index: 0,
+              kind: 'resolved_direct',
+              title: 'roni-arc-1.mp4',
+              files: [
+                {
+                  item_id: 'vv-single',
+                  source_url: src,
+                  file_name: 'roni-arc-1.mp4',
+                  size_bytes: 8388608,
+                  direct_url: 'https://cdn.virtuavixen.com/hls/arc1/master.m3u8',
+                  headers: { Referer: 'https://virtuavixen.com/' },
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (path.endsWith('/aria2/links/enqueue')) {
+        const body = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        enqueuePayloads.push(body);
+        return { items: [{ status: 'queued', file_name: 'roni-arc-1.mp4' }] };
+      }
+      return { items: [] };
+    });
+
+    const onQueued = vi.fn();
+    render(QuickDownloadWizard);
+    quickDownload.open({ onQueued });
+
+    // Dropdown includes VirtuaVixen (HLS / Model) option; cookie input is hidden initially
+    const providerSelect = (await screen.findByLabelText('Pilih provider manual')) as HTMLSelectElement;
+    const vvOption = Array.from(providerSelect.options).find((o) => o.value === 'virtuavixen');
+    expect(vvOption?.textContent).toBe('VirtuaVixen (HLS / Model)');
+    expect(screen.queryByLabelText('Cookie VirtuaVixen (opsional)')).toBeNull();
+
+    // 1. Single video URL shows optional cookie input, trims & forwards optional_cookie on preview & enqueue
+    await fireEvent.input(screen.getByLabelText('URL sumber unduhan cepat'), {
+      target: { value: 'https://virtuavixen.com/roni-adventure-hospital-arc-1-demo/' },
+    });
+    const cookieInput = (await screen.findByLabelText('Cookie VirtuaVixen (opsional)')) as HTMLInputElement;
+    expect(cookieInput.type).toBe('password');
+    expect(cookieInput.getAttribute('autocomplete')).toBe('off');
+    await fireEvent.input(cookieInput, { target: { value: '  wordpress_logged_in_xyz=secret  ' } });
+
+    await fireEvent.click(screen.getByRole('button', { name: /Periksa & Pilih/ }));
+
+    // Single resolved_direct video skips straight to Step 2 Destination
+    await screen.findByLabelText('Worker tujuan unduhan');
+    expect(screen.getByText('roni-arc-1.mp4')).toBeTruthy();
+    expect(previewPayloads[0]).toEqual({
+      sources: ['https://virtuavixen.com/roni-adventure-hospital-arc-1-demo/'],
+      optional_cookie: 'wordpress_logged_in_xyz=secret',
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh/ }));
+    await waitFor(() =>
+      expect(onQueued).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: 'virtuavixen', count: 1 })
+      )
+    );
+    expect(enqueuePayloads[0]).toEqual(
+      expect.objectContaining({
+        sources: ['https://virtuavixen.com/roni-adventure-hospital-arc-1-demo/'],
+        optional_cookie: 'wordpress_logged_in_xyz=secret',
+      })
+    );
+
+    // 2. Multi-file model page stays on Step 1 file selector (cookie reset on fresh open, omitted when empty)
+    quickDownload.open({
+      url: 'https://virtuavixen.com/model/petualangan-roni/',
+      autoInspect: true,
+    });
+    expect(await screen.findByText('roni-ep1.mp4')).toBeTruthy();
+    expect(screen.getByText('roni-ep2.mp4')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Lanjut/ })).toBeTruthy();
+    expect(screen.queryByLabelText('Worker tujuan unduhan')).toBeNull();
+    expect(previewPayloads[1]).toEqual({
+      sources: ['https://virtuavixen.com/model/petualangan-roni/'],
+    });
+  });
 });

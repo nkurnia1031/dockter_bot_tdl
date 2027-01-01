@@ -2002,5 +2002,220 @@ class VidoyFolderAria2LinksTests(unittest.TestCase):
         self.assertEqual(row_solo["item_id"], "vidSolo")
 
 
+class VirtuaVixenAria2LinksTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.rpc = FakeRpc()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _build_resolver(self):
+        from tme3bot.worker.virtuavixen_hls import VirtuaVixenResolver
+
+        master = (
+            "https://virtuavixen.com/wp-content/plugins/fv-player-pro/stream-loader.php"
+            "?stream_loader=11077&expire=999999&signature=topsecret"
+        )
+        data_item = (
+            '{"sources":[{"src":"'
+            + master
+            + '","type":"application/x-mpegurl"}],"id":"11077","splash":"https://virtuavixen.b-cdn.net/s.jpg"}'
+        ).replace('"', "&quot;")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/model/petualangan-roni/":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=UTF-8"},
+                    text=(
+                        "<html><body><h1>Petualangan Roni</h1>"
+                        '<article class="vve-card">'
+                        '<a class="vve-card__link" href="https://virtuavixen.com/roni-1/" aria-label="Roni 1">'
+                        '<img class="vve-card__img" data-src="https://virtuavixen.b-cdn.net/1.jpg"></a>'
+                        "</article>"
+                        '<article class="vve-card">'
+                        '<a class="vve-card__link" href="https://virtuavixen.com/roni-2/" aria-label="Roni 2">'
+                        '<img class="vve-card__img" data-src="https://virtuavixen.b-cdn.net/2.jpg"></a>'
+                        "</article></body></html>"
+                    ),
+                )
+            if path in {"/roni-1/", "/roni-2/", "/roni-solo/"}:
+                title = path.strip("/").replace("-", " ").title()
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html; charset=UTF-8"},
+                    text=(
+                        f"<html><body><h1>{title}</h1>"
+                        f'<div data-item="{data_item}"></div>'
+                        "<div><h1>Are you 18 or older?</h1></div></body></html>"
+                    ),
+                )
+            raise AssertionError(f"Unexpected request: {request.url}")
+
+        return VirtuaVixenResolver(
+            client_factory=lambda **kw: httpx.Client(transport=httpx.MockTransport(handler), **kw)
+        )
+
+    def test_model_preview_selective_enqueue_single_lifecycle_and_no_sqlite_secrets(self):
+        class FakeVvRunner:
+            def __init__(self):
+                self.enqueued: list[dict] = []
+                self.cancelled: list[tuple[str, bool]] = []
+                self.managed: set[str] = set()
+
+            def is_managed(self, gid: str) -> bool:
+                return gid in self.managed
+
+            def enqueue(self, *, gid, source_url, destination, proxy_url=None, optional_cookie=""):
+                self.enqueued.append({
+                    "gid": gid,
+                    "source_url": source_url,
+                    "destination": Path(destination),
+                    "proxy_url": proxy_url,
+                    "optional_cookie": optional_cookie,
+                })
+                self.managed.add(gid)
+                return True
+
+            def cancel(self, gid: str, *, paused: bool = False) -> bool:
+                self.cancelled.append((gid, paused))
+                self.managed.discard(gid)
+                return True
+
+            def close(self) -> None:
+                pass
+
+        runner = FakeVvRunner()
+        tor_state = {"ready": True}
+        links = Aria2BunkrLinks(
+            workspace_root=self.workspace,
+            state_root=self.root / "database",
+            rpc=self.rpc,
+            resolver=FakeResolver(),
+            virtuavixen_resolver=self._build_resolver(),
+            virtuavixen_hls_runner=runner,
+            tor_ready=lambda: tor_state["ready"],
+            tor_proxy_url=lambda: "http://aria2:test-proxy-token@tts-1:8118",
+            clock=lambda: 1000.0,
+        )
+        try:
+            # 1. Model preview
+            prev = links.preview({
+                "sources": ["https://virtuavixen.com/model/petualangan-roni/"],
+                "optional_cookie": "vv_cookie=super_secret_cookie",
+            })
+            item = prev["items"][0]
+            self.assertEqual(item["kind"], "album")
+            self.assertEqual(item["title"], "Petualangan Roni")
+            self.assertEqual([f["item_id"] for f in item["files"]], ["roni-1", "roni-2"])
+
+            # 2. Empty selection -> NO_ITEMS_SELECTED
+            skipped = links.enqueue({
+                "sources": ["https://virtuavixen.com/model/petualangan-roni/"],
+                "selections": {"0": []},
+                "directory": str(self.workspace),
+                "route": "non",
+            })
+            self.assertEqual(
+                skipped["items"],
+                [{"source_index": 0, "status": "skipped", "reason_code": "NO_ITEMS_SELECTED"}],
+            )
+
+            # 3. Selective multi-file enqueue into album subdir
+            enq_album = links.enqueue({
+                "sources": ["https://virtuavixen.com/model/petualangan-roni/"],
+                "selections": {"0": ["roni-2"]},
+                "directory": str(self.workspace),
+                "route": "non",
+                "optional_cookie": "vv_cookie=super_secret_cookie",
+            })
+            self.assertEqual(len(enq_album["items"]), 1)
+            gid_album = enq_album["items"][0]["gid"]
+            self.assertTrue(gid_album.startswith("vv-"))
+            self.assertEqual(enq_album["items"][0]["status"], "waiting")
+            row_album = links.store.get(gid_album)
+            self.assertEqual(row_album["kind"], "virtuavixen")
+            self.assertEqual(row_album["source_url"], "https://virtuavixen.com/roni-2/")
+            self.assertEqual(Path(row_album["destination"]).parent.name, "Petualangan Roni")
+            self.assertEqual(runner.enqueued[-1]["optional_cookie"], "vv_cookie=super_secret_cookie")
+
+            # 4. Single video enqueue + Tor unavailable check
+            tor_state["ready"] = False
+            enq_tor_fail = links.enqueue({
+                "sources": ["https://virtuavixen.com/roni-solo/"],
+                "selections": {"0": ["roni-solo"]},
+                "directory": str(self.workspace),
+                "route": "tor",
+            })
+            self.assertEqual(enq_tor_fail["items"][0]["reason_code"], "ARIA2_TOR_UNAVAILABLE")
+
+            tor_state["ready"] = True
+            enq_solo = links.enqueue({
+                "sources": ["https://virtuavixen.com/roni-solo/"],
+                "selections": {"0": ["roni-solo"]},
+                "directory": str(self.workspace),
+                "route": "non",
+            })
+            gid_solo = enq_solo["items"][0]["gid"]
+            self.assertTrue(gid_solo.startswith("vv-"))
+
+            # 5. Live progress + list_tasks without Aria2 RPC
+            links._on_virtuavixen_update(gid_solo, {"status": "active", "completed_length": 4096, "total_length": 8192})
+            listed = links.list_tasks()["items"]
+            solo_task = next(t for t in listed if t["gid"] == gid_solo)
+            self.assertEqual(solo_task["status"], "active")
+            self.assertEqual(solo_task["completed_bytes"], 4096)
+            self.assertEqual(solo_task["total_bytes"], 8192)
+            self.assertFalse(solo_task["route_change_allowed"])
+            self.assertFalse(solo_task["retryable"])
+
+            # 6. Pause -> set_route -> resume
+            paused = links.pause(gid_solo)
+            self.assertEqual(paused["status"], "paused")
+            solo_paused = next(t for t in links.list_tasks()["items"] if t["gid"] == gid_solo)
+            self.assertTrue(solo_paused["route_change_allowed"])
+
+            routed = links.set_route(gid_solo, "tor")
+            self.assertEqual(routed["route"], "tor")
+
+            resumed = links.resume(gid_solo)
+            self.assertEqual(resumed["status"], "waiting")
+            self.assertEqual(runner.enqueued[-1]["proxy_url"], "http://aria2:test-proxy-token@tts-1:8118")
+
+            # 7. Cancel -> retry -> remove
+            cancelled = links.cancel(gid_solo)
+            self.assertEqual(cancelled["status"], "removed")
+            solo_cancelled = next(t for t in links.list_tasks()["items"] if t["gid"] == gid_solo)
+            self.assertTrue(solo_cancelled["retryable"])
+
+            retried = links.retry(gid_solo)
+            new_gid = retried["gid"]
+            self.assertNotEqual(new_gid, gid_solo)
+            self.assertTrue(new_gid.startswith("vv-"))
+            self.assertIsNone(links.store.get(gid_solo))
+
+            links.cancel(new_gid)
+            removed = links.remove(new_gid)
+            self.assertTrue(removed["removed"])
+            self.assertIsNone(links.store.get(new_gid))
+
+            # 8. tick() must not call Aria2 RPC for virtuavixen tasks
+            links.tick()
+            self.assertEqual(self.rpc.calls, [])
+
+            # 9. SQLite must NEVER persist cookies or signed stream-loader.php URLs
+            db_bytes = (self.root / "database" / "aria2-link-tasks.sqlite3").read_bytes()
+            self.assertNotIn(b"super_secret_cookie", db_bytes)
+            self.assertNotIn(b"stream-loader.php", db_bytes)
+            self.assertNotIn(b"topsecret", db_bytes)
+        finally:
+            links.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -115,6 +115,7 @@
   let urlInputEl = $state<HTMLTextAreaElement | null>(null);
   let manualProvider = $state<QuickDownloadProvider>('auto');
   let activeProvider = $state<ResolvedProvider | null>(null);
+  let virtuaVixenCookie = $state('');
 
   // Multi-link batch mode state
   let batchMode = $state(false);
@@ -186,6 +187,12 @@
         ? detectedProvider
         : manualProvider
   );
+  const showVirtuaVixenCookie = $derived(
+    manualProvider === 'virtuavixen' ||
+      effectiveProvider === 'virtuavixen' ||
+      activeProvider === 'virtuavixen' ||
+      (isMultiUrlInput && batchProviderSummary.some((s) => s.provider === 'virtuavixen'))
+  );
 
   // Flattened Aria2 preview files (for Direct / Bunkr)
   const flatAriaFiles = $derived.by(() => {
@@ -232,7 +239,8 @@
       (provider !== 'direct' &&
         provider !== 'vidoy' &&
         provider !== 'slicedrive' &&
-        provider !== 'ucdrive') ||
+        provider !== 'ucdrive' &&
+        provider !== 'virtuavixen') ||
       items.length !== 1
     ) {
       return false;
@@ -250,7 +258,8 @@
     (activeProvider === 'direct' ||
       activeProvider === 'vidoy' ||
       activeProvider === 'slicedrive' ||
-      activeProvider === 'ucdrive') &&
+      activeProvider === 'ucdrive' ||
+      activeProvider === 'virtuavixen') &&
       flatAriaFiles.length === 1
   );
   const isResolvedSingleDirect = $derived(
@@ -365,6 +374,7 @@
     urlInput = url;
     manualProvider = provider;
     activeProvider = null;
+    virtuaVixenCookie = '';
     batchMode = false;
     batchReadyItems = [];
     batchFolderItems = [];
@@ -564,6 +574,13 @@
               if (manualProvider !== 'auto' && isAria2Provider(manualProvider)) {
                 previewBody.resolver = manualProvider;
               }
+              const hasVirtuaVixen =
+                manualProvider === 'virtuavixen' ||
+                ariaEntries.some((entry) => entry.provider === 'virtuavixen');
+              const optionalCookie = hasVirtuaVixen ? virtuaVixenCookie.trim() : '';
+              if (optionalCookie) {
+                previewBody.optional_cookie = optionalCookie;
+              }
               const res = await api<{ items?: AriaPreviewItem[] }>(
                 `/workers/${encodeURIComponent(previewWorker)}/aria2/links/preview`,
                 {
@@ -722,6 +739,10 @@
       const previewBody: Record<string, unknown> = { sources: [cleanUrl] };
       if (manualProvider !== 'auto') {
         previewBody.resolver = provider;
+      }
+      const optionalCookie = provider === 'virtuavixen' ? virtuaVixenCookie.trim() : '';
+      if (optionalCookie) {
+        previewBody.optional_cookie = optionalCookie;
       }
       const res = await api<{ items?: AriaPreviewItem[] }>(
         `/workers/${encodeURIComponent(previewWorker)}/aria2/links/preview`,
@@ -893,10 +914,14 @@
 
       if (ariaSelected.length > 0) {
         try {
+          const hasVirtuaVixen =
+            manualProvider === 'virtuavixen' ||
+            ariaSelected.some((item) => item.provider === 'virtuavixen');
           const payload = buildAriaBatchEnqueuePayload(ariaSelected, {
             directory: workspaceTarget.path,
             route: ariaRoute,
             manualProvider,
+            optionalCookie: hasVirtuaVixen ? virtuaVixenCookie.trim() : '',
           });
           const res = await api<{
             items?: { source_index?: number; status?: string; reason_code?: string; file_name?: string }[];
@@ -1072,6 +1097,10 @@
         };
         if (manualProvider !== 'auto') {
           enqueueBody.resolver = activeProvider;
+        }
+        const optionalCookie = activeProvider === 'virtuavixen' ? virtuaVixenCookie.trim() : '';
+        if (optionalCookie) {
+          enqueueBody.optional_cookie = optionalCookie;
         }
         if (Object.keys(resolvedItems).length > 0) {
           enqueueBody.resolved_items = resolvedItems;
@@ -1305,6 +1334,7 @@
                 <option value="vidoy">Vidoy / Embed Video (Resolver)</option>
                 <option value="slicedrive">SliceDrive (Resolver)</option>
                 <option value="ucdrive">UC Drive (Resolver)</option>
+                <option value="virtuavixen">VirtuaVixen (HLS / Model)</option>
                 <option value="bunkr">Bunkr (Aria2 Links)</option>
                 <option value="direct">Direct URL (Aria2 Links)</option>
                 <option value="pikpak">PikPak Share</option>
@@ -1314,6 +1344,23 @@
               </select>
             </label>
           </div>
+
+          {#if showVirtuaVixenCookie}
+            <label class="block space-y-1">
+              <span class="font-bold">Cookie VirtuaVixen (opsional)</span>
+              <input
+                type="password"
+                autocomplete="off"
+                class="field w-full font-mono text-xs"
+                placeholder="wordpress_logged_in_...=...; ..."
+                aria-label="Cookie VirtuaVixen (opsional)"
+                bind:value={virtuaVixenCookie}
+              />
+              <span class="muted block text-[10px]">
+                Opsional: diperlukan jika IP worker terkena guard login/datacenter (tidak disimpan permanen).
+              </span>
+            </label>
+          {/if}
 
           {#if !isMultiUrlInput && effectiveProvider === 'getlink'}
             <p class="rounded-xl border border-amber-300 bg-amber-50 p-3 text-amber-900 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200">

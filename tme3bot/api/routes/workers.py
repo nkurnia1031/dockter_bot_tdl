@@ -3217,7 +3217,12 @@ def register_workers(app, context, *, current_actor):
     @app.post("/api/v1/workers/{name}/aria2/links/preview")
     def aria2_links_preview(name: str, body: dict, actor=Depends(current_actor)):
         del actor
-        if not isinstance(body, dict) or "sources" not in body or not set(body).issubset({"sources", "resolver"}):
+        if (
+            not isinstance(body, dict)
+            or "sources" not in body
+            or not set(body).issubset({"sources", "resolver", "optional_cookie"})
+            or ("optional_cookie" in body and not isinstance(body.get("optional_cookie"), str))
+        ):
             raise DomainError("ARIA2_LINK_REQUEST_INVALID", "Daftar URL tidak valid.", status_code=422)
         try:
             if len(json.dumps(body, separators=(",", ":")).encode("utf-8")) > 256 * 1024:
@@ -3304,7 +3309,7 @@ def register_workers(app, context, *, current_actor):
     @app.post("/api/v1/workers/{name}/aria2/links/tasks/{gid}/{action}")
     def aria2_link_task_control(name: str, gid: str, action: str, body: dict | None = None, actor=Depends(current_actor)):
         del actor
-        if not re.fullmatch(r"[0-9a-fA-F]{16}", str(gid or "")):
+        if not re.fullmatch(r"(?:[0-9a-fA-F]{16}|vv-[0-9a-fA-F]{12})", str(gid or "")):
             raise DomainError("ARIA2_TASK_ID_INVALID", "ID task Aria2 tidak valid.", status_code=422)
         if action not in {"pause", "route", "resume", "cancel", "remove", "retry"}:
             raise DomainError("ARIA2_TASK_ACTION_INVALID", "Aksi task Aria2 tidak dikenal.", status_code=404)

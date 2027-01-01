@@ -4,6 +4,7 @@ export type QuickDownloadProvider =
   | 'vidoy'
   | 'slicedrive'
   | 'ucdrive'
+  | 'virtuavixen'
   | 'bunkr'
   | 'pikpak'
   | 'terabox'
@@ -57,6 +58,22 @@ const UCDRIVE_HOSTS = new Set([
   'www.drive.ucweb.com',
   'drive.uc.cn',
   'fast.uc.cn',
+]);
+const VIRTUAVIXEN_HOSTS = new Set(['virtuavixen.com', 'www.virtuavixen.com']);
+const VIRTUAVIXEN_EXCLUDED_SEGMENTS = new Set([
+  'wp-admin',
+  'wp-json',
+  'wp-content',
+  'wp-includes',
+  'wp-login.php',
+  'feed',
+  'ai-porn-studio',
+  'submit-video',
+  'page',
+  'tag',
+  'category',
+  'author',
+  'search',
 ]);
 const YANDEX_HOST_RE =
   /^(?:yadi\.sk|disk\.(?:360\.)?yandex\.(?:az|by|co(?:m(?:\.(?:am|ge|tr))?|\.il)|ee|fr|k[gz]|l[tv]|md|t[jm]|u[az]|ru))$/i;
@@ -117,6 +134,27 @@ export function detectQuickDownloadProvider(rawUrl: string): ResolvedProvider | 
       return 'ucdrive';
     }
   }
+  if (VIRTUAVIXEN_HOSTS.has(host)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length > 0) {
+      const first = segments[0].toLowerCase();
+      if (!VIRTUAVIXEN_EXCLUDED_SEGMENTS.has(first)) {
+        if (first === 'model') {
+          const isModelRoot = segments.length === 2 && Boolean(segments[1]);
+          const isModelPage =
+            segments.length === 4 &&
+            Boolean(segments[1]) &&
+            segments[2].toLowerCase() === 'page' &&
+            /^[1-9]\d*$/.test(segments[3]);
+          if (isModelRoot || isModelPage) {
+            return 'virtuavixen';
+          }
+        } else if (segments.length === 1) {
+          return 'virtuavixen';
+        }
+      }
+    }
+  }
   return 'direct';
 }
 
@@ -130,6 +168,8 @@ export function providerDisplayLabel(provider: ResolvedProvider): string {
       return 'SliceDrive (Resolver)';
     case 'ucdrive':
       return 'UC Drive (Resolver)';
+    case 'virtuavixen':
+      return 'VirtuaVixen';
     case 'bunkr':
       return 'Bunkr (Aria2 Links)';
     case 'pikpak':
