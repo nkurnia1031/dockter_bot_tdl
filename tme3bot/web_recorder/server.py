@@ -9,6 +9,7 @@ import socket
 import threading
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,6 +19,7 @@ from urllib.parse import urlsplit
 from tme3bot.web_recorder.engine import (
     DEFAULT_PROXY_BYPASS,
     record_web_video,
+    warmup_standby_browser,
     redact_url_for_log,
     redact_urls_in_text,
     resolve_output_dir,
@@ -56,7 +58,11 @@ class WebRecorderJobStore:
         self.workspace_root = Path(workspace_root).resolve()
         self.brave_path = brave_path
         self.tor_socks_url = tor_socks_url
-        self._sem = threading.Semaphore(max(1, int(max_concurrent)))
+        self._max_concurrent = max(1, int(max_concurrent))
+        self._executor = ThreadPoolExecutor(
+            max_workers=self._max_concurrent,
+            thread_name_prefix="web-recorder-worker",
+        )
         self._runner = runner
         self._lock = threading.Lock()
         self._jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -132,23 +138,19 @@ class WebRecorderJobStore:
             snapshot = dict(job)
 
         bypass = DEFAULT_PROXY_BYPASS if proxy_bypass is None else str(proxy_bypass)
-        thread = threading.Thread(
-            target=self._run_job,
-            kwargs={
-                "job_id": job_id,
-                "url": clean_url,
-                "output_dir": output_dir,
-                "filename": filename,
-                "cookies": cookies,
-                "use_tor": bool(use_tor),
-                "proxy_bypass": bypass,
-                "stall_timeout_sec": clean_stall_timeout,
-                "max_duration_sec": clean_max_duration,
-                "cancel_event": cancel_ev,
-            },
-            daemon=True,
+        self._executor.submit(
+            self._run_job,
+            job_id=job_id,
+            url=clean_url,
+            output_dir=output_dir,
+            filename=filename,
+            cookies=cookies,
+            use_tor=bool(use_tor),
+            proxy_bypass=bypass,
+            stall_timeout_sec=clean_stall_timeout,
+            max_duration_sec=clean_max_duration,
+            cancel_event=cancel_ev,
         )
-        thread.start()
         return snapshot
 
     def _update(self, job_id: str, fields: dict[str, Any]) -> None:
@@ -173,36 +175,35 @@ class WebRecorderJobStore:
         max_duration_sec: int,
         cancel_event: threading.Event,
     ) -> None:
-        with self._sem:
-            if cancel_event.is_set():
-                self._update(job_id, {"state": "cancelled", "stopped_by": "cancelled", "message": "Dibatalkan."})
-                return
-            try:
-                self._runner(
-                    url=url,
-                    output_dir=output_dir,
-                    filename_override=filename,
-                    cookies_raw=cookies,
-                    use_tor=use_tor,
-                    tor_socks_url=self.tor_socks_url,
-                    proxy_bypass=proxy_bypass,
-                    brave_path=self.brave_path,
-                    stall_timeout_sec=stall_timeout_sec,
-                    max_duration_sec=max_duration_sec,
-                    cancel_event=cancel_event,
-                    on_progress=lambda fields: self._update(job_id, fields),
-                )
-            except Exception as exc:
-                state = "cancelled" if cancel_event.is_set() else "failed"
-                self._update(
-                    job_id,
-                    {
-                        "state": state,
-                        "stopped_by": "cancelled" if state == "cancelled" else "error",
-                        "error": "" if state == "cancelled" else redact_urls_in_text(str(exc))[:400],
-                        "message": "Dibatalkan." if state == "cancelled" else "Rekaman gagal.",
-                    },
-                )
+        if cancel_event.is_set():
+            self._update(job_id, {"state": "cancelled", "stopped_by": "cancelled", "message": "Dibatalkan."})
+            return
+        try:
+            self._runner(
+                url=url,
+                output_dir=output_dir,
+                filename_override=filename,
+                cookies_raw=cookies,
+                use_tor=use_tor,
+                tor_socks_url=self.tor_socks_url,
+                proxy_bypass=proxy_bypass,
+                brave_path=self.brave_path,
+                stall_timeout_sec=stall_timeout_sec,
+                max_duration_sec=max_duration_sec,
+                cancel_event=cancel_event,
+                on_progress=lambda fields: self._update(job_id, fields),
+            )
+        except Exception as exc:
+            state = "cancelled" if cancel_event.is_set() else "failed"
+            self._update(
+                job_id,
+                {
+                    "state": state,
+                    "stopped_by": "cancelled" if state == "cancelled" else "error",
+                    "error": "" if state == "cancelled" else redact_urls_in_text(str(exc))[:400],
+                    "message": "Dibatalkan." if state == "cancelled" else "Rekaman gagal.",
+                },
+            )
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -426,7 +427,9 @@ def create_server(
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    srv = ThreadingHTTPServer((host, port), Handler)
+    srv.job_store = job_store  # type: ignore[attr-defined]
+    return srv
 
 
 def main() -> None:
@@ -434,6 +437,14 @@ def main() -> None:
     port = int(os.getenv("WEB_RECORDER_PORT", "8092"))
     token = os.getenv("WEB_RECORDER_TOKEN", "")
     server = create_server(host=host, port=port, auth_token=token)
+    job_store = getattr(server, "job_store", None)
+    if job_store is not None and job_store._runner is record_web_video:
+        job_store._executor.submit(
+            warmup_standby_browser,
+            brave_path=job_store.brave_path,
+            use_tor=True,
+            tor_socks_url=job_store.tor_socks_url,
+        )
     print(f"web-recorder listening on {host}:{port}", flush=True)
     server.serve_forever()
 

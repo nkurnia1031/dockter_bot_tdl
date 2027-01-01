@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -18,7 +19,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 DEFAULT_PROXY_BYPASS = "*.b-cdn.net;*.digitaloceanspaces.com;fonts.googleapis.com;fonts.gstatic.com"
 DEFAULT_USER_AGENT = (
@@ -253,6 +254,437 @@ def probe_media_duration(file_path: Path) -> float:
         return 0.0
 
 
+_STANDBY_TLS = threading.local()
+_HLS_CONCURRENCY = 8
+
+
+def _standby_enabled() -> bool:
+    return os.getenv("WEB_RECORDER_STANDBY_BROWSER", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _get_standby_browser(brave_path: str, launch_args: list[str]):
+    """Return a persistent thread-local Brave Browser matching launch_args."""
+    from playwright.sync_api import sync_playwright
+
+    key = (brave_path, tuple(launch_args))
+    pw = getattr(_STANDBY_TLS, "pw", None)
+    if pw is None:
+        pw = sync_playwright().start()
+        _STANDBY_TLS.pw = pw
+
+    cur_browser = getattr(_STANDBY_TLS, "browser", None)
+    cur_key = getattr(_STANDBY_TLS, "browser_key", None)
+    if cur_browser is not None:
+        try:
+            if cur_key == key and cur_browser.is_connected():
+                return cur_browser
+        except Exception:
+            pass
+        try:
+            cur_browser.close()
+        except Exception:
+            pass
+        _STANDBY_TLS.browser = None
+        _STANDBY_TLS.browser_key = None
+
+    browser = pw.chromium.launch(
+        executable_path=brave_path,
+        headless=True,
+        ignore_default_args=["--mute-audio"],
+        args=launch_args,
+    )
+    _STANDBY_TLS.browser = browser
+    _STANDBY_TLS.browser_key = key
+    return browser
+
+
+def warmup_standby_browser(
+    *,
+    brave_path: str = "/usr/bin/brave-browser",
+    use_tor: bool = True,
+    tor_socks_url: str = "socks5://127.0.0.1:9050",
+    proxy_bypass: str = DEFAULT_PROXY_BYPASS,
+) -> bool:
+    """Pre-launch headless Brave in standby on the current worker thread."""
+    if not _standby_enabled():
+        return False
+    launch_args = [
+        "--no-sandbox",
+        "--autoplay-policy=no-user-gesture-required",
+        "--disable-blink-features=AutomationControlled",
+    ]
+    if use_tor and tor_socks_url:
+        launch_args.append(f"--proxy-server={tor_socks_url}")
+        if proxy_bypass:
+            launch_args.append(f"--proxy-bypass-list={proxy_bypass}")
+    _get_standby_browser(brave_path, launch_args)
+    return True
+
+
+def close_standby_browser() -> None:
+    """Close any standby Brave browser on the current worker thread."""
+    browser = getattr(_STANDBY_TLS, "browser", None)
+    if browser is not None:
+        try:
+            browser.close()
+        except Exception:
+            pass
+    _STANDBY_TLS.browser = None
+    _STANDBY_TLS.browser_key = None
+    pw = getattr(_STANDBY_TLS, "pw", None)
+    if pw is not None:
+        try:
+            pw.stop()
+        except Exception:
+            pass
+    _STANDBY_TLS.pw = None
+
+
+def is_hls_master_playlist(text: str) -> bool:
+    return "#EXTM3U" in text and "#EXT-X-STREAM-INF" in text
+
+
+def is_hls_media_playlist(text: str) -> bool:
+    return "#EXTM3U" in text and "#EXTINF:" in text
+
+
+def pick_best_hls_variant(master_text: str, master_url: str) -> str | None:
+    """Pick highest-resolution / highest-bandwidth variant URL from an HLS master playlist."""
+    lines = [ln.strip() for ln in master_text.splitlines() if ln.strip()]
+    best_score = (-1, -1)
+    best_url: str | None = None
+    for idx, line in enumerate(lines):
+        if not line.startswith("#EXT-X-STREAM-INF"):
+            continue
+        bw_match = re.search(r"BANDWIDTH=(\d+)", line)
+        res_match = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
+        bw = int(bw_match.group(1)) if bw_match else 0
+        pixels = int(res_match.group(1)) * int(res_match.group(2)) if res_match else 0
+        for nxt in lines[idx + 1 :]:
+            if nxt.startswith("#"):
+                continue
+            score = (pixels, bw)
+            if score > best_score:
+                best_score = score
+                best_url = urljoin(master_url, nxt)
+            break
+    return best_url
+
+
+def parse_hls_media_playlist(text: str, base_url: str) -> dict[str, Any]:
+    """Parse VOD HLS media playlist into segments, keys, init maps, and duration."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    segments: list[str] = []
+    key_urls: list[str] = []
+    map_urls: list[str] = []
+    total_duration = 0.0
+    unsupported_drm = False
+
+    for line in lines:
+        if line.startswith("#EXT-X-KEY:"):
+            method_m = re.search(r"METHOD=([^,\s]+)", line)
+            method = method_m.group(1).upper() if method_m else ""
+            if method and method not in ("NONE", "AES-128"):
+                unsupported_drm = True
+            uri_m = re.search(r'URI="([^"]+)"', line)
+            if uri_m and method == "AES-128":
+                full = urljoin(base_url, uri_m.group(1))
+                if full not in key_urls:
+                    key_urls.append(full)
+        elif line.startswith("#EXT-X-MAP:"):
+            uri_m = re.search(r'URI="([^"]+)"', line)
+            if uri_m:
+                full = urljoin(base_url, uri_m.group(1))
+                if full not in map_urls:
+                    map_urls.append(full)
+        elif line.startswith("#EXTINF:"):
+            dur_m = re.match(r"#EXTINF:([0-9.]+)", line)
+            if dur_m:
+                try:
+                    total_duration += float(dur_m.group(1))
+                except ValueError:
+                    pass
+        elif not line.startswith("#"):
+            segments.append(urljoin(base_url, line))
+
+    return {
+        "segments": segments,
+        "key_urls": key_urls,
+        "map_urls": map_urls,
+        "total_duration": round(total_duration, 2),
+        "has_endlist": "#EXT-X-ENDLIST" in text,
+        "unsupported_drm": unsupported_drm,
+    }
+
+
+def rewrite_hls_playlist_local(
+    text: str,
+    base_url: str,
+    key_map: dict[str, str],
+    map_map: dict[str, str],
+    seg_names: list[str],
+) -> str:
+    """Rewrite remote segment, key, and init-map URIs to local filenames."""
+    out_lines: list[str] = []
+    seg_idx = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-KEY:"):
+            uri_m = re.search(r'URI="([^"]+)"', line)
+            if uri_m:
+                full = urljoin(base_url, uri_m.group(1))
+                local_name = key_map.get(full)
+                if local_name:
+                    line = re.sub(r'URI="[^"]+"', f'URI="{local_name}"', line, count=1)
+            out_lines.append(line)
+        elif line.startswith("#EXT-X-MAP:"):
+            uri_m = re.search(r'URI="([^"]+)"', line)
+            if uri_m:
+                full = urljoin(base_url, uri_m.group(1))
+                local_name = map_map.get(full)
+                if local_name:
+                    line = re.sub(r'URI="[^"]+"', f'URI="{local_name}"', line, count=1)
+            out_lines.append(line)
+        elif line.startswith("#"):
+            out_lines.append(line)
+        else:
+            if seg_idx < len(seg_names):
+                out_lines.append(seg_names[seg_idx])
+                seg_idx += 1
+    if "#EXT-X-ENDLIST" not in text:
+        out_lines.append("#EXT-X-ENDLIST")
+    return "\n".join(out_lines) + "\n"
+
+
+def remux_hls_to_mp4(local_m3u8: Path, mp4_path: Path) -> None:
+    """Losslessly remux local HLS playlist (including AES-128 encrypted segments) to MP4."""
+    mp4_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = mp4_path.with_suffix(".tmp.mp4")
+    base_cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "warning",
+        "-allowed_extensions",
+        "ALL",
+        "-protocol_whitelist",
+        "file,crypto,data",
+        "-i",
+        str(local_m3u8),
+        "-c",
+        "copy",
+    ]
+    cmd = base_cmd + ["-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(tmp_out)]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
+    if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size < 1024:
+        if tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
+        cmd2 = base_cmd + ["-movflags", "+faststart", str(tmp_out)]
+        res2 = subprocess.run(cmd2, capture_output=True, text=True, timeout=300, check=False)
+        if res2.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size < 1024:
+            if tmp_out.exists():
+                tmp_out.unlink(missing_ok=True)
+            raise RuntimeError("Remux HLS ffmpeg gagal memproses segmen.")
+    os.replace(tmp_out, mp4_path)
+    try:
+        os.chmod(mp4_path, 0o666)
+    except OSError:
+        pass
+
+
+_JS_FETCH_B64 = """async (u) => {
+  const r = await fetch(u);
+  if (!r.ok) return { ok: false, status: r.status };
+  const buf = await r.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 32768) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  }
+  return { ok: true, status: r.status, b64: btoa(bin), bytes: bytes.length };
+}"""
+
+
+def _try_tier2_hls_download(
+    *,
+    page: Any,
+    captured_m3u8: list[tuple[str, str]],
+    captured_keys: dict[str, bytes],
+    hls_dir: Path,
+    width: int,
+    height: int,
+    video_duration: float,
+    is_cancelled: Callable[[], bool],
+    emit: Callable[..., None],
+) -> tuple[Path, float, int] | None:
+    """Attempt Tier-2 in-browser parallel HLS fetch. Returns (local_m3u8, duration, bytes) or None."""
+    media_url = ""
+    media_text = ""
+
+    for u, body in reversed(captured_m3u8):
+        if is_hls_media_playlist(body):
+            media_url, media_text = u, body
+            break
+
+    if not media_text:
+        for u, body in reversed(captured_m3u8):
+            if is_hls_master_playlist(body):
+                variant_url = pick_best_hls_variant(body, u)
+                if not variant_url:
+                    continue
+                try:
+                    res = page.evaluate(
+                        """async (u) => {
+                          const r = await fetch(u);
+                          if (!r.ok) return { ok: false };
+                          return { ok: true, text: await r.text() };
+                        }""",
+                        variant_url,
+                    )
+                    if res and res.get("ok") and is_hls_media_playlist(res.get("text", "")):
+                        media_url = variant_url
+                        media_text = res["text"]
+                        break
+                except Exception:
+                    continue
+
+    if not media_text:
+        return None
+
+    parsed = parse_hls_media_playlist(media_text, media_url)
+    segments: list[str] = parsed["segments"]
+    if parsed["unsupported_drm"] or len(segments) < 2:
+        return None
+
+    try:
+        page.evaluate(
+            """() => {
+              const v = document.querySelector('video');
+              if (v) {
+                try { v.pause(); } catch (e) {}
+                try { v.removeAttribute('src'); v.load(); } catch (e) {}
+              }
+            }"""
+        )
+    except Exception:
+        pass
+
+    hls_dir.mkdir(parents=True, exist_ok=True)
+    total_dur = float(parsed["total_duration"] or video_duration or 0.0)
+    emit(
+        state="recording",
+        width=width,
+        height=height,
+        duration=round(total_dur, 1),
+        percent=0.0,
+        message=f"Tier-2 HLS: mengunduh {len(segments)} segmen paralel...",
+    )
+
+    key_map: dict[str, str] = {}
+    for idx, key_url in enumerate(parsed["key_urls"]):
+        if is_cancelled():
+            raise RuntimeError("Dibatalkan oleh pengguna.")
+        raw_key = captured_keys.get(key_url)
+        if not raw_key:
+            res = page.evaluate(_JS_FETCH_B64, key_url)
+            if not res or not res.get("ok"):
+                return None
+            raw_key = base64.b64decode(res["b64"])
+        key_name = f"key_{idx}.bin"
+        (hls_dir / key_name).write_bytes(raw_key)
+        key_map[key_url] = key_name
+
+    map_map: dict[str, str] = {}
+    for idx, map_url in enumerate(parsed["map_urls"]):
+        if is_cancelled():
+            raise RuntimeError("Dibatalkan oleh pengguna.")
+        res = page.evaluate(_JS_FETCH_B64, map_url)
+        if not res or not res.get("ok"):
+            return None
+        map_name = f"init_{idx}.mp4"
+        (hls_dir / map_name).write_bytes(base64.b64decode(res["b64"]))
+        map_map[map_url] = map_name
+
+    seg_names: list[str] = []
+    for idx, seg_url in enumerate(segments):
+        ext = ".m4s" if ".m4s" in urlsplit(seg_url).path.lower() else ".ts"
+        seg_names.append(f"seg_{idx:05d}{ext}")
+
+    total_bytes = [0]
+
+    def write_hls_seg(seg_idx: int, b64_data: str) -> int:
+        raw = base64.b64decode(b64_data)
+        (hls_dir / seg_names[seg_idx]).write_bytes(raw)
+        total_bytes[0] += len(raw)
+        return len(raw)
+
+    page.expose_function("__writeHlsSeg", write_hls_seg)
+
+    total_segs = len(segments)
+    done_segs = 0
+    for start in range(0, total_segs, _HLS_CONCURRENCY):
+        if is_cancelled():
+            raise RuntimeError("Dibatalkan oleh pengguna.")
+        batch = [(i, segments[i]) for i in range(start, min(start + _HLS_CONCURRENCY, total_segs))]
+        ok_batch = page.evaluate(
+            """async (items) => {
+              const fetchOne = async ([idx, url]) => {
+                for (let attempt = 0; attempt < 3; attempt++) {
+                  try {
+                    const r = await fetch(url);
+                    if (!r.ok) {
+                      if (attempt < 2) { await new Promise(res => setTimeout(res, 400 * (attempt + 1))); continue; }
+                      return { idx, ok: false, status: r.status };
+                    }
+                    const buf = await r.arrayBuffer();
+                    const bytes = new Uint8Array(buf);
+                    let bin = '';
+                    for (let i = 0; i < bytes.length; i += 32768) {
+                      bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+                    }
+                    await window.__writeHlsSeg(idx, btoa(bin));
+                    return { idx, ok: true };
+                  } catch (e) {
+                    if (attempt >= 2) return { idx, ok: false, err: String(e) };
+                    await new Promise(res => setTimeout(res, 400 * (attempt + 1)));
+                  }
+                }
+                return { idx, ok: false };
+              };
+              const results = await Promise.all(items.map(fetchOne));
+              return results.every(r => r.ok);
+            }""",
+            batch,
+        )
+        if not ok_batch:
+            return None
+        done_segs += len(batch)
+        pct = round(min(99.0, (done_segs / total_segs) * 100.0), 1)
+        cur_time = round(total_dur * (done_segs / total_segs), 1) if total_dur > 0 else 0.0
+        emit(
+            state="recording",
+            current_time=cur_time,
+            duration=round(total_dur, 1),
+            percent=pct,
+            size_bytes=total_bytes[0],
+            message=f"Tier-2 HLS: {done_segs}/{total_segs} segmen ({total_bytes[0] / 1048576:.1f} MB)...",
+        )
+
+    local_m3u8 = hls_dir / "local.m3u8"
+    local_m3u8.write_text(
+        rewrite_hls_playlist_local(media_text, media_url, key_map, map_map, seg_names),
+        encoding="utf-8",
+    )
+    return local_m3u8, total_dur, total_bytes[0]
+
+
 def record_web_video(
     *,
     url: str,
@@ -296,6 +728,7 @@ def record_web_video(
     tmp_fd, tmp_webm_str = tempfile.mkstemp(prefix="webrec-", suffix=".webm")
     os.close(tmp_fd)
     tmp_webm = Path(tmp_webm_str)
+    hls_dir = Path(tempfile.mkdtemp(prefix="webrec-hls-"))
 
     bytes_written = [0]
     title = ""
@@ -303,107 +736,160 @@ def record_web_video(
     height = 0
     video_duration = 0.0
     stopped_by = "ended"
+    tier2_m3u8: Path | None = None
+    captured_m3u8: list[tuple[str, str]] = []
+    captured_keys: dict[str, bytes] = {}
+    use_standby = _standby_enabled()
 
     try:
         emit(state="opening", message="Membuka halaman di headless Brave...")
         with open(tmp_webm, "wb") as f_out:
-            with sync_playwright() as p:
-                browser = p.chromium.launch(
-                    executable_path=brave_path,
-                    headless=True,
-                    ignore_default_args=["--mute-audio"],
-                    args=launch_args,
-                )
-                try:
-                    ctx = browser.new_context(
-                        viewport={"width": 1280, "height": 720},
-                        user_agent=DEFAULT_USER_AGENT,
+            pw_ctx = None
+            browser = None
+            ctx = None
+            try:
+                if use_standby:
+                    browser = _get_standby_browser(brave_path, launch_args)
+                else:
+                    pw_ctx = sync_playwright().start()
+                    browser = pw_ctx.chromium.launch(
+                        executable_path=brave_path,
+                        headless=True,
+                        ignore_default_args=["--mute-audio"],
+                        args=launch_args,
                     )
-                    if cookies:
-                        ctx.add_cookies(cookies)
-                    page = ctx.new_page()
 
-                    def write_chunk(b64_data: str) -> None:
-                        raw = base64.b64decode(b64_data)
-                        f_out.write(raw)
-                        bytes_written[0] += len(raw)
+                ctx = browser.new_context(
+                    viewport={"width": 1280, "height": 720},
+                    user_agent=DEFAULT_USER_AGENT,
+                )
+                if cookies:
+                    ctx.add_cookies(cookies)
+                page = ctx.new_page()
 
-                    page.expose_function("__writeChunk", write_chunk)
-                    page.goto(clean_url, wait_until="load", timeout=40000)
-                    page.mouse.move(100, 100)
-                    time.sleep(1.5)
+                def on_response(resp) -> None:
+                    try:
+                        if resp.status != 200:
+                            return
+                        u = resp.url
+                        ct = (resp.headers.get("content-type") or "").lower()
+                        low = u.lower()
+                        if ".m3u8" in low or "mpegurl" in ct:
+                            body = resp.text()
+                            if "#EXTM3U" in body:
+                                captured_m3u8.append((u, body))
+                        elif "octet-stream" in ct or ".key" in low:
+                            cl = int(resp.headers.get("content-length") or 0)
+                            if 0 < cl <= 64 or ".key" in low:
+                                raw = resp.body()
+                                if 8 <= len(raw) <= 64:
+                                    captured_keys[u] = raw
+                    except Exception:
+                        pass
 
-                    if is_cancelled():
-                        raise RuntimeError("Dibatalkan oleh pengguna.")
+                page.on("response", on_response)
 
-                    # Dismiss common age-gate modal if present
-                    if page.locator("#sag-modal").is_visible():
-                        page.evaluate(
-                            """() => {
-                              const els = [...document.querySelectorAll('#sag-modal button, #sag-modal a')];
-                              const ok = els.find(e => /enter|yes|18|confirm|agree|masuk/i.test(e.innerText)) || els[0];
-                              if (ok) ok.click();
-                            }"""
-                        )
-                        time.sleep(1.5)
+                def write_chunk(b64_data: str) -> None:
+                    raw = base64.b64decode(b64_data)
+                    f_out.write(raw)
+                    bytes_written[0] += len(raw)
 
-                    meta = page.evaluate(
+                page.expose_function("__writeChunk", write_chunk)
+                page.goto(clean_url, wait_until="load", timeout=40000)
+                page.mouse.move(100, 100)
+                time.sleep(1.5)
+
+                if is_cancelled():
+                    raise RuntimeError("Dibatalkan oleh pengguna.")
+
+                # Dismiss common age-gate modal if present
+                if page.locator("#sag-modal").is_visible():
+                    page.evaluate(
                         """() => {
-                          const og = document.querySelector('meta[property="og:title"]')?.content || '';
-                          const h1 = document.querySelector('h1')?.innerText?.trim() || '';
-                          return { title: og || h1 || document.title || '' };
+                          const els = [...document.querySelectorAll('#sag-modal button, #sag-modal a')];
+                          const ok = els.find(e => /enter|yes|18|confirm|agree|masuk/i.test(e.innerText)) || els[0];
+                          if (ok) ok.click();
                         }"""
                     )
-                    title = str(meta.get("title") or "").strip()
-                    emit(state="starting_player", title=title, message="Menjalankan player video...")
+                    time.sleep(1.5)
 
-                    player_loc = page.locator(".freedomplayer, .flowplayer, .vve-player, video").first
-                    box = None
-                    if player_loc.count() > 0:
-                        player_loc.scroll_into_view_if_needed()
-                        box = player_loc.bounding_box()
+                meta = page.evaluate(
+                    """() => {
+                      const og = document.querySelector('meta[property="og:title"]')?.content || '';
+                      const h1 = document.querySelector('h1')?.innerText?.trim() || '';
+                      return { title: og || h1 || document.title || '' };
+                    }"""
+                )
+                title = str(meta.get("title") or "").strip()
+                emit(state="starting_player", title=title, message="Menjalankan player video...")
 
-                    # Wait until video actually plays
-                    start_deadline = time.time() + start_timeout_sec
-                    attempt = 0
-                    started = False
-                    while time.time() < start_deadline:
-                        if is_cancelled():
-                            raise RuntimeError("Dibatalkan oleh pengguna.")
-                        st = page.evaluate(
-                            """() => {
-                              const v = document.querySelector('video');
-                              if (!v) return { has: false };
-                              v.muted = false;
-                              v.volume = 1.0;
-                              if (v.paused) v.play().catch(() => {});
-                              return {
-                                has: true,
-                                ct: Number.isFinite(v.currentTime) ? v.currentTime : 0,
-                                dur: Number.isFinite(v.duration) ? v.duration : 0,
-                                w: v.videoWidth || 0,
-                                h: v.videoHeight || 0,
-                                rs: v.readyState || 0
-                              };
-                            }"""
-                        )
-                        if not st.get("has") and box and attempt in (0, 2, 5, 8, 12):
-                            page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-                        if st.get("has") and st.get("ct", 0) > 0.3 and st.get("w", 0) > 0:
-                            width = int(st["w"])
-                            height = int(st["h"])
-                            video_duration = float(st.get("dur") or 0.0)
-                            started = True
-                            break
-                        attempt += 1
-                        time.sleep(1.0)
+                player_loc = page.locator(".freedomplayer, .flowplayer, .vve-player, video").first
+                box = None
+                if player_loc.count() > 0:
+                    player_loc.scroll_into_view_if_needed()
+                    box = player_loc.bounding_box()
 
-                    if not started:
-                        raise RuntimeError(
-                            f"Video tidak mulai berjalan dalam {start_timeout_sec} detik "
-                            f"(cek akses/cookie untuk {redact_url_for_log(clean_url)})."
-                        )
+                # Wait until video actually plays
+                start_deadline = time.time() + start_timeout_sec
+                attempt = 0
+                started = False
+                while time.time() < start_deadline:
+                    if is_cancelled():
+                        raise RuntimeError("Dibatalkan oleh pengguna.")
+                    st = page.evaluate(
+                        """() => {
+                          const v = document.querySelector('video');
+                          if (!v) return { has: false };
+                          v.muted = false;
+                          v.volume = 1.0;
+                          if (v.paused) v.play().catch(() => {});
+                          return {
+                            has: true,
+                            ct: Number.isFinite(v.currentTime) ? v.currentTime : 0,
+                            dur: Number.isFinite(v.duration) ? v.duration : 0,
+                            w: v.videoWidth || 0,
+                            h: v.videoHeight || 0,
+                            rs: v.readyState || 0
+                          };
+                        }"""
+                    )
+                    if not st.get("has") and box and attempt in (0, 2, 5, 8, 12):
+                        page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                    if st.get("has") and st.get("ct", 0) > 0.3 and st.get("w", 0) > 0:
+                        width = int(st["w"])
+                        height = int(st["h"])
+                        video_duration = float(st.get("dur") or 0.0)
+                        started = True
+                        break
+                    attempt += 1
+                    time.sleep(1.0)
 
+                if not started:
+                    raise RuntimeError(
+                        f"Video tidak mulai berjalan dalam {start_timeout_sec} detik "
+                        f"(cek akses/cookie untuk {redact_url_for_log(clean_url)})."
+                    )
+
+                # Try Tier-2 in-browser parallel HLS download before falling back to captureStream
+                if captured_m3u8:
+                    tier2_res = _try_tier2_hls_download(
+                        page=page,
+                        captured_m3u8=captured_m3u8,
+                        captured_keys=captured_keys,
+                        hls_dir=hls_dir,
+                        width=width,
+                        height=height,
+                        video_duration=video_duration,
+                        is_cancelled=is_cancelled,
+                        emit=emit,
+                    )
+                    if tier2_res is not None:
+                        tier2_m3u8, tier2_dur, tier2_bytes = tier2_res
+                        video_duration = tier2_dur or video_duration
+                        bytes_written[0] = tier2_bytes
+                        stopped_by = "hls_tier2"
+
+                if tier2_m3u8 is None:
                     # Seek to 0 and wait for playback to resume cleanly before starting MediaRecorder
                     page.evaluate(
                         """() => {
@@ -541,19 +1027,39 @@ def record_web_video(
                         }"""
                     )
                     time.sleep(1.5)
-                finally:
-                    browser.close()
+            finally:
+                if ctx is not None:
+                    try:
+                        ctx.close()
+                    except Exception:
+                        pass
+                if not use_standby:
+                    if browser is not None:
+                        try:
+                            browser.close()
+                        except Exception:
+                            pass
+                    if pw_ctx is not None:
+                        try:
+                            pw_ctx.stop()
+                        except Exception:
+                            pass
 
         if stopped_by == "cancelled":
             raise RuntimeError("Dibatalkan oleh pengguna.")
-        if not tmp_webm.is_file() or tmp_webm.stat().st_size < 1024:
-            raise RuntimeError("Hasil capture kosong (0 bytes).")
 
-        emit(state="remuxing", message="Meremux hasil capture ke MP4...")
         prefix = sanitize_filename(filename_override or title or "web-recording")
         ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         out_mp4 = output_dir / f"{prefix}-{ts}.mp4"
-        remux_webm_to_mp4(tmp_webm, out_mp4)
+
+        if tier2_m3u8 is not None and tier2_m3u8.is_file():
+            emit(state="remuxing", message="Meremux segmen HLS ke MP4 (lossless)...")
+            remux_hls_to_mp4(tier2_m3u8, out_mp4)
+        else:
+            if not tmp_webm.is_file() or tmp_webm.stat().st_size < 1024:
+                raise RuntimeError("Hasil capture kosong (0 bytes).")
+            emit(state="remuxing", message="Meremux hasil capture ke MP4...")
+            remux_webm_to_mp4(tmp_webm, out_mp4)
         final_dur = probe_media_duration(out_mp4)
         final_size = out_mp4.stat().st_size
 
@@ -581,3 +1087,4 @@ def record_web_video(
         return result
     finally:
         tmp_webm.unlink(missing_ok=True)
+        shutil.rmtree(hls_dir, ignore_errors=True)

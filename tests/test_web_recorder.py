@@ -70,6 +70,62 @@ class WebRecorderEngineHelpersTest(unittest.TestCase):
         self.assertEqual(json_cookies[0]["domain"], ".example.com")
 
 
+    def test_hls_playlist_parsing_and_local_rewrite(self) -> None:
+        from tme3bot.web_recorder.engine import (
+            is_hls_master_playlist,
+            is_hls_media_playlist,
+            parse_hls_media_playlist,
+            pick_best_hls_variant,
+            rewrite_hls_playlist_local,
+        )
+
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n"
+            "360p/index.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n"
+            "720p/index.m3u8\n"
+        )
+        self.assertTrue(is_hls_master_playlist(master))
+        self.assertFalse(is_hls_media_playlist(master))
+        self.assertEqual(
+            pick_best_hls_variant(master, "https://cdn.example/video/master.m3u8"),
+            "https://cdn.example/video/720p/index.m3u8",
+        )
+
+        media = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            '#EXT-X-KEY:METHOD=AES-128,URI="https://site.example/key?t=1"\n'
+            "#EXTINF:4.0,\n"
+            "https://cdn.example/seg-0.ts?tok=a\n"
+            "#EXTINF:4.5,\n"
+            "seg-1.ts?tok=b\n"
+            "#EXT-X-ENDLIST\n"
+        )
+        self.assertTrue(is_hls_media_playlist(media))
+        parsed = parse_hls_media_playlist(media, "https://cdn.example/hls/index.m3u8")
+        self.assertFalse(parsed["unsupported_drm"])
+        self.assertEqual(parsed["total_duration"], 8.5)
+        self.assertEqual(parsed["key_urls"], ["https://site.example/key?t=1"])
+        self.assertEqual(
+            parsed["segments"],
+            ["https://cdn.example/seg-0.ts?tok=a", "https://cdn.example/hls/seg-1.ts?tok=b"],
+        )
+
+        rewritten = rewrite_hls_playlist_local(
+            media,
+            "https://cdn.example/hls/index.m3u8",
+            {"https://site.example/key?t=1": "key_0.bin"},
+            {},
+            ["seg_00000.ts", "seg_00001.ts"],
+        )
+        self.assertIn('URI="key_0.bin"', rewritten)
+        self.assertIn("seg_00000.ts", rewritten)
+        self.assertIn("seg_00001.ts", rewritten)
+        self.assertNotIn("https://cdn.example", rewritten)
+
+
 class WebRecorderServerAndGatewayTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
