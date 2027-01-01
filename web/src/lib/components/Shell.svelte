@@ -17,7 +17,7 @@
   import {
     Activity, Boxes, ChevronLeft, ChevronRight, Code2, FileDown,
     HardDrive, KeyRound, LayoutDashboard, LogOut, Menu, Moon,
-    Cloud, Monitor, Plus, RefreshCw, Server, Settings, Sun, UserRoundPlus, Users, X
+    Cloud, Monitor, Plus, RefreshCw, Server, Settings, Sun, UserRoundPlus, Users, Video, X
   } from '@lucide/svelte';
 
   let { children } = $props();
@@ -37,7 +37,8 @@
       { href: '/pikpak/', label: 'PikPak', icon: Cloud }
     ] },
     { label: 'Pemrosesan', links: [
-      { href: '/decrypt/', label: 'Dekripsi', icon: KeyRound }
+      { href: '/decrypt/', label: 'Dekripsi', icon: KeyRound },
+      { href: '/web-recorder/', label: 'Web Recorder', icon: Video }
     ] },
     { label: 'Sistem', links: [
       { href: '/profiles/', label: 'Profil / Vault', icon: UserRoundPlus },

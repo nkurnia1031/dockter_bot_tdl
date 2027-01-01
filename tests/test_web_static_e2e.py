@@ -27,6 +27,7 @@ ROUTE_TITLES = {
     "/quick-mode/": "Quick Mode",
     "/tts/": "TTS",
     "/decrypt/": "Dekripsi",
+    "/web-recorder/": "Web Recorder",
     "/utility/": "Utility",
     "/backups/": "Backup",
     "/profiles/": "Profil / Vault",

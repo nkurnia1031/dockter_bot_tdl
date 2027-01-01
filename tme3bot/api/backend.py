@@ -76,6 +76,7 @@ from tme3bot.api.schemas import (
     WorkerUpdateRequest,
 )
 from tme3bot.api.routes.devices import register_device_routes
+from tme3bot.api.routes.web_recorder import register_web_recorder_routes
 from tme3bot.domain.models import Actor, DomainError, Job, JobEvent, JobStatus
 from tme3bot.domain.worker_contract import CAP_SHARED_EXPORT_CURSOR, require_worker_contract
 from tme3bot.chat_refs import normalize_tdl_chat_ref
@@ -1405,6 +1406,10 @@ def create_backend_app(context: BackendContext) -> FastAPI:
         current_actor=current_actor,
         set_session=_set_session,
         browser_actor_dict=browser_actor_dict,
+    )
+    register_web_recorder_routes(
+        app,
+        current_actor=current_actor,
     )
     from tme3bot.api.routes.operations import register_operations
     from tme3bot.api.routes.profile_local_delete import (

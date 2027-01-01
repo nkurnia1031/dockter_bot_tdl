@@ -1,0 +1,26 @@
+services:
+  web-recorder:
+    image: ${WEB_RECORDER_IMAGE_NAME:-tme3bot-web-recorder}:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: docker/web-recorder/Dockerfile
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - NET_RAW
+    expose: ["8092"]
+    environment:
+      WEB_RECORDER_HOST: 0.0.0.0
+      WEB_RECORDER_PORT: "8092"
+      WEB_RECORDER_TOKEN: ${WEB_RECORDER_TOKEN:-}
+      WEB_RECORDER_MAX_CONCURRENT: ${WEB_RECORDER_MAX_CONCURRENT:-1}
+      UTILITY_WORKSPACE_ROOT: ${UTILITY_WORKSPACE_ROOT:-/workspace}
+    volumes:
+      - ${UTILITY_WORKSPACE_HOST:-/www/wwwroot/downloads}:${UTILITY_WORKSPACE_ROOT:-/workspace}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/healthz', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 25s
