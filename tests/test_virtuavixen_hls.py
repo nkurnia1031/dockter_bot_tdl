@@ -278,7 +278,7 @@ class VirtuaVixenResolverTests(unittest.TestCase):
                         "https://vv-video.b-cdn.net/seg1.ts?sig=1\n"
                     ),
                 )
-            if url_str == key_url:
+            if url_str.startswith(key_url):
                 return httpx.Response(200, content=b"0123456789abcdef")
             raise AssertionError(f"Unexpected URL: {url_str}")
 
@@ -332,7 +332,7 @@ class VirtuaVixenResolverTests(unittest.TestCase):
                     200,
                     text=f'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="{key_url}"\nhttps://vv-video.b-cdn.net/1.ts\n',
                 )
-            if url_str == key_url:
+            if url_str.startswith(key_url):
                 return httpx.Response(403, headers={"x-vv-guard": "dc"}, text="login required")
             raise AssertionError(f"Unexpected URL: {url_str}")
 
@@ -346,6 +346,47 @@ class VirtuaVixenResolverTests(unittest.TestCase):
         self.assertIn("login required", msg)
         self.assertIn("Cookie", msg)
         self.assertIn("Tor", msg)
+
+    def test_resolve_stream_rejects_decoy_key_and_uses_cache_buster(self):
+        seen_urls: list[str] = []
+        decoy_bytes = bytes(b ^ 0xFF for b in b"/frontend/Roni-H")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_urls.append(str(request.url))
+            url = str(request.url)
+            if url.endswith("/roni-decoy/"):
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/html"},
+                    text=(
+                        '<html><head><title>Roni Decoy - VirtuaVixen</title></head><body>'
+                        '<div class="flowplayer" data-item=\'{"sources":[{"src":"https://virtuavixen.com/wp-content/plugins/fv-player-pro/stream-loader.php?stream_loader=1&sig=a"}]}\'></div>'
+                        "</body></html>"
+                    ),
+                )
+            if "stream-loader.php" in url:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/x-mpegURL"},
+                    text=(
+                        "#EXTM3U\n"
+                        '#EXT-X-KEY:METHOD=AES-128,URI="https://virtuavixen.com/?stream_optim=%2Ffrontend%2FRoni-Hospital-1-vv%2Findex"\n'
+                        "#EXTINF:4.0,\n"
+                        "https://vv-video.b-cdn.net/seg-0.ts\n"
+                    ),
+                )
+            if "stream_optim=" in url:
+                return httpx.Response(200, content=decoy_bytes)
+            return httpx.Response(404)
+
+        resolver = VirtuaVixenResolver(
+            client_factory=lambda **kw: httpx.Client(transport=httpx.MockTransport(handler), **kw)
+        )
+        with self.assertRaises(VirtuaVixenError) as ctx:
+            resolver.resolve_stream("https://virtuavixen.com/roni-decoy/", cookie="vv_sg=1")
+        self.assertIn("kunci dekripsi palsu", str(ctx.exception).lower())
+        key_req = next(u for u in seen_urls if "stream_optim=" in u)
+        self.assertIn("&_=", key_req)
 
 
 class VirtuaVixenFfmpegAndRunnerTests(unittest.TestCase):
@@ -366,6 +407,22 @@ class VirtuaVixenFfmpegAndRunnerTests(unittest.TestCase):
         self.assertIn("Referer: https://virtuavixen.com/\r\n", headers_arg)
         self.assertIn("Cookie: vv_session=abc123\r\n", headers_arg)
         self.assertEqual(cmd[-1], "/workspace/.video.part.mp4")
+        self.assertIn("-f", cmd)
+        self.assertEqual(cmd[cmd.index("-f") + 1], "mp4")
+
+        local_cmd = build_virtuavixen_hls_ffmpeg_command(
+            hls_url="https://virtuavixen.com/wp-content/plugins/fv-player-pro/stream-loader.php?stream_loader=1&sig=abc",
+            output_part_path=Path("/workspace/.video.part.mp4"),
+            local_m3u8_path=Path("/tmp/vv-hls-1/index.m3u8"),
+        )
+        self.assertEqual(
+            local_cmd[local_cmd.index("-protocol_whitelist") + 1],
+            "file,https,tls,tcp,crypto,http",
+        )
+        self.assertIn("-allowed_extensions", local_cmd)
+        self.assertEqual(local_cmd[local_cmd.index("-allowed_extensions") + 1], "ALL")
+        self.assertNotIn("-headers", local_cmd)
+        self.assertEqual(local_cmd[local_cmd.index("-i") + 1], "/tmp/vv-hls-1/index.m3u8")
 
         for bad_url in (
             "https://evil.example/stream.m3u8",
@@ -462,6 +519,60 @@ class VirtuaVixenFfmpegAndRunnerTests(unittest.TestCase):
                 self.assertTrue(cancel_done.wait(timeout=3.0))
                 self.assertFalse(dest3.exists())
                 self.assertFalse((workspace / ".job3.part.mp4").exists())
+            finally:
+                runner.close()
+
+    def test_runner_writes_local_key_and_rewritten_playlist_when_key_bytes_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            captured: dict[str, object] = {}
+            done_event = threading.Event()
+
+            class LocalKeyResolver:
+                def resolve_stream(self, source_url: str, *, cookie: str = "", proxy_url=None):
+                    return {
+                        "stream_url": "https://virtuavixen.com/wp-content/plugins/fv-player-pro/stream-loader.php?stream_loader=1&pl=1",
+                        "file_name": "local.mp4",
+                        "referer": "https://virtuavixen.com/",
+                        "cookie": cookie,
+                        "media_text": (
+                            "#EXTM3U\n"
+                            '#EXT-X-KEY:METHOD=AES-128,URI="https://virtuavixen.com/?stream_optim=%2Ffrontend%2Fdemo"\n'
+                            "#EXTINF:4.0,\n"
+                            "https://vv-video.b-cdn.net/seg-0.ts\n"
+                        ),
+                        "key_bytes": b"0123456789abcdef",
+                    }
+
+            def fake_ffmpeg(cmd: list[str], cancel_event: threading.Event, progress_cb) -> int:
+                m3u8_path = Path(cmd[cmd.index("-i") + 1])
+                captured["cmd"] = cmd
+                captured["m3u8_text"] = m3u8_path.read_text(encoding="utf-8")
+                captured["key_bytes"] = (m3u8_path.parent / "hls.key").read_bytes()
+                Path(cmd[-1]).write_bytes(b"mp4-local-key-ok")
+                return 0
+
+            def on_update(gid: str, fields: dict) -> None:
+                if fields.get("status") == "complete":
+                    done_event.set()
+
+            runner = VirtuaVixenHlsRunner(
+                resolver=LocalKeyResolver(),
+                on_update=on_update,
+                ffmpeg_runner=fake_ffmpeg,
+                workspace_root=workspace,
+            )
+            try:
+                dest = workspace / "local.mp4"
+                self.assertTrue(
+                    runner.enqueue(gid="vv-000000000099", source_url="https://virtuavixen.com/v/", destination=dest)
+                )
+                self.assertTrue(done_event.wait(timeout=5.0))
+                self.assertEqual(captured["key_bytes"], b"0123456789abcdef")
+                self.assertIn("hls.key", str(captured["m3u8_text"]))
+                self.assertNotIn("stream_optim", str(captured["m3u8_text"]))
+                self.assertIn("file,https,tls,tcp,crypto,http", captured["cmd"])
+                self.assertTrue(dest.exists())
             finally:
                 runner.close()
 

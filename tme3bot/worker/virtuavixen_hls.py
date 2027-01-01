@@ -11,12 +11,13 @@ import queue
 import re
 import select
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit, urlunsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -61,6 +62,50 @@ _KEY_DENIED_MESSAGE = (
     "VirtuaVixen menolak akses kunci video (HTTP 403 / login required). "
     "Masukkan Cookie akun VirtuaVixen atau gunakan rute Tor."
 )
+_KEY_DECOY_MESSAGE = (
+    "VirtuaVixen mengembalikan kunci dekripsi palsu (anti-bot / rate-limit sesi, login required). "
+    "Refresh login VirtuaVixen di browser lalu perbarui Cookie atau coba rute Tor."
+)
+
+
+def _append_cache_buster(url: str) -> str:
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}_={int(time.time())}"
+
+
+def _is_decoy_key(key_url: str, key_bytes: bytes) -> bool:
+    if len(key_bytes) != 16:
+        return False
+    params = parse_qs(urlsplit(key_url).query)
+    raw_optim = (params.get("stream_optim") or [""])[0]
+    if not raw_optim:
+        return False
+    decoded = raw_optim.encode("utf-8", errors="ignore")[:16]
+    if len(decoded) < 16:
+        return False
+    expected_decoy = bytes(b ^ 0xFF for b in decoded)
+    return key_bytes == expected_decoy
+
+
+def _rewrite_playlist_for_local_key(media_text: str, base_url: str, key_path: Path) -> str:
+    """Rewrite #EXT-X-KEY URI to local key_path and absolutize any relative segment URIs."""
+    lines: list[str] = []
+    for raw_line in media_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            lines.append(raw_line)
+        elif stripped.startswith("#EXT-X-KEY:"):
+            lines.append(
+                _EXT_X_KEY_URI_RE.sub(
+                    lambda m: m.group(0).replace(m.group(1), str(key_path)),
+                    raw_line,
+                )
+            )
+        elif stripped.startswith("#"):
+            lines.append(raw_line)
+        else:
+            lines.append(urljoin(base_url, stripped))
+    return "\n".join(lines) + "\n"
 
 
 class VirtuaVixenError(ValueError):
@@ -484,10 +529,11 @@ class VirtuaVixenResolver:
         *,
         cookie: str = "",
         referer: str = _DEFAULT_REFERER,
-    ) -> None:
+    ) -> bytes:
+        bust_url = _append_cache_buster(key_url)
         _final_url, status_code, headers, body = self._request_with_redirects(
             client,
-            key_url,
+            bust_url,
             cookie=cookie,
             referer=referer,
             allow_system_paths=True,
@@ -499,6 +545,11 @@ class VirtuaVixenResolver:
             raise VirtuaVixenError(_KEY_DENIED_MESSAGE)
         if status_code >= 400:
             raise VirtuaVixenError(f"Kunci stream VirtuaVixen gagal diakses (HTTP {status_code}).")
+        if len(body) != 16:
+            raise VirtuaVixenError("Kunci dekripsi HLS VirtuaVixen tidak valid.")
+        if _is_decoy_key(key_url, body):
+            raise VirtuaVixenError(_KEY_DECOY_MESSAGE)
+        return body
 
     def preview(
         self,
@@ -739,8 +790,9 @@ class VirtuaVixenResolver:
                 if key_url not in seen_key_urls:
                     seen_key_urls.add(key_url)
                     validated_key_urls.append(key_url)
+            verified_key_bytes: bytes | None = None
             if validated_key_urls:
-                self._probe_key_uri(
+                verified_key_bytes = self._probe_key_uri(
                     client,
                     validated_key_urls[0],
                     cookie=effective_cookie,
@@ -752,6 +804,8 @@ class VirtuaVixenResolver:
             "file_name": file_name,
             "referer": _DEFAULT_REFERER,
             "cookie": effective_cookie,
+            "media_text": media_text if len(validated_key_urls) == 1 else "",
+            "key_bytes": verified_key_bytes if len(validated_key_urls) == 1 else None,
         }
 
 
@@ -762,9 +816,12 @@ def build_virtuavixen_hls_ffmpeg_command(
     proxy_url: str | None = None,
     cookie: str = "",
     referer: str = _DEFAULT_REFERER,
+    local_m3u8_path: Path | None = None,
 ) -> list[str]:
     """Build ffmpeg remux command for VirtuaVixen HLS streams with strict URL allowlist."""
-    clean_url = _validate_virtuavixen_url(hls_url, allow_system_paths=True)
+    use_local = local_m3u8_path is not None
+    clean_url = str(local_m3u8_path) if use_local else _validate_virtuavixen_url(hls_url, allow_system_paths=True)
+    whitelist = "file,https,tls,tcp,crypto,http" if use_local else "https,tls,tcp,crypto,http"
     cmd: list[str] = [
         "ffmpeg",
         "-y",
@@ -775,22 +832,24 @@ def build_virtuavixen_hls_ffmpeg_command(
         "-progress",
         "pipe:1",
         "-protocol_whitelist",
-        "https,tls,tcp,crypto,http",
-        "-rw_timeout",
-        "30000000",
+        whitelist,
     ]
+    if use_local:
+        cmd.extend(["-allowed_extensions", "ALL"])
+    cmd.extend(["-rw_timeout", "30000000"])
     clean_proxy = _strip_crlf(proxy_url or "")
     if clean_proxy:
         cmd.extend(["-http_proxy", clean_proxy])
-    header_lines: list[str] = []
-    clean_referer = _strip_crlf(referer or _DEFAULT_REFERER)
-    clean_cookie = _strip_crlf(cookie or "")
-    if clean_referer:
-        header_lines.append(f"Referer: {clean_referer}")
-    if clean_cookie:
-        header_lines.append(f"Cookie: {clean_cookie}")
-    if header_lines:
-        cmd.extend(["-headers", "\r\n".join(header_lines) + "\r\n"])
+    if not use_local:
+        header_lines: list[str] = []
+        clean_referer = _strip_crlf(referer or _DEFAULT_REFERER)
+        clean_cookie = _strip_crlf(cookie or "")
+        if clean_referer:
+            header_lines.append(f"Referer: {clean_referer}")
+        if clean_cookie:
+            header_lines.append(f"Cookie: {clean_cookie}")
+        if header_lines:
+            cmd.extend(["-headers", "\r\n".join(header_lines) + "\r\n"])
     cmd.extend(
         [
             "-i",
@@ -801,6 +860,8 @@ def build_virtuavixen_hls_ffmpeg_command(
             "aac_adtstoasc",
             "-movflags",
             "+faststart",
+            "-f",
+            "mp4",
             str(output_part_path),
         ]
     )
@@ -1131,13 +1192,6 @@ class VirtuaVixenHlsRunner:
                 },
             )
             return
-        cmd = build_virtuavixen_hls_ffmpeg_command(
-            hls_url=str(stream["stream_url"]),
-            output_part_path=part_path,
-            proxy_url=job.proxy_url,
-            cookie=str(stream.get("cookie") or ""),
-            referer=str(stream.get("referer") or _DEFAULT_REFERER),
-        )
         last_emit = 0.0
 
         def _on_progress(total_bytes: int) -> None:
@@ -1153,8 +1207,49 @@ class VirtuaVixenHlsRunner:
                     },
                 )
 
+        media_text = stream.get("media_text")
+        key_bytes = stream.get("key_bytes")
+        use_local_playlist = (
+            isinstance(media_text, str)
+            and "#EXTM3U" in media_text
+            and isinstance(key_bytes, (bytes, bytearray))
+            and len(key_bytes) == 16
+        )
+
         try:
-            rc = self._ffmpeg_runner(cmd, self._active_cancel, _on_progress)
+            if use_local_playlist:
+                with tempfile.TemporaryDirectory(prefix="vv-hls-") as tmp_dir:
+                    key_path = Path(tmp_dir) / "hls.key"
+                    m3u8_path = Path(tmp_dir) / "index.m3u8"
+                    key_path.write_bytes(bytes(key_bytes))
+                    try:
+                        os.chmod(key_path, 0o600)
+                    except OSError:
+                        pass
+                    rewritten = _rewrite_playlist_for_local_key(
+                        media_text,
+                        str(stream["stream_url"]),
+                        key_path,
+                    )
+                    m3u8_path.write_text(rewritten, encoding="utf-8")
+                    cmd = build_virtuavixen_hls_ffmpeg_command(
+                        hls_url=str(stream["stream_url"]),
+                        output_part_path=part_path,
+                        proxy_url=job.proxy_url,
+                        cookie="",
+                        referer=str(stream.get("referer") or _DEFAULT_REFERER),
+                        local_m3u8_path=m3u8_path,
+                    )
+                    rc = self._ffmpeg_runner(cmd, self._active_cancel, _on_progress)
+            else:
+                cmd = build_virtuavixen_hls_ffmpeg_command(
+                    hls_url=str(stream["stream_url"]),
+                    output_part_path=part_path,
+                    proxy_url=job.proxy_url,
+                    cookie=str(stream.get("cookie") or ""),
+                    referer=str(stream.get("referer") or _DEFAULT_REFERER),
+                )
+                rc = self._ffmpeg_runner(cmd, self._active_cancel, _on_progress)
         except Exception as exc:
             logger.warning("VirtuaVixen HLS ffmpeg failed for %s: %s", job.gid, type(exc).__name__)
             rc = 1
