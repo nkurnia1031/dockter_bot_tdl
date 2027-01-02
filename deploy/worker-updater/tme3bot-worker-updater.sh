@@ -5,7 +5,7 @@ set -euo pipefail
 # container writes <PROFILE_ROOT>/.worker-upgrade-request.json.
 # Strictly validates target_tag as a 12-char lowercase hex commit SHA.
 
-CONFIG_FILE="/etc/tme3bot-worker-updater.env"
+CONFIG_FILE="${TME3BOT_UPDATER_CONFIG:-/etc/tme3bot-worker-updater.env}"
 if [ ! -f "$CONFIG_FILE" ]; then
   echo "Missing $CONFIG_FILE" >&2
   exit 1
@@ -85,10 +85,34 @@ if [ -n "${COMPOSE_PROFILE:-}" ]; then
   PROFILE_ARGS=(--profile "${COMPOSE_PROFILE}")
 fi
 
+cleanup_old_images() {
+  local running_ids
+  running_ids="$(docker ps -q | xargs -r docker inspect --format '{{.Image}}' 2>/dev/null | sort -u || true)"
+  if [ -z "$running_ids" ]; then
+    return 0
+  fi
+  local ref img_id pattern
+  while read -r ref img_id; do
+    [ -n "${ref:-}" ] || continue
+    case "$ref" in
+      *:\<none\>) continue ;;
+    esac
+    if ! grep -Fxq "$img_id" <<< "$running_ids"; then
+      docker rmi "$ref" >/dev/null 2>&1 || true
+    fi
+  done < <(
+    for pattern in "${IMAGE_NAME}" 'ghcr.io/nkurnia1031/tme3bot-*'; do
+      docker images --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}' "$pattern" 2>/dev/null || true
+    done | sort -u
+  )
+  docker image prune -f >/dev/null 2>&1 || true
+}
+
 if WORKER_IMAGE_NAME="${IMAGE_NAME}" IMAGE_TAG="${TARGET_TAG}" docker compose "${ENV_ARGS[@]}" "${PROFILE_ARGS[@]}" -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" pull \
   && WORKER_IMAGE_NAME="${IMAGE_NAME}" IMAGE_TAG="${TARGET_TAG}" docker compose "${ENV_ARGS[@]}" "${PROFILE_ARGS[@]}" -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" up -d; then
   rm -f "$REQ_FILE"
   write_status "succeeded" "$TARGET_TAG" "Worker upgraded to ${TARGET_TAG}"
+  cleanup_old_images || true
 else
   rm -f "$REQ_FILE"
   write_status "failed" "$TARGET_TAG" "docker compose pull/up failed for ${TARGET_TAG}"
