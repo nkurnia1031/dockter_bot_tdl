@@ -35,6 +35,8 @@ export type SharedLinkStatusFilter = 'all' | 'failed' | 'active' | 'pending' | '
 
 export type SharedLinkNode = DriveEntry & {
   folderPath: string;
+  folderKey: string;
+  scanned: boolean;
   status: string;
   worker: string;
   error_message: string;
@@ -86,7 +88,7 @@ export function matchesStatusFilter(
   filter: SharedLinkStatusFilter
 ): boolean {
   if (filter === 'all') return true;
-  if (node.kind === 'drive#folder') {
+  if (node.kind === 'drive#folder' && node.counts.total > 0) {
     if (filter === 'failed') return node.counts.failed > 0;
     if (filter === 'active') return node.counts.active > 0;
     if (filter === 'pending') return node.counts.pending > 0;
@@ -109,6 +111,9 @@ export function buildSharedLinkFolderEntries(
   type FolderAcc = {
     name: string;
     folderPath: string;
+    folderKey: string;
+    scanned: boolean;
+    selfStatus: string;
     size: number;
     counts: SharedLinkStatusCounts;
     leafFileKeys: string[];
@@ -117,6 +122,25 @@ export function buildSharedLinkFolderEntries(
 
   const folders = new Map<string, FolderAcc>();
   const directFiles: SharedLinkNode[] = [];
+
+  function ensureFolder(folderName: string, nextPath: string, updatedAt: string): FolderAcc {
+    let acc = folders.get(folderName);
+    if (!acc) {
+      acc = {
+        name: folderName,
+        folderPath: nextPath,
+        folderKey: '',
+        scanned: false,
+        selfStatus: 'pending',
+        size: 0,
+        counts: { total: 0, complete: 0, failed: 0, active: 0, pending: 0 },
+        leafFileKeys: [],
+        latestUpdated: updatedAt || '',
+      };
+      folders.set(folderName, acc);
+    }
+    return acc;
+  }
 
   for (const file of files) {
     const parts = normalizeRelPath(file.relative_path, file.file_name);
@@ -129,6 +153,27 @@ export function buildSharedLinkFolderEntries(
       }
     }
     if (!matchesPrefix) continue;
+
+    if (file.kind === 'folder') {
+      const folderName = parts[prefix.length];
+      const nextPath = prefix.length ? `${prefix.join('/')}/${folderName}` : folderName;
+      const acc = ensureFolder(folderName, nextPath, file.updated_at || '');
+      if (parts.length === prefix.length + 1) {
+        acc.folderKey = file.file_key;
+        if (file.task_ref === 'scanned') acc.scanned = true;
+        if (file.status && file.status !== 'pending') acc.selfStatus = file.status;
+      } else {
+        // Has nested child folder -> parent folder was already scanned; include unscanned child folder key
+        acc.scanned = true;
+        if (file.task_ref !== 'scanned' && file.file_key) {
+          acc.leafFileKeys.push(file.file_key);
+        }
+      }
+      if (file.updated_at && file.updated_at > acc.latestUpdated) {
+        acc.latestUpdated = file.updated_at;
+      }
+      continue;
+    }
 
     if (parts.length === prefix.length + 1) {
       const counts: SharedLinkStatusCounts = {
@@ -147,6 +192,8 @@ export function buildSharedLinkFolderEntries(
         modified_time: file.updated_at || '',
         path: file.relative_path || file.file_name,
         folderPath: currentFolderPath,
+        folderKey: '',
+        scanned: true,
         status: file.status,
         worker: file.worker,
         error_message: file.error_message,
@@ -157,18 +204,8 @@ export function buildSharedLinkFolderEntries(
     } else {
       const folderName = parts[prefix.length];
       const nextPath = prefix.length ? `${prefix.join('/')}/${folderName}` : folderName;
-      let acc = folders.get(folderName);
-      if (!acc) {
-        acc = {
-          name: folderName,
-          folderPath: nextPath,
-          size: 0,
-          counts: { total: 0, complete: 0, failed: 0, active: 0, pending: 0 },
-          leafFileKeys: [],
-          latestUpdated: file.updated_at || '',
-        };
-        folders.set(folderName, acc);
-      }
+      const acc = ensureFolder(folderName, nextPath, file.updated_at || '');
+      acc.scanned = true;
       if (file.size_bytes !== null && file.size_bytes > 0) {
         acc.size += file.size_bytes;
       }
@@ -180,21 +217,39 @@ export function buildSharedLinkFolderEntries(
     }
   }
 
-  const folderNodes: SharedLinkNode[] = Array.from(folders.values()).map((acc) => ({
-    id: `__dir__:${acc.folderPath}`,
-    kind: 'drive#folder',
-    name: acc.name,
-    size: acc.size,
-    modified_time: acc.latestUpdated,
-    path: acc.folderPath,
-    folderPath: acc.folderPath,
-    status: acc.counts.failed > 0 ? 'failed' : acc.counts.complete === acc.counts.total ? 'complete' : 'pending',
-    worker: '',
-    error_message: '',
-    badge: computeFolderBadge(acc.counts),
-    counts: acc.counts,
-    leafFileKeys: acc.leafFileKeys,
-  }));
+  const folderNodes: SharedLinkNode[] = Array.from(folders.values()).map((acc) => {
+    const badge = acc.counts.total > 0 ? computeFolderBadge(acc.counts) : computeFileBadge(acc.selfStatus);
+    const leafKeys =
+      acc.leafFileKeys.length > 0
+        ? acc.leafFileKeys
+        : acc.folderKey
+          ? [acc.folderKey]
+          : [];
+    return {
+      id: `__dir__:${acc.folderPath}`,
+      kind: 'drive#folder',
+      name: acc.name,
+      size: acc.size,
+      modified_time: acc.latestUpdated,
+      path: acc.folderPath,
+      folderPath: acc.folderPath,
+      folderKey: acc.folderKey,
+      scanned: acc.scanned,
+      status:
+        acc.counts.total > 0
+          ? acc.counts.failed > 0
+            ? 'failed'
+            : acc.counts.complete === acc.counts.total
+              ? 'complete'
+              : 'pending'
+          : acc.selfStatus,
+      worker: '',
+      error_message: '',
+      badge,
+      counts: acc.counts,
+      leafFileKeys: leafKeys,
+    };
+  });
 
   return [...folderNodes, ...directFiles];
 }

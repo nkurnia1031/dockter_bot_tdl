@@ -244,7 +244,7 @@ class SqliteSharedLinkStore:
             rows = conn.execute(
                 """
                 SELECT link_id, status, COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS sum_bytes
-                FROM shared_link_files WHERE link_id=? GROUP BY link_id, status
+                FROM shared_link_files WHERE link_id=? AND kind='file' GROUP BY link_id, status
                 """,
                 (link_id,),
             ).fetchall()
@@ -252,7 +252,7 @@ class SqliteSharedLinkStore:
             rows = conn.execute(
                 """
                 SELECT link_id, status, COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS sum_bytes
-                FROM shared_link_files GROUP BY link_id, status
+                FROM shared_link_files WHERE kind='file' GROUP BY link_id, status
                 """
             ).fetchall()
         out: dict[str, dict[str, Any]] = {}
@@ -487,9 +487,9 @@ class SqliteSharedLinkStore:
                             now,
                         ),
                     )
-                # Keep aggregate totals in sync with manifest
+                # Keep aggregate totals in sync with manifest (files only, not folder placeholders)
                 agg = conn.execute(
-                    "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_b FROM shared_link_files WHERE link_id=?",
+                    "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_b FROM shared_link_files WHERE link_id=? AND kind='file'",
                     (link_id,),
                 ).fetchone()
                 if agg is not None:
@@ -654,7 +654,7 @@ class SqliteSharedLinkStore:
                 changed += cur.rowcount
             if changed:
                 agg = conn.execute(
-                    "SELECT COALESCE(SUM(size_bytes), 0) AS total_b FROM shared_link_files WHERE link_id=?",
+                    "SELECT COALESCE(SUM(size_bytes), 0) AS total_b FROM shared_link_files WHERE link_id=? AND kind='file'",
                     (link_id,),
                 ).fetchone()
                 total_b = int(agg["total_b"] or 0) if agg else 0

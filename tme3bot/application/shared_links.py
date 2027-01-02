@@ -71,11 +71,12 @@ def scan_share_manifest(
     max_depth: int = MAX_SCAN_DEPTH,
     max_seconds: float = MAX_SCAN_SECONDS,
 ) -> tuple[list[dict[str, Any]], int, bool]:
-    """Walk a share tree with strict safety caps; returns (files, total_bytes, size_complete)."""
+    """Walk a share tree with strict safety caps; preserves unscanned folders for lazy browsing."""
     deadline = time.monotonic() + max_seconds
     queue: deque[tuple[str, str, int]] = deque()
     visited: set[str] = set()
     files: list[dict[str, Any]] = []
+    folders_by_key: dict[str, dict[str, Any]] = {}
     total_bytes = 0
     size_complete = True
     folders_scanned = 0
@@ -93,6 +94,17 @@ def scan_share_manifest(
             upstream_path = str(item.get("path") or "").strip()
             rel_path = upstream_path or (f"{prefix}/{name}" if prefix else name)
             if _is_folder(item):
+                folder_key = item_id or rel_path
+                if folder_key not in folders_by_key:
+                    folders_by_key[folder_key] = {
+                        "file_key": folder_key,
+                        "file_name": name,
+                        "relative_path": rel_path,
+                        "kind": "folder",
+                        "size_bytes": None,
+                        "status": "pending",
+                        "task_ref": "",
+                    }
                 if depth >= max_depth or not item_id or item_id in visited:
                     if depth >= max_depth:
                         size_complete = False
@@ -132,11 +144,13 @@ def scan_share_manifest(
         except Exception:
             size_complete = False
             continue
+        if folder_id in folders_by_key:
+            folders_by_key[folder_id]["task_ref"] = "scanned"
         sub_items = res.get("items") if isinstance(res, dict) else None
         if isinstance(sub_items, list):
             enqueue_items(sub_items, prefix, depth)
 
-    return files, total_bytes, size_complete
+    return [*files, *folders_by_key.values()], total_bytes, size_complete
 
 
 def evaluate_and_maybe_save_share(
@@ -190,6 +204,7 @@ def evaluate_and_maybe_save_share(
                 }
             )
 
+    file_count = sum(1 for entry in files if entry.get("kind") != "folder")
     exceeds_6gb = total_bytes > SHARED_LINK_THRESHOLD_BYTES
     saved_link_id = ""
     if store is not None and exceeds_6gb:
@@ -201,7 +216,7 @@ def evaluate_and_maybe_save_share(
             pass_code=pass_code,
             pass_code_token=effective_token,
             total_bytes=total_bytes,
-            total_files=len(files),
+            total_files=file_count,
             size_complete=size_complete,
             estimated_exceeds_6gb=True,
             saved_reason="auto_over_6gb",
@@ -219,7 +234,7 @@ def evaluate_and_maybe_save_share(
                 pass_code=pass_code,
                 pass_code_token=effective_token,
                 total_bytes=total_bytes,
-                total_files=len(files),
+                total_files=file_count,
                 size_complete=size_complete,
                 files=files,
             )
@@ -233,7 +248,7 @@ def evaluate_and_maybe_save_share(
         "link_id": saved_link_id,
         "exceeds_6gb": exceeds_6gb,
         "total_bytes": total_bytes,
-        "total_files": len(files),
+        "total_files": file_count,
         "size_complete": size_complete,
         "threshold_bytes": SHARED_LINK_THRESHOLD_BYTES,
     }
@@ -263,7 +278,12 @@ def seed_shared_link_statuses_from_history(
         return detail
 
     files = detail.get("files") or []
-    pending_files = [f for f in files if f.get("status") == "pending"]
+    pending_files = [
+        f
+        for f in files
+        if f.get("status") == "pending"
+        or (f.get("kind") == "folder" and f.get("status") in {"queued", "running"})
+    ]
     if not pending_files and detail.get("last_worker") and detail.get("last_directory"):
         return detail
 
@@ -616,7 +636,7 @@ def sync_shared_link_statuses(
     detail = store.get_link(link_id)
     if detail is None:
         return None
-    files = detail.get("files") or []
+    files = [f for f in (detail.get("files") or []) if f.get("kind") != "folder"]
     if not files:
         return detail
     manifest_name_counts = Counter(

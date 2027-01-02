@@ -173,4 +173,68 @@ describe('SharedLinkListPanel', () => {
     expect(screen.queryByText('Arsip Besar')).toBeNull();
     expect(screen.getByRole('status').textContent).toMatch(/tidak disentuh/i);
   });
+
+  it('lazily browses unscanned subfolders via POST /browse and renders cached children', async () => {
+    const unscannedDetail = {
+      ...SAMPLE_LINK,
+      files: [
+        {
+          file_key: 'dir-99',
+          file_name: 'Folder 99',
+          relative_path: 'Folder 99',
+          kind: 'folder',
+          size_bytes: null,
+          status: 'pending',
+          worker: '',
+          batch_id: '',
+          task_ref: '',
+          error_message: '',
+          updated_at: '2027-01-02T10:00:00Z',
+        },
+      ],
+    };
+    const afterBrowseDetail = {
+      ...SAMPLE_LINK,
+      files: [
+        { ...unscannedDetail.files[0], task_ref: 'scanned' },
+        {
+          file_key: 'f-99',
+          file_name: 'video99.mp4',
+          relative_path: 'Folder 99/video99.mp4',
+          kind: 'file',
+          size_bytes: 1024 * 1024,
+          status: 'pending',
+          worker: '',
+          batch_id: '',
+          task_ref: '',
+          error_message: '',
+          updated_at: '2027-01-02T12:00:00Z',
+        },
+      ],
+    };
+    mockApi.mockImplementation(async (path: string) => {
+      if (path === '/shared-links') return { items: [SAMPLE_LINK] };
+      if (path.startsWith('/shared-links/link-abc')) return { item: unscannedDetail };
+      return {};
+    });
+    mockPost.mockResolvedValue({ item: afterBrowseDetail });
+
+    render(SharedLinkListPanel, {
+      props: { workers: [{ name: 'utama', enabled: true }] },
+    });
+
+    expect(await screen.findByText('Arsip Besar')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: /Lihat Isi/i }));
+    expect(await screen.findByText('Folder 99')).toBeTruthy();
+    expect(screen.getByText('Klik untuk memuat isi')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Buka folder Folder 99' }));
+    await waitFor(() => {
+      expect(mockPost).toHaveBeenCalledWith('/shared-links/link-abc/browse', {
+        folder_key: 'dir-99',
+        folder_path: 'Folder 99',
+      });
+    });
+    expect(await screen.findByText('video99.mp4')).toBeTruthy();
+  });
 });

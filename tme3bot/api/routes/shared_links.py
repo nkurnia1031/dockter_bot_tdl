@@ -74,6 +74,11 @@ class SharedLinkRetryRequest(BaseModel):
     include_share_root: bool = False
 
 
+class SharedLinkBrowseRequest(BaseModel):
+    folder_key: str = Field(min_length=1, max_length=256)
+    folder_path: str = Field(default="", max_length=500)
+
+
 def _job_store(context):
     return getattr(getattr(context, "control_plane", None), "jobs", None)
 
@@ -108,7 +113,7 @@ def _build_cloud_selections(targets: list[dict[str, Any]]) -> list[dict[str, Any
     return [
         {
             "id": file_row["file_key"],
-            "kind": "drive#file",
+            "kind": "drive#folder" if file_row.get("kind") == "folder" else "drive#file",
             "name": file_row["file_name"],
             "size": int(file_row["size_bytes"] or 0),
             "path": file_row.get("relative_path") or file_row["file_name"],
@@ -281,6 +286,7 @@ def register_shared_links(app, context, *, current_actor) -> None:
             size_complete=body.size_complete,
         )
         total_bytes = max(int(body.total_bytes or 0), scanned_bytes)
+        file_count = sum(1 for entry in files if entry.get("kind") != "folder")
         exceeds_6gb = total_bytes > SHARED_LINK_THRESHOLD_BYTES
         saved = _store(context).upsert_link(
             provider=provider,
@@ -290,7 +296,7 @@ def register_shared_links(app, context, *, current_actor) -> None:
             pass_code=body.pass_code,
             pass_code_token=effective_token,
             total_bytes=total_bytes,
-            total_files=len(files),
+            total_files=file_count,
             size_complete=size_complete,
             estimated_exceeds_6gb=exceeds_6gb,
             saved_reason="auto_over_6gb" if exceeds_6gb else "manual",
@@ -341,6 +347,150 @@ def register_shared_links(app, context, *, current_actor) -> None:
                 status_code=404,
             )
         return {"item": detail}
+
+    @app.post("/api/v1/shared-links/{link_id}/browse")
+    def browse_shared_link_folder(
+        link_id: str,
+        body: SharedLinkBrowseRequest,
+        actor=Depends(current_actor),
+    ):
+        del actor
+        store = _store(context)
+        detail = store.get_link(link_id)
+        if detail is None:
+            raise DomainError(
+                "SHARED_LINK_NOT_FOUND",
+                "Entry shared link tidak ditemukan.",
+                status_code=404,
+            )
+        provider = str(detail["provider"])
+        if provider not in CLOUD_PROVIDERS:
+            return {"item": detail}
+        secrets = store.get_link_secrets(link_id)
+        if not secrets or not secrets.get("url"):
+            raise DomainError(
+                "SHARED_LINK_SECRET_MISSING",
+                "URL sumber terenkripsi tidak tersedia untuk memuat folder.",
+                status_code=400,
+            )
+        folder_key = str(body.folder_key or "").strip()
+        folder_path = str(body.folder_path or "").strip().strip("/")
+        existing_row = next(
+            (f for f in (detail.get("files") or []) if f["file_key"] == folder_key),
+            None,
+        )
+        if not folder_path and existing_row:
+            folder_path = str(existing_row.get("relative_path") or existing_row.get("file_name") or "").strip().strip("/")
+
+        new_token = secrets.get("pass_code_token") or ""
+        if provider == "terabox":
+            res = _terabox_service(context).inspect_share(
+                secrets["url"],
+                pass_code=secrets.get("pass_code") or "",
+                parent_id=folder_key,
+            )
+        elif provider == "yandex":
+            res = _yandex_service(context).inspect_share(
+                secrets["url"],
+                parent_id=folder_key,
+            )
+        else:
+            svc = _pikpak_service(context)
+            try:
+                res = svc.inspect_share(
+                    secrets["url"],
+                    pass_code=secrets.get("pass_code") or "",
+                    parent_id=folder_key,
+                    pass_code_token=new_token,
+                )
+            except DomainError as exc:
+                if exc.status_code not in {400, 401, 403, 422}:
+                    raise
+                root = svc.inspect_share(
+                    secrets["url"],
+                    pass_code=secrets.get("pass_code") or "",
+                    parent_id="",
+                )
+                new_token = str(root.get("pass_code_token") or new_token).strip()
+                res = svc.inspect_share(
+                    secrets["url"],
+                    pass_code=secrets.get("pass_code") or "",
+                    parent_id=folder_key,
+                    pass_code_token=new_token,
+                )
+            new_token = str(res.get("pass_code_token") or new_token).strip()
+
+        discovered: list[dict[str, Any]] = []
+        if existing_row is not None:
+            discovered.append(
+                {
+                    "file_key": folder_key,
+                    "file_name": existing_row["file_name"],
+                    "relative_path": existing_row.get("relative_path") or folder_path or existing_row["file_name"],
+                    "kind": "folder",
+                    "size_bytes": None,
+                    "status": existing_row.get("status") or "pending",
+                    "task_ref": "scanned",
+                }
+            )
+        for item in (res.get("items") or []):
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or item.get("item_id") or "").strip()
+            name = str(item.get("name") or item.get("file_name") or item_id).strip()
+            if not name:
+                continue
+            upstream_path = str(item.get("path") or "").strip()
+            rel_path = upstream_path or (f"{folder_path}/{name}" if folder_path else name)
+            is_dir = str(item.get("kind") or "").lower() == "drive#folder"
+            if is_dir:
+                discovered.append(
+                    {
+                        "file_key": item_id or rel_path,
+                        "file_name": name,
+                        "relative_path": rel_path,
+                        "kind": "folder",
+                        "size_bytes": None,
+                        "status": "pending",
+                        "task_ref": "",
+                    }
+                )
+            else:
+                raw_sz = item.get("size") if "size" in item else item.get("size_bytes")
+                size_val = None
+                if raw_sz is not None:
+                    try:
+                        parsed = int(raw_sz)
+                        if parsed >= 0:
+                            size_val = parsed
+                    except (TypeError, ValueError):
+                        size_val = None
+                discovered.append(
+                    {
+                        "file_key": item_id or rel_path,
+                        "file_name": name,
+                        "relative_path": rel_path,
+                        "kind": "file",
+                        "size_bytes": size_val,
+                        "status": "pending",
+                    }
+                )
+
+        store.upsert_link(
+            provider=provider,
+            url=secrets["url"],
+            share_id=str(detail.get("share_id") or ""),
+            pass_code=secrets.get("pass_code") or "",
+            pass_code_token=new_token,
+            size_complete=bool(detail.get("size_complete")),
+            saved_reason=str(detail.get("saved_reason") or "manual"),
+            files=discovered,
+        )
+        job_store = _job_store(context)
+        if job_store is not None:
+            seed_shared_link_statuses_from_history(store, job_store, link_id)
+        updated = store.get_link(link_id)
+        return {"item": updated}
 
     @app.delete("/api/v1/shared-links/{link_id}")
     def delete_shared_link(
@@ -405,7 +555,11 @@ def register_shared_links(app, context, *, current_actor) -> None:
                 f for f in files if f["file_key"] in wanted and f["status"] not in ACTIVE_STATUSES
             ]
         else:
-            targets = [f for f in files if f["status"] in RETRYABLE_STATUSES]
+            targets = [
+                f
+                for f in files
+                if f.get("kind") != "folder" and f["status"] in RETRYABLE_STATUSES
+            ]
 
         if not targets:
             raise DomainError(

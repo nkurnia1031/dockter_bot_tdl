@@ -170,17 +170,29 @@ class SharedLinkApplicationTests(unittest.TestCase):
             ],
             fetch_folder=lambda fid: tree[fid],
         )
-        self.assertEqual(len(files), 3)
+        real_files = [f for f in files if f["kind"] == "file"]
+        folders = [f for f in files if f["kind"] == "folder"]
+        self.assertEqual(len(real_files), 3)
+        self.assertEqual(len(folders), 2)
+        self.assertTrue(all(f["task_ref"] == "scanned" for f in folders))
         self.assertEqual(total, 8 * GIB)
         self.assertTrue(complete)
 
-        _, _, complete_capped = scan_share_manifest(
-            initial_items=[{"id": "d0", "kind": "drive#folder", "name": "d0"}],
-            fetch_folder=lambda fid: {"items": [{"id": f"{fid}x", "kind": "drive#folder", "name": "sub"}]},
+        # When max_folders cap is hit, remaining folders are preserved as unscanned placeholders
+        capped_items, _, complete_capped = scan_share_manifest(
+            initial_items=[
+                {"id": f"d{i}", "kind": "drive#folder", "name": f"Folder {i}"}
+                for i in range(10)
+            ],
+            fetch_folder=lambda fid: {"items": [{"id": f"f-{fid}", "kind": "drive#file", "name": f"{fid}.mp4", "size": 10}]},
             max_folders=2,
             max_depth=5,
         )
         self.assertFalse(complete_capped)
+        capped_folders = [f for f in capped_items if f["kind"] == "folder"]
+        self.assertEqual(len(capped_folders), 10)
+        self.assertEqual(sum(1 for f in capped_folders if f["task_ref"] == "scanned"), 2)
+        self.assertEqual(sum(1 for f in capped_folders if f["task_ref"] == ""), 8)
 
     def test_threshold_strictly_greater_than_6_gib(self) -> None:
         under = evaluate_and_maybe_save_share(
@@ -509,6 +521,52 @@ class SharedLinkRoutesTests(unittest.TestCase):
         self.assertEqual(reloaded["failed_files"], 1)
         self.assertEqual(reloaded["pending_files"], 1)
 
+    def test_browse_endpoint_lazily_loads_unscanned_folder_and_caches_children(self) -> None:
+        class FakePikpakBrowseSvc:
+            def inspect_share(self, url, pass_code="", parent_id="", pass_code_token=""):
+                if parent_id == "dir-99":
+                    return {
+                        "share_id": "pk-many",
+                        "pass_code_token": "tok-1",
+                        "items": [
+                            {"id": "f-99a", "kind": "drive#file", "name": "clip.mp4", "size": 500},
+                            {"id": "dir-99sub", "kind": "drive#folder", "name": "Nested"},
+                        ],
+                    }
+                return {"share_id": "pk-many", "pass_code_token": "tok-1", "items": []}
+
+        self.context.pikpak_service = FakePikpakBrowseSvc()
+        saved = self.store.upsert_link(
+            provider="pikpak",
+            url="https://mypikpak.com/s/pk-many",
+            share_id="pk-many",
+            pass_code_token="tok-1",
+            total_bytes=500,
+            size_complete=False,
+            estimated_exceeds_6gb=False,
+            saved_reason="manual",
+            files=[
+                {"file_key": "dir-99", "file_name": "Subfolder 99", "relative_path": "Subfolder 99", "kind": "folder", "task_ref": ""},
+            ],
+        )
+        # Folder placeholder is NOT counted in total_files
+        self.assertEqual(saved["total_files"], 0)
+
+        res = self.client.post(
+            f"/api/v1/shared-links/{saved['link_id']}/browse",
+            json={"folder_key": "dir-99", "folder_path": "Subfolder 99"},
+        )
+        self.assertEqual(res.status_code, 200)
+        item = res.json()["item"]
+        self.assertEqual(item["total_files"], 1)
+        self.assertFalse(item["size_complete"])
+        self.assertEqual(item["saved_reason"], "manual")
+        by_key = {f["file_key"]: f for f in item["files"]}
+        self.assertEqual(by_key["dir-99"]["task_ref"], "scanned")
+        self.assertEqual(by_key["f-99a"]["relative_path"], "Subfolder 99/clip.mp4")
+        self.assertEqual(by_key["dir-99sub"]["kind"], "folder")
+        self.assertEqual(by_key["dir-99sub"]["task_ref"], "")
+
     def test_retry_pikpak_refreshes_expired_token_and_yandex_retries(self) -> None:
         class FakePikpakSvc:
             def inspect_share(self, url, pass_code="", parent_id=""):
@@ -685,6 +743,7 @@ class SharedLinkRoutesTests(unittest.TestCase):
         self.assertTrue(meta["exceeds_6gb"])
         detail = self.store.get_link(meta["link_id"])
         assert detail is not None
-        self.assertEqual(detail["files"][0]["relative_path"], "/Sub/huge.mkv")
+        real_files = [f for f in detail["files"] if f["kind"] == "file"]
+        self.assertEqual(real_files[0]["relative_path"], "/Sub/huge.mkv")
         self.assertNotIn("1234", res.text)
 

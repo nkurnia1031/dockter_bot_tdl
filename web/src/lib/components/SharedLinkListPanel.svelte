@@ -100,6 +100,7 @@
   let selectedLinkId = $state('');
   let detail = $state<SharedLinkDetail | null>(null);
   let loadingDetail = $state(false);
+  let loadingFolder = $state(false);
   let syncingDetail = $state(false);
   let detailError = $state('');
   let deletingId = $state('');
@@ -118,6 +119,7 @@
 
   let listSeq = 0;
   let detailSeq = 0;
+  let browseSeq = 0;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
   let currentFolder = $derived(breadcrumbs[breadcrumbs.length - 1] ?? { id: '', name: 'Root Share' });
@@ -146,7 +148,7 @@
 
   let failedFileKeys = $derived(
     (detail?.files ?? [])
-      .filter((f) => FAILED_SHARED_STATUSES.has(f.status))
+      .filter((f) => f.kind !== 'folder' && FAILED_SHARED_STATUSES.has(f.status))
       .map((f) => f.file_key)
   );
 
@@ -288,6 +290,8 @@
   function toggleOpen(link: SharedLinkSummary) {
     actionError = '';
     actionNotice = '';
+    browseSeq += 1;
+    loadingFolder = false;
     selection.resetForFolderChange({ clearQuery: true });
     selection.setSizeFilter('all');
     selection.setSortMode('name_asc');
@@ -305,14 +309,40 @@
     downloadRoute = link.last_route === 'tor' ? 'tor' : 'non';
   }
 
-  function openFolder(node: SharedLinkNode) {
+  async function openFolder(node: SharedLinkNode) {
     if (node.kind !== 'drive#folder') return;
     selection.resetForFolderChange({ clearQuery: true });
     breadcrumbs = [...breadcrumbs, { id: node.folderPath, name: node.name }];
+    if (!node.scanned && node.folderKey && detail) {
+      const targetLinkId = detail.link_id;
+      const seq = ++browseSeq;
+      loadingFolder = true;
+      detailError = '';
+      try {
+        const res = await post<{ item: SharedLinkDetail }>(
+          `/shared-links/${encodeURIComponent(targetLinkId)}/browse`,
+          {
+            folder_key: node.folderKey,
+            folder_path: node.folderPath,
+          }
+        );
+        if (seq !== browseSeq || selectedLinkId !== targetLinkId) return;
+        detail = res.item;
+        links = links.map((l) => (l.link_id === res.item.link_id ? { ...l, ...res.item } : l));
+      } catch (cause) {
+        if (seq !== browseSeq) return;
+        detailError =
+          cause instanceof Error ? cause.message : 'Gagal memuat isi subfolder dari sumber.';
+      } finally {
+        if (seq === browseSeq) loadingFolder = false;
+      }
+    }
   }
 
   function jumpBreadcrumb(index: number) {
     if (index < 0 || index >= breadcrumbs.length) return;
+    browseSeq += 1;
+    loadingFolder = false;
     selection.resetForFolderChange({ clearQuery: true });
     breadcrumbs = breadcrumbs.slice(0, index + 1);
   }
@@ -666,7 +696,9 @@
                   {/each}
                 </nav>
 
-                {#if !selection.visibleEntries.length}
+                {#if loadingFolder}
+                  <p class="muted py-4 text-sm">Memuat isi folder dari sumber…</p>
+                {:else if !selection.visibleEntries.length}
                   <p class="muted py-4 text-sm">
                     {selection.query.trim() || selection.sizeFilter !== 'all' || statusFilter !== 'all'
                       ? 'Tidak ada item share yang cocok dengan pencarian/filter.'
@@ -748,15 +780,19 @@
                           </div>
                           <div class="muted mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px]">
                             {#if node.kind === 'drive#folder'}
-                              <span>{node.counts.total} file</span>
-                              {#if node.size > 0}
-                                <span>· {formatPikpakBytes(node.size)}</span>
-                              {/if}
-                              {#if node.counts.complete > 0}
-                                <span class="text-emerald-700 dark:text-emerald-300">· {node.counts.complete} selesai</span>
-                              {/if}
-                              {#if node.counts.failed > 0}
-                                <span class="text-rose-700 dark:text-rose-300">· {node.counts.failed} gagal</span>
+                              {#if !node.scanned && node.counts.total === 0}
+                                <span>Klik untuk memuat isi</span>
+                              {:else}
+                                <span>{node.counts.total} file</span>
+                                {#if node.size > 0}
+                                  <span>· {formatPikpakBytes(node.size)}</span>
+                                {/if}
+                                {#if node.counts.complete > 0}
+                                  <span class="text-emerald-700 dark:text-emerald-300">· {node.counts.complete} selesai</span>
+                                {/if}
+                                {#if node.counts.failed > 0}
+                                  <span class="text-rose-700 dark:text-rose-300">· {node.counts.failed} gagal</span>
+                                {/if}
                               {/if}
                             {:else}
                               <span>{formatPikpakEntrySize(node)}</span>
