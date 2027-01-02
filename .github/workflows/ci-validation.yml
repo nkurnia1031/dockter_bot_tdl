@@ -7,10 +7,84 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected CI suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      web: ${{ steps.filter.outputs.web }}
+      utility_e2e: ${{ steps.filter.outputs.utility_e2e }}
+      aria2_tor_e2e: ${{ steps.filter.outputs.aria2_tor_e2e }}
+      browser_e2e: ${{ steps.filter.outputs.browser_e2e }}
+      browser_e2e_win: ${{ steps.filter.outputs.browser_e2e_win }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Compute affected suites
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          all_true() {
+            for key in web utility_e2e aria2_tor_e2e browser_e2e browser_e2e_win; do
+              echo "${key}=true" >> "$GITHUB_OUTPUT"
+            done
+            exit 0
+          }
+
+          if [[ "$EVENT_NAME" == "pull_request" && "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            BASE_SHA="$PR_BASE_SHA"
+            DIFF_RANGE="${BASE_SHA}...${CURRENT_SHA}"
+          elif [[ "$EVENT_NAME" == "push" && "$BEFORE_SHA" =~ ^[0-9a-f]{40}$ && ! "$BEFORE_SHA" =~ ^0+$ ]]; then
+            BASE_SHA="$BEFORE_SHA"
+            DIFF_RANGE="${BASE_SHA}..${CURRENT_SHA}"
+          else
+            all_true
+          fi
+
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            all_true
+          fi
+
+          changed="$(git diff --name-only "$DIFF_RANGE" || true)"
+          if [[ -z "$changed" ]]; then
+            all_true
+          fi
+
+          echo "Changed files:"
+          printf '%s\n' "$changed"
+
+          if printf '%s\n' "$changed" | grep -Eq '^(\.github/workflows/|requirements.*\.txt$|Dockerfile|pkg_resources\.py$|scripts/run_unittest_parallel\.py$)'; then
+            all_true
+          fi
+
+          match_flag() {
+            local key="$1"
+            local pattern="$2"
+            if printf '%s\n' "$changed" | grep -Eq "$pattern"; then
+              echo "${key}=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "${key}=false" >> "$GITHUB_OUTPUT"
+            fi
+          }
+
+          match_flag web '^(web/|tests/test_web_static_e2e\.py$)'
+          match_flag utility_e2e '^(utility/|tme3bot/utility|tme3bot/(archive_formats|persistence|tdl|tdl_output)\.py$|tests/test_utility_extract_e2e\.py$|tests/fixtures/utility_extract/)'
+          match_flag aria2_tor_e2e '^(tme3bot/worker/(aria2|tor_http_proxy\.py$|fileu\.py$|slicedrive_embed\.py$|ucdrive_embed\.py$|vidoy_embed\.py$)|tme3bot/(database_paths|workspace_permissions|pikpak)\.py$|tests/test_aria2_tor_e2e\.py$)'
+          match_flag browser_e2e '^(web/|tools/trusted_device.*\.py$|tme3bot/api/|tme3bot/composition\.py$|tme3bot/(config|database_paths)\.py$|tme3bot/(domain|application|infrastructure)/|tests/test_(trusted_device_browser|web_static|aria2_links_ui)_e2e\.py$|tests/test_backend_api\.py$)'
+          match_flag browser_e2e_win '^(tools/trusted_device.*\.py$|tme3bot/api/backend\.py$|tme3bot/infrastructure/(device_auth|auth)\.py$|tests/test_(trusted_device_browser_e2e|backend_api)\.py$)'
+
   backend:
     name: Backend unit and integration tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -31,13 +105,15 @@ jobs:
           python -m pip install -r requirements.txt -r requirements-test.txt
 
       - name: Compile Python sources
-        run: python -m compileall -q tme3bot utility bot.py run.py
+        run: python -m compileall -q tme3bot utility bot.py run.py scripts/run_unittest_parallel.py
 
-      - name: Run backend tests
-        run: python -m unittest discover -s tests -v
+      - name: Run backend tests in parallel
+        run: python scripts/run_unittest_parallel.py
 
   utility-extract-e2e:
     name: Utility archive extraction E2E
+    needs: changes
+    if: needs.changes.outputs.utility_e2e == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -69,6 +145,8 @@ jobs:
 
   aria2-tor-e2e:
     name: Aria2 Tor route and task listing E2E
+    needs: changes
+    if: needs.changes.outputs.aria2_tor_e2e == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -94,6 +172,8 @@ jobs:
 
   web:
     name: Web checks, tests, and build
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -133,6 +213,8 @@ jobs:
 
   browser-e2e-linux:
     name: Trusted-device browser E2E (Linux)
+    needs: changes
+    if: needs.changes.outputs.browser_e2e == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -187,6 +269,8 @@ jobs:
 
   browser-e2e-windows:
     name: Trusted-device browser E2E (Windows)
+    needs: changes
+    if: needs.changes.outputs.browser_e2e_win == 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
