@@ -8,6 +8,7 @@
     type OciAutoteraReport,
     type OciAutoteraTargetState
   } from '$lib/oci-autotera';
+  import OciCostPanel from './OciCostPanel.svelte';
   import {
     Check, Clock3, Copy, Cpu, HardDrive, RefreshCw, Server, TriangleAlert
   } from '@lucide/svelte';
@@ -21,6 +22,7 @@
   let targetFilter = $state<string>('ALL');
   let copiedField = $state<string>('');
   let lastFetched = $state<Date | null>(null);
+  let costRefreshTick = $state(0);
 
   const targets = $derived(
     report?.targets?.length ? report.targets : ['worker-4-24']
@@ -48,9 +50,10 @@
     return targets.map((label) => `${label}: ${counts[label] ?? 0}x`).join(' · ');
   });
 
-  async function refresh() {
+  async function refresh(includeCost = false) {
     loading = true;
     error = '';
+    if (includeCost) costRefreshTick += 1;
     try {
       report = await api<OciAutoteraReport>('/runtime/oci-autotera');
       loaded = true;
@@ -79,7 +82,7 @@
     const shouldPoll = autoRefresh && pageVisible && isRunnerActive;
     if (!shouldPoll) return;
     const timer = window.setInterval(() => {
-      if (!loading) void refresh();
+      if (!loading) void refresh(false);
     }, 15_000);
     return () => window.clearInterval(timer);
   });
@@ -108,7 +111,7 @@
       {#if lastFetched}
         <span class="muted last-updated">Diperbarui {lastFetched.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
       {/if}
-      <button class="button secondary" type="button" aria-label="Muat ulang laporan OCI" disabled={loading} onclick={refresh}>
+      <button class="button secondary" type="button" aria-label="Muat ulang laporan OCI" disabled={loading} onclick={() => refresh(true)}>
         <RefreshCw size={15} />{loading ? 'Memuat…' : 'Muat ulang'}
       </button>
     </div>
@@ -117,6 +120,8 @@
   {#if error}
     <div class="notice notice-error" role="alert">{error}</div>
   {/if}
+
+  <OciCostPanel refreshTick={costRefreshTick} />
 
   {#if !loaded}
     {#if !error}<div class="notice" role="status">Memuat laporan OCI Auto-Provision…</div>{/if}

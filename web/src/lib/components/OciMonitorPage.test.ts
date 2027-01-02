@@ -142,18 +142,22 @@ describe('OciMonitorPage', () => {
 
     render(OciMonitorPage);
 
+    const autoteraCalls = () => mockApi.mock.calls.filter(([path]) => path === '/runtime/oci-autotera').length;
+    const costCalls = () => mockApi.mock.calls.filter(([path]) => path === '/runtime/oci-cost').length;
     expect(await screen.findByText('129.225.99.88')).toBeTruthy();
-    expect(mockApi).toHaveBeenCalledTimes(1);
+    expect(autoteraCalls()).toBe(1);
+    expect(costCalls()).toBe(1);
 
     await vi.advanceTimersByTimeAsync(45_000);
-    expect(mockApi).toHaveBeenCalledTimes(1);
+    expect(autoteraCalls()).toBe(1);
+    expect(costCalls()).toBe(1);
   });
 
   it('polls every 15s while active and visible, pauses when hidden, and keeps last report on transient error', async () => {
     vi.useFakeTimers();
     let hidden = false;
     vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
-    mockApi.mockResolvedValue({
+    const activeReport = {
       available: true,
       status: 'TRANSIENT_ERROR',
       active: true,
@@ -167,27 +171,35 @@ describe('OciMonitorPage', () => {
       error_count: 1,
       last_error: 'ServiceUnavailable 503',
       recent_attempts: [],
-    });
+    };
+    mockApi.mockImplementation(async (path: string) =>
+      path === '/runtime/oci-cost' ? { available: false } : activeReport
+    );
+    const autoteraCalls = () => mockApi.mock.calls.filter(([path]) => path === '/runtime/oci-autotera').length;
+    const costCalls = () => mockApi.mock.calls.filter(([path]) => path === '/runtime/oci-cost').length;
 
     render(OciMonitorPage);
     await vi.waitFor(() => expect(screen.getByText('Lihat detail error terakhir')).toBeTruthy());
-    expect(mockApi).toHaveBeenCalledTimes(1);
+    expect(autoteraCalls()).toBe(1);
+    expect(costCalls()).toBe(1);
     expect(screen.getByText('ServiceUnavailable 503')).toBeTruthy();
 
     await vi.advanceTimersByTimeAsync(15_000);
-    await vi.waitFor(() => expect(mockApi).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(autoteraCalls()).toBe(2));
+    // Auto-refresh must not unnecessarily re-poll /runtime/oci-cost every 15s.
+    expect(costCalls()).toBe(1);
 
     hidden = true;
     document.dispatchEvent(new Event('visibilitychange'));
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(mockApi).toHaveBeenCalledTimes(2);
+    expect(autoteraCalls()).toBe(2);
 
     hidden = false;
     document.dispatchEvent(new Event('visibilitychange'));
-    mockApi.mockRejectedValueOnce(new Error('temporary glitch'));
+    mockApi.mockImplementationOnce(async () => { throw new Error('temporary glitch'); });
     await vi.advanceTimersByTimeAsync(15_000);
-    await vi.waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
-    expect(mockApi).toHaveBeenCalledTimes(3);
+    await vi.waitFor(() => expect(screen.getByText(/Gagal memuat laporan OCI Auto-Provision/)).toBeTruthy());
+    expect(autoteraCalls()).toBe(3);
     expect(screen.getByText('worker-2-12 ↔ worker-4-24')).toBeTruthy();
   });
 
@@ -195,11 +207,12 @@ describe('OciMonitorPage', () => {
     mockApi.mockRejectedValue(new Error('backend down'));
     render(OciMonitorPage);
 
-    expect(await screen.findByRole('alert')).toBeTruthy();
-    expect(screen.getByText(/Gagal memuat laporan OCI Auto-Provision/)).toBeTruthy();
+    expect(await screen.findByText(/Gagal memuat laporan OCI Auto-Provision/)).toBeTruthy();
+    expect(await screen.findByText(/Gagal memuat data biaya harian OCI/)).toBeTruthy();
 
-    mockApi.mockResolvedValueOnce({ available: false });
+    mockApi.mockImplementation(async () => ({ available: false }));
     await fireEvent.click(screen.getByRole('button', { name: 'Muat ulang laporan OCI' }));
     await waitFor(() => expect(screen.getByText('Laporan OCI Auto-Provision belum tersedia')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Laporan biaya OCI belum tersedia/)).toBeTruthy());
   });
 });

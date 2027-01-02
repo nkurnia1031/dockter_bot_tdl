@@ -817,22 +817,20 @@ def create_backend_app(context: BackendContext) -> FastAPI:
     def runtime_mode():
         return {"mode": getattr(context.config, "gateway_mode", "full")}
 
-    @app.get("/api/v1/runtime/oci-autotera")
-    def oci_autotera_status(actor=Depends(current_actor)):
-        del actor
-        explicit = os.getenv("OCI_AUTOTERA_REPORT_FILE", "").strip()
+    def _read_runtime_json_report(env_key: str, default_filename: str, max_bytes: int) -> dict[str, Any]:
+        explicit = os.getenv(env_key, "").strip()
         if explicit:
             report_path = Path(explicit).expanduser()
         else:
             state_file = getattr(context.config, "state_file", None)
             if state_file:
-                report_path = Path(state_file).expanduser().parent / "oci_autotera_report.json"
+                report_path = Path(state_file).expanduser().parent / default_filename
             else:
-                report_path = Path("/data/oci_autotera_report.json")
+                report_path = Path("/data") / default_filename
         if report_path.is_symlink() or not report_path.is_file():
             return {"available": False}
         try:
-            if report_path.stat().st_size > 256 * 1024:
+            if report_path.stat().st_size > max_bytes:
                 return {"available": False}
             payload = json.loads(report_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -840,6 +838,16 @@ def create_backend_app(context: BackendContext) -> FastAPI:
         if not isinstance(payload, dict):
             return {"available": False}
         return {**payload, "available": True}
+
+    @app.get("/api/v1/runtime/oci-autotera")
+    def oci_autotera_status(actor=Depends(current_actor)):
+        del actor
+        return _read_runtime_json_report("OCI_AUTOTERA_REPORT_FILE", "oci_autotera_report.json", 256 * 1024)
+
+    @app.get("/api/v1/runtime/oci-cost")
+    def oci_cost_status(actor=Depends(current_actor)):
+        del actor
+        return _read_runtime_json_report("OCI_COST_REPORT_FILE", "oci_cost_report.json", 1024 * 1024)
 
     @app.get("/api/v1/diagnostics/database-compaction")
     def database_compaction_status(actor=Depends(current_actor)):

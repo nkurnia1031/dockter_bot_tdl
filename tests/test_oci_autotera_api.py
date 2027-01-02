@@ -128,6 +128,58 @@ class OciAutoteraApiTests(unittest.TestCase):
             self.assertEqual(resp2.json()["status"], "SUCCEEDED")
             self.assertEqual(resp2.json()["total_attempts"], 9)
 
+    def test_oci_cost_requires_auth_validates_file_and_returns_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            client = _make_client(data_dir / "state.json")
+            self.assertEqual(client.get("/api/v1/runtime/oci-cost").status_code, 401)
+
+            headers = {"Authorization": "Bearer valid-token"}
+            # Missing
+            resp = client.get("/api/v1/runtime/oci-cost", headers=headers)
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.json(), {"available": False})
+
+            # Valid payload
+            cost_file = data_dir / "oci_cost_report.json"
+            cost_file.write_text(
+                json.dumps(
+                    {
+                        "currency": "SGD",
+                        "region": "ap-osaka-1",
+                        "updated_at": "2027-01-02T13:05:00Z",
+                        "latest_usage_date": "2027-01-02",
+                        "available_months": ["2027-01"],
+                        "months": {
+                            "2027-01": {
+                                "month": "2027-01",
+                                "days_in_month": 31,
+                                "days_reported": 2,
+                                "latest_date": "2027-01-02",
+                                "total_cost": 0.0135,
+                                "daily": [{"date": "2027-01-01", "total_cost": 0.0135, "by_service": {"Block Storage": 0.0135}}],
+                                "services": [],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            resp = client.get("/api/v1/runtime/oci-cost", headers=headers)
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertTrue(body["available"])
+            self.assertEqual(body["currency"], "SGD")
+            self.assertEqual(body["months"]["2027-01"]["total_cost"], 0.0135)
+
+            # Symlink rejected
+            link = data_dir / "cost-link.json"
+            link.symlink_to(cost_file)
+            with patch.dict(os.environ, {"OCI_COST_REPORT_FILE": str(link)}):
+                resp_sym = client.get("/api/v1/runtime/oci-cost", headers=headers)
+            self.assertEqual(resp_sym.status_code, 200)
+            self.assertEqual(resp_sym.json(), {"available": False})
+
 
 if __name__ == "__main__":
     unittest.main()
