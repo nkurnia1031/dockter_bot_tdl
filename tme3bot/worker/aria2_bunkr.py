@@ -117,6 +117,38 @@ class BunkrFile:
     file_name: str
     thumbnail_url: str = ""
     direct_url: str = ""
+    size_bytes: int | None = None
+
+
+_HUMAN_SIZE_RE = re.compile(
+    r"\b(\d+(?:\.\d+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB|TB|TiB)\b",
+    re.IGNORECASE,
+)
+_HUMAN_SIZE_UNITS = {
+    "b": 1,
+    "kb": 1024,
+    "kib": 1024,
+    "mb": 1024 ** 2,
+    "mib": 1024 ** 2,
+    "gb": 1024 ** 3,
+    "gib": 1024 ** 3,
+    "tb": 1024 ** 4,
+    "tib": 1024 ** 4,
+}
+
+
+def parse_human_size_bytes(text: object) -> int | None:
+    match = _HUMAN_SIZE_RE.search(str(text or ""))
+    if not match:
+        return None
+    try:
+        value = float(match.group(1))
+        unit = _HUMAN_SIZE_UNITS.get(match.group(2).lower())
+        if unit is None or value < 0:
+            return None
+        return int(round(value * unit))
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -189,13 +221,16 @@ class BunkrResolver:
         return self._file_page(clean, source_id)
 
     @staticmethod
-    def _public_file(item: BunkrFile) -> dict[str, str]:
-        return {
+    def _public_file(item: BunkrFile) -> dict[str, Any]:
+        out: dict[str, Any] = {
             "item_id": item.item_id,
             "source_url": item.source_url,
             "file_name": item.file_name,
             "thumbnail_url": item.thumbnail_url,
         }
+        if item.size_bytes is not None:
+            out["size_bytes"] = item.size_bytes
+        return out
 
     @staticmethod
     def _source_parts(source: str) -> tuple[str, str]:
@@ -296,9 +331,21 @@ class BunkrResolver:
                     if not label and image:
                         label = str(image.get("alt") or "")
                     file_name = self._safe_name(label, item_id)
+                    size_bytes = None
+                    if hasattr(card, "find"):
+                        size_el = card.find(class_="theSize")
+                        if size_el is not None:
+                            size_bytes = parse_human_size_bytes(size_el.get_text(" ", strip=True))
+                        if size_bytes is None:
+                            for p_tag in card.find_all("p"):
+                                p_text = p_tag.get_text(" ", strip=True)
+                                if p_text and p_text != label and p_text != file_name:
+                                    size_bytes = parse_human_size_bytes(p_text)
+                                    if size_bytes is not None:
+                                        break
                     items.setdefault(
                         item_id,
-                        BunkrFile(item_id, normalized, file_name, thumbnail),
+                        BunkrFile(item_id, normalized, file_name, thumbnail, size_bytes=size_bytes),
                     )
             if not items:
                 raise BunkrLinkError("Album tidak berisi item file yang dapat dibaca.")
@@ -712,6 +759,7 @@ class Aria2BunkrLinks:
                 result = self.resolver.preview(source)
                 return {
                     "source_index": index,
+                    "provider": "bunkr",
                     "kind": result["kind"],
                     "title": result["title"],
                     "files": result["files"],
@@ -723,6 +771,7 @@ class Aria2BunkrLinks:
                 result = self.ucdrive_resolver.preview(source)
                 return {
                     "source_index": index,
+                    "provider": "ucdrive",
                     "kind": result["kind"],
                     "title": result["title"],
                     "files": result["files"],
@@ -739,6 +788,7 @@ class Aria2BunkrLinks:
                 )
                 return {
                     "source_index": index,
+                    "provider": "vidoy",
                     "kind": result["kind"],
                     "title": result["title"],
                     "files": result["files"],

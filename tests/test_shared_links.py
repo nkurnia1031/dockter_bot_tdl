@@ -752,3 +752,113 @@ class SharedLinkRoutesTests(unittest.TestCase):
         self.assertEqual(real_files[0]["relative_path"], "/Sub/huge.mkv")
         self.assertNotIn("1234", res.text)
 
+    def test_terabox_scan_and_browse_use_folder_path_not_fs_id(self) -> None:
+        seen_parents: list[str] = []
+
+        class FakeTeraBoxPathSvc:
+            def inspect_share(self, url, pass_code="", parent_id=""):
+                seen_parents.append(parent_id)
+                if parent_id == "/RootSub":
+                    return {
+                        "items": [
+                            {"id": "fs-99", "kind": "drive#file", "name": "vid.mp4", "path": "/RootSub/vid.mp4", "size": 7 * GIB}
+                        ]
+                    }
+                return {"items": []}
+
+        self.context.terabox_share_service = FakeTeraBoxPathSvc()
+        files, total, complete = scan_share_manifest(
+            initial_items=[{"id": "fs-dir-1", "kind": "drive#folder", "name": "RootSub", "path": "/RootSub"}],
+            fetch_folder=lambda pid: FakeTeraBoxPathSvc().inspect_share("", parent_id=pid),
+            use_path_as_parent_id=True,
+        )
+        self.assertTrue(complete)
+        self.assertEqual(total, 7 * GIB)
+        self.assertEqual(seen_parents, ["/RootSub"])
+
+        seen_parents.clear()
+        saved = self.store.upsert_link(
+            provider="terabox",
+            url="https://www.1024tera.com/sharing/link?surl=8MpNcPiypBtzWnXbHFwjHA",
+            share_id="8MpNcPiypBtzWnXbHFwjHA",
+            files=[{"file_key": "fs-dir-1", "file_name": "RootSub", "relative_path": "/RootSub", "kind": "folder", "task_ref": ""}],
+        )
+        res = self.client.post(
+            f"/api/v1/shared-links/{saved['link_id']}/browse",
+            json={"folder_key": "fs-dir-1", "folder_path": "RootSub"},
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(seen_parents, ["/RootSub"])
+
+    def test_reference_links_fixture_provider_detection_and_bunkr_size_parsing(self) -> None:
+        import json
+        from tme3bot.terabox import detect_share_provider
+        from tme3bot.worker.aria2_bunkr import parse_human_size_bytes
+
+        fixture = Path(__file__).resolve().parent / "fixtures" / "shared_link_references.json"
+        data = json.loads(fixture.read_text(encoding="utf-8"))
+        links = data["links"]
+        self.assertEqual(len(links), 6)
+        for entry in links:
+            prov = entry["provider"]
+            url = entry["url"]
+            if prov in {"yandex", "terabox", "pikpak"}:
+                self.assertEqual(detect_share_provider(url), prov)
+            elif prov in {"bunkr", "ucdrive"}:
+                self.assertEqual(detect_aria2_folder_provider(url), prov)
+            elif prov == "vidoy":
+                # Dynamic Vidoy mirrors (e.g. xapd.online) rely on worker-returned provider or resolver hint
+                self.assertEqual(detect_aria2_folder_provider(url, "vidoy"), "vidoy")
+
+        self.assertEqual(parse_human_size_bytes("57.31 MB"), int(round(57.31 * 1024 * 1024)))
+        self.assertEqual(parse_human_size_bytes("1.5 GB"), int(round(1.5 * 1024 ** 3)))
+        self.assertIsNone(parse_human_size_bytes("no size here"))
+
+        # Worker-returned provider="vidoy" is trusted for dynamic mirrors like xapd.online
+        xapd_items = [
+            {
+                "source_index": 0,
+                "provider": "vidoy",
+                "kind": "album",
+                "title": "Xapd Folder",
+                "files": [{"item_id": "v1", "file_name": "clip.mp4", "size_bytes": None}],
+            }
+        ]
+        evaluate_aria2_album_preview(
+            self.store,
+            worker="utama",
+            sources=["https://xapd.online/f/ayxhuqtpjj0"],
+            items=xapd_items,
+            resolver_hint="auto",
+        )
+        self.assertEqual(xapd_items[0]["shared_link"]["provider"], "vidoy")
+
+        # Root refresh via POST /browse with empty folder_key pulls root items from source
+        res_root = self.client.post(
+            "/api/v1/shared-links",
+            json={
+                "provider": "yandex",
+                "url": "https://disk.yandex.com.tr/d/A1KBRxECe-cGuw",
+                "share_id": "A1KBRxECe-cGuw",
+                "title": "Yandex Ref",
+            },
+        )
+        self.assertEqual(res_root.status_code, 201)
+        yx_id = res_root.json()["item"]["link_id"]
+
+        class FakeYandexRootSvc:
+            def inspect_share(self, url, parent_id=""):
+                return {
+                    "items": [
+                        {"id": "/vid.mp4", "kind": "drive#file", "name": "vid.mp4", "path": "/vid.mp4", "size": 59499220}
+                    ]
+                }
+
+        self.context.yandex_share_service = FakeYandexRootSvc()
+        refreshed = self.client.post(
+            f"/api/v1/shared-links/{yx_id}/browse",
+            json={"folder_key": "", "folder_path": ""},
+        )
+        self.assertEqual(refreshed.status_code, 200)
+        self.assertEqual(refreshed.json()["item"]["total_files"], 1)
+

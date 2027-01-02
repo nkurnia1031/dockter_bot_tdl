@@ -25,7 +25,10 @@ MAX_SCAN_FILES = 2000
 MAX_SCAN_DEPTH = 5
 MAX_SCAN_SECONDS = 12.0
 _BUNKR_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)*bunkr\.[a-z]{2,12}$", re.IGNORECASE)
-_UCDRIVE_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)*(?:ucdrive|drive\.uc|quark\.cn)[a-z0-9.-]*$", re.IGNORECASE)
+_UCDRIVE_HOST_RE = re.compile(
+    r"^(?:[a-z0-9-]+\.)*(?:ucdrive|uc-share\.com|drive\.ucweb\.com|drive\.uc\.cn|quark\.cn)[a-z0-9.-]*$",
+    re.IGNORECASE,
+)
 _VIDOY_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)*(?:vidoy|vidy|videy|dood|voe|mixdrop|streamtape)[a-z0-9.-]*$", re.IGNORECASE)
 
 
@@ -86,6 +89,7 @@ def scan_share_manifest(
     *,
     initial_items: list[dict[str, Any]],
     fetch_folder: Callable[[str], dict[str, Any]],
+    use_path_as_parent_id: bool = False,
     max_folders: int = MAX_SCAN_FOLDERS,
     max_files: int = MAX_SCAN_FILES,
     max_depth: int = MAX_SCAN_DEPTH,
@@ -93,7 +97,7 @@ def scan_share_manifest(
 ) -> tuple[list[dict[str, Any]], int, bool]:
     """Walk a share tree with strict safety caps; preserves unscanned folders for lazy browsing."""
     deadline = time.monotonic() + max_seconds
-    queue: deque[tuple[str, str, int]] = deque()
+    queue: deque[tuple[str, str, str, int]] = deque()
     visited: set[str] = set()
     files: list[dict[str, Any]] = []
     folders_by_key: dict[str, dict[str, Any]] = {}
@@ -110,7 +114,7 @@ def scan_share_manifest(
             name = str(item.get("name") or item.get("file_name") or item_id).strip()
             if not name:
                 continue
-            # Prefer upstream `path` when present so TeraBox retry passes the exact path expected by validation.
+            # Prefer upstream `path` when present so TeraBox/Yandex retry and browse pass the exact path.
             upstream_path = str(item.get("path") or "").strip()
             rel_path = upstream_path or (f"{prefix}/{name}" if prefix else name)
             if _is_folder(item):
@@ -128,12 +132,13 @@ def scan_share_manifest(
                         "status": "pending",
                         "task_ref": "",
                     }
-                if depth >= max_depth or not item_id or item_id in visited:
+                fetch_id = (upstream_path or rel_path) if use_path_as_parent_id else item_id
+                if depth >= max_depth or not fetch_id or fetch_id in visited:
                     if depth >= max_depth:
                         size_complete = False
                     continue
-                visited.add(item_id)
-                queue.append((item_id, rel_path, depth + 1))
+                visited.add(fetch_id)
+                queue.append((folder_key, fetch_id, rel_path, depth + 1))
             else:
                 if len(files) >= max_files:
                     size_complete = False
@@ -160,15 +165,15 @@ def scan_share_manifest(
         if folders_scanned >= max_folders or time.monotonic() >= deadline:
             size_complete = False
             break
-        folder_id, prefix, depth = queue.popleft()
+        folder_key, fetch_id, prefix, depth = queue.popleft()
         folders_scanned += 1
         try:
-            res = fetch_folder(folder_id)
+            res = fetch_folder(fetch_id)
         except Exception:
             size_complete = False
             continue
-        if folder_id in folders_by_key:
-            folders_by_key[folder_id]["task_ref"] = "scanned"
+        if folder_key in folders_by_key:
+            folders_by_key[folder_key]["task_ref"] = "scanned"
         sub_items = res.get("items") if isinstance(res, dict) else None
         if isinstance(sub_items, list):
             enqueue_items(sub_items, prefix, depth)
@@ -204,6 +209,7 @@ def evaluate_and_maybe_save_share(
         files, total_bytes, size_complete = scan_share_manifest(
             initial_items=items,
             fetch_folder=fetch_folder,
+            use_path_as_parent_id=provider in {"terabox", "yandex"},
         )
     else:
         files = []
@@ -418,7 +424,12 @@ def evaluate_aria2_album_preview(
             if not isinstance(idx, int) or idx < 0 or idx >= len(sources):
                 continue
             src = str(sources[idx] or "").strip()
-            provider = detect_aria2_folder_provider(src, resolver_hint)
+            raw_prov = str(item.get("provider") or "").strip().lower()
+            provider = (
+                raw_prov
+                if raw_prov in ARIA2_FOLDER_PROVIDERS
+                else detect_aria2_folder_provider(src, resolver_hint)
+            )
             if not provider:
                 continue
             files_raw = item.get("files") if isinstance(item.get("files"), list) else []

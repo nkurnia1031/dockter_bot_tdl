@@ -309,34 +309,44 @@
     downloadRoute = link.last_route === 'tor' ? 'tor' : 'non';
   }
 
+  async function runFolderBrowse(folderKey: string, folderPath: string, errorFallback: string) {
+    if (!detail) return;
+    const targetLinkId = detail.link_id;
+    const seq = ++browseSeq;
+    loadingFolder = true;
+    detailError = '';
+    try {
+      const res = await post<{ item: SharedLinkDetail }>(
+        `/shared-links/${encodeURIComponent(targetLinkId)}/browse`,
+        { folder_key: folderKey, folder_path: folderPath }
+      );
+      if (seq !== browseSeq || selectedLinkId !== targetLinkId) return;
+      detail = res.item;
+      links = links.map((l) => (l.link_id === res.item.link_id ? { ...l, ...res.item } : l));
+    } catch (cause) {
+      if (seq !== browseSeq) return;
+      detailError = cause instanceof Error ? cause.message : errorFallback;
+    } finally {
+      if (seq === browseSeq) loadingFolder = false;
+    }
+  }
+
   async function openFolder(node: SharedLinkNode) {
     if (node.kind !== 'drive#folder') return;
     selection.resetForFolderChange({ clearQuery: true });
     breadcrumbs = [...breadcrumbs, { id: node.folderPath, name: node.name }];
     if (!node.scanned && node.folderKey && detail) {
-      const targetLinkId = detail.link_id;
-      const seq = ++browseSeq;
-      loadingFolder = true;
-      detailError = '';
-      try {
-        const res = await post<{ item: SharedLinkDetail }>(
-          `/shared-links/${encodeURIComponent(targetLinkId)}/browse`,
-          {
-            folder_key: node.folderKey,
-            folder_path: node.folderPath,
-          }
-        );
-        if (seq !== browseSeq || selectedLinkId !== targetLinkId) return;
-        detail = res.item;
-        links = links.map((l) => (l.link_id === res.item.link_id ? { ...l, ...res.item } : l));
-      } catch (cause) {
-        if (seq !== browseSeq) return;
-        detailError =
-          cause instanceof Error ? cause.message : 'Gagal memuat isi subfolder dari sumber.';
-      } finally {
-        if (seq === browseSeq) loadingFolder = false;
-      }
+      await runFolderBrowse(
+        node.folderKey,
+        node.folderPath,
+        'Gagal memuat isi subfolder dari sumber.'
+      );
     }
+  }
+
+  async function refreshFromSource() {
+    if (!detail || isAria2Provider || loadingFolder) return;
+    await runFolderBrowse('', '', 'Gagal memperbarui struktur dari sumber.');
   }
 
   function jumpBreadcrumb(index: number) {
@@ -668,6 +678,18 @@
                     <RefreshCw size={13} />
                     {syncingDetail ? 'Sync…' : 'Muat ulang'}
                   </button>
+                  {#if !isAria2Provider}
+                    <button
+                      type="button"
+                      class="button secondary shrink-0 px-2.5 py-1.5 text-xs"
+                      aria-label="Perbarui daftar folder dan ukuran dari sumber"
+                      disabled={loadingFolder}
+                      onclick={() => void refreshFromSource()}
+                    >
+                      <RefreshCw size={13} />
+                      {loadingFolder ? 'Memperbarui…' : 'Refresh sumber'}
+                    </button>
+                  {/if}
                   {#if failedFileKeys.length > 0}
                     <button
                       type="button"

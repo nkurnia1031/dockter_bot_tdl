@@ -1,0 +1,48 @@
+{
+  "description": "Reference shared links across all supported providers for offline parser, provider detection, size, item_count, and folder explorer verification.",
+  "links": [
+    {
+      "id": "yandex-tr-folder",
+      "provider": "yandex",
+      "url": "https://disk.yandex.com.tr/d/A1KBRxECe-cGuw",
+      "expects_sizes": true,
+      "expects_folder_explorer": true
+    },
+    {
+      "id": "vidoy-xapd-folder",
+      "provider": "vidoy",
+      "url": "https://xapd.online/f/ayxhuqtpjj0",
+      "expects_sizes": false,
+      "expects_folder_explorer": true,
+      "note": "Vidoy/xapd folder HTML lists titles without byte sizes; sizes populate from Aria2 tasks during/after download."
+    },
+    {
+      "id": "ucdrive-global-share",
+      "provider": "ucdrive",
+      "url": "https://uc-share.com/s/186eae1227184?la=id",
+      "expects_sizes": true,
+      "expects_folder_explorer": true
+    },
+    {
+      "id": "terabox-share-1",
+      "provider": "terabox",
+      "url": "https://www.1024tera.com/sharing/link?surl=8MpNcPiypBtzWnXbHFwjHA",
+      "expects_sizes": true,
+      "expects_folder_explorer": true
+    },
+    {
+      "id": "bunkr-large-album",
+      "provider": "bunkr",
+      "url": "https://bunkr.cr/a/oF8hPkfz",
+      "expects_sizes": true,
+      "expects_folder_explorer": true
+    },
+    {
+      "id": "terabox-share-2",
+      "provider": "terabox",
+      "url": "https://www.1024tera.com/sharing/link?surl=C4Fl4EvSXAYWSXBF5seg4w",
+      "expects_sizes": true,
+      "expects_folder_explorer": true
+    }
+  ]
+}

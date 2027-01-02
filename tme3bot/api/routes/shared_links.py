@@ -79,7 +79,7 @@ class SharedLinkRetryRequest(BaseModel):
 
 
 class SharedLinkBrowseRequest(BaseModel):
-    folder_key: str = Field(min_length=1, max_length=256)
+    folder_key: str = Field(default="", max_length=256)
     folder_path: str = Field(default="", max_length=500)
 
 
@@ -173,6 +173,7 @@ def _expand_cloud_manifest_if_needed(
         files, total_bytes, complete = scan_share_manifest(
             initial_items=root.get("items") or [],
             fetch_folder=fetch_folder,
+            use_path_as_parent_id=provider in {"terabox", "yandex"},
         )
         return files or fallback_files, total_bytes or total_fallback, complete, str(
             root.get("pass_code_token") or pass_code_token or ""
@@ -379,24 +380,39 @@ def register_shared_links(app, context, *, current_actor) -> None:
             )
         folder_key = str(body.folder_key or "").strip()
         folder_path = str(body.folder_path or "").strip().strip("/")
-        existing_row = next(
-            (f for f in (detail.get("files") or []) if f["file_key"] == folder_key),
-            None,
+        existing_row = (
+            next(
+                (f for f in (detail.get("files") or []) if f["file_key"] == folder_key),
+                None,
+            )
+            if folder_key
+            else None
         )
         if not folder_path and existing_row:
             folder_path = str(existing_row.get("relative_path") or existing_row.get("file_name") or "").strip().strip("/")
+
+        # TeraBox & Yandex expect the upstream folder path (e.g. '/Folder/Sub') as parent_id, while PikPak expects folder_key.
+        if provider in {"terabox", "yandex"}:
+            raw_parent = (
+                str(existing_row.get("relative_path") or "").strip()
+                if existing_row is not None
+                else ""
+            ) or folder_path
+            upstream_parent = f"/{raw_parent.lstrip('/')}" if raw_parent else ""
+        else:
+            upstream_parent = folder_key
 
         new_token = secrets.get("pass_code_token") or ""
         if provider == "terabox":
             res = _terabox_service(context).inspect_share(
                 secrets["url"],
                 pass_code=secrets.get("pass_code") or "",
-                parent_id=folder_key,
+                parent_id=upstream_parent,
             )
         elif provider == "yandex":
             res = _yandex_service(context).inspect_share(
                 secrets["url"],
-                parent_id=folder_key,
+                parent_id=upstream_parent,
             )
         else:
             svc = _pikpak_service(context)
@@ -404,7 +420,7 @@ def register_shared_links(app, context, *, current_actor) -> None:
                 res = svc.inspect_share(
                     secrets["url"],
                     pass_code=secrets.get("pass_code") or "",
-                    parent_id=folder_key,
+                    parent_id=upstream_parent,
                     pass_code_token=new_token,
                 )
             except DomainError as exc:
@@ -419,7 +435,7 @@ def register_shared_links(app, context, *, current_actor) -> None:
                 res = svc.inspect_share(
                     secrets["url"],
                     pass_code=secrets.get("pass_code") or "",
-                    parent_id=folder_key,
+                    parent_id=upstream_parent,
                     pass_code_token=new_token,
                 )
             new_token = str(res.get("pass_code_token") or new_token).strip()
