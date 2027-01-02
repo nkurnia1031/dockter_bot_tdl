@@ -3,8 +3,10 @@
   import { api } from '$lib/api';
   import { formatOciTime } from '$lib/oci-autotera';
   import {
+    convertToIdr,
     formatMonthLabel,
     formatOciCurrency,
+    formatOciIdr,
     formatShortDay,
     serviceColorMap,
     type OciCostMonth,
@@ -22,7 +24,14 @@
   let hoveredDate = $state<string | null>(null);
   let requestSeq = 0;
 
-  const currency = $derived(report?.currency || 'SGD');
+  const sourceCurrency = $derived(report?.currency || 'SGD');
+  const fxRate = $derived(
+    report?.exchange_rate?.to === 'IDR' && (report.exchange_rate.rate ?? 0) > 0
+      ? report.exchange_rate.rate
+      : sourceCurrency === 'IDR'
+        ? 1
+        : 14000
+  );
   const availableMonths = $derived(report?.available_months || []);
 
   const activeMonth = $derived.by<OciCostMonth | null>(() => {
@@ -196,7 +205,12 @@
 <section class="panel cost-panel" aria-label="Biaya harian OCI per bulan">
   <header class="panel-heading cost-heading">
     <div>
-      <p class="eyebrow">BIAYA &amp; PENGGUNAAN · {currency}</p>
+      <p class="eyebrow">
+        BIAYA &amp; PENGGUNAAN · IDR
+        {#if report?.available && sourceCurrency !== 'IDR'}
+          (1 {sourceCurrency} = {formatOciIdr(1, fxRate)})
+        {/if}
+      </p>
       <h2><Coins size={15} /> Grafik &amp; Rincian Cost Harian OCI</h2>
     </div>
     <div class="cost-controls">
@@ -233,17 +247,19 @@
       <div class="cost-summary-grid">
         <div class="cost-kpi">
           <span class="kpi-label">Total {formatMonthLabel(activeMonth.month)}</span>
-          <strong class="kpi-value">{formatOciCurrency(activeMonth.total_cost, currency)}</strong>
-          <span class="kpi-foot">{activeMonth.days_reported} dari {activeMonth.days_in_month} hari tercatat</span>
+          <strong class="kpi-value">{formatOciIdr(activeMonth.total_cost, fxRate)}</strong>
+          <span class="kpi-foot">
+            {sourceCurrency !== 'IDR' ? `${formatOciCurrency(activeMonth.total_cost, sourceCurrency)} · ` : ''}{activeMonth.days_reported}/{activeMonth.days_in_month} hari
+          </span>
         </div>
         <div class="cost-kpi">
           <span class="kpi-label">Rata-rata / hari</span>
-          <strong class="kpi-value">{formatOciCurrency(avgDailyCost, currency)}</strong>
+          <strong class="kpi-value">{formatOciIdr(avgDailyCost, fxRate)}</strong>
           <span class="kpi-foot">Data terbaru: {activeMonth.latest_date || report.latest_usage_date || '—'}</span>
         </div>
         <div class="cost-kpi">
           <span class="kpi-label">Puncak harian</span>
-          <strong class="kpi-value">{peakDay ? formatOciCurrency(peakDay.total_cost, currency) : formatOciCurrency(0, currency)}</strong>
+          <strong class="kpi-value">{peakDay ? formatOciIdr(peakDay.total_cost, fxRate) : 'Rp 0'}</strong>
           <span class="kpi-foot">{peakDay ? `Tanggal ${peakDay.date}` : 'Semua hari gratis'}</span>
         </div>
         <div class="cost-kpi">
@@ -281,14 +297,14 @@
             {#each yTicks as tick (tick.value)}
               <line x1={padL} x2={chartW - padR} y1={tick.y} y2={tick.y} class="grid-line" />
               <text x={padL - 8} y={tick.y + 3} text-anchor="end" class="axis-label">
-                {activeMonth.total_cost > 0 ? tick.value.toFixed(tick.value > 0 && tick.value < 0.01 ? 4 : tick.value < 1 ? 3 : 2) : '0'}
+                {tick.value > 0 ? Math.round(convertToIdr(tick.value, fxRate)).toLocaleString('id-ID') : '0'}
               </text>
             {/each}
 
             {#each stackedBars as bar (bar.date)}
               <g
                 role="graphics-symbol"
-                aria-label="{bar.date}: {bar.reported ? formatOciCurrency(bar.total_cost, currency) : 'Belum ada data'}"
+                aria-label="{bar.date}: {bar.reported ? formatOciIdr(bar.total_cost, fxRate) : 'Belum ada data'}"
                 onmouseenter={() => { hoveredDate = bar.date; }}
                 class="bar-group {hoveredDate === bar.date ? 'is-hovered' : ''}"
               >
@@ -320,20 +336,20 @@
         <div class="tooltip-strip" aria-live="polite">
           {#if hoveredEntry}
             <strong>{hoveredEntry.date}</strong>
-            <span>Total: <strong>{formatOciCurrency(hoveredEntry.total_cost, currency)}</strong></span>
+            <span>Total: <strong>{formatOciIdr(hoveredEntry.total_cost, fxRate)}</strong></span>
             {#each Object.entries(hoveredEntry.by_service) as [svc, amt] (svc)}
               <span class="tooltip-chip">
                 <span class="legend-swatch" style="background: {colorMap[svc] || '#3b82f6'}"></span>
-                {svc}: {formatOciCurrency(amt, currency)}
+                {svc}: {formatOciIdr(amt, fxRate)}
               </span>
             {/each}
             {#if !hoveredEntry.reported}
               <span class="muted">Belum ada data penggunaan</span>
             {:else if hoveredEntry.total_cost === 0}
-              <span class="muted">{formatOciCurrency(0, currency)} / Always Free</span>
+              <span class="muted">Rp 0 / Always Free</span>
             {/if}
           {:else}
-            <span class="muted">Arahkan kursor atau fokus ke batang tanggal untuk melihat rincian biaya per service.</span>
+            <span class="muted">Arahkan kursor ke batang tanggal untuk melihat rincian biaya per service (dalam Rupiah).</span>
           {/if}
         </div>
       </div>
@@ -373,7 +389,7 @@
                       <span class="free-pill">Free</span>
                     {/if}
                   </span>
-                  <span class="num-col mono cost-amount">{formatOciCurrency(svc.total_cost, currency)}</span>
+                  <span class="num-col mono cost-amount">{formatOciIdr(svc.total_cost, fxRate)}</span>
                 </summary>
 
                 <div class="sku-list">
@@ -387,7 +403,7 @@
                         {sku.total_quantity.toLocaleString('id-ID', { maximumFractionDigits: 2 })}{sku.unit ? ` ${sku.unit}` : ''}
                       </span>
                       <span class="mono num-col {sku.total_cost > 0 ? 'sku-cost-paid' : 'muted'}">
-                        {formatOciCurrency(sku.total_cost, currency)}
+                        {formatOciIdr(sku.total_cost, fxRate)}
                       </span>
                     </div>
                   {/each}

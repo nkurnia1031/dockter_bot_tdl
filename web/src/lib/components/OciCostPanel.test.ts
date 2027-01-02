@@ -9,6 +9,8 @@ import OciCostPanel from './OciCostPanel.svelte';
 const SAMPLE_REPORT = {
   available: true,
   currency: 'SGD',
+  display_currency: 'IDR',
+  exchange_rate: { from: 'SGD', to: 'IDR', rate: 14170, source: 'open.er-api.com' },
   region: 'ap-osaka-1',
   updated_at: '2027-01-02T13:05:00Z',
   latest_usage_date: '2027-01-02',
@@ -97,6 +99,7 @@ describe('OciCostPanel', () => {
     render(OciCostPanel);
 
     expect(await screen.findByText('Block Volume - Storage')).toBeTruthy();
+    expect(screen.getByText(/1 SGD = Rp 14\.170/)).toBeTruthy();
     expect(screen.getByText('1 / 2')).toBeTruthy();
     expect(screen.queryByText('Standard - A1 - Memory')).toBeNull();
 

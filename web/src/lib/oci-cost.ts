@@ -32,9 +32,19 @@ export type OciCostMonth = {
   services: OciCostService[];
 };
 
+export type OciExchangeRate = {
+  from: string;
+  to: string;
+  rate: number;
+  source?: string;
+  updated_at?: string;
+};
+
 export type OciCostReport = {
   available: boolean;
   currency?: string;
+  display_currency?: string;
+  exchange_rate?: OciExchangeRate;
   region?: string;
   updated_at?: string;
   latest_usage_date?: string;
@@ -59,6 +69,23 @@ export function serviceColorMap(services: OciCostService[]): Record<string, stri
     map[item.service] = SERVICE_COLORS[idx % SERVICE_COLORS.length];
   });
   return map;
+}
+
+export function convertToIdr(amount: number, fxRate?: number): number {
+  const value = Number.isFinite(amount) ? amount : 0;
+  const rate = fxRate && Number.isFinite(fxRate) && fxRate > 0 ? fxRate : 1;
+  return value * rate;
+}
+
+export function formatOciIdr(amount: number, fxRate?: number): string {
+  const idr = convertToIdr(amount, fxRate);
+  if (idr === 0) return 'Rp 0';
+  const abs = Math.abs(idr);
+  const digits = abs < 1 ? 2 : 0;
+  return `Rp ${idr.toLocaleString('id-ID', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  })}`;
 }
 
 export function formatOciCurrency(amount: number, currency = 'SGD'): string {
