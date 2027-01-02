@@ -47,8 +47,12 @@ def detect_aria2_folder_provider(url: str, resolver_hint: str = "auto") -> str |
     return None
 
 
-def _item_size(item: dict[str, Any]) -> int | None:
-    raw = item.get("size") if "size" in item else item.get("size_bytes")
+def item_size(item: dict[str, Any]) -> int | None:
+    raw = (
+        item.get("size")
+        if "size" in item
+        else (item.get("size_bytes") if "size_bytes" in item else item.get("total_size"))
+    )
     if raw is None:
         return None
     try:
@@ -58,8 +62,24 @@ def _item_size(item: dict[str, Any]) -> int | None:
         return None
 
 
-def _is_folder(item: dict[str, Any]) -> bool:
+def item_count(item: dict[str, Any]) -> int:
+    raw = item.get("total_count") if "total_count" in item else item.get("item_count")
+    if raw is None:
+        return 0
+    try:
+        val = int(raw)
+        return val if val >= 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def is_folder_item(item: dict[str, Any]) -> bool:
     return str(item.get("kind") or "").lower() == "drive#folder"
+
+
+_item_size = item_size
+_item_count = item_count
+_is_folder = is_folder_item
 
 
 def scan_share_manifest(
@@ -95,13 +115,16 @@ def scan_share_manifest(
             rel_path = upstream_path or (f"{prefix}/{name}" if prefix else name)
             if _is_folder(item):
                 folder_key = item_id or rel_path
+                folder_size = _item_size(item)
+                folder_count = _item_count(item)
                 if folder_key not in folders_by_key:
                     folders_by_key[folder_key] = {
                         "file_key": folder_key,
                         "file_name": name,
                         "relative_path": rel_path,
                         "kind": "folder",
-                        "size_bytes": None,
+                        "size_bytes": folder_size,
+                        "item_count": folder_count,
                         "status": "pending",
                         "task_ref": "",
                     }
@@ -149,6 +172,13 @@ def scan_share_manifest(
         sub_items = res.get("items") if isinstance(res, dict) else None
         if isinstance(sub_items, list):
             enqueue_items(sub_items, prefix, depth)
+
+    # Include upstream-reported total_size for unscanned folders so >6 GiB total is accurate without scanning every folder
+    for folder_entry in folders_by_key.values():
+        if folder_entry.get("task_ref") != "scanned":
+            folder_size = folder_entry.get("size_bytes")
+            if isinstance(folder_size, int) and folder_size > 0:
+                total_bytes += folder_size
 
     return [*files, *folders_by_key.values()], total_bytes, size_complete
 

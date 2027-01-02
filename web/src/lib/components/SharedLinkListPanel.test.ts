@@ -183,7 +183,8 @@ describe('SharedLinkListPanel', () => {
           file_name: 'Folder 99',
           relative_path: 'Folder 99',
           kind: 'folder',
-          size_bytes: null,
+          size_bytes: 2 * GIB,
+          item_count: 15,
           status: 'pending',
           worker: '',
           batch_id: '',
@@ -226,7 +227,7 @@ describe('SharedLinkListPanel', () => {
     expect(await screen.findByText('Arsip Besar')).toBeTruthy();
     await fireEvent.click(screen.getByRole('button', { name: /Lihat Isi/i }));
     expect(await screen.findByText('Folder 99')).toBeTruthy();
-    expect(screen.getByText('Klik untuk memuat isi')).toBeTruthy();
+    expect(screen.getByText('2.0 GiB · 15 item')).toBeTruthy();
 
     await fireEvent.click(screen.getByRole('button', { name: 'Buka folder Folder 99' }));
     await waitFor(() => {

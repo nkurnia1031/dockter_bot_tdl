@@ -156,6 +156,7 @@ class SqliteSharedLinkStore:
                     relative_path TEXT NOT NULL DEFAULT '',
                     kind TEXT NOT NULL DEFAULT 'file',
                     size_bytes INTEGER,
+                    item_count INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'pending',
                     worker TEXT NOT NULL DEFAULT '',
                     batch_id TEXT NOT NULL DEFAULT '',
@@ -171,6 +172,14 @@ class SqliteSharedLinkStore:
                 "CREATE INDEX IF NOT EXISTS idx_shared_link_files_status "
                 "ON shared_link_files(link_id, status)"
             )
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(shared_link_files)").fetchall()
+            }
+            if "item_count" not in cols:
+                conn.execute(
+                    "ALTER TABLE shared_link_files ADD COLUMN item_count INTEGER NOT NULL DEFAULT 0"
+                )
 
     @staticmethod
     def _url_aad(link_id: str) -> bytes:
@@ -445,6 +454,8 @@ class SqliteSharedLinkStore:
                     rel_path = str(entry.get("relative_path") or entry.get("path") or "").strip()[:500]
                     raw_size = entry.get("size_bytes")
                     size_val = int(raw_size) if raw_size is not None and int(raw_size) >= 0 else None
+                    raw_cnt = entry.get("item_count")
+                    item_cnt = max(0, int(raw_cnt)) if raw_cnt is not None else 0
                     st = str(entry.get("status") or "pending").strip().lower()
                     if st not in VALID_FILE_STATUSES:
                         st = "pending"
@@ -455,13 +466,14 @@ class SqliteSharedLinkStore:
                     conn.execute(
                         """
                         INSERT INTO shared_link_files(
-                            link_id, file_key, file_name, relative_path, kind, size_bytes,
+                            link_id, file_key, file_name, relative_path, kind, size_bytes, item_count,
                             status, worker, batch_id, task_ref, error_message, updated_at
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(link_id, file_key) DO UPDATE SET
                             file_name = excluded.file_name,
                             relative_path = CASE WHEN excluded.relative_path != '' THEN excluded.relative_path ELSE shared_link_files.relative_path END,
-                            size_bytes = CASE WHEN excluded.size_bytes IS NOT NULL THEN excluded.size_bytes ELSE shared_link_files.size_bytes END,
+                            size_bytes = CASE WHEN excluded.size_bytes IS NOT NULL AND (excluded.size_bytes > 0 OR shared_link_files.size_bytes IS NULL) THEN excluded.size_bytes ELSE shared_link_files.size_bytes END,
+                            item_count = CASE WHEN excluded.item_count > 0 THEN excluded.item_count ELSE shared_link_files.item_count END,
                             status = CASE
                                 WHEN excluded.status != 'pending' THEN excluded.status
                                 ELSE shared_link_files.status
@@ -479,6 +491,7 @@ class SqliteSharedLinkStore:
                             rel_path,
                             str(entry.get("kind") or "file"),
                             size_val,
+                            item_cnt,
                             st,
                             worker,
                             batch_id,
@@ -535,7 +548,7 @@ class SqliteSharedLinkStore:
             counts = self._count_map(conn, clean_id).get(clean_id, {})
             files_rows = conn.execute(
                 """
-                SELECT file_key, file_name, relative_path, kind, size_bytes,
+                SELECT file_key, file_name, relative_path, kind, size_bytes, item_count,
                        status, worker, batch_id, task_ref, error_message, updated_at
                 FROM shared_link_files
                 WHERE link_id=?
@@ -561,6 +574,7 @@ class SqliteSharedLinkStore:
                     "relative_path": str(f["relative_path"] or ""),
                     "kind": str(f["kind"] or "file"),
                     "size_bytes": int(f["size_bytes"]) if f["size_bytes"] is not None else None,
+                    "item_count": int(f["item_count"] or 0),
                     "status": str(f["status"] or "pending"),
                     "worker": str(f["worker"] or ""),
                     "batch_id": str(f["batch_id"] or ""),

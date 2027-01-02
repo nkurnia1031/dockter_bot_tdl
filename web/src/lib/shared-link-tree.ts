@@ -6,6 +6,7 @@ export type SharedLinkFileItem = {
   relative_path: string;
   kind: string;
   size_bytes: number | null;
+  item_count?: number;
   status: string;
   worker: string;
   batch_id: string;
@@ -115,6 +116,8 @@ export function buildSharedLinkFolderEntries(
     scanned: boolean;
     selfStatus: string;
     size: number;
+    reportedSize: number;
+    reportedCount: number;
     counts: SharedLinkStatusCounts;
     leafFileKeys: string[];
     latestUpdated: string;
@@ -133,6 +136,8 @@ export function buildSharedLinkFolderEntries(
         scanned: false,
         selfStatus: 'pending',
         size: 0,
+        reportedSize: 0,
+        reportedCount: 0,
         counts: { total: 0, complete: 0, failed: 0, active: 0, pending: 0 },
         leafFileKeys: [],
         latestUpdated: updatedAt || '',
@@ -162,11 +167,21 @@ export function buildSharedLinkFolderEntries(
         acc.folderKey = file.file_key;
         if (file.task_ref === 'scanned') acc.scanned = true;
         if (file.status && file.status !== 'pending') acc.selfStatus = file.status;
+        if (file.size_bytes !== null && file.size_bytes > 0) {
+          acc.reportedSize = Math.max(acc.reportedSize, file.size_bytes);
+        }
+        if (typeof file.item_count === 'number' && file.item_count > 0) {
+          acc.reportedCount = Math.max(acc.reportedCount, file.item_count);
+        }
       } else {
-        // Has nested child folder -> parent folder was already scanned; include unscanned child folder key
+        // Has nested child folder -> parent folder was already scanned; include unscanned child folder key & rollup
         acc.scanned = true;
-        if (file.task_ref !== 'scanned' && file.file_key) {
-          acc.leafFileKeys.push(file.file_key);
+        if (file.task_ref !== 'scanned') {
+          if (file.file_key) acc.leafFileKeys.push(file.file_key);
+          if (file.size_bytes !== null && file.size_bytes > 0) acc.size += file.size_bytes;
+          if (typeof file.item_count === 'number' && file.item_count > 0) {
+            acc.reportedCount += file.item_count;
+          }
         }
       }
       if (file.updated_at && file.updated_at > acc.latestUpdated) {
@@ -225,11 +240,14 @@ export function buildSharedLinkFolderEntries(
         : acc.folderKey
           ? [acc.folderKey]
           : [];
+    const effectiveSize = Math.max(acc.size, acc.reportedSize);
+    const effectiveCount = Math.max(acc.counts.total, acc.reportedCount);
     return {
       id: `__dir__:${acc.folderPath}`,
       kind: 'drive#folder',
       name: acc.name,
-      size: acc.size,
+      size: effectiveSize,
+      total_count: effectiveCount,
       modified_time: acc.latestUpdated,
       path: acc.folderPath,
       folderPath: acc.folderPath,

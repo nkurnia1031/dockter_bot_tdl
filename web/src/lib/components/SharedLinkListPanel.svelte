@@ -779,26 +779,16 @@
                             {/if}
                           </div>
                           <div class="muted mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px]">
+                            <span>{formatPikpakEntrySize(node)}</span>
                             {#if node.kind === 'drive#folder'}
-                              {#if !node.scanned && node.counts.total === 0}
-                                <span>Klik untuk memuat isi</span>
-                              {:else}
-                                <span>{node.counts.total} file</span>
-                                {#if node.size > 0}
-                                  <span>· {formatPikpakBytes(node.size)}</span>
-                                {/if}
-                                {#if node.counts.complete > 0}
-                                  <span class="text-emerald-700 dark:text-emerald-300">· {node.counts.complete} selesai</span>
-                                {/if}
-                                {#if node.counts.failed > 0}
-                                  <span class="text-rose-700 dark:text-rose-300">· {node.counts.failed} gagal</span>
-                                {/if}
+                              {#if node.counts.complete > 0}
+                                <span class="text-emerald-700 dark:text-emerald-300">· {node.counts.complete} selesai</span>
                               {/if}
-                            {:else}
-                              <span>{formatPikpakEntrySize(node)}</span>
-                              {#if node.worker}
-                                <span>· {node.worker}</span>
+                              {#if node.counts.failed > 0}
+                                <span class="text-rose-700 dark:text-rose-300">· {node.counts.failed} gagal</span>
                               {/if}
+                            {:else if node.worker}
+                              <span>· {node.worker}</span>
                             {/if}
                           </div>
                           {#if node.error_message}

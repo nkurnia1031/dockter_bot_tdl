@@ -179,20 +179,23 @@ class SharedLinkApplicationTests(unittest.TestCase):
         self.assertTrue(complete)
 
         # When max_folders cap is hit, remaining folders are preserved as unscanned placeholders
-        capped_items, _, complete_capped = scan_share_manifest(
+        # AND their upstream size/total_count contribute to total_bytes without scanning them
+        capped_items, capped_total, complete_capped = scan_share_manifest(
             initial_items=[
-                {"id": f"d{i}", "kind": "drive#folder", "name": f"Folder {i}"}
+                {"id": f"d{i}", "kind": "drive#folder", "name": f"Folder {i}", "size": GIB, "total_count": 12}
                 for i in range(10)
             ],
-            fetch_folder=lambda fid: {"items": [{"id": f"f-{fid}", "kind": "drive#file", "name": f"{fid}.mp4", "size": 10}]},
+            fetch_folder=lambda fid: {"items": [{"id": f"f-{fid}", "kind": "drive#file", "name": f"{fid}.mp4", "size": GIB}]},
             max_folders=2,
             max_depth=5,
         )
         self.assertFalse(complete_capped)
+        self.assertEqual(capped_total, 10 * GIB)
         capped_folders = [f for f in capped_items if f["kind"] == "folder"]
         self.assertEqual(len(capped_folders), 10)
         self.assertEqual(sum(1 for f in capped_folders if f["task_ref"] == "scanned"), 2)
         self.assertEqual(sum(1 for f in capped_folders if f["task_ref"] == ""), 8)
+        self.assertTrue(all(f["size_bytes"] == GIB and f["item_count"] == 12 for f in capped_folders))
 
     def test_threshold_strictly_greater_than_6_gib(self) -> None:
         under = evaluate_and_maybe_save_share(
@@ -530,7 +533,7 @@ class SharedLinkRoutesTests(unittest.TestCase):
                         "pass_code_token": "tok-1",
                         "items": [
                             {"id": "f-99a", "kind": "drive#file", "name": "clip.mp4", "size": 500},
-                            {"id": "dir-99sub", "kind": "drive#folder", "name": "Nested"},
+                            {"id": "dir-99sub", "kind": "drive#folder", "name": "Nested", "size": 2 * GIB, "total_count": 7},
                         ],
                     }
                 return {"share_id": "pk-many", "pass_code_token": "tok-1", "items": []}
@@ -566,6 +569,8 @@ class SharedLinkRoutesTests(unittest.TestCase):
         self.assertEqual(by_key["f-99a"]["relative_path"], "Subfolder 99/clip.mp4")
         self.assertEqual(by_key["dir-99sub"]["kind"], "folder")
         self.assertEqual(by_key["dir-99sub"]["task_ref"], "")
+        self.assertEqual(by_key["dir-99sub"]["size_bytes"], 2 * GIB)
+        self.assertEqual(by_key["dir-99sub"]["item_count"], 7)
 
     def test_retry_pikpak_refreshes_expired_token_and_yandex_retries(self) -> None:
         class FakePikpakSvc:

@@ -23,6 +23,9 @@ from tme3bot.application.pikpak_jobs import (
     validate_pikpak_workspace_directory,
 )
 from tme3bot.application.shared_links import (
+    is_folder_item,
+    item_count,
+    item_size,
     scan_share_manifest,
     seed_shared_link_statuses_from_history,
     sync_shared_link_statuses,
@@ -46,6 +49,7 @@ class SharedLinkFileInput(BaseModel):
     relative_path: str = Field(default="", max_length=500)
     kind: str = Field(default="file", max_length=32)
     size_bytes: int | None = Field(default=None, ge=0)
+    item_count: int = Field(default=0, ge=0)
     status: str = Field(default="pending", max_length=32)
 
 
@@ -428,7 +432,8 @@ def register_shared_links(app, context, *, current_actor) -> None:
                     "file_name": existing_row["file_name"],
                     "relative_path": existing_row.get("relative_path") or folder_path or existing_row["file_name"],
                     "kind": "folder",
-                    "size_bytes": None,
+                    "size_bytes": existing_row.get("size_bytes"),
+                    "item_count": int(existing_row.get("item_count") or 0),
                     "status": existing_row.get("status") or "pending",
                     "task_ref": "scanned",
                 }
@@ -442,29 +447,21 @@ def register_shared_links(app, context, *, current_actor) -> None:
                 continue
             upstream_path = str(item.get("path") or "").strip()
             rel_path = upstream_path or (f"{folder_path}/{name}" if folder_path else name)
-            is_dir = str(item.get("kind") or "").lower() == "drive#folder"
-            if is_dir:
+            size_val = item_size(item)
+            if is_folder_item(item):
                 discovered.append(
                     {
                         "file_key": item_id or rel_path,
                         "file_name": name,
                         "relative_path": rel_path,
                         "kind": "folder",
-                        "size_bytes": None,
+                        "size_bytes": size_val,
+                        "item_count": item_count(item),
                         "status": "pending",
                         "task_ref": "",
                     }
                 )
             else:
-                raw_sz = item.get("size") if "size" in item else item.get("size_bytes")
-                size_val = None
-                if raw_sz is not None:
-                    try:
-                        parsed = int(raw_sz)
-                        if parsed >= 0:
-                            size_val = parsed
-                    except (TypeError, ValueError):
-                        size_val = None
                 discovered.append(
                     {
                         "file_key": item_id or rel_path,
