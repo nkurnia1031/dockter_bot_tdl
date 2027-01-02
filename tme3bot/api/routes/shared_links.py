@@ -386,8 +386,22 @@ def register_shared_links(app, context, *, current_actor) -> None:
                 None,
             )
             if folder_key
-            else None
+            else (
+                next(
+                    (
+                        f
+                        for f in (detail.get("files") or [])
+                        if f.get("kind") == "folder"
+                        and str(f.get("relative_path") or f.get("file_name") or "").strip().strip("/") == folder_path
+                    ),
+                    None,
+                )
+                if folder_path
+                else None
+            )
         )
+        if not folder_key and existing_row is not None:
+            folder_key = str(existing_row.get("file_key") or "").strip()
         if not folder_path and existing_row:
             folder_path = str(existing_row.get("relative_path") or existing_row.get("file_name") or "").strip().strip("/")
 
@@ -401,6 +415,8 @@ def register_shared_links(app, context, *, current_actor) -> None:
             upstream_parent = f"/{raw_parent.lstrip('/')}" if raw_parent else ""
         else:
             upstream_parent = folder_key
+            if not upstream_parent:
+                folder_path = ""
 
         new_token = secrets.get("pass_code_token") or ""
         if provider == "terabox":

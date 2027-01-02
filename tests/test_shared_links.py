@@ -572,6 +572,51 @@ class SharedLinkRoutesTests(unittest.TestCase):
         self.assertEqual(by_key["dir-99sub"]["size_bytes"], 2 * GIB)
         self.assertEqual(by_key["dir-99sub"]["item_count"], 7)
 
+    def test_browse_endpoint_resolves_folder_key_from_path_and_backfills_legacy_child_metadata(self) -> None:
+        class FakePikpakLegacySvc:
+            def inspect_share(self, url, pass_code="", parent_id="", pass_code_token=""):
+                if parent_id == "dir-root":
+                    return {
+                        "share_id": "pk-legacy",
+                        "pass_code_token": "tok-1",
+                        "items": [
+                            {"id": "dir-1", "kind": "drive#folder", "name": "1", "size": GIB, "total_count": 65},
+                            {"id": "dir-2", "kind": "drive#folder", "name": "2", "size": 500 * 1024 * 1024, "total_count": 25},
+                        ],
+                    }
+                return {"share_id": "pk-legacy", "pass_code_token": "tok-1", "items": []}
+
+        self.context.pikpak_service = FakePikpakLegacySvc()
+        saved = self.store.upsert_link(
+            provider="pikpak",
+            url="https://mypikpak.com/s/pk-legacy",
+            share_id="pk-legacy",
+            pass_code_token="tok-1",
+            total_bytes=10 * GIB,
+            size_complete=False,
+            estimated_exceeds_6gb=True,
+            saved_reason="auto_over_6gb",
+            files=[
+                {"file_key": "dir-root", "file_name": "Root Album", "relative_path": "Root Album", "kind": "folder", "task_ref": "scanned"},
+                {"file_key": "dir-1", "file_name": "1", "relative_path": "Root Album/1", "kind": "folder", "size_bytes": None, "item_count": 0, "status": "complete", "task_ref": "scanned"},
+                {"file_key": "dir-2", "file_name": "2", "relative_path": "Root Album/2", "kind": "folder", "size_bytes": None, "item_count": 0, "status": "pending", "task_ref": ""},
+            ],
+        )
+
+        # Even if folder_key is omitted, folder_path resolves dir-root and backfills size_bytes + item_count
+        res = self.client.post(
+            f"/api/v1/shared-links/{saved['link_id']}/browse",
+            json={"folder_key": "", "folder_path": "Root Album"},
+        )
+        self.assertEqual(res.status_code, 200)
+        by_key = {f["file_key"]: f for f in res.json()["item"]["files"]}
+        self.assertEqual(by_key["dir-1"]["size_bytes"], GIB)
+        self.assertEqual(by_key["dir-1"]["item_count"], 65)
+        self.assertEqual(by_key["dir-1"]["status"], "complete")
+        self.assertEqual(by_key["dir-1"]["task_ref"], "scanned")
+        self.assertEqual(by_key["dir-2"]["size_bytes"], 500 * 1024 * 1024)
+        self.assertEqual(by_key["dir-2"]["item_count"], 25)
+
     def test_retry_pikpak_refreshes_expired_token_and_yandex_retries(self) -> None:
         class FakePikpakSvc:
             def inspect_share(self, url, pass_code="", parent_id=""):

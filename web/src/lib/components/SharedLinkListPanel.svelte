@@ -106,7 +106,8 @@
   let deletingId = $state('');
 
   // Explorer navigation & filters (matching PikpakShareImportPanel)
-  let breadcrumbs = $state<Crumb[]>([{ id: '', name: 'Root Share' }]);
+  type ShareCrumb = Crumb & { folderKey?: string };
+  let breadcrumbs = $state<ShareCrumb[]>([{ id: '', name: 'Root Share', folderKey: '' }]);
   let statusFilter = $state<SharedLinkStatusFilter>('all');
 
   // Download modal state
@@ -121,8 +122,34 @@
   let detailSeq = 0;
   let browseSeq = 0;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  const hydratedFolderKeys = new Set<string>();
 
-  let currentFolder = $derived(breadcrumbs[breadcrumbs.length - 1] ?? { id: '', name: 'Root Share' });
+  let currentFolder = $derived(breadcrumbs[breadcrumbs.length - 1] ?? { id: '', name: 'Root Share', folderKey: '' });
+
+  function hasUnhydratedChildFolders(files: SharedLinkFileItem[], folderPath: string): boolean {
+    const prefix = folderPath.replace(/^\/+|\/+$/g, '');
+    const prefixParts = prefix ? prefix.split('/').filter(Boolean) : [];
+    for (const f of files) {
+      if (f.kind !== 'folder') continue;
+      const rel = String(f.relative_path || f.file_name || '')
+        .replace(/\\/g, '/')
+        .replace(/^\/+|\/+$/g, '');
+      const parts = rel ? rel.split('/').filter(Boolean) : [];
+      if (parts.length !== prefixParts.length + 1) continue;
+      let match = true;
+      for (let i = 0; i < prefixParts.length; i += 1) {
+        if (parts[i] !== prefixParts[i]) {
+          match = false;
+          break;
+        }
+      }
+      if (!match) continue;
+      const size = f.size_bytes ?? 0;
+      const count = f.item_count ?? 0;
+      if (size <= 0 && count <= 0) return true;
+    }
+    return false;
+  }
 
   let folderEntries = $derived.by(() => {
     if (!detail) return [];
@@ -247,6 +274,10 @@
       if (selectedLinkId && !links.some((l) => l.link_id === selectedLinkId)) {
         selectedLinkId = '';
         detail = null;
+        browseSeq += 1;
+        loadingFolder = false;
+        hydratedFolderKeys.clear();
+        breadcrumbs = [{ id: '', name: 'Root Share', folderKey: '' }];
         stopPolling();
       }
     } catch (cause) {
@@ -271,11 +302,20 @@
       if (seq !== detailSeq || selectedLinkId !== linkId) return;
       detail = res.item;
       if (breadcrumbs.length === 1) {
-        breadcrumbs = [{ id: '', name: res.item.title || 'Root Share' }];
+        breadcrumbs = [{ id: '', name: res.item.title || 'Root Share', folderKey: '' }];
       }
       downloadRoute = res.item.last_route === 'tor' ? 'tor' : 'non';
       links = links.map((l) => (l.link_id === res.item.link_id ? { ...l, ...res.item } : l));
       syncPollingState();
+      if (
+        !quiet &&
+        breadcrumbs.length === 1 &&
+        !isAria2Provider &&
+        !hydratedFolderKeys.has('__root__') &&
+        hasUnhydratedChildFolders(res.item.files ?? [], '')
+      ) {
+        void runFolderBrowse('', '', 'Gagal memperbarui struktur dari sumber.');
+      }
     } catch (cause) {
       if (seq !== detailSeq) return;
       detailError = cause instanceof Error ? cause.message : 'Gagal memuat detail shared link.';
@@ -292,6 +332,7 @@
     actionNotice = '';
     browseSeq += 1;
     loadingFolder = false;
+    hydratedFolderKeys.clear();
     selection.resetForFolderChange({ clearQuery: true });
     selection.setSizeFilter('all');
     selection.setSortMode('name_asc');
@@ -299,13 +340,13 @@
     if (selectedLinkId === link.link_id) {
       selectedLinkId = '';
       detail = null;
-      breadcrumbs = [{ id: '', name: 'Root Share' }];
+      breadcrumbs = [{ id: '', name: 'Root Share', folderKey: '' }];
       stopPolling();
       return;
     }
     selectedLinkId = link.link_id;
     detail = null;
-    breadcrumbs = [{ id: '', name: link.title || 'Root Share' }];
+    breadcrumbs = [{ id: '', name: link.title || 'Root Share', folderKey: '' }];
     downloadRoute = link.last_route === 'tor' ? 'tor' : 'non';
   }
 
@@ -321,6 +362,7 @@
         { folder_key: folderKey, folder_path: folderPath }
       );
       if (seq !== browseSeq || selectedLinkId !== targetLinkId) return;
+      hydratedFolderKeys.add(folderKey || '__root__');
       detail = res.item;
       links = links.map((l) => (l.link_id === res.item.link_id ? { ...l, ...res.item } : l));
     } catch (cause) {
@@ -334,8 +376,13 @@
   async function openFolder(node: SharedLinkNode) {
     if (node.kind !== 'drive#folder') return;
     selection.resetForFolderChange({ clearQuery: true });
-    breadcrumbs = [...breadcrumbs, { id: node.folderPath, name: node.name }];
-    if (!node.scanned && node.folderKey && detail) {
+    breadcrumbs = [...breadcrumbs, { id: node.folderPath, name: node.name, folderKey: node.folderKey }];
+    if (!detail || isAria2Provider || !node.folderKey) return;
+    const needsHydration =
+      !node.scanned ||
+      (!hydratedFolderKeys.has(node.folderKey) &&
+        hasUnhydratedChildFolders(detail.files ?? [], node.folderPath));
+    if (needsHydration) {
       await runFolderBrowse(
         node.folderKey,
         node.folderPath,
@@ -346,7 +393,9 @@
 
   async function refreshFromSource() {
     if (!detail || isAria2Provider || loadingFolder) return;
-    await runFolderBrowse('', '', 'Gagal memperbarui struktur dari sumber.');
+    const targetPath = currentFolder.id || '';
+    const targetKey = currentFolder.folderKey || '';
+    await runFolderBrowse(targetKey, targetPath, 'Gagal memperbarui struktur dari sumber.');
   }
 
   function jumpBreadcrumb(index: number) {
@@ -442,6 +491,10 @@
       if (selectedLinkId === link.link_id) {
         selectedLinkId = '';
         detail = null;
+        browseSeq += 1;
+        loadingFolder = false;
+        hydratedFolderKeys.clear();
+        breadcrumbs = [{ id: '', name: 'Root Share', folderKey: '' }];
         stopPolling();
       }
       actionNotice = `Entry "${link.title}" dihapus dari daftar (file di workspace tidak disentuh).`;

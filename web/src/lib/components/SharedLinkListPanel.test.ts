@@ -238,4 +238,103 @@ describe('SharedLinkListPanel', () => {
     });
     expect(await screen.findByText('video99.mp4')).toBeTruthy();
   });
+
+  it('auto-hydrates legacy child folders missing size/item_count on open and refreshes current subfolder on Refresh sumber', async () => {
+    const pikpakLink = {
+      ...SAMPLE_LINK,
+      provider: 'pikpak',
+      title: 'Root Album',
+      url_display: 'https://mypikpak.com/s/demo',
+    };
+    const legacyDetail = {
+      ...pikpakLink,
+      files: [
+        {
+          file_key: 'dir-root',
+          file_name: 'Root Album',
+          relative_path: 'Root Album',
+          kind: 'folder',
+          size_bytes: 5 * GIB,
+          item_count: 100,
+          status: 'pending',
+          worker: '',
+          batch_id: '',
+          task_ref: 'scanned',
+          error_message: '',
+          updated_at: '2027-01-02T10:00:00Z',
+        },
+        {
+          file_key: 'dir-1',
+          file_name: '1',
+          relative_path: 'Root Album/1',
+          kind: 'folder',
+          size_bytes: null,
+          item_count: 0,
+          status: 'complete',
+          worker: '',
+          batch_id: '',
+          task_ref: 'scanned',
+          error_message: '',
+          updated_at: '2027-01-02T10:00:00Z',
+        },
+        {
+          file_key: 'dir-2',
+          file_name: '2',
+          relative_path: 'Root Album/2',
+          kind: 'folder',
+          size_bytes: null,
+          item_count: 0,
+          status: 'pending',
+          worker: '',
+          batch_id: '',
+          task_ref: '',
+          error_message: '',
+          updated_at: '2027-01-02T10:00:00Z',
+        },
+      ],
+    };
+    const hydratedDetail = {
+      ...pikpakLink,
+      files: [
+        legacyDetail.files[0],
+        { ...legacyDetail.files[1], size_bytes: GIB, item_count: 65 },
+        { ...legacyDetail.files[2], size_bytes: 512 * 1024 * 1024, item_count: 25 },
+      ],
+    };
+
+    mockApi.mockImplementation(async (path: string) => {
+      if (path === '/shared-links') return { items: [pikpakLink] };
+      if (path.startsWith('/shared-links/link-abc')) return { item: legacyDetail };
+      return {};
+    });
+    mockPost.mockResolvedValue({ item: hydratedDetail });
+
+    render(SharedLinkListPanel, {
+      props: { workers: [{ name: 'utama', enabled: true }] },
+    });
+
+    expect(await screen.findByText('Root Album')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: /Lihat Isi/i }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Buka folder Root Album' }));
+
+    // Opening a legacy already-scanned folder must auto-browse once to hydrate missing child folder sizes & counts
+    await waitFor(() => {
+      expect(mockPost).toHaveBeenCalledWith('/shared-links/link-abc/browse', {
+        folder_key: 'dir-root',
+        folder_path: 'Root Album',
+      });
+    });
+    expect(await screen.findByText('1.0 GiB · 65 item')).toBeTruthy();
+    expect(screen.getByText('512 MiB · 25 item')).toBeTruthy();
+
+    // Clicking "Refresh sumber" while inside "Root Album" must refresh the CURRENT folder, not root ''
+    mockPost.mockClear();
+    await fireEvent.click(screen.getByRole('button', { name: 'Perbarui daftar folder dan ukuran dari sumber' }));
+    await waitFor(() => {
+      expect(mockPost).toHaveBeenCalledWith('/shared-links/link-abc/browse', {
+        folder_key: 'dir-root',
+        folder_path: 'Root Album',
+      });
+    });
+  });
 });
