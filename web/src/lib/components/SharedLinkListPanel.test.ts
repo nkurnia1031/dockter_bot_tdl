@@ -1,0 +1,161 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+
+const mockApi = vi.hoisted(() => vi.fn());
+const mockPost = vi.hoisted(() => vi.fn());
+const mockRemove = vi.hoisted(() => vi.fn());
+
+vi.mock('$lib/api', () => ({
+  api: mockApi,
+  post: mockPost,
+  remove: mockRemove,
+}));
+
+import SharedLinkListPanel from './SharedLinkListPanel.svelte';
+
+const GIB = 1024 * 1024 * 1024;
+
+const SAMPLE_LINK = {
+  link_id: 'link-abc',
+  provider: 'terabox',
+  share_id: '1abc',
+  title: 'Arsip Besar',
+  url_display: 'https://terabox.com/s/1abc',
+  has_pass_code: true,
+  has_token: false,
+  total_bytes: 8 * GIB,
+  total_files: 3,
+  completed_files: 1,
+  failed_files: 1,
+  active_files: 0,
+  pending_files: 1,
+  downloaded_bytes: 3 * GIB,
+  estimated_exceeds_6gb: true,
+  size_complete: true,
+  saved_reason: 'auto_over_6gb',
+  last_worker: 'utama',
+  last_directory: '/workspace/arsip',
+  last_route: 'non',
+  last_batch_id: 'batch-1',
+  account_id: '',
+  created_at: '2027-01-02T10:00:00Z',
+  updated_at: '2027-01-02T12:00:00Z',
+};
+
+const SAMPLE_DETAIL = {
+  ...SAMPLE_LINK,
+  files: [
+    {
+      file_key: 'f1',
+      file_name: 'failed-clip.mp4',
+      relative_path: 'folder/failed-clip.mp4',
+      kind: 'file',
+      size_bytes: 2 * GIB,
+      status: 'failed',
+      worker: 'utama',
+      batch_id: 'batch-1',
+      task_ref: 't1',
+      error_message: 'HTTP 403 Forbidden',
+      updated_at: '2027-01-02T12:00:00Z',
+    },
+    {
+      file_key: 'f2',
+      file_name: 'done-clip.mp4',
+      relative_path: 'folder/done-clip.mp4',
+      kind: 'file',
+      size_bytes: 3 * GIB,
+      status: 'complete',
+      worker: 'utama',
+      batch_id: 'batch-1',
+      task_ref: 't2',
+      error_message: '',
+      updated_at: '2027-01-02T11:30:00Z',
+    },
+    {
+      file_key: 'f3',
+      file_name: 'pending-clip.mp4',
+      relative_path: 'folder/pending-clip.mp4',
+      kind: 'file',
+      size_bytes: 3 * GIB,
+      status: 'pending',
+      worker: '',
+      batch_id: '',
+      task_ref: '',
+      error_message: '',
+      updated_at: '2027-01-02T10:00:00Z',
+    },
+  ],
+};
+
+describe('SharedLinkListPanel', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockApi.mockImplementation(async (path: string) => {
+      if (path === '/shared-links') return { items: [SAMPLE_LINK] };
+      if (path.startsWith('/shared-links/link-abc')) return { item: SAMPLE_DETAIL };
+      return {};
+    });
+    mockPost.mockResolvedValue({ count: 1, worker: 'worker2' });
+    mockRemove.mockResolvedValue({ deleted: true, link_id: 'link-abc' });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('renders saved link, expands detail defaulting to failed filter, collapses errors, and retries with overridden worker', async () => {
+    const onqueued = vi.fn();
+    render(SharedLinkListPanel, {
+      props: {
+        workers: [
+          { name: 'utama', enabled: true },
+          { name: 'worker2', enabled: true },
+        ],
+        onqueued,
+      },
+    });
+
+    expect(await screen.findByText('Arsip Besar')).toBeTruthy();
+    expect(screen.getByText('> 6 GB')).toBeTruthy();
+    expect(screen.getByText('Selesai: 1')).toBeTruthy();
+    expect(screen.getByText('Gagal: 1')).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole('button', { name: /Lihat Isi/i }));
+
+    expect(await screen.findByText('folder/failed-clip.mp4')).toBeTruthy();
+    expect(screen.queryByText('folder/done-clip.mp4')).toBeNull();
+    const errorSummary = screen.getByText('Lihat error');
+    expect(errorSummary.closest('details')?.open).toBe(false);
+
+    const workerSelect = screen.getByLabelText('Worker tujuan download ulang') as HTMLSelectElement;
+    expect(workerSelect.value).toBe('utama');
+    await fireEvent.change(workerSelect, { target: { value: 'worker2' } });
+
+    await fireEvent.click(screen.getByRole('button', { name: /Download ulang gagal \(1\)/i }));
+    await waitFor(() => {
+      expect(mockPost).toHaveBeenCalledWith(
+        '/shared-links/link-abc/retry',
+        expect.objectContaining({
+          worker: 'worker2',
+          directory: '/workspace/arsip',
+        })
+      );
+    });
+    expect(onqueued).toHaveBeenCalledWith({ worker: 'worker2', provider: 'terabox', count: 1 });
+  });
+
+  it('deletes entry from list without touching workspace files', async () => {
+    render(SharedLinkListPanel, {
+      props: { workers: [{ name: 'utama', enabled: true }] },
+    });
+
+    expect(await screen.findByText('Arsip Besar')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Hapus Arsip Besar' }));
+
+    await waitFor(() => {
+      expect(mockRemove).toHaveBeenCalledWith('/shared-links/link-abc');
+    });
+    expect(screen.queryByText('Arsip Besar')).toBeNull();
+    expect(screen.getByRole('status').textContent).toMatch(/tidak disentuh/i);
+  });
+});

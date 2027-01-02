@@ -295,23 +295,58 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         del actor
         provider = detect_share_provider(body.url)
         if provider == "terabox":
-            return _terabox_service(context).inspect_share(
+            result = _terabox_service(context).inspect_share(
                 body.url,
                 pass_code=body.pass_code,
                 parent_id=body.parent_id,
             )
-        if provider == "yandex":
-            return _yandex_service(context).inspect_share(
+            fetch_folder = lambda fid: _terabox_service(context).inspect_share(
+                body.url, pass_code=body.pass_code, parent_id=fid
+            )
+        elif provider == "yandex":
+            result = _yandex_service(context).inspect_share(
                 body.url,
                 parent_id=body.parent_id,
             )
-        result = _service(context).inspect_share(
-            body.url,
-            pass_code=body.pass_code,
-            parent_id=body.parent_id,
-            pass_code_token=body.pass_code_token,
-        )
-        return {**result, "provider": "pikpak"}
+            fetch_folder = lambda fid: _yandex_service(context).inspect_share(
+                body.url, parent_id=fid
+            )
+        else:
+            raw = _service(context).inspect_share(
+                body.url,
+                pass_code=body.pass_code,
+                parent_id=body.parent_id,
+                pass_code_token=body.pass_code_token,
+            )
+            result = {**raw, "provider": "pikpak"}
+            pct = str(result.get("pass_code_token") or body.pass_code_token or "")
+            fetch_folder = lambda fid: _service(context).inspect_share(
+                body.url, pass_code=body.pass_code, parent_id=fid, pass_code_token=pct
+            )
+
+        store = getattr(context, "shared_link_store", None)
+        if store is not None and not body.parent_id and not bool(result.get("needs_pass_code")):
+            try:
+                from tme3bot.application.shared_links import evaluate_and_maybe_save_share
+
+                shared_meta = evaluate_and_maybe_save_share(
+                    store,
+                    provider=provider,
+                    url=body.url,
+                    inspect_result=result,
+                    fetch_folder=fetch_folder,
+                    pass_code=body.pass_code,
+                    pass_code_token=str(result.get("pass_code_token") or body.pass_code_token or ""),
+                )
+                return {**result, "shared_link": shared_meta}
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning(
+                    "Shared link evaluation skipped (provider=%s, error=%s)",
+                    provider,
+                    type(exc).__name__,
+                )
+        return result
 
     @app.get("/api/v1/pikpak/yandex/session")
     def get_yandex_session(actor=Depends(current_actor)):
@@ -392,6 +427,11 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
         del actor
         return _yandex_captcha_proxy(context).save_session_cookies(session_id)
 
+    def _track_shared_link_queued(**kwargs: Any) -> None:
+        from tme3bot.application.shared_links import track_cloud_share_queued
+
+        track_cloud_share_queued(getattr(context, "shared_link_store", None), **kwargs)
+
     @app.post("/api/v1/pikpak/accounts/{account_id}/shares/import", status_code=202)
     def import_pikpak_share(
         account_id: str,
@@ -400,7 +440,7 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
     ):
         worker_name = str(body.worker).strip()
         _require_worker(context, worker_name, require_enabled=True)
-        return submit_pikpak_share_import_download_job(
+        res = submit_pikpak_share_import_download_job(
             context,
             actor=actor,
             account_id=account_id,
@@ -413,6 +453,18 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
             dispatch_fn=_dispatch_worker_pikpak,
             service=_service(context),
         )
+        _track_shared_link_queued(
+            provider="pikpak",
+            share_id=body.share_id,
+            url="",
+            pass_code_token=body.pass_code_token,
+            worker_name=worker_name,
+            directory=str(body.directory).strip(),
+            batch_id=str(res.get("batch_id") or ""),
+            account_id=account_id,
+            file_keys=list(body.file_ids or []),
+        )
+        return res
 
     @app.post("/api/v1/pikpak/shares/terabox/downloads", status_code=202)
     def start_terabox_share_download(
@@ -421,19 +473,32 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
     ):
         worker_name = str(body.worker).strip()
         _require_worker(context, worker_name, require_enabled=True)
-        return submit_terabox_share_download_job(
+        selections = [item.model_dump() for item in body.selections]
+        res = submit_terabox_share_download_job(
             context,
             actor=actor,
             share_id=body.share_id,
             share_url=body.share_url,
             pass_code=body.pass_code,
-            selections=[item.model_dump() for item in body.selections],
+            selections=selections,
             worker_name=worker_name,
             directory=str(body.directory).strip(),
             include_share_root=bool(body.include_share_root),
             dispatch_fn=_dispatch_worker_pikpak,
             service=_terabox_service(context),
         )
+        _track_shared_link_queued(
+            provider="terabox",
+            share_id=body.share_id,
+            url=body.share_url,
+            pass_code=body.pass_code,
+            worker_name=worker_name,
+            directory=str(body.directory).strip(),
+            batch_id=str(res.get("batch_id") or ""),
+            file_keys=[str(s.get("id") or "") for s in selections],
+            selections=selections,
+        )
+        return res
 
     @app.post("/api/v1/pikpak/shares/yandex/downloads", status_code=202)
     def start_yandex_share_download(
@@ -442,18 +507,30 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
     ):
         worker_name = str(body.worker).strip()
         _require_worker(context, worker_name, require_enabled=True)
-        return submit_yandex_share_download_job(
+        selections = [item.model_dump() for item in body.selections]
+        res = submit_yandex_share_download_job(
             context,
             actor=actor,
             share_id=body.share_id,
             share_url=body.share_url,
-            selections=[item.model_dump() for item in body.selections],
+            selections=selections,
             worker_name=worker_name,
             directory=str(body.directory).strip(),
             include_share_root=bool(body.include_share_root),
             dispatch_fn=_dispatch_worker_pikpak,
             service=_yandex_service(context),
         )
+        _track_shared_link_queued(
+            provider="yandex",
+            share_id=body.share_id,
+            url=body.share_url,
+            worker_name=worker_name,
+            directory=str(body.directory).strip(),
+            batch_id=str(res.get("batch_id") or ""),
+            file_keys=[str(s.get("id") or "") for s in selections],
+            selections=selections,
+        )
+        return res
 
     @app.post("/api/v1/pikpak/jobs/{job_id}/retry", status_code=202)
     def retry_pikpak_job_route(

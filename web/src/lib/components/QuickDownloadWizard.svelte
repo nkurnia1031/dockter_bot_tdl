@@ -148,6 +148,9 @@
 
   // Direct / Bunkr preview state
   let ariaPreviewItems = $state<AriaPreviewItem[]>([]);
+  let ariaSharedLinkSaved = $state(false);
+  let ariaSharedLinkSaving = $state(false);
+  let ariaSharedLinkNotice = $state('');
 
   // PikPak / TeraBox share state
   let shareId = $state('');
@@ -722,6 +725,8 @@
     const openedSeq = quickDownload.requestSeq;
     const seq = ++inspectSeq;
     inspecting = true;
+    ariaSharedLinkSaved = false;
+    ariaSharedLinkNotice = '';
     try {
       const previewBody: Record<string, unknown> = { sources: [cleanUrl] };
       if (manualProvider !== 'auto') {
@@ -738,6 +743,12 @@
       const items = Array.isArray(res?.items) ? res.items : [];
       const firstErr = items.find((i) => i.error)?.error;
       ariaPreviewItems = items;
+      const firstSharedMeta = (items[0] as (AriaPreviewItem & { shared_link?: { saved?: boolean } }) | undefined)?.shared_link;
+      ariaSharedLinkSaved = Boolean(firstSharedMeta?.saved);
+      ariaSharedLinkNotice = ariaSharedLinkSaved ? 'Otomatis tersimpan di Shared Link Map (> 6 GB).' : '';
+      if (ariaSharedLinkSaved && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('tme3:shared-links-changed'));
+      }
       const allKeys: string[] = [];
       for (const src of items) {
         for (const f of src.files || []) {
@@ -761,6 +772,49 @@
     }
   }
 
+  async function saveAriaFolderToSharedLinks() {
+    if (
+      !singleUrl ||
+      (activeProvider !== 'bunkr' && activeProvider !== 'vidoy' && activeProvider !== 'ucdrive') ||
+      ariaSharedLinkSaving
+    ) {
+      return;
+    }
+    ariaSharedLinkSaving = true;
+    ariaSharedLinkNotice = '';
+    submitError = '';
+    try {
+      const files = flatAriaFiles.map((f) => ({
+        file_key: f.itemId || f.fileName,
+        file_name: f.fileName,
+        relative_path: f.fileName,
+        kind: 'file',
+        size_bytes: f.size,
+        status: 'pending',
+      }));
+      const firstTitle = ariaPreviewItems[0]?.title || singleUrl;
+      await post('/shared-links', {
+        provider: activeProvider,
+        url: singleUrl,
+        title: firstTitle,
+        files,
+        size_complete: flatAriaFiles.every((f) => f.size !== null),
+        last_worker: destWorker || utamaWorker || '',
+        last_directory: workspaceTarget.error ? '' : workspaceTarget.path,
+        last_route: ariaRoute,
+      });
+      ariaSharedLinkSaved = true;
+      ariaSharedLinkNotice = 'Tersimpan ke Shared Link Map (PikPak → Import Share).';
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('tme3:shared-links-changed'));
+      }
+    } catch (cause) {
+      submitError = cause instanceof Error ? cause.message : 'Gagal menyimpan folder ke Shared Link Map.';
+    } finally {
+      ariaSharedLinkSaving = false;
+    }
+  }
+
   async function inspectCloudShare(
     cleanUrl: string,
     parentId = '',
@@ -769,6 +823,8 @@
     const openedSeq = quickDownload.requestSeq;
     const seq = ++inspectSeq;
     inspecting = true;
+    ariaSharedLinkSaved = false;
+    ariaSharedLinkNotice = '';
     inspectError = '';
     shareSelection.resetForFolderChange({ clearQuery: options?.resetBreadcrumbs });
     try {
@@ -788,8 +844,15 @@
         needs_pass_code?: boolean;
         status_text?: string;
         items?: ShareEntry[];
+        shared_link?: { saved?: boolean };
       }>('/pikpak/shares/inspect', body);
       if (!quickDownload.isOpen || quickDownload.requestSeq !== openedSeq || seq !== inspectSeq) return;
+      if (!parentId && res.shared_link?.saved) {
+        ariaSharedLinkSaved = true;
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('tme3:shared-links-changed'));
+        }
+      }
       shareId = String(res.share_id || '');
       shareTitle = String(
         res.title ||
@@ -1553,7 +1616,30 @@
                   <span class="font-bold">{flatAriaFiles.length} file ditemukan</span>
                   <span class="muted ml-2">(pratinjau via {utamaWorker})</span>
                 </div>
+                {#if (activeProvider === 'bunkr' || activeProvider === 'vidoy' || activeProvider === 'ucdrive') && ariaPreviewItems.some((i) => i.kind === 'album')}
+                  <div class="flex items-center gap-1.5">
+                    {#if ariaSharedLinkSaved}
+                      <span class="rounded bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                        Tersimpan di List
+                      </span>
+                    {:else}
+                      <button
+                        type="button"
+                        class="button secondary !min-h-0 !px-2 !py-1 text-[11px]"
+                        disabled={ariaSharedLinkSaving}
+                        onclick={() => void saveAriaFolderToSharedLinks()}
+                      >
+                        {ariaSharedLinkSaving ? 'Menyimpan…' : 'Simpan ke List'}
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
               </div>
+              {#if ariaSharedLinkNotice}
+                <p role="status" class="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  {ariaSharedLinkNotice}
+                </p>
+              {/if}
 
               <div class="flex flex-wrap items-center gap-1.5">
                 <div class="relative flex-1 min-w-[10rem]">

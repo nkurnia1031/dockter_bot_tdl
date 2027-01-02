@@ -26,6 +26,7 @@ from tme3bot.infrastructure.database_compaction import DatabaseCompactionService
 from tme3bot.application.getlink_runner import GetlinkBackgroundRunner
 from tme3bot.infrastructure.decrypt_history_store import SqliteDecryptHistoryStore
 from tme3bot.infrastructure.getlink_job_store import SqliteGetlinkJobStore
+from tme3bot.infrastructure.shared_links_store import SqliteSharedLinkStore
 from tme3bot.infrastructure.pikpak_store import SqlitePikpakAccountStore
 from tme3bot.pikpak import PIKPAK_DRIVE_BASE_URL, PikpakAccountService, PikpakClient
 from tme3bot.infrastructure.terabox_store import SqliteTeraBoxSessionStore
@@ -141,6 +142,10 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         config.state_file.parent / "runtime-settings" / "settings.key",
     )
     getlink_job_store = SqliteGetlinkJobStore(
+        config.storage_db_file,
+        config.state_file.parent / "runtime-settings" / "settings.key",
+    )
+    shared_link_store = SqliteSharedLinkStore(
         config.storage_db_file,
         config.state_file.parent / "runtime-settings" / "settings.key",
     )
@@ -481,6 +486,7 @@ def build_backend_context(config: AppConfig) -> tuple[BackendContext, BackupSche
         yandex_share_service=yandex_share_service,
         yandex_captcha_proxy=yandex_captcha_proxy,
         rclone_config_manager=rclone_config_manager,
+        shared_link_store=shared_link_store,
     )
     return context, scheduler
 

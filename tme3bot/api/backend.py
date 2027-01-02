@@ -136,6 +136,7 @@ class BackendContext:
     yandex_share_service: Any = None
     yandex_captcha_proxy: Any = None
     rclone_config_manager: Any = None
+    shared_link_store: Any = None
 
 
 def _model_dict(model) -> dict[str, Any]:
@@ -1371,6 +1372,9 @@ def create_backend_app(context: BackendContext) -> FastAPI:
 
     from tme3bot.api.routes.pikpak import register_pikpak
     register_pikpak(app, context, current_actor=current_actor, require_internal=require_internal)
+
+    from tme3bot.api.routes.shared_links import register_shared_links
+    register_shared_links(app, context, current_actor=current_actor)
 
     from tme3bot.api.routes.workers import register_workers
     register_workers(

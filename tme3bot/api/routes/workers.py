@@ -3224,14 +3224,32 @@ def register_workers(app, context, *, current_actor):
                 raise ValueError
         except (TypeError, ValueError):
             raise DomainError("ARIA2_LINK_REQUEST_INVALID", "Daftar URL terlalu besar.", status_code=422) from None
-        return aria2_links_dispatch(name, "aria2_links_preview", body)
+        result = aria2_links_dispatch(name, "aria2_links_preview", body)
+        store = getattr(context, "shared_link_store", None)
+        if store is not None and isinstance(result.get("items"), list):
+            from tme3bot.application.shared_links import evaluate_aria2_album_preview
+
+            evaluate_aria2_album_preview(
+                store,
+                worker=name,
+                sources=body.get("sources") if isinstance(body.get("sources"), list) else [],
+                items=result["items"],
+                resolver_hint=str(body.get("resolver") or "auto"),
+            )
+        return result
 
     @app.post("/api/v1/workers/{name}/aria2/links/enqueue")
     def aria2_links_enqueue(name: str, body: dict, actor=Depends(current_actor)):
         del actor
         if not isinstance(body, dict) or len(json.dumps(body, separators=(",", ":")).encode("utf-8")) > 256 * 1024:
             raise DomainError("ARIA2_LINK_REQUEST_INVALID", "Permintaan Links tidak valid atau terlalu besar.", status_code=422)
-        return aria2_links_dispatch(name, "aria2_links_enqueue", body)
+        result = aria2_links_dispatch(name, "aria2_links_enqueue", body)
+        store = getattr(context, "shared_link_store", None)
+        if store is not None and isinstance(result.get("items"), list):
+            from tme3bot.application.shared_links import track_aria2_enqueue
+
+            track_aria2_enqueue(store, worker=name, body=body, result_items=result["items"])
+        return result
 
     @app.get("/api/v1/aria2/links/tasks")
     def aria2_links_tasks_all(actor=Depends(current_actor)):

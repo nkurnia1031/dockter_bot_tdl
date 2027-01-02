@@ -29,6 +29,7 @@
   import ExplorerSelectionToolbar from '$lib/components/ExplorerSelectionToolbar.svelte';
   import PikpakFolderPickerModal from '$lib/components/PikpakFolderPickerModal.svelte';
   import PikpakShareImportPanel from '$lib/components/PikpakShareImportPanel.svelte';
+  import SharedLinkListPanel from '$lib/components/SharedLinkListPanel.svelte';
   import PikpakWorkerDownloadModal from '$lib/components/PikpakWorkerDownloadModal.svelte';
   import { createExplorerSelection } from '$lib/explorer-selection.svelte';
   import {
@@ -1848,6 +1849,14 @@
       {workers}
       onqueued={handleShareImportQueued}
       onviewdownloads={handleOpenWorkerDownloads}
+    />
+    <SharedLinkListPanel
+      {workers}
+      {activeAccount}
+      onqueued={(info) => {
+        notice = `${info.count} file dikirim ulang ke worker ${info.worker}.`;
+        void loadBatches();
+      }}
     />
   {/if}
 

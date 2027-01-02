@@ -49,6 +49,15 @@
     count: number;
   };
 
+  type SharedLinkMeta = {
+    saved?: boolean;
+    link_id?: string;
+    exceeds_6gb?: boolean;
+    total_bytes?: number;
+    total_files?: number;
+    size_complete?: boolean;
+  };
+
   type ShareInspectResponse = {
     provider?: 'pikpak' | 'terabox' | 'yandex';
     share_id: string;
@@ -62,6 +71,7 @@
     parent_id: string;
     pass_code_token: string;
     items: DriveEntry[];
+    shared_link?: SharedLinkMeta;
   };
 
   let {
@@ -92,6 +102,10 @@
   let passCodeToken = $state('');
   let needsPassCode = $state(false);
   let passCodeHint = $state('');
+  let sharedLinkSaved = $state(false);
+  let sharedLinkExceeds6gb = $state(false);
+  let savingSharedLink = $state(false);
+  let sharedLinkNotice = $state('');
 
   let breadcrumbs = $state<Crumb[]>([{ id: '', name: 'Root Share' }]);
   let entries = $state<DriveEntry[]>([]);
@@ -156,6 +170,9 @@
     importedNames = [];
     activeFileIds = [];
     activeNames = [];
+    sharedLinkSaved = false;
+    sharedLinkExceeds6gb = false;
+    sharedLinkNotice = '';
   }
 
   async function fetchShareFolder(
@@ -187,6 +204,12 @@
         shareTitle = res.title || res.share_id;
         shareOwner = res.owner || '';
         shareFileCount = Number(res.file_count || 0);
+        sharedLinkSaved = Boolean(res.shared_link?.saved);
+        sharedLinkExceeds6gb = Boolean(res.shared_link?.exceeds_6gb);
+        sharedLinkNotice = '';
+        if (res.shared_link?.saved && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('tme3:shared-links-changed'));
+        }
       }
       if (res.pass_code_token) {
         passCodeToken = res.pass_code_token;
@@ -383,6 +406,46 @@
     importError = '';
   }
 
+  async function saveCurrentShareToList() {
+    const targetUrl = loadedUrl || shareUrlInput.trim();
+    if (!targetUrl || !shareId || savingSharedLink) return;
+    savingSharedLink = true;
+    sharedLinkNotice = '';
+    shareError = '';
+    try {
+      const files = entries
+        .filter((item) => item.kind !== 'drive#folder')
+        .map((item) => ({
+          file_key: item.id,
+          file_name: item.name,
+          relative_path: item.path || item.name,
+          kind: 'file',
+          size_bytes: typeof item.size === 'number' && item.size >= 0 ? item.size : null,
+          status: 'pending',
+        }));
+      await post('/shared-links', {
+        provider: shareProvider,
+        url: targetUrl,
+        share_id: shareId,
+        title: shareTitle || shareId,
+        pass_code: passCodeInput.trim(),
+        pass_code_token: passCodeToken,
+        files,
+        size_complete: !entries.some((item) => item.kind === 'drive#folder'),
+        account_id: shareProvider === 'pikpak' ? activeAccount?.id || '' : '',
+      });
+      sharedLinkSaved = true;
+      sharedLinkNotice = 'Disimpan ke Shared Link Map.';
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('tme3:shared-links-changed'));
+      }
+    } catch (cause) {
+      shareError = cause instanceof Error ? cause.message : 'Gagal menyimpan share ke daftar.';
+    } finally {
+      savingSharedLink = false;
+    }
+  }
+
   async function confirmImport(target: { worker: string; directory: string; includeShareRoot?: boolean }) {
     if ((shareProvider === 'pikpak' && !activeAccount) || !shareId || !importTargets.length || importSubmitting) return;
     importSubmitting = true;
@@ -512,18 +575,39 @@
           <p class="muted truncate text-[11px]">oleh {shareOwner}</p>
         {/if}
       </div>
-      <button
-        type="button"
-        class="button shrink-0 px-2.5 py-1 text-xs"
-        aria-expanded={showUrlForm}
-        onclick={() => {
-          showUrlForm = !showUrlForm;
-        }}
-      >
-        <Link2 size={13} />
-        {showUrlForm ? 'Tutup form' : 'Ganti link'}
-      </button>
+      <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+        {#if sharedLinkSaved}
+          <span class="rounded bg-amber-100 px-2 py-1 text-[11px] font-bold text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+            {sharedLinkExceeds6gb ? 'Auto-saved (> 6 GB)' : 'Tersimpan di List'}
+          </span>
+        {:else if !needsPassCode && shareId}
+          <button
+            type="button"
+            class="button secondary shrink-0 px-2.5 py-1 text-xs"
+            disabled={savingSharedLink}
+            onclick={() => void saveCurrentShareToList()}
+          >
+            {savingSharedLink ? 'Menyimpan…' : 'Simpan ke List'}
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="button shrink-0 px-2.5 py-1 text-xs"
+          aria-expanded={showUrlForm}
+          onclick={() => {
+            showUrlForm = !showUrlForm;
+          }}
+        >
+          <Link2 size={13} />
+          {showUrlForm ? 'Tutup form' : 'Ganti link'}
+        </button>
+      </div>
     </div>
+    {#if sharedLinkNotice}
+      <p role="status" class="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+        {sharedLinkNotice}
+      </p>
+    {/if}
   {:else}
     <div>
       <h2 class="text-lg font-extrabold">Import dari Link Share</h2>
