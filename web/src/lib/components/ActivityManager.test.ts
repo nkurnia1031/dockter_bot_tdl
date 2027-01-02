@@ -661,4 +661,34 @@ describe('Unified ActivityManager (#245–#251)', () => {
       )
     );
   });
+
+  it('fits viewport height with wrapped category tabs and a fixed-width table without horizontal scroll', async () => {
+    setupDefaultMocks();
+    render(ActivityManager);
+
+    expect(await screen.findByText('Episode_01.mp4')).toBeTruthy();
+
+    const shell = screen.getByTestId('activity-manager');
+    expect(shell.classList.contains('activity-viewport-shell')).toBe(true);
+    expect(shell.classList.contains('h-full')).toBe(true);
+    expect(shell.classList.contains('min-h-0')).toBe(true);
+    expect(shell.classList.contains('overflow-hidden')).toBe(true);
+
+    const tablist = screen.getByRole('tablist', { name: 'Kategori aktivitas' });
+    expect(tablist.classList.contains('flex-wrap')).toBe(true);
+    expect(tablist.classList.contains('overflow-x-auto')).toBe(false);
+
+    const table = screen.getByRole('table');
+    expect(table.classList.contains('table-fixed')).toBe(true);
+    expect(table.classList.contains('w-full')).toBe(true);
+
+    const scrollContainer = table.parentElement as HTMLElement;
+    expect(scrollContainer.classList.contains('overflow-x-hidden')).toBe(true);
+    expect(scrollContainer.classList.contains('overflow-y-auto')).toBe(true);
+    expect(scrollContainer.classList.contains('overflow-auto')).toBe(false);
+
+    const footer = shell.querySelector('footer') as HTMLElement;
+    expect(footer).toBeTruthy();
+    expect(footer.classList.contains('pr-16')).toBe(true);
+  });
 });

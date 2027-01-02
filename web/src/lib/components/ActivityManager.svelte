@@ -964,11 +964,11 @@
 />
 
 <div
-  class="activity-viewport-shell flex min-h-[70vh] flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] lg:h-full lg:min-h-0"
+  class="activity-viewport-shell flex h-full min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)]"
   data-testid="activity-manager"
 >
   <!-- Top IDM Action & Filter Toolbar -->
-  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--surface-soft)]/50 px-3 py-2 text-xs">
+  <div class="flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--line)] bg-[var(--surface-soft)]/50 px-2.5 py-1.5 text-xs">
     <div class="flex flex-wrap items-center gap-1.5">
       <div class="mr-1 flex items-center gap-1.5">
         <Activity size={16} class="text-sky-500" />
@@ -1020,7 +1020,7 @@
     </div>
 
     <div class="flex flex-wrap items-center gap-1.5">
-      <div class="relative w-44 sm:w-56">
+      <div class="relative w-40 sm:w-48">
         <Search size={13} class="muted pointer-events-none absolute left-2.5 top-2" />
         <input
           bind:this={searchInputEl}
@@ -1034,7 +1034,7 @@
       </div>
 
       <select
-        class="field !h-8 !w-auto !py-1 text-xs"
+        class="field !h-8 !w-auto max-w-full !py-1 text-xs"
         aria-label="Filter status aktivitas"
         value={statusFilter}
         onchange={(ev) => { statusFilter = ev.currentTarget.value as ActivityStatusFilter; currentPage = 1; }}
@@ -1049,7 +1049,7 @@
 
       {#if availableWorkers.length > 1}
         <select
-          class="field !h-8 !w-auto !py-1 text-xs"
+          class="field !h-8 !w-auto max-w-full !py-1 text-xs"
           aria-label="Filter worker aktivitas"
           value={workerFilter}
           onchange={(ev) => { workerFilter = ev.currentTarget.value; currentPage = 1; }}
@@ -1063,7 +1063,7 @@
 
       {#if availableProfiles.length > 1}
         <select
-          class="field !h-8 !w-auto !py-1 text-xs"
+          class="field !h-8 !w-auto max-w-full !py-1 text-xs"
           aria-label="Filter profil aktivitas"
           value={profileFilter}
           onchange={(ev) => { profileFilter = ev.currentTarget.value; currentPage = 1; }}
@@ -1082,7 +1082,7 @@
 
       <button
         type="button"
-        class="button secondary !min-h-0 !h-8 !px-2.5 !py-1 text-xs"
+        class="button secondary !min-h-0 !h-8 !px-2 !py-1 text-xs"
         disabled={scanningOrphans}
         aria-label="Scan job orphan di semua worker"
         title="Pindai dan batalkan job orphan aktif di semua worker"
@@ -1094,7 +1094,7 @@
 
       <button
         type="button"
-        class="button secondary !min-h-0 !h-8 !px-2.5 !py-1 text-xs"
+        class="button secondary !min-h-0 !h-8 !px-2 !py-1 text-xs"
         disabled={loading || refreshingLite}
         aria-label={isLite ? 'Refresh status worker' : 'Refresh daftar aktivitas'}
         onclick={() => void handleManualRefresh()}
@@ -1105,9 +1105,9 @@
     </div>
   </div>
 
-  <!-- 7 Horizontal Category Tabs -->
+  <!-- 7 Category Tabs (wraps cleanly, never causes horizontal scroll) -->
   <div
-    class="flex items-center gap-1 overflow-x-auto border-b border-[var(--line)] px-3 py-1.5 text-xs"
+    class="flex flex-wrap items-center gap-1 border-b border-[var(--line)] px-2.5 py-1.5 text-xs"
     role="tablist"
     aria-label="Kategori aktivitas"
   >
@@ -1118,7 +1118,7 @@
         type="button"
         role="tab"
         aria-selected={isCurrent}
-        class="flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-bold transition-colors {isCurrent
+        class="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold transition-colors {isCurrent
           ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300 border border-sky-500/35'
           : 'text-[var(--muted)] hover:bg-[var(--surface-soft)] border border-transparent'}"
         onclick={() => { activeTab = tab.id; currentPage = 1; }}
@@ -1158,8 +1158,8 @@
     </div>
   {/if}
 
-  <!-- Full-Width Dense Activity Grid (drag select + double-click Detail + right-click Context Menu) -->
-  <div class="min-h-0 flex-1 overflow-auto" onscroll={closeContextMenu}>
+  <!-- Full-Width Dense Activity Grid (fits strictly within viewport width, zero horizontal scroll) -->
+  <div class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden" onscroll={closeContextMenu}>
     {#if loading && !hasLoaded}
       <div class="muted flex items-center justify-center gap-2 py-12 text-xs">
         <RefreshCw size={15} class="animate-spin" />Memuat seluruh aktivitas…
@@ -1169,10 +1169,10 @@
         Tidak ada aktivitas yang cocok dengan filter saat ini.
       </div>
     {:else}
-      <table class={`w-full border-collapse text-left text-xs ${dragging ? 'select-none' : ''}`}>
+      <table class={`w-full table-fixed border-collapse text-left text-xs ${dragging ? 'select-none' : ''}`}>
         <thead class="sticky top-0 z-10 border-b border-[var(--line)] bg-[var(--panel-strong)] text-[10px] font-bold uppercase tracking-wider text-[var(--muted)]">
           <tr>
-            <th class="w-9 px-2.5 py-2">
+            <th class="w-8 px-2 py-2">
               <input
                 type="checkbox"
                 aria-label="Pilih semua baris halaman ini"
@@ -1180,13 +1180,13 @@
                 onchange={toggleCheckPage}
               />
             </th>
-            <th class="px-2 py-2">Nama / Target</th>
-            <th class="w-32 px-2 py-2">Status</th>
-            <th class="w-40 px-2 py-2">Progres</th>
-            <th class="hidden w-24 px-2 py-2 text-right md:table-cell">Kecepatan</th>
-            <th class="hidden w-24 px-2 py-2 text-right xl:table-cell">ETA</th>
-            <th class="hidden w-28 px-2 py-2 lg:table-cell">Worker</th>
-            <th class="w-48 px-2.5 py-2 text-right">Aksi</th>
+            <th class="px-1.5 py-2">Nama / Target</th>
+            <th class="w-[88px] px-1.5 py-2 lg:w-[100px]">Status</th>
+            <th class="hidden w-[124px] px-1.5 py-2 sm:table-cell lg:w-[152px]">Progres</th>
+            <th class="hidden w-[84px] px-1.5 py-2 text-right lg:table-cell">Kecepatan</th>
+            <th class="hidden w-[72px] px-1.5 py-2 text-right xl:table-cell">ETA</th>
+            <th class="hidden w-[108px] px-1.5 py-2 xl:table-cell">Worker</th>
+            <th class="w-[92px] px-2 py-2 text-right sm:w-[104px] lg:w-[124px]">Aksi</th>
           </tr>
         </thead>
         <tbody class="divide-y divide-[var(--line)]">
@@ -1224,7 +1224,7 @@
                 openDetailModal(item);
               }}
             >
-              <td class="px-2.5 py-2 align-middle">
+              <td class="px-2 py-1.5 align-middle">
                 <input
                   type="checkbox"
                   aria-label={`Pilih ${item.title}`}
@@ -1234,28 +1234,31 @@
                 />
               </td>
 
-              <td class="max-w-[260px] px-2 py-2 align-middle sm:max-w-[420px]">
-                <div class="flex items-center gap-1.5">
-                  <span class="shrink-0 rounded bg-[var(--surface-soft)] px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-[var(--muted)]">
+              <td class="min-w-0 px-1.5 py-1.5 align-middle">
+                <div class="flex min-w-0 items-center gap-1.5">
+                  <span class="shrink-0 rounded bg-[var(--surface-soft)] px-1 py-0.5 font-mono text-[9px] font-bold uppercase text-[var(--muted)]">
                     {item.sourceLabel}
                   </span>
-                  <span class="truncate font-bold" title={item.title}>{item.title}</span>
+                  <span class="min-w-0 truncate font-bold" title={item.title}>{item.title}</span>
                 </div>
                 <div class="muted mt-0.5 truncate font-mono text-[10px]" title={item.subtitle}>
                   {item.subtitle}
                 </div>
+                <div class="muted mt-0.5 truncate font-mono text-[10px] sm:hidden" title={item.progressText}>
+                  {item.progressText}
+                </div>
               </td>
 
-              <td class="px-2 py-2 align-middle">
-                <div class="flex flex-wrap items-center gap-1">
-                  <span class={item.badgeClass}>{item.statusLabel}</span>
+              <td class="overflow-hidden px-1.5 py-1.5 align-middle">
+                <div class="flex min-w-0 flex-wrap items-center gap-1">
+                  <span class={`${item.badgeClass} max-w-full truncate`} title={item.statusLabel}>{item.statusLabel}</span>
                   {#each item.extraBadges.slice(0, 1) as badge}
-                    <span class="rounded border border-[var(--line)] px-1 py-0.2 text-[9px] font-semibold">{badge}</span>
+                    <span class="max-w-full truncate rounded border border-[var(--line)] px-1 py-0.2 text-[9px] font-semibold" title={badge}>{badge}</span>
                   {/each}
                 </div>
               </td>
 
-              <td class="px-2 py-2 align-middle">
+              <td class="hidden px-1.5 py-1.5 align-middle sm:table-cell">
                 {#if item.progressPercent !== undefined || item.isActive}
                   <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel)]/40">
                     {#if item.progressPercent !== undefined}
@@ -1270,143 +1273,143 @@
                 </div>
               </td>
 
-              <td class="hidden px-2 py-2 text-right align-middle font-mono text-[11px] md:table-cell">
+              <td class="hidden truncate px-1.5 py-1.5 text-right align-middle font-mono text-[11px] lg:table-cell">
                 {item.speedBps > 0 ? `${formatBytes(item.speedBps)}/dtk` : '—'}
               </td>
 
-              <td class="hidden px-2 py-2 text-right align-middle font-mono text-[11px] xl:table-cell">
+              <td class="hidden truncate px-1.5 py-1.5 text-right align-middle font-mono text-[11px] xl:table-cell">
                 {item.etaSeconds !== null && item.etaSeconds !== undefined ? formatDuration(item.etaSeconds) : '—'}
               </td>
 
-              <td class="hidden max-w-[120px] truncate px-2 py-2 align-middle font-mono text-[10px] lg:table-cell" title={item.worker}>
+              <td class="hidden truncate px-1.5 py-1.5 align-middle font-mono text-[10px] xl:table-cell" title={item.worker}>
                 {item.worker}
               </td>
 
-              <td class="px-2.5 py-2 text-right align-middle">
-                <div class="inline-flex items-center justify-end gap-1">
+              <td class="px-2 py-1.5 text-right align-middle">
+                <div class="inline-flex flex-wrap items-center justify-end gap-0.5">
                   {#if item.canPause}
                     <button
                       type="button"
-                      class="icon-button !h-7 !w-7"
+                      class="icon-button !h-6 !w-6"
                       title="Jeda"
                       aria-label={`Jeda ${item.title}`}
                       disabled={isBusy}
                       onclick={() => handlePause(item)}
                     >
-                      <Pause size={12} />
+                      <Pause size={11} />
                     </button>
                   {/if}
                   {#if item.canResume}
                     <button
                       type="button"
-                      class="icon-button !h-7 !w-7"
+                      class="icon-button !h-6 !w-6"
                       title="Lanjutkan"
                       aria-label={`Lanjutkan ${item.title}`}
                       disabled={isBusy}
                       onclick={() => handleResume(item)}
                     >
-                      <Play size={12} />
+                      <Play size={11} />
                     </button>
                   {/if}
                   {#if item.canCancel}
                     <button
                       type="button"
-                      class="icon-button !h-7 !w-7 text-rose-500"
+                      class="icon-button !h-6 !w-6 text-rose-500"
                       title="Hentikan"
                       aria-label={`Hentikan ${item.title}`}
                       disabled={isBusy}
                       onclick={() => handleCancel(item)}
                     >
-                      <Square size={12} />
+                      <Square size={11} />
                     </button>
                   {/if}
                   {#if item.quickDownloadTarget}
                     <button
                       type="button"
-                      class="icon-button !h-7 !w-7 text-sky-500"
+                      class="icon-button !h-6 !w-6 text-sky-500"
                       title={`Download (${item.quickDownloadTarget.serviceLabel})`}
                       aria-label={`Download ${item.title}`}
                       disabled={isBusy}
                       onclick={() => handleQuickDownload(item)}
                     >
-                      <Download size={12} />
+                      <Download size={11} />
                     </button>
                   {/if}
                   {#if item.source === 'getlink' && item.shareDownload?.status === 'failed' && item.shareDownload.job_id}
                     <button
                       type="button"
-                      class="icon-button !h-7 !w-7 text-amber-500"
+                      class="icon-button !h-6 !w-6 text-amber-500"
                       title="Retry Unduhan Share"
                       aria-label={`Retry unduhan ${item.title}`}
                       disabled={isBusy}
                       onclick={() => handleRetryShareDownload(item)}
                     >
-                      <RotateCcw size={12} />
+                      <RotateCcw size={11} />
                     </button>
                   {:else if item.retryable}
                     <button
                       type="button"
-                      class="icon-button !h-7 !w-7 text-sky-500"
+                      class="icon-button !h-6 !w-6 text-sky-500"
                       title="Retry"
                       aria-label={`Retry ${item.title}`}
                       disabled={isBusy}
                       onclick={() => handleRetry(item)}
                     >
-                      <RotateCcw size={12} />
+                      <RotateCcw size={11} />
                     </button>
                   {/if}
                   <button
                     type="button"
-                    class="icon-button !h-7 !w-7"
+                    class="icon-button !h-6 !w-6"
                     title="Report & Detail Penuh"
                     aria-label={`Report ${item.title}`}
                     onclick={() => openDetailModal(item)}
                   >
-                    <FileText size={12} />
+                    <FileText size={11} />
                   </button>
                   {#if item.hasLog && !isLite}
                     <button
                       type="button"
-                      class="icon-button !h-7 !w-7"
+                      class="icon-button !h-6 !w-6"
                       title="Live Log"
                       aria-label={`Log ${item.title}`}
                       onclick={() => openLogModal(item)}
                     >
-                      <SquareTerminal size={12} />
+                      <SquareTerminal size={11} />
                     </button>
                   {/if}
                   {#if item.canArchive}
                     <button
                       type="button"
-                      class="icon-button !h-7 !w-7"
+                      class="icon-button !h-6 !w-6"
                       title="Arsipkan"
                       aria-label={`Arsipkan ${item.title}`}
                       disabled={isBusy}
                       onclick={() => handleArchive(item)}
                     >
-                      <Archive size={12} />
+                      <Archive size={11} />
                     </button>
                   {:else if item.canRestore}
                     <button
                       type="button"
-                      class="icon-button !h-7 !w-7"
+                      class="icon-button !h-6 !w-6"
                       title="Pulihkan dari arsip"
                       aria-label={`Pulihkan ${item.title}`}
                       disabled={isBusy}
                       onclick={() => handleRestore(item)}
                     >
-                      <ArchiveRestore size={12} />
+                      <ArchiveRestore size={11} />
                     </button>
                   {/if}
                   <button
                     type="button"
-                    class="icon-button !h-7 !w-7 text-rose-500"
+                    class="icon-button !h-6 !w-6 text-rose-500"
                     title={item.isActive ? 'Batalkan & Hapus Permanen' : 'Hapus Permanen'}
                     aria-label={`Hapus ${item.title}`}
                     disabled={isBusy}
                     onclick={() => handleForceDelete(item)}
                   >
-                    <Trash2 size={12} />
+                    <Trash2 size={11} />
                   </button>
                 </div>
               </td>
@@ -1418,7 +1421,7 @@
   </div>
 
   <!-- Bottom Status & Pagination Bar -->
-  <footer class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--surface-soft)]/50 px-3 py-1.5 text-[11px] lg:pr-16">
+  <footer class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--surface-soft)]/50 px-3 py-1.5 pr-16 text-[11px]">
     <div class="muted flex flex-wrap items-center gap-2 font-mono">
       <span><strong class="text-[var(--ink)]">{totalActiveCount}</strong> aktif</span>
       {#if totalFailedCount > 0}
