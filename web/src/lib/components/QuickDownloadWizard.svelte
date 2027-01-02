@@ -173,6 +173,10 @@
       batchProviderSummary[0].provider === 'getlink'
   );
 
+  const rawSingleDisplay = $derived(singleUrl || urlInput.trim());
+  const maskedSingleDisplay = $derived(
+    /^fileu:/i.test(rawSingleDisplay) ? 'fileu:0… [payload disembunyikan]' : rawSingleDisplay
+  );
   const detectedProvider = $derived(
     singleUrl ? detectQuickDownloadProvider(singleUrl) : null
   );
@@ -1221,7 +1225,7 @@
           {batchReadyItems.length} file tunggal siap · {batchFolderItems.length} folder dilewati{#if batchFailedItems.length} · {batchFailedItems.length} gagal{/if}{#if batchGetlinkQueuedCount} · {batchGetlinkQueuedCount} GetLink di latar belakang{/if}
         </p>
       {:else if activeProvider}
-        <p class="muted mt-0.5 truncate font-mono text-[11px]">{singleUrl || urlInput.trim()}</p>
+        <p class="muted mt-0.5 truncate font-mono text-[11px]">{maskedSingleDisplay}</p>
       {/if}
     </div>
   {/if}
@@ -1241,7 +1245,7 @@
           bind:this={urlInputEl}
           rows={embedded ? 5 : 3}
           class="field w-full resize-y font-mono text-xs leading-relaxed"
-          placeholder={"https://xapd.online/d/...\nhttps://1024terabox.com/s/... (1 URL per baris untuk unduh massal)"}
+          placeholder={"https://xapd.online/d/...\nfileu:0... (1 URL per baris untuk unduh massal)"}
           aria-label="URL sumber unduhan cepat"
           bind:value={urlInput}
         ></textarea>

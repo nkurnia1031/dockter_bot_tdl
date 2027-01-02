@@ -75,9 +75,12 @@ export function isGetlinkIntermediateHost(host: string): boolean {
   );
 }
 
+const FILEU_URI_RE = /^fileu:0[A-Za-z0-9+/=_-]+$/i;
+
 export function detectQuickDownloadProvider(rawUrl: string): ResolvedProvider | null {
   const clean = String(rawUrl || '').trim();
   if (!clean) return null;
+  if (FILEU_URI_RE.test(clean)) return 'direct';
   let parsed: URL;
   try {
     parsed = new URL(clean);

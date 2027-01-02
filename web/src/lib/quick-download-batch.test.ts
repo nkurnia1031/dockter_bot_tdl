@@ -354,4 +354,44 @@ describe('quick-download-batch', () => {
       },
     ]);
   });
+
+  it('detects and parses unencrypted fileu:0 URIs as direct Aria2 downloads', () => {
+    const fileuUri = 'fileu:0eyJAYCI6InRhc2tfYWRkIiwidXJpIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS92Lm1wNCJ9';
+    expect(detectQuickDownloadProvider(fileuUri)).toBe('direct');
+    expect(detectQuickDownloadProvider('fileu:1encrypted')).toBeNull();
+    expect(detectQuickDownloadProvider('fileu:')).toBeNull();
+
+    const batch = parseQuickDownloadUrls(`${fileuUri}\nfileu:1encrypted\nhttps://example.com/a.zip`);
+    expect(batch.urls).toEqual([fileuUri, 'https://example.com/a.zip']);
+    expect(batch.invalidLines).toEqual(['fileu:1encrypted']);
+
+    const classified = classifyAriaPreviewItems(
+      [{ url: fileuUri, provider: 'direct' }],
+      [
+        {
+          source_index: 0,
+          kind: 'direct',
+          title: 'video.mp4',
+          files: [{ item_id: '', file_name: 'video.mp4' }],
+        },
+      ]
+    );
+    expect(classified.failed).toEqual([]);
+    expect(classified.ready).toHaveLength(1);
+    const ariaReady = classified.ready.filter(
+      (item): item is Extract<(typeof classified.ready)[number], { channel: 'aria2' }> =>
+        item.channel === 'aria2'
+    );
+    const payload = buildAriaBatchEnqueuePayload(ariaReady, {
+      directory: '/workspace/downloads',
+      route: 'non',
+      manualProvider: 'auto',
+    });
+    expect(payload).toEqual({
+      sources: [fileuUri],
+      selections: { '0': [''] },
+      directory: '/workspace/downloads',
+      route: 'non',
+    });
+  });
 });

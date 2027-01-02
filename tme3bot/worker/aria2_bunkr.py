@@ -25,6 +25,12 @@ from bs4 import BeautifulSoup
 
 from tme3bot.database_paths import ensure_private_directory
 from tme3bot.workspace_permissions import ensure_workspace_permissions
+from tme3bot.worker.fileu import (
+    MAX_COOKIE_HEADER_BYTES,
+    FileuLinkError,
+    is_fileu_uri,
+    parse_fileu_uri,
+)
 from tme3bot.worker.slicedrive_embed import (
     SliceDriveError,
     SliceDriveResolver,
@@ -54,6 +60,7 @@ _JS_UNICODE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _HTTP_ERROR = re.compile(r"(?:HTTP\s*)?(?:status\s*)?(401|403)\b", re.I)
 _ARIA2_GID_NOT_FOUND = re.compile(r"\bgid#[0-9a-f]+\s+is\s+not\s+found\b", re.I)
 _URI = re.compile(r"(?:https?|ftp|sftp)://[^\s\"'<>]+", re.I)
+_FILEU_URI = re.compile(r"\bfileu:[^\s\"'<>]+", re.I)
 _DOWNLOAD_API = "https://dl.bunkr.cr/api/_001_v2"
 _SIGN_API = "https://glb-apisign.cdn.cr/sign"
 
@@ -83,7 +90,7 @@ def redact_sensitive_urls_in_text(value: object) -> str:
         safe_url = urlunsplit((parsed.scheme, safe_netloc, parsed.path, query, fragment))
         return safe_url + suffix
 
-    return _URI.sub(replace, str(value or ""))
+    return _URI.sub(replace, _FILEU_URI.sub("fileu:[payload disembunyikan]", str(value or "")))
 
 
 class _HttpxUrlRedactionFilter(logging.Filter):
@@ -690,6 +697,15 @@ class Aria2BunkrLinks:
 
     def _preview_one(self, index: int, source: str, resolver_hint: str) -> dict[str, Any]:
         try:
+            if resolver_hint in {"auto", "direct"} and is_fileu_uri(source):
+                parsed_fileu = parse_fileu_uri(source)
+                return {
+                    "source_index": index,
+                    "kind": "direct",
+                    "title": parsed_fileu.file_name,
+                    "files": [{"item_id": "", "file_name": parsed_fileu.file_name, "thumbnail_url": ""}],
+                    "error": "",
+                }
             parts = urlsplit(source)
             host = (parts.hostname or "").lower()
             if resolver_hint == "bunkr" or (resolver_hint == "auto" and _BUNKR_HOST.fullmatch(host)):
@@ -762,7 +778,7 @@ class Aria2BunkrLinks:
         except Exception as exc:
             message = (
                 str(exc)
-                if isinstance(exc, (BunkrLinkError, VidoyEmbedError, SliceDriveError, UCDriveError))
+                if isinstance(exc, (BunkrLinkError, FileuLinkError, VidoyEmbedError, SliceDriveError, UCDriveError))
                 else "Link tidak dapat diperiksa."
             )
             return {"source_index": index, "kind": "error", "title": "", "files": [], "error": message}
@@ -808,6 +824,33 @@ class Aria2BunkrLinks:
         results: list[dict[str, Any]] = []
         for index, source in enumerate(sources):
             try:
+                if resolver_hint in {"auto", "direct"} and is_fileu_uri(source):
+                    parsed_fileu = parse_fileu_uri(source)
+                    selected = selections.get(str(index))
+                    if selected is not None:
+                        if not isinstance(selected, list):
+                            raise BunkrLinkError("Format pilihan item tidak valid.")
+                        if not selected:
+                            results.append({
+                                "source_index": index,
+                                "status": "skipped",
+                                "reason_code": "NO_ITEMS_SELECTED",
+                            })
+                            continue
+                    # Never persist raw fileu:0 strings, signed URLs, or cookies.
+                    results.append(self._enqueue_direct_with_conflict(
+                        direct_url=parsed_fileu.uri,
+                        file_name=parsed_fileu.file_name,
+                        source_url="",
+                        item_id="",
+                        directory=base_dir,
+                        route=route,
+                        tor_available=tor_available,
+                        source_index=index,
+                        headers=parsed_fileu.headers,
+                        cookie_header=parsed_fileu.cookies,
+                    ))
+                    continue
                 parts = urlsplit(source)
                 host = (parts.hostname or "").lower()
                 if resolver_hint == "bunkr" or (resolver_hint == "auto" and _BUNKR_HOST.fullmatch(host)):
@@ -1202,6 +1245,7 @@ class Aria2BunkrLinks:
         tor_available: bool,
         source_index: int,
         headers: dict[str, str] | None = None,
+        cookie_header: str = "",
     ) -> dict[str, Any]:
         try:
             return self._enqueue_one(
@@ -1216,6 +1260,7 @@ class Aria2BunkrLinks:
                 tor_available=tor_available,
                 source_index=source_index,
                 headers=headers,
+                cookie_header=cookie_header,
             )
         except FileExistsError:
             return {
@@ -1231,6 +1276,7 @@ class Aria2BunkrLinks:
         tor_available: bool = True,
         source_index: int = -1,
         headers: dict[str, str] | None = None,
+        cookie_header: str = "",
     ) -> dict[str, Any]:
         file_name = self._safe_component(file_name)
         destination = directory / file_name
@@ -1265,14 +1311,22 @@ class Aria2BunkrLinks:
             "auto-file-renaming": "false",
             "max-tries": "0",
         }
+        extra_headers: list[str] = []
         if clean_headers:
             if "Referer" in clean_headers:
                 options["referer"] = clean_headers["Referer"]
-            extra_headers = [
+            extra_headers.extend(
                 f"{key}: {val}" for key, val in clean_headers.items() if key != "Referer"
-            ]
-            if extra_headers:
-                options["header"] = extra_headers
+            )
+        clean_cookie = str(cookie_header or "").strip()
+        if (
+            clean_cookie
+            and len(clean_cookie.encode("utf-8")) <= MAX_COOKIE_HEADER_BYTES
+            and not any(ch in clean_cookie for ch in ("\r", "\n", "\x00"))
+        ):
+            extra_headers.append(f"Cookie: {clean_cookie}")
+        if extra_headers:
+            options["header"] = extra_headers
         options.update(self.route_options_for(route, require_ready=False))
         if held_for_tor:
             # Keep the task visible and persistent in aria2 without starting
@@ -1425,7 +1479,7 @@ class Aria2BunkrLinks:
 
     @staticmethod
     def _reason(exc: Exception) -> str:
-        if isinstance(exc, (BunkrLinkError, VidoyEmbedError, SliceDriveError, UCDriveError)):
+        if isinstance(exc, (BunkrLinkError, FileuLinkError, VidoyEmbedError, SliceDriveError, UCDriveError)):
             text = str(exc)
             if text.startswith("ARIA2_TOR_UNAVAILABLE"):
                 return "ARIA2_TOR_UNAVAILABLE"
