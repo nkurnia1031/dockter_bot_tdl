@@ -377,3 +377,52 @@ export async function removeWebRecorderJob(jobId: string): Promise<unknown> {
     method: 'DELETE',
   });
 }
+
+export async function deleteGetlinkJob(jobId: string): Promise<unknown> {
+  return api(`/decrypt/getlink/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function forceRemoveAria2LinkTask(worker: string, gid: string): Promise<unknown> {
+  return controlAria2LinkTask(worker, gid, 'remove', { force: true });
+}
+
+export type OrphanScanWorkerResult = {
+  worker: string;
+  ok: boolean;
+  checked?: boolean;
+  skipped_reason?: string | null;
+  error?: string;
+  scanned_jobs?: number;
+  scanned_pikpak_batches?: number;
+  cancelled_job_ids?: string[];
+  cancelled_pikpak_batch_ids?: string[];
+  skipped_grace_job_ids?: string[];
+  skipped_grace_pikpak_batch_ids?: string[];
+  errors?: string[];
+};
+
+export type OrphanScanAllResponse = {
+  workers: OrphanScanWorkerResult[];
+  unavailable: string[];
+  total_cancelled_jobs: number;
+  total_cancelled_pikpak_batches: number;
+};
+
+export async function scanWorkerOrphans(worker: string): Promise<OrphanScanWorkerResult>;
+export async function scanWorkerOrphans(): Promise<OrphanScanAllResponse>;
+export async function scanWorkerOrphans(
+  worker?: string
+): Promise<OrphanScanWorkerResult | OrphanScanAllResponse> {
+  if (worker && worker.trim()) {
+    return api<OrphanScanWorkerResult>(
+      `/workers/${encodeURIComponent(worker.trim())}/orphan-scan`,
+      { method: 'POST', body: JSON.stringify({}) }
+    );
+  }
+  return api<OrphanScanAllResponse>('/workers/orphan-scan', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}

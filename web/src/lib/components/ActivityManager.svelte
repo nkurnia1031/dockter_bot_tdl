@@ -11,6 +11,7 @@
     type ActivityStatusFilter,
     type ActivityTabId,
   } from '$lib/activity-manager.svelte';
+  import { applyExplorerRangeSelection } from '$lib/explorer-selection';
   import { gatewayMode } from '$lib/gateway-mode.svelte';
   import {
     archiveGatewayJob,
@@ -20,6 +21,8 @@
     cancelWebRecorderJob,
     collectBatchQuickDownloadTargets,
     controlAria2LinkTask,
+    deleteGetlinkJob,
+    forceRemoveAria2LinkTask,
     pauseGatewayJob,
     purgeGatewayJob,
     removeWebRecorderJob,
@@ -30,6 +33,7 @@
     retryGetlinkJob,
     retryShareDownloadJob,
     retryWebRecorderJob,
+    scanWorkerOrphans,
   } from '$lib/job-actions';
   import { jobMonitor } from '$lib/job-monitor.svelte';
   import { formatDuration } from '$lib/job-progress';
@@ -38,7 +42,6 @@
   import { quickDownload } from '$lib/quick-download.svelte';
   import { session } from '$lib/session.svelte';
   import ActivityDetailModal from './ActivityDetailModal.svelte';
-  import ActivityInspectorDrawer from './ActivityInspectorDrawer.svelte';
   import ActivityLogModal from './ActivityLogModal.svelte';
   import {
     Activity,
@@ -53,6 +56,7 @@
     Plus,
     RefreshCw,
     RotateCcw,
+    ScanSearch,
     Search,
     Square,
     SquareTerminal,
@@ -73,6 +77,13 @@
     run: () => Promise<void>;
   };
 
+  type ContextMenuState = {
+    x: number;
+    y: number;
+    mode: 'single' | 'bulk';
+    uid: string;
+  };
+
   const isLite = $derived($gatewayMode === 'lite');
 
   let allItems = $state<ActivityItem[]>([]);
@@ -80,6 +91,7 @@
   let unavailableWorkers = $state<string[]>([]);
   let loading = $state(false);
   let refreshingLite = $state(false);
+  let scanningOrphans = $state(false);
   let hasLoaded = $state(false);
   let error = $state('');
   let notice = $state('');
@@ -94,9 +106,18 @@
   let showArchived = $state(false);
   let currentPage = $state(1);
 
-  // Selection, Inspector & Modals
-  let selectedUid = $state('');
+  // Selection, Drag Select, Context Menu & Modals
+  let focusedUid = $state('');
   let checkedUids = $state<string[]>([]);
+  let lastAnchorUid = $state<string | null>(null);
+  let dragging = $state(false);
+  let dragAnchorUid: string | null = null;
+  let dragBaseChecked: string[] = [];
+  let dragSelectState = true;
+  let pointerDownHandledUid = '';
+
+  let contextMenu = $state<ContextMenuState | null>(null);
+  let contextMenuEl = $state<HTMLDivElement | null>(null);
   let detailModalOpen = $state(false);
   let detailModalUid = $state('');
   let logModalOpen = $state(false);
@@ -129,15 +150,19 @@
   const pageItems = $derived(
     filteredItems.slice((clampedPage - 1) * PAGE_SIZE, clampedPage * PAGE_SIZE)
   );
+  const pageItemUids = $derived(pageItems.map((item) => item.uid));
 
-  const selectedItem = $derived(
-    selectedUid ? allItems.find((item) => item.uid === selectedUid) || null : null
+  const focusedItem = $derived(
+    focusedUid ? allItems.find((item) => item.uid === focusedUid) || null : null
   );
   const detailModalItem = $derived(
     detailModalUid ? allItems.find((item) => item.uid === detailModalUid) || null : null
   );
   const logModalItem = $derived(
     logModalUid ? allItems.find((item) => item.uid === logModalUid) || null : null
+  );
+  const contextMenuItem = $derived(
+    contextMenu ? allItems.find((item) => item.uid === contextMenu!.uid) || null : null
   );
 
   const checkedItems = $derived(
@@ -197,7 +222,7 @@
     noticeTimer = setTimeout(() => {
       notice = '';
       noticeTimer = null;
-    }, 4500);
+    }, 5500);
   }
 
   function clearPollTimer() {
@@ -244,10 +269,15 @@
       allItems = snap.items;
       metrics = snap.metrics;
       unavailableWorkers = snap.unavailableWorkers;
-      // Prune checked UIDs no longer present
       const present = new Set(snap.items.map((item) => item.uid));
       if (checkedUids.some((uid) => !present.has(uid))) {
         checkedUids = checkedUids.filter((uid) => present.has(uid));
+      }
+      if (lastAnchorUid && !present.has(lastAnchorUid)) {
+        lastAnchorUid = null;
+      }
+      if (contextMenu && !present.has(contextMenu.uid)) {
+        contextMenu = null;
       }
       hasLoaded = true;
       error = '';
@@ -280,13 +310,116 @@
     await refreshAll({ quiet: false, force: true });
   }
 
-  function toggleCheck(uid: string, ev?: Event) {
-    ev?.stopPropagation();
-    if (checkedUids.includes(uid)) {
-      checkedUids = checkedUids.filter((id) => id !== uid);
-    } else {
-      checkedUids = [...checkedUids, uid];
+  async function handleScanOrphans() {
+    if (scanningOrphans) return;
+    scanningOrphans = true;
+    error = '';
+    try {
+      const res = await scanWorkerOrphans();
+      const jobsCount = Number(res.total_cancelled_jobs || 0);
+      const batchesCount = Number(res.total_cancelled_pikpak_batches || 0);
+      const unavailable = Array.isArray(res.unavailable) ? res.unavailable : [];
+      const summary =
+        jobsCount === 0 && batchesCount === 0
+          ? 'Scan Orphan selesai: tidak ditemukan job orphan aktif.'
+          : `Scan Orphan selesai: ${jobsCount} job dan ${batchesCount} batch PikPak/TeraBox dibatalkan.`;
+      const suffix = unavailable.length ? ` (Belum terjangkau: ${unavailable.join(', ')})` : '';
+      showNotice(`${summary}${suffix}`);
+      await refreshAll({ quiet: true, force: true });
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : 'Gagal memindai job orphan di worker.';
+    } finally {
+      scanningOrphans = false;
     }
+  }
+
+  function isInteractiveTarget(target: EventTarget | null): boolean {
+    return target instanceof Element && Boolean(target.closest('button, input, a, label, select, textarea'));
+  }
+
+  function toggleRowSelection(uid: string, shiftKey = false) {
+    const nextSelected = !checkedUids.includes(uid);
+    if (shiftKey && lastAnchorUid && pageItemUids.includes(lastAnchorUid) && pageItemUids.includes(uid)) {
+      checkedUids = applyExplorerRangeSelection(
+        checkedUids,
+        pageItemUids,
+        lastAnchorUid,
+        uid,
+        nextSelected
+      );
+    } else {
+      checkedUids = nextSelected
+        ? [...checkedUids, uid]
+        : checkedUids.filter((id) => id !== uid);
+    }
+    lastAnchorUid = uid;
+    focusedUid = uid;
+  }
+
+  function handleCheckboxClick(uid: string, ev: MouseEvent) {
+    ev.stopPropagation();
+    toggleRowSelection(uid, ev.shiftKey);
+  }
+
+  function handleRowPointerDown(item: ActivityItem, ev: PointerEvent) {
+    if (ev.pointerType === 'touch' || ev.isPrimary === false) return;
+    if (typeof ev.button === 'number' && ev.button !== 0) return;
+    if (isInteractiveTarget(ev.target)) return;
+    contextMenu = null;
+
+    if (ev.shiftKey && lastAnchorUid && pageItemUids.includes(lastAnchorUid)) {
+      ev.preventDefault();
+      toggleRowSelection(item.uid, true);
+      pointerDownHandledUid = item.uid;
+      return;
+    }
+
+    ev.preventDefault();
+    const nextSelected = !checkedUids.includes(item.uid);
+    dragging = true;
+    dragAnchorUid = item.uid;
+    dragBaseChecked = [...checkedUids];
+    dragSelectState = nextSelected;
+    checkedUids = applyExplorerRangeSelection(
+      dragBaseChecked,
+      pageItemUids,
+      item.uid,
+      item.uid,
+      dragSelectState
+    );
+    lastAnchorUid = item.uid;
+    focusedUid = item.uid;
+    pointerDownHandledUid = item.uid;
+  }
+
+  function handleRowPointerEnter(item: ActivityItem) {
+    if (!dragging || !dragAnchorUid) return;
+    checkedUids = applyExplorerRangeSelection(
+      dragBaseChecked,
+      pageItemUids,
+      dragAnchorUid,
+      item.uid,
+      dragSelectState
+    );
+    lastAnchorUid = item.uid;
+    focusedUid = item.uid;
+  }
+
+  function stopDragSelect() {
+    if (!dragging) return;
+    dragging = false;
+    dragAnchorUid = null;
+    dragBaseChecked = [];
+  }
+
+  function handleRowClick(item: ActivityItem, ev: MouseEvent) {
+    if (isInteractiveTarget(ev.target)) return;
+    if (pointerDownHandledUid === item.uid) {
+      pointerDownHandledUid = '';
+      return;
+    }
+    contextMenu = null;
+    toggleRowSelection(item.uid, ev.shiftKey);
   }
 
   function toggleCheckPage() {
@@ -297,6 +430,34 @@
       const merged = new Set([...checkedUids, ...pageItems.map((i) => i.uid)]);
       checkedUids = [...merged];
     }
+    lastAnchorUid = null;
+  }
+
+  function openRowContextMenu(item: ActivityItem, ev: MouseEvent) {
+    ev.preventDefault();
+    stopDragSelect();
+    pointerDownHandledUid = '';
+    focusedUid = item.uid;
+    const isBulk = checkedUids.includes(item.uid) && checkedItems.length >= 2;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const menuW = 248;
+    const menuH = isBulk ? 290 : 340;
+    const x = Math.max(8, Math.min(ev.clientX, vw - menuW - 8));
+    const y = Math.max(8, Math.min(ev.clientY, vh - menuH - 8));
+    contextMenu = { x, y, mode: isBulk ? 'bulk' : 'single', uid: item.uid };
+  }
+
+  function closeContextMenu() {
+    if (contextMenu) contextMenu = null;
+  }
+
+  function handleWindowPointerDown(ev: PointerEvent) {
+    if (!contextMenu) return;
+    if (contextMenuEl && ev.target instanceof Node && contextMenuEl.contains(ev.target)) {
+      return;
+    }
+    contextMenu = null;
   }
 
   function notifyGlobalMutation(source: ActivityItem['source']) {
@@ -326,6 +487,7 @@
   }
 
   function handlePause(item: ActivityItem) {
+    closeContextMenu();
     if (item.source === 'gateway' && item.gatewayJob) {
       void runSingleAction(item, async () => { await pauseGatewayJob(item.gatewayJob!); }, 'Permintaan jeda dikirim.');
     } else if (item.source === 'aria2') {
@@ -334,6 +496,7 @@
   }
 
   function handleResume(item: ActivityItem) {
+    closeContextMenu();
     if (item.source === 'gateway' && item.gatewayJob) {
       void runSingleAction(item, async () => { await resumeGatewayJob(item.gatewayJob!); }, 'Job dilanjutkan.');
     } else if (item.source === 'aria2') {
@@ -342,6 +505,7 @@
   }
 
   function handleCancel(item: ActivityItem) {
+    closeContextMenu();
     confirmSpec = {
       title: 'Hentikan Job / Task',
       message: `Hentikan "${item.title}" (${item.sourceLabel}) sekarang?`,
@@ -360,6 +524,7 @@
   }
 
   function handleRetry(item: ActivityItem) {
+    closeContextMenu();
     if (item.source === 'gateway' && item.gatewayJob) {
       const warn = retryConfirmationMessage(item.gatewayJob);
       const exec = async () => {
@@ -399,29 +564,8 @@
     }
   }
 
-  function handleRemove(item: ActivityItem) {
-    if (item.source === 'aria2') {
-      void runSingleAction(
-        item,
-        async () => {
-          await controlAria2LinkTask(item.worker, item.id, 'remove');
-          if (selectedUid === item.uid) selectedUid = '';
-        },
-        'Task Aria2 dihapus dari daftar.'
-      );
-    } else if (item.source === 'web_recorder') {
-      void runSingleAction(
-        item,
-        async () => {
-          await removeWebRecorderJob(item.id);
-          if (selectedUid === item.uid) selectedUid = '';
-        },
-        'Job Rekam Web dihapus dari daftar.'
-      );
-    }
-  }
-
   function handleArchive(item: ActivityItem) {
+    closeContextMenu();
     if (item.source !== 'gateway') return;
     void runSingleAction(
       item,
@@ -431,6 +575,7 @@
   }
 
   function handleRestore(item: ActivityItem) {
+    closeContextMenu();
     if (item.source !== 'gateway') return;
     void runSingleAction(
       item,
@@ -439,24 +584,55 @@
     );
   }
 
-  function handlePurge(item: ActivityItem) {
-    if (item.source !== 'gateway') return;
+  async function executeForceDeleteForItem(item: ActivityItem): Promise<{ workerWarning?: string }> {
+    if (item.source === 'gateway') {
+      const res = (await purgeGatewayJob(item.id)) as { worker_cancel_warning?: string | null } | null;
+      return { workerWarning: res?.worker_cancel_warning || undefined };
+    }
+    if (item.source === 'aria2') {
+      await forceRemoveAria2LinkTask(item.worker, item.id);
+      return {};
+    }
+    if (item.source === 'getlink') {
+      await deleteGetlinkJob(item.id);
+      return {};
+    }
+    await removeWebRecorderJob(item.id);
+    return {};
+  }
+
+  function handleForceDelete(item: ActivityItem) {
+    closeContextMenu();
+    const activeWarning = item.isActive
+      ? `Item "${item.title}" (${item.sourceLabel}) masih aktif. Proses akan dibatalkan secara best-effort lalu dihapus permanen dari daftar meskipun worker sedang offline.`
+      : `Hapus permanen "${item.title}" (${item.sourceLabel}) dari daftar? Tindakan ini tidak dapat dibatalkan.`;
     confirmSpec = {
-      title: 'Hapus Permanen Job',
-      message: `Hapus permanen riwayat "${item.title}" dari database? Tindakan ini tidak dapat dibatalkan.`,
-      confirmLabel: 'Hapus Permanen',
+      title: item.isActive ? 'Batalkan & Hapus Permanen' : 'Hapus Permanen Aktivitas',
+      message: activeWarning,
+      confirmLabel: item.isActive ? 'Batalkan & Hapus' : 'Hapus Permanen',
       danger: true,
       run: async () => {
-        await purgeGatewayJob(item.id);
-        if (selectedUid === item.uid) selectedUid = '';
-        showNotice('Riwayat job dihapus permanen.');
-        notifyGlobalMutation('gateway');
+        const res = await executeForceDeleteForItem(item);
+        if (detailModalUid === item.uid) {
+          detailModalOpen = false;
+          detailModalUid = '';
+        }
+        checkedUids = checkedUids.filter((uid) => uid !== item.uid);
+        if (res.workerWarning) {
+          showNotice('Job dihapus dari Gateway; worker belum terjangkau (Orphan Scanner akan membersihkan saat terhubung).');
+        } else if (item.isActive) {
+          showNotice('Item aktif dibatalkan dan dihapus permanen.');
+        } else {
+          showNotice('Item dihapus permanen.');
+        }
+        notifyGlobalMutation(item.source);
         await refreshAll({ quiet: true, force: true });
       },
     };
   }
 
   function handleQuickDownload(item: ActivityItem) {
+    closeContextMenu();
     if (!item.quickDownloadTarget) return;
     quickDownload.open({
       url: item.quickDownloadTarget.url,
@@ -470,6 +646,7 @@
   }
 
   function triggerBulkDownload() {
+    closeContextMenu();
     const options = buildBatchQuickDownloadOpenOptions(checkedDownloadableGetlinks, (res) => {
       checkedUids = [];
       showNotice(`Unduhan batch ${res.count} item masuk ke ${res.worker}.`);
@@ -480,6 +657,7 @@
   }
 
   function handleRetryShareDownload(item: ActivityItem) {
+    closeContextMenu();
     const dlJobId = item.shareDownload?.job_id;
     if (!dlJobId) return;
     void runSingleAction(
@@ -490,6 +668,7 @@
   }
 
   function triggerBulkStop() {
+    closeContextMenu();
     const targets = [...checkedStoppable];
     if (!targets.length) return;
     confirmSpec = {
@@ -522,6 +701,7 @@
   }
 
   function triggerBulkRetry() {
+    closeContextMenu();
     const targets = [...checkedRetryable];
     if (!targets.length) return;
     confirmSpec = {
@@ -553,6 +733,7 @@
   }
 
   function triggerBulkArchive() {
+    closeContextMenu();
     const targets = [...checkedArchivable];
     if (!targets.length) return;
     confirmSpec = {
@@ -578,11 +759,17 @@
   }
 
   function triggerBulkDelete() {
+    closeContextMenu();
     const targets = [...checkedRemovable];
     if (!targets.length) return;
+    const activeCount = targets.filter((item) => item.isActive).length;
+    const message =
+      activeCount > 0
+        ? `${activeCount} dari ${targets.length} item terpilih masih aktif. Semua item aktif akan dibatalkan terlebih dahulu (best-effort) lalu seluruh ${targets.length} item dihapus permanen.`
+        : `Hapus permanen ${targets.length} item terpilih? Tindakan ini tidak dapat dibatalkan.`;
     confirmSpec = {
-      title: `Hapus ${targets.length} Item Terminal`,
-      message: `Hapus permanen ${targets.length} riwayat job/task terminal terpilih?`,
+      title: activeCount > 0 ? `Batalkan & Hapus ${targets.length} Item` : `Hapus Permanen ${targets.length} Item`,
+      message,
       confirmLabel: `Hapus (${targets.length})`,
       danger: true,
       run: async () => {
@@ -591,9 +778,11 @@
         const mutatedSources = new Set<ActivitySource>();
         for (const item of targets) {
           try {
-            if (item.source === 'gateway') await purgeGatewayJob(item.id);
-            else if (item.source === 'aria2') await controlAria2LinkTask(item.worker, item.id, 'remove');
-            else if (item.source === 'web_recorder') await removeWebRecorderJob(item.id);
+            await executeForceDeleteForItem(item);
+            if (detailModalUid === item.uid) {
+              detailModalOpen = false;
+              detailModalUid = '';
+            }
             mutatedSources.add(item.source);
             ok += 1;
           } catch {
@@ -624,11 +813,13 @@
   }
 
   function openDetailModal(item: ActivityItem) {
+    closeContextMenu();
     detailModalUid = item.uid;
     detailModalOpen = true;
   }
 
   function openLogModal(item: ActivityItem) {
+    closeContextMenu();
     if (isLite || !item.hasLog) return;
     logModalUid = item.uid;
     logModalOpen = true;
@@ -644,14 +835,15 @@
     if (quickAdd.isOpen || quickDownload.isOpen) return;
 
     if (event.key === 'Escape') {
+      if (contextMenu) { contextMenu = null; return; }
       if (confirmSpec) { confirmSpec = null; return; }
       if (logModalOpen) { logModalOpen = false; return; }
       if (detailModalOpen) { detailModalOpen = false; return; }
-      if (selectedUid) { selectedUid = ''; return; }
       if (checkedUids.length) { checkedUids = []; return; }
+      if (focusedUid) { focusedUid = ''; return; }
       return;
     }
-    if (inEditable || confirmSpec || detailModalOpen || logModalOpen) return;
+    if (inEditable || confirmSpec || detailModalOpen || logModalOpen || contextMenu) return;
 
     if (event.key === '/') {
       event.preventDefault();
@@ -681,48 +873,42 @@
     if (event.key === 'ArrowDown' || event.key === 'j') {
       if (!pageItems.length) return;
       event.preventDefault();
-      const idx = pageItems.findIndex((i) => i.uid === selectedUid);
+      const idx = pageItems.findIndex((i) => i.uid === focusedUid);
       const next = pageItems[Math.min(pageItems.length - 1, idx + 1)];
-      if (next) selectedUid = next.uid;
+      if (next) focusedUid = next.uid;
       return;
     }
     if (event.key === 'ArrowUp' || event.key === 'k') {
       if (!pageItems.length) return;
       event.preventDefault();
-      const idx = pageItems.findIndex((i) => i.uid === selectedUid);
+      const idx = pageItems.findIndex((i) => i.uid === focusedUid);
       const prev = pageItems[idx <= 0 ? 0 : idx - 1];
-      if (prev) selectedUid = prev.uid;
+      if (prev) focusedUid = prev.uid;
       return;
     }
-    if (!selectedItem) return;
+    if (!focusedItem) return;
     if (event.key === 'Enter') {
       event.preventDefault();
-      openDetailModal(selectedItem);
+      openDetailModal(focusedItem);
       return;
     }
-    if (event.key === 'l' && selectedItem.hasLog && !isLite) {
+    if (event.key === 'l' && focusedItem.hasLog && !isLite) {
       event.preventDefault();
-      openLogModal(selectedItem);
+      openLogModal(focusedItem);
       return;
     }
     if (event.key === ' ') {
-      if (selectedItem.canPause) {
-        event.preventDefault();
-        handlePause(selectedItem);
-      } else if (selectedItem.canResume) {
-        event.preventDefault();
-        handleResume(selectedItem);
-      }
+      event.preventDefault();
+      toggleRowSelection(focusedItem.uid, event.shiftKey);
       return;
     }
-    if (event.key === 'r' && selectedItem.retryable) {
+    if (event.key === 'r' && focusedItem.retryable) {
       event.preventDefault();
-      handleRetry(selectedItem);
+      handleRetry(focusedItem);
     }
   }
 
   $effect(() => {
-    // Re-fetch when showArchived toggles or gatewayMode settles
     const _mode = $gatewayMode;
     const _arch = showArchived || statusFilter === 'archived';
     if (_mode !== null) {
@@ -767,7 +953,15 @@
   });
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window
+  onkeydown={handleWindowKeydown}
+  onpointerup={stopDragSelect}
+  onpointercancel={stopDragSelect}
+  onblur={stopDragSelect}
+  onpointerdown={handleWindowPointerDown}
+  onscroll={closeContextMenu}
+  onresize={closeContextMenu}
+/>
 
 <div
   class="activity-viewport-shell flex min-h-[70vh] flex-1 flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] lg:h-full lg:min-h-0"
@@ -819,7 +1013,7 @@
             <Trash2 size={12} />Hapus ({checkedRemovable.length})
           </button>
         {/if}
-        <button type="button" class="button secondary !min-h-0 !px-2 !py-1 text-xs" onclick={() => { checkedUids = []; }}>
+        <button type="button" class="button secondary !min-h-0 !px-2 !py-1 text-xs" onclick={() => { checkedUids = []; lastAnchorUid = null; }}>
           Bersihkan
         </button>
       {/if}
@@ -889,6 +1083,18 @@
       <button
         type="button"
         class="button secondary !min-h-0 !h-8 !px-2.5 !py-1 text-xs"
+        disabled={scanningOrphans}
+        aria-label="Scan job orphan di semua worker"
+        title="Pindai dan batalkan job orphan aktif di semua worker"
+        onclick={() => void handleScanOrphans()}
+      >
+        <ScanSearch size={13} class={scanningOrphans ? 'animate-pulse' : ''} />
+        <span class="hidden sm:inline">{scanningOrphans ? 'Memindai…' : 'Scan Orphan'}</span>
+      </button>
+
+      <button
+        type="button"
+        class="button secondary !min-h-0 !h-8 !px-2.5 !py-1 text-xs"
         disabled={loading || refreshingLite}
         aria-label={isLite ? 'Refresh status worker' : 'Refresh daftar aktivitas'}
         onclick={() => void handleManualRefresh()}
@@ -952,290 +1158,262 @@
     </div>
   {/if}
 
-  <!-- Main Workspace: Dense IDM Grid + Slide-Over Quick Inspector -->
-  <div class="flex min-h-0 flex-1 flex-col lg:flex-row lg:overflow-hidden">
-    <div class="min-h-0 flex-1 overflow-auto">
-      {#if loading && !hasLoaded}
-        <div class="muted flex items-center justify-center gap-2 py-12 text-xs">
-          <RefreshCw size={15} class="animate-spin" />Memuat seluruh aktivitas…
-        </div>
-      {:else if !pageItems.length}
-        <div class="muted py-12 text-center text-xs">
-          Tidak ada aktivitas yang cocok dengan filter saat ini.
-        </div>
-      {:else}
-        <table class="w-full border-collapse text-left text-xs">
-          <thead class="sticky top-0 z-10 border-b border-[var(--line)] bg-[var(--panel-strong)] text-[10px] font-bold uppercase tracking-wider text-[var(--muted)]">
-            <tr>
-              <th class="w-9 px-2.5 py-2">
+  <!-- Full-Width Dense Activity Grid (drag select + double-click Detail + right-click Context Menu) -->
+  <div class="min-h-0 flex-1 overflow-auto" onscroll={closeContextMenu}>
+    {#if loading && !hasLoaded}
+      <div class="muted flex items-center justify-center gap-2 py-12 text-xs">
+        <RefreshCw size={15} class="animate-spin" />Memuat seluruh aktivitas…
+      </div>
+    {:else if !pageItems.length}
+      <div class="muted py-12 text-center text-xs">
+        Tidak ada aktivitas yang cocok dengan filter saat ini.
+      </div>
+    {:else}
+      <table class={`w-full border-collapse text-left text-xs ${dragging ? 'select-none' : ''}`}>
+        <thead class="sticky top-0 z-10 border-b border-[var(--line)] bg-[var(--panel-strong)] text-[10px] font-bold uppercase tracking-wider text-[var(--muted)]">
+          <tr>
+            <th class="w-9 px-2.5 py-2">
+              <input
+                type="checkbox"
+                aria-label="Pilih semua baris halaman ini"
+                checked={allPageChecked}
+                onchange={toggleCheckPage}
+              />
+            </th>
+            <th class="px-2 py-2">Nama / Target</th>
+            <th class="w-32 px-2 py-2">Status</th>
+            <th class="w-40 px-2 py-2">Progres</th>
+            <th class="hidden w-24 px-2 py-2 text-right md:table-cell">Kecepatan</th>
+            <th class="hidden w-24 px-2 py-2 text-right xl:table-cell">ETA</th>
+            <th class="hidden w-28 px-2 py-2 lg:table-cell">Worker</th>
+            <th class="w-48 px-2.5 py-2 text-right">Aksi</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-[var(--line)]">
+          {#each pageItems as item (item.uid)}
+            {@const isChecked = checkedUids.includes(item.uid)}
+            {@const isFocused = focusedUid === item.uid}
+            {@const isBusy = busyUid === item.uid}
+            <tr
+              data-testid="activity-row"
+              data-uid={item.uid}
+              data-checked={isChecked ? 'true' : 'false'}
+              tabindex="0"
+              class="cursor-pointer select-none transition-colors {isChecked
+                ? 'bg-sky-500/12'
+                : isFocused
+                  ? 'bg-[var(--surface-soft)]/80'
+                  : 'hover:bg-[var(--surface-soft)]/60'}"
+              onpointerdown={(ev) => handleRowPointerDown(item, ev)}
+              onpointerenter={() => handleRowPointerEnter(item)}
+              onclick={(ev) => handleRowClick(item, ev)}
+              oncontextmenu={(ev) => openRowContextMenu(item, ev)}
+              onkeydown={(ev) => {
+                if (ev.target !== ev.currentTarget) return;
+                if (ev.key === 'Enter') {
+                  ev.preventDefault();
+                  focusedUid = item.uid;
+                  openDetailModal(item);
+                } else if (ev.key === ' ') {
+                  ev.preventDefault();
+                  toggleRowSelection(item.uid, ev.shiftKey);
+                }
+              }}
+              ondblclick={(ev) => {
+                if (isInteractiveTarget(ev.target)) return;
+                openDetailModal(item);
+              }}
+            >
+              <td class="px-2.5 py-2 align-middle">
                 <input
                   type="checkbox"
-                  aria-label="Pilih semua baris halaman ini"
-                  checked={allPageChecked}
-                  onchange={toggleCheckPage}
+                  aria-label={`Pilih ${item.title}`}
+                  checked={isChecked}
+                  onclick={(ev) => handleCheckboxClick(item.uid, ev)}
+                  onchange={() => {}}
                 />
-              </th>
-              <th class="px-2 py-2">Nama / Target</th>
-              <th class="w-32 px-2 py-2">Status</th>
-              <th class="w-40 px-2 py-2">Progres</th>
-              <th class="hidden w-24 px-2 py-2 text-right md:table-cell">Kecepatan</th>
-              <th class="hidden w-24 px-2 py-2 text-right xl:table-cell">ETA</th>
-              <th class="hidden w-28 px-2 py-2 lg:table-cell">Worker</th>
-              <th class="w-44 px-2.5 py-2 text-right">Aksi</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-[var(--line)]">
-            {#each pageItems as item (item.uid)}
-              {@const isSelected = selectedUid === item.uid}
-              {@const isChecked = checkedUids.includes(item.uid)}
-              {@const isBusy = busyUid === item.uid}
-              <tr
-                data-testid="activity-row"
-                data-uid={item.uid}
-                data-selected={isSelected ? 'true' : 'false'}
-                tabindex="0"
-                class="cursor-pointer transition-colors {isSelected
-                  ? 'bg-sky-500/12'
-                  : isChecked
-                    ? 'bg-sky-50/50 dark:bg-sky-950/25'
-                    : 'hover:bg-[var(--surface-soft)]/60'}"
-                onclick={(ev) => {
-                  if ((ev.target as HTMLElement | null)?.closest('button,input,a,label')) return;
-                  selectedUid = item.uid;
-                }}
-                onkeydown={(ev) => {
-                  if (ev.target !== ev.currentTarget) return;
-                  if (ev.key === 'Enter') {
-                    ev.preventDefault();
-                    selectedUid = item.uid;
-                    openDetailModal(item);
-                  } else if (ev.key === ' ') {
-                    ev.preventDefault();
-                    selectedUid = item.uid;
-                  }
-                }}
-                ondblclick={(ev) => {
-                  if ((ev.target as HTMLElement | null)?.closest('button,input,a,label')) return;
-                  openDetailModal(item);
-                }}
-              >
-                <td class="px-2.5 py-2 align-middle">
-                  <input
-                    type="checkbox"
-                    aria-label={`Pilih ${item.title}`}
-                    checked={isChecked}
-                    onchange={(ev) => toggleCheck(item.uid, ev)}
-                  />
-                </td>
+              </td>
 
-                <td class="max-w-[260px] px-2 py-2 align-middle sm:max-w-[360px]">
-                  <div class="flex items-center gap-1.5">
-                    <span class="shrink-0 rounded bg-[var(--surface-soft)] px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-[var(--muted)]">
-                      {item.sourceLabel}
-                    </span>
-                    <span class="truncate font-bold" title={item.title}>{item.title}</span>
+              <td class="max-w-[260px] px-2 py-2 align-middle sm:max-w-[420px]">
+                <div class="flex items-center gap-1.5">
+                  <span class="shrink-0 rounded bg-[var(--surface-soft)] px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-[var(--muted)]">
+                    {item.sourceLabel}
+                  </span>
+                  <span class="truncate font-bold" title={item.title}>{item.title}</span>
+                </div>
+                <div class="muted mt-0.5 truncate font-mono text-[10px]" title={item.subtitle}>
+                  {item.subtitle}
+                </div>
+              </td>
+
+              <td class="px-2 py-2 align-middle">
+                <div class="flex flex-wrap items-center gap-1">
+                  <span class={item.badgeClass}>{item.statusLabel}</span>
+                  {#each item.extraBadges.slice(0, 1) as badge}
+                    <span class="rounded border border-[var(--line)] px-1 py-0.2 text-[9px] font-semibold">{badge}</span>
+                  {/each}
+                </div>
+              </td>
+
+              <td class="px-2 py-2 align-middle">
+                {#if item.progressPercent !== undefined || item.isActive}
+                  <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel)]/40">
+                    {#if item.progressPercent !== undefined}
+                      <div class="h-full rounded-full bg-sky-500 transition-all" style={`width:${item.progressPercent.toFixed(1)}%`}></div>
+                    {:else}
+                      <div class="h-full w-1/3 animate-pulse rounded-full bg-sky-500/70"></div>
+                    {/if}
                   </div>
-                  <div class="muted mt-0.5 truncate font-mono text-[10px]" title={item.subtitle}>
-                    {item.subtitle}
-                  </div>
-                </td>
+                {/if}
+                <div class="muted mt-0.5 truncate font-mono text-[10px]" title={item.progressText}>
+                  {item.progressText}
+                </div>
+              </td>
 
-                <td class="px-2 py-2 align-middle">
-                  <div class="flex flex-wrap items-center gap-1">
-                    <span class={item.badgeClass}>{item.statusLabel}</span>
-                    {#each item.extraBadges.slice(0, 1) as badge}
-                      <span class="rounded border border-[var(--line)] px-1 py-0.2 text-[9px] font-semibold">{badge}</span>
-                    {/each}
-                  </div>
-                </td>
+              <td class="hidden px-2 py-2 text-right align-middle font-mono text-[11px] md:table-cell">
+                {item.speedBps > 0 ? `${formatBytes(item.speedBps)}/dtk` : '—'}
+              </td>
 
-                <td class="px-2 py-2 align-middle">
-                  {#if item.progressPercent !== undefined || item.isActive}
-                    <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel)]/40">
-                      {#if item.progressPercent !== undefined}
-                        <div class="h-full rounded-full bg-sky-500 transition-all" style={`width:${item.progressPercent.toFixed(1)}%`}></div>
-                      {:else}
-                        <div class="h-full w-1/3 animate-pulse rounded-full bg-sky-500/70"></div>
-                      {/if}
-                    </div>
-                  {/if}
-                  <div class="muted mt-0.5 truncate font-mono text-[10px]" title={item.progressText}>
-                    {item.progressText}
-                  </div>
-                </td>
+              <td class="hidden px-2 py-2 text-right align-middle font-mono text-[11px] xl:table-cell">
+                {item.etaSeconds !== null && item.etaSeconds !== undefined ? formatDuration(item.etaSeconds) : '—'}
+              </td>
 
-                <td class="hidden px-2 py-2 text-right align-middle font-mono text-[11px] md:table-cell">
-                  {item.speedBps > 0 ? `${formatBytes(item.speedBps)}/dtk` : '—'}
-                </td>
+              <td class="hidden max-w-[120px] truncate px-2 py-2 align-middle font-mono text-[10px] lg:table-cell" title={item.worker}>
+                {item.worker}
+              </td>
 
-                <td class="hidden px-2 py-2 text-right align-middle font-mono text-[11px] xl:table-cell">
-                  {item.etaSeconds !== null && item.etaSeconds !== undefined ? formatDuration(item.etaSeconds) : '—'}
-                </td>
-
-                <td class="hidden max-w-[120px] truncate px-2 py-2 align-middle font-mono text-[10px] lg:table-cell" title={item.worker}>
-                  {item.worker}
-                </td>
-
-                <td class="px-2.5 py-2 text-right align-middle">
-                  <div class="inline-flex items-center justify-end gap-1">
-                    {#if item.canPause}
-                      <button
-                        type="button"
-                        class="icon-button !h-7 !w-7"
-                        title="Jeda"
-                        aria-label={`Jeda ${item.title}`}
-                        disabled={isBusy}
-                        onclick={() => handlePause(item)}
-                      >
-                        <Pause size={12} />
-                      </button>
-                    {/if}
-                    {#if item.canResume}
-                      <button
-                        type="button"
-                        class="icon-button !h-7 !w-7"
-                        title="Lanjutkan"
-                        aria-label={`Lanjutkan ${item.title}`}
-                        disabled={isBusy}
-                        onclick={() => handleResume(item)}
-                      >
-                        <Play size={12} />
-                      </button>
-                    {/if}
-                    {#if item.canCancel}
-                      <button
-                        type="button"
-                        class="icon-button !h-7 !w-7 text-rose-500"
-                        title="Hentikan"
-                        aria-label={`Hentikan ${item.title}`}
-                        disabled={isBusy}
-                        onclick={() => handleCancel(item)}
-                      >
-                        <Square size={12} />
-                      </button>
-                    {/if}
-                    {#if item.quickDownloadTarget}
-                      <button
-                        type="button"
-                        class="icon-button !h-7 !w-7 text-sky-500"
-                        title={`Download (${item.quickDownloadTarget.serviceLabel})`}
-                        aria-label={`Download ${item.title}`}
-                        disabled={isBusy}
-                        onclick={() => handleQuickDownload(item)}
-                      >
-                        <Download size={12} />
-                      </button>
-                    {/if}
-                    {#if item.source === 'getlink' && item.shareDownload?.status === 'failed' && item.shareDownload.job_id}
-                      <button
-                        type="button"
-                        class="icon-button !h-7 !w-7 text-amber-500"
-                        title="Retry Unduhan Share"
-                        aria-label={`Retry unduhan ${item.title}`}
-                        disabled={isBusy}
-                        onclick={() => handleRetryShareDownload(item)}
-                      >
-                        <RotateCcw size={12} />
-                      </button>
-                    {:else if item.retryable}
-                      <button
-                        type="button"
-                        class="icon-button !h-7 !w-7 text-sky-500"
-                        title="Retry"
-                        aria-label={`Retry ${item.title}`}
-                        disabled={isBusy}
-                        onclick={() => handleRetry(item)}
-                      >
-                        <RotateCcw size={12} />
-                      </button>
-                    {/if}
+              <td class="px-2.5 py-2 text-right align-middle">
+                <div class="inline-flex items-center justify-end gap-1">
+                  {#if item.canPause}
                     <button
                       type="button"
                       class="icon-button !h-7 !w-7"
-                      title="Report & Detail Penuh"
-                      aria-label={`Report ${item.title}`}
-                      onclick={() => openDetailModal(item)}
+                      title="Jeda"
+                      aria-label={`Jeda ${item.title}`}
+                      disabled={isBusy}
+                      onclick={() => handlePause(item)}
                     >
-                      <FileText size={12} />
+                      <Pause size={12} />
                     </button>
-                    {#if item.hasLog && !isLite}
-                      <button
-                        type="button"
-                        class="icon-button !h-7 !w-7"
-                        title="Live Log"
-                        aria-label={`Log ${item.title}`}
-                        onclick={() => openLogModal(item)}
-                      >
-                        <SquareTerminal size={12} />
-                      </button>
-                    {/if}
-                    {#if item.canArchive}
-                      <button
-                        type="button"
-                        class="icon-button !h-7 !w-7"
-                        title="Arsipkan"
-                        aria-label={`Arsipkan ${item.title}`}
-                        disabled={isBusy}
-                        onclick={() => handleArchive(item)}
-                      >
-                        <Archive size={12} />
-                      </button>
-                    {:else if item.canRestore}
-                      <button
-                        type="button"
-                        class="icon-button !h-7 !w-7"
-                        title="Pulihkan dari arsip"
-                        aria-label={`Pulihkan ${item.title}`}
-                        disabled={isBusy}
-                        onclick={() => handleRestore(item)}
-                      >
-                        <ArchiveRestore size={12} />
-                      </button>
-                    {:else if item.canRemove}
-                      <button
-                        type="button"
-                        class="icon-button !h-7 !w-7"
-                        title="Hapus dari daftar"
-                        aria-label={`Hapus ${item.title}`}
-                        disabled={isBusy}
-                        onclick={() => handleRemove(item)}
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    {/if}
-                  </div>
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      {/if}
-    </div>
-
-    <!-- Slide-Over Quick Inspector -->
-    {#if selectedItem}
-      <ActivityInspectorDrawer
-        item={selectedItem}
-        {isLite}
-        busy={busyUid === selectedItem.uid}
-        onClose={() => { selectedUid = ''; }}
-        onOpenDetailModal={openDetailModal}
-        onOpenLogModal={openLogModal}
-        onActionPause={handlePause}
-        onActionResume={handleResume}
-        onActionCancel={handleCancel}
-        onActionRetry={handleRetry}
-        onActionRemove={handleRemove}
-        onActionArchive={handleArchive}
-        onActionRestore={handleRestore}
-        onActionPurge={handlePurge}
-        onActionQuickDownload={handleQuickDownload}
-        onActionRetryShareDownload={handleRetryShareDownload}
-        onMutated={(msg) => {
-          if (msg) showNotice(msg);
-          void refreshAll({ quiet: true, force: true });
-        }}
-      />
+                  {/if}
+                  {#if item.canResume}
+                    <button
+                      type="button"
+                      class="icon-button !h-7 !w-7"
+                      title="Lanjutkan"
+                      aria-label={`Lanjutkan ${item.title}`}
+                      disabled={isBusy}
+                      onclick={() => handleResume(item)}
+                    >
+                      <Play size={12} />
+                    </button>
+                  {/if}
+                  {#if item.canCancel}
+                    <button
+                      type="button"
+                      class="icon-button !h-7 !w-7 text-rose-500"
+                      title="Hentikan"
+                      aria-label={`Hentikan ${item.title}`}
+                      disabled={isBusy}
+                      onclick={() => handleCancel(item)}
+                    >
+                      <Square size={12} />
+                    </button>
+                  {/if}
+                  {#if item.quickDownloadTarget}
+                    <button
+                      type="button"
+                      class="icon-button !h-7 !w-7 text-sky-500"
+                      title={`Download (${item.quickDownloadTarget.serviceLabel})`}
+                      aria-label={`Download ${item.title}`}
+                      disabled={isBusy}
+                      onclick={() => handleQuickDownload(item)}
+                    >
+                      <Download size={12} />
+                    </button>
+                  {/if}
+                  {#if item.source === 'getlink' && item.shareDownload?.status === 'failed' && item.shareDownload.job_id}
+                    <button
+                      type="button"
+                      class="icon-button !h-7 !w-7 text-amber-500"
+                      title="Retry Unduhan Share"
+                      aria-label={`Retry unduhan ${item.title}`}
+                      disabled={isBusy}
+                      onclick={() => handleRetryShareDownload(item)}
+                    >
+                      <RotateCcw size={12} />
+                    </button>
+                  {:else if item.retryable}
+                    <button
+                      type="button"
+                      class="icon-button !h-7 !w-7 text-sky-500"
+                      title="Retry"
+                      aria-label={`Retry ${item.title}`}
+                      disabled={isBusy}
+                      onclick={() => handleRetry(item)}
+                    >
+                      <RotateCcw size={12} />
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="icon-button !h-7 !w-7"
+                    title="Report & Detail Penuh"
+                    aria-label={`Report ${item.title}`}
+                    onclick={() => openDetailModal(item)}
+                  >
+                    <FileText size={12} />
+                  </button>
+                  {#if item.hasLog && !isLite}
+                    <button
+                      type="button"
+                      class="icon-button !h-7 !w-7"
+                      title="Live Log"
+                      aria-label={`Log ${item.title}`}
+                      onclick={() => openLogModal(item)}
+                    >
+                      <SquareTerminal size={12} />
+                    </button>
+                  {/if}
+                  {#if item.canArchive}
+                    <button
+                      type="button"
+                      class="icon-button !h-7 !w-7"
+                      title="Arsipkan"
+                      aria-label={`Arsipkan ${item.title}`}
+                      disabled={isBusy}
+                      onclick={() => handleArchive(item)}
+                    >
+                      <Archive size={12} />
+                    </button>
+                  {:else if item.canRestore}
+                    <button
+                      type="button"
+                      class="icon-button !h-7 !w-7"
+                      title="Pulihkan dari arsip"
+                      aria-label={`Pulihkan ${item.title}`}
+                      disabled={isBusy}
+                      onclick={() => handleRestore(item)}
+                    >
+                      <ArchiveRestore size={12} />
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="icon-button !h-7 !w-7 text-rose-500"
+                    title={item.isActive ? 'Batalkan & Hapus Permanen' : 'Hapus Permanen'}
+                    aria-label={`Hapus ${item.title}`}
+                    disabled={isBusy}
+                    onclick={() => handleForceDelete(item)}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
     {/if}
   </div>
 
@@ -1282,14 +1460,206 @@
   </footer>
 </div>
 
-<!-- Full Report / Detail Modal -->
+<!-- Adaptive Right-Click Context Menu -->
+{#if contextMenu && contextMenuItem}
+  <div
+    bind:this={contextMenuEl}
+    role="menu"
+    aria-label={contextMenu.mode === 'bulk' ? `Menu aksi bulk (${checkedItems.length} item)` : `Menu aksi ${contextMenuItem.title}`}
+    data-testid="activity-context-menu"
+    data-mode={contextMenu.mode}
+    class="fixed z-[96] w-60 rounded-xl border border-[var(--line)] bg-[var(--panel-strong)] p-1.5 text-xs shadow-2xl"
+    style={`left:${contextMenu.x}px;top:${contextMenu.y}px;`}
+  >
+    {#if contextMenu.mode === 'bulk'}
+      <div class="muted border-b border-[var(--line)] px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider">
+        {checkedItems.length} item terpilih
+      </div>
+      {#if checkedDownloadableGetlinks.length > 0}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+          onclick={triggerBulkDownload}
+        >
+          <Download size={13} class="text-sky-500" />Download Batch ({checkedDownloadableGetlinks.length})
+        </button>
+      {/if}
+      {#if checkedStoppable.length > 0}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold text-rose-600 hover:bg-rose-500/10 dark:text-rose-300"
+          onclick={triggerBulkStop}
+        >
+          <Square size={13} />Hentikan Terpilih ({checkedStoppable.length})
+        </button>
+      {/if}
+      {#if checkedRetryable.length > 0}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+          onclick={triggerBulkRetry}
+        >
+          <RotateCcw size={13} class="text-sky-500" />Retry Terpilih ({checkedRetryable.length})
+        </button>
+      {/if}
+      {#if checkedArchivable.length > 0}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+          onclick={triggerBulkArchive}
+        >
+          <Archive size={13} />Arsipkan Terpilih ({checkedArchivable.length})
+        </button>
+      {/if}
+      <button
+        type="button"
+        role="menuitem"
+        class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+        onclick={() => { checkedUids = []; lastAnchorUid = null; closeContextMenu(); }}
+      >
+        <X size={13} />Bersihkan Pilihan
+      </button>
+      <div class="my-1 border-t border-[var(--line)]"></div>
+      <button
+        type="button"
+        role="menuitem"
+        class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-bold text-rose-600 hover:bg-rose-500/10 dark:text-rose-300"
+        onclick={triggerBulkDelete}
+      >
+        <Trash2 size={13} />Hapus Permanen ({checkedRemovable.length})
+      </button>
+    {:else}
+      <div class="muted truncate border-b border-[var(--line)] px-2.5 py-1.5 text-[10px] font-bold" title={contextMenuItem.title}>
+        {contextMenuItem.title}
+      </div>
+      <button
+        type="button"
+        role="menuitem"
+        class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+        onclick={() => contextMenuItem && openDetailModal(contextMenuItem)}
+      >
+        <FileText size={13} />Detail &amp; Report
+      </button>
+      {#if contextMenuItem.hasLog && !isLite}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+          onclick={() => contextMenuItem && openLogModal(contextMenuItem)}
+        >
+          <SquareTerminal size={13} />Lihat Log
+        </button>
+      {/if}
+      {#if contextMenuItem.canPause}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+          onclick={() => contextMenuItem && handlePause(contextMenuItem)}
+        >
+          <Pause size={13} />Jeda
+        </button>
+      {/if}
+      {#if contextMenuItem.canResume}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+          onclick={() => contextMenuItem && handleResume(contextMenuItem)}
+        >
+          <Play size={13} />Lanjutkan
+        </button>
+      {/if}
+      {#if contextMenuItem.canCancel}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold text-rose-600 hover:bg-rose-500/10 dark:text-rose-300"
+          onclick={() => contextMenuItem && handleCancel(contextMenuItem)}
+        >
+          <Square size={13} />Hentikan
+        </button>
+      {/if}
+      {#if contextMenuItem.quickDownloadTarget}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+          onclick={() => contextMenuItem && handleQuickDownload(contextMenuItem)}
+        >
+          <Download size={13} class="text-sky-500" />Download ({contextMenuItem.quickDownloadTarget.serviceLabel})
+        </button>
+      {/if}
+      {#if contextMenuItem.source === 'getlink' && contextMenuItem.shareDownload?.status === 'failed' && contextMenuItem.shareDownload.job_id}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+          onclick={() => contextMenuItem && handleRetryShareDownload(contextMenuItem)}
+        >
+          <RotateCcw size={13} class="text-amber-500" />Retry Unduhan Share
+        </button>
+      {:else if contextMenuItem.retryable}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+          onclick={() => contextMenuItem && handleRetry(contextMenuItem)}
+        >
+          <RotateCcw size={13} class="text-sky-500" />Retry
+        </button>
+      {/if}
+      {#if contextMenuItem.canArchive}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+          onclick={() => contextMenuItem && handleArchive(contextMenuItem)}
+        >
+          <Archive size={13} />Arsipkan
+        </button>
+      {:else if contextMenuItem.canRestore}
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold hover:bg-[var(--surface-soft)]"
+          onclick={() => contextMenuItem && handleRestore(contextMenuItem)}
+        >
+          <ArchiveRestore size={13} />Pulihkan
+        </button>
+      {/if}
+      <div class="my-1 border-t border-[var(--line)]"></div>
+      <button
+        type="button"
+        role="menuitem"
+        class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-bold text-rose-600 hover:bg-rose-500/10 dark:text-rose-300"
+        onclick={() => contextMenuItem && handleForceDelete(contextMenuItem)}
+      >
+        <Trash2 size={13} />{contextMenuItem.isActive ? 'Batal & Hapus Permanen' : 'Hapus Permanen'}
+      </button>
+    {/if}
+  </div>
+{/if}
+
+<!-- Consolidated Full Report / Detail Modal -->
 <ActivityDetailModal
   open={detailModalOpen}
   item={detailModalItem}
   {isLite}
+  busy={Boolean(detailModalItem && busyUid === detailModalItem.uid)}
   onClose={() => { detailModalOpen = false; }}
   onOpenLogModal={(target) => { detailModalOpen = false; openLogModal(target); }}
+  onActionPause={handlePause}
+  onActionResume={handleResume}
+  onActionCancel={handleCancel}
   onActionRetry={handleRetry}
+  onActionArchive={handleArchive}
+  onActionRestore={handleRestore}
+  onActionDelete={handleForceDelete}
   onActionQuickDownload={handleQuickDownload}
   onActionRetryShareDownload={handleRetryShareDownload}
   onMutated={(msg) => {

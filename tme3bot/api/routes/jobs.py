@@ -858,8 +858,102 @@ def register_jobs(app, context, *, _newest_first_log_response, _owned_job, curre
 
     @app.delete("/api/v1/jobs/{job_id}", response_model=ObjectResponse)
     def purge_job(job_id: str, actor=Depends(current_actor)):
-        _owned_job(context, actor, job_id)
-        return {"purged": context.control_plane.jobs.purge(job_id)}
+        job = _owned_job(context, actor, job_id)
+
+        def _cancel_active(target_job):
+            if target_job.kind == "pikpak_download":
+                from tme3bot.api.routes.pikpak import _dispatch_worker_pikpak
+                from tme3bot.application.pikpak_jobs import control_pikpak_job
+
+                control_pikpak_job(
+                    context,
+                    target_job,
+                    "cancel",
+                    dispatch_fn=_dispatch_worker_pikpak,
+                )
+            else:
+                context.control_plane.cancel_job(actor, target_job.id)
+
+        result = context.control_plane.force_delete_job(
+            actor,
+            job.id,
+            best_effort_cancel_fn=_cancel_active,
+        )
+        if job.kind == "pikpak_download":
+            batch_id = str((job.payload or {}).get("batch_id") or "").strip()
+            provider = (job.payload or {}).get("provider")
+            if batch_id and provider == "terabox":
+                terabox_service = getattr(context, "terabox_share_service", None)
+                if terabox_service is not None:
+                    try:
+                        terabox_service.store.delete_download_context(batch_id)
+                    except Exception:
+                        pass
+            elif batch_id and provider == "yandex":
+                yandex_service = getattr(context, "yandex_share_service", None)
+                if yandex_service is not None:
+                    try:
+                        yandex_service.store.delete_download_context(batch_id)
+                    except Exception:
+                        pass
+        return result
+
+    @app.get(
+        "/internal/v1/workers/{worker}/active-jobs",
+        include_in_schema=False,
+        dependencies=[Depends(require_internal)],
+    )
+    def worker_active_jobs_authoritative(worker: str):
+        from urllib.parse import urlsplit
+
+        clean_worker = str(worker or "").strip()
+        if not clean_worker:
+            raise DomainError("WORKER_INVALID", "Nama worker tidak valid.", status_code=422)
+        lowered = clean_worker.lower()
+        local_node = str(getattr(context.config, "backup_node_name", "") or "").strip().lower()
+        accepted_names: set[str] = set()
+        registry = getattr(context, "worker_registry", None)
+        records = registry.list() if registry is not None else {}
+        if isinstance(records, dict):
+            for reg_name, record in records.items():
+                canonical = str(
+                    (record.get("name") if isinstance(record, dict) else None) or reg_name or ""
+                ).strip()
+                if not canonical:
+                    continue
+                canonical_lower = canonical.lower()
+                reg_host = ""
+                if isinstance(record, dict) and record.get("url"):
+                    try:
+                        reg_host = (urlsplit(str(record["url"])).hostname or "").strip().lower()
+                    except ValueError:
+                        reg_host = ""
+                if lowered == canonical_lower or (reg_host and lowered == reg_host):
+                    accepted_names.add(canonical_lower)
+        # Local gateway worker may identify itself by backup_node_name while jobs
+        # in SQLite are assigned to "local".
+        local_registered = isinstance(records, dict) and any(
+            str(k).strip().lower() == local_node for k in records
+        )
+        if lowered == "local" or (local_node and lowered == local_node and not local_registered):
+            accepted_names.add("local")
+            if local_node:
+                accepted_names.add(local_node)
+        if not accepted_names:
+            raise DomainError(
+                "WORKER_NOT_FOUND",
+                f"Worker {clean_worker} tidak terdaftar pada Gateway.",
+                status_code=404,
+            )
+        active_job_ids, active_pikpak_batch_ids = (
+            context.control_plane.jobs.active_work_for_worker(accepted_names)
+        )
+        return {
+            "authoritative": True,
+            "worker": clean_worker,
+            "active_job_ids": active_job_ids,
+            "active_pikpak_batch_ids": active_pikpak_batch_ids,
+        }
 
     @app.post(
         "/internal/v1/jobs/{job_id}/events",

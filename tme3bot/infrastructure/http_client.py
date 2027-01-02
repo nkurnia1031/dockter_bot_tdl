@@ -607,6 +607,22 @@ class WorkerHttpDispatcher:
             "pending_outbox_job_ids": [str(item) for item in outbox if str(item)],
         }
 
+    def orphan_scan(
+        self, worker: str, *, ignore_grace: bool = True
+    ) -> dict[str, Any]:
+        """Trigger a fail-safe orphan job scan on a worker."""
+        record = self.worker_registry.get(worker)
+        if not record:
+            raise RuntimeError(f"Worker tidak ditemukan: {worker}.")
+        return request_json(
+            str(record["url"]),
+            str(record["token"]),
+            "POST",
+            "/internal/v1/jobs/orphan-scan",
+            {"worker": str(worker), "ignore_grace": bool(ignore_grace)},
+            timeout=25,
+        )
+
     def job_progress_snapshots(
         self, worker: str, job_ids: list[str]
     ) -> list[dict[str, Any]]:

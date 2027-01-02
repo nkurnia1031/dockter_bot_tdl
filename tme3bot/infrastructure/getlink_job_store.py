@@ -399,3 +399,18 @@ class SqliteGetlinkJobStore:
             )
             updated = db.execute("SELECT * FROM getlink_jobs WHERE id=?", (str(job_id),)).fetchone()
         return self._row_to_dict(updated) if updated is not None else None
+
+    def delete_for_actor(self, actor_user_id: int, job_id: str) -> dict[str, Any] | None:
+        with self._db() as db:
+            row = db.execute(
+                "SELECT * FROM getlink_jobs WHERE id=? AND actor_user_id=?",
+                (str(job_id), int(actor_user_id)),
+            ).fetchone()
+            if row is None:
+                return None
+            deleted = self._row_to_dict(row)
+            db.execute(
+                "DELETE FROM getlink_jobs WHERE id=? AND actor_user_id=?",
+                (str(job_id), int(actor_user_id)),
+            )
+        return deleted

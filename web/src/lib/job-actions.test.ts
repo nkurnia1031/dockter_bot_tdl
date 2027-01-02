@@ -9,9 +9,12 @@ import {
   buildBatchQuickDownloadOpenOptions,
   collectBatchQuickDownloadTargets,
   controlAria2LinkTask,
+  deleteGetlinkJob,
+  forceRemoveAria2LinkTask,
   getlinkQuickDownloadTarget,
   isGatewayJobRetryable,
   retryGatewayJob,
+  scanWorkerOrphans,
 } from './job-actions';
 
 describe('job-actions dispatcher', () => {
@@ -137,5 +140,25 @@ describe('job-actions dispatcher', () => {
       '/workers/bot.utama.naufix.space/aria2/links/tasks/0000000000000001/retry',
       { method: 'POST', body: '{}' }
     );
+  });
+
+  it('dispatches force-delete helpers and orphan-scan endpoints', async () => {
+    await deleteGetlinkJob('gl-123');
+    expect(mockApi).toHaveBeenCalledWith('/decrypt/getlink/jobs/gl-123', { method: 'DELETE' });
+
+    await forceRemoveAria2LinkTask('worker-1', '1122334455667788');
+    expect(mockApi).toHaveBeenCalledWith(
+      '/workers/worker-1/aria2/links/tasks/1122334455667788/remove',
+      { method: 'POST', body: JSON.stringify({ force: true }) }
+    );
+
+    await scanWorkerOrphans();
+    expect(mockApi).toHaveBeenCalledWith('/workers/orphan-scan', { method: 'POST', body: '{}' });
+
+    await scanWorkerOrphans('worker-2');
+    expect(mockApi).toHaveBeenCalledWith('/workers/worker-2/orphan-scan', {
+      method: 'POST',
+      body: '{}',
+    });
   });
 });

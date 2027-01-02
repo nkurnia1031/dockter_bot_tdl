@@ -200,6 +200,26 @@ class GetlinkBackgroundRunner:
             handle.cancel()
         return self.store.mark_cancelled(str(job_id))
 
+    def delete(self, actor_user_id: int, job_id: str) -> dict[str, Any] | None:
+        existing = self.store.get_for_actor(actor_user_id, job_id)
+        if existing is None:
+            return None
+        with self._lock:
+            handle = self._handles.pop(str(job_id), None)
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+        deleted = self.store.delete_for_actor(actor_user_id, str(job_id))
+        if deleted is None:
+            return None
+        return {
+            "deleted": True,
+            "id": str(job_id),
+            "cancelled": str(existing.get("status") or "") in {"queued", "running"},
+        }
+
     def shutdown(self, *, wait: bool = False) -> None:
         with self._lock:
             self._closed = True

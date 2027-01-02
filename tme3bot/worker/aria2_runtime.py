@@ -599,7 +599,8 @@ class Aria2Runtime:
         if action == "cancel":
             return self.bunkr_links.cancel(gid)
         if action == "remove":
-            return self.bunkr_links.remove(gid)
+            force = bool(payload.get("force")) if isinstance(payload, dict) else False
+            return self.bunkr_links.remove(gid, force=force)
         if action == "retry":
             return self.bunkr_links.retry(gid)
         if action == "route":

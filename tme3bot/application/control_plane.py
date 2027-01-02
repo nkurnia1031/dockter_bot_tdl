@@ -6785,6 +6785,46 @@ class ControlPlane:
         # running process.
         return self.jobs.get(job.id) or job
 
+    def force_delete_job(
+        self,
+        actor: Actor,
+        job_id: str,
+        *,
+        best_effort_cancel_fn: Callable[[Job], Any] | None = None,
+    ) -> dict[str, Any]:
+        """Unconditionally purge a job after best-effort cancellation if still active."""
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise DomainError("JOB_NOT_FOUND", "Job tidak ditemukan.", status_code=404)
+        self.require_profile(actor, job.profile)
+        was_active = not job.status.terminal
+        worker_cancel_warning: str | None = None
+        if was_active:
+            try:
+                if best_effort_cancel_fn is not None:
+                    best_effort_cancel_fn(job)
+                else:
+                    self.cancel_job(actor, job.id)
+            except Exception as exc:
+                worker_cancel_warning = str(exc).strip()[:240] or "Pembatalan worker tidak dapat dipastikan."
+            if job.kind == "tts":
+                try:
+                    self._cancel_tts_deliveries(job.id)
+                except Exception:
+                    pass
+        with self._stale_job_lock:
+            self._high_latency_cancel_attempts.pop(job.id, None)
+        purged = self.jobs.purge(job.id, force=True)
+        try:
+            self._dispatch_pending_jobs(job.profile)
+        except Exception:
+            pass
+        return {
+            "purged": purged,
+            "cancelled": was_active,
+            "worker_cancel_warning": worker_cancel_warning,
+        }
+
     def reconcile_storage_upload(
         self, actor: Actor, job_id: str, *, item_index: int | None = None
     ) -> Job:

@@ -214,4 +214,36 @@ describe('WorkersPage TTS health controls', () => {
     expect(screen.queryByRole('button', { name: 'Restart dan batalkan job aktif' })).toBeNull();
     expect(postMock).not.toHaveBeenCalledWith('/workers/remote-tts/restart', {});
   });
+
+  it('triggers manual Scan Orphan for a specific worker and displays summary message', async () => {
+    const baseImpl = apiMock.getMockImplementation()!;
+    apiMock.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/workers/remote-tts/orphan-scan' && init?.method === 'POST') {
+        return {
+          worker: 'remote-tts',
+          ok: true,
+          checked: true,
+          cancelled_job_ids: ['orphan-1'],
+          cancelled_pikpak_batch_ids: ['batch-9'],
+        };
+      }
+      return baseImpl(path, init);
+    });
+
+    render(WorkersPage);
+    await screen.findByText('remote-tts');
+    await fireEvent.click(screen.getByRole('button', { name: 'Scan Orphan' }));
+
+    await waitFor(() =>
+      expect(apiMock).toHaveBeenCalledWith(
+        '/workers/remote-tts/orphan-scan',
+        expect.objectContaining({ method: 'POST', body: '{}' }),
+      ),
+    );
+    expect(
+      await screen.findByText(
+        'Scan Orphan remote-tts: 1 job dan 1 batch PikPak/TeraBox orphan dibatalkan.',
+      ),
+    ).toBeTruthy();
+  });
 });

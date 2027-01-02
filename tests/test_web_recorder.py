@@ -311,7 +311,9 @@ class WebRecorderServerAndGatewayTest(unittest.TestCase):
         missing_retry = self.api.post("/api/v1/web-recorder/jobs/nonexistent/retry")
         self.assertEqual(missing_retry.status_code, 404)
 
-    def test_remove_job_blocks_active_and_deletes_terminal(self) -> None:
+    def test_remove_job_cancels_active_and_deletes_terminal(self) -> None:
+        from tme3bot.web_recorder.server import JobRemoveConflictError
+
         res = self.api.post(
             "/api/v1/web-recorder/jobs",
             json={"url": "https://example.com/watch/remove-me", "cookies": "sid=clean-me", "use_tor": False},
@@ -320,24 +322,34 @@ class WebRecorderServerAndGatewayTest(unittest.TestCase):
         job_id = res.json()["job"]["id"]
         self.assertTrue(self.started_ev.wait(timeout=3.0))
 
-        # Active job cannot be removed
+        # Non-force store call still rejects active jobs
+        with self.assertRaises(JobRemoveConflictError):
+            self.store.remove_job(job_id, force=False)
+
+        # HTTP DELETE force-cancels active job and removes it immediately
         active_del = self.api.delete(f"/api/v1/web-recorder/jobs/{job_id}")
-        self.assertEqual(active_del.status_code, 409)
-
-        # Complete the job, then remove it
-        self.release_ev.set()
-        self._wait_for_job_state(job_id, "completed")
-
-        del_res = self.api.delete(f"/api/v1/web-recorder/jobs/{job_id}")
-        self.assertEqual(del_res.status_code, 200)
-        self.assertEqual(del_res.json(), {"removed": True, "id": job_id})
+        self.assertEqual(active_del.status_code, 200)
+        self.assertEqual(active_del.json(), {"removed": True, "id": job_id, "cancelled": True})
         self.assertNotIn(job_id, self.store._retry_params)
+        self.assertIsNone(self.store.get_job(job_id))
 
         # Removing again returns 404
         del_again = self.api.delete(f"/api/v1/web-recorder/jobs/{job_id}")
         self.assertEqual(del_again.status_code, 404)
 
-        # Failed and cancelled jobs can also be removed
+        # Completed, failed, and cancelled jobs can also be removed with cancelled=False
+        self.started_ev.clear()
+        self.release_ev.set()
+        done_res = self.api.post(
+            "/api/v1/web-recorder/jobs",
+            json={"url": "https://example.com/watch/done-remove", "use_tor": False},
+        )
+        done_id = done_res.json()["job"]["id"]
+        self._wait_for_job_state(done_id, "completed")
+        del_done = self.api.delete(f"/api/v1/web-recorder/jobs/{done_id}")
+        self.assertEqual(del_done.status_code, 200)
+        self.assertEqual(del_done.json(), {"removed": True, "id": done_id, "cancelled": False})
+
         self.started_ev.clear()
         self.fail_next = True
         fail_res = self.api.post(

@@ -1505,6 +1505,27 @@ def create_worker_app(context: WorkerContext) -> FastAPI:
         return snapshot()
 
     @app.post(
+        "/internal/v1/jobs/orphan-scan",
+        dependencies=[Depends(authorize)],
+    )
+    def orphan_scan(body: dict[str, Any] | None = None):
+        scanner = getattr(context.executor, "scan_orphan_jobs", None)
+        if not callable(scanner):
+            raise DomainError(
+                "WORKER_UPDATE_REQUIRED",
+                "Worker belum mendukung pemindaian job orphan.",
+                status_code=404,
+            )
+        payload = body if isinstance(body, dict) else {}
+        ignore_grace = bool(payload.get("ignore_grace", True))
+        worker_name = str(payload.get("worker") or "").strip() or None
+        return scanner(
+            worker_name=worker_name,
+            ignore_grace=ignore_grace,
+            skip_if_idle=False,
+        )
+
+    @app.post(
         "/internal/v1/jobs/progress-snapshots",
         dependencies=[Depends(authorize)],
     )

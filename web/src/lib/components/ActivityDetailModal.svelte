@@ -3,6 +3,7 @@
   import { api } from '$lib/api';
   import { formatRecorderDuration, type ActivityItem } from '$lib/activity-manager.svelte';
   import {
+    controlAria2LinkTask,
     controlPikpakTask,
     reconcileGatewayJob,
     retryStorageUploadItem,
@@ -13,6 +14,7 @@
     extractJobSummaryFacts,
     extractPublicLinks,
   } from '$lib/job-detail';
+  import { formatDuration, normalizeJobProgress, phaseLabel } from '$lib/job-progress';
   import {
     buildPikpakTaskBatches,
     formatDirectFolderCounts,
@@ -24,6 +26,8 @@
   } from '$lib/pikpak-task-tree';
   import { formatBytes, formatDate, jobMessage } from '$lib/presentation';
   import {
+    Archive,
+    ArchiveRestore,
     Clipboard,
     Download,
     ExternalLink,
@@ -35,6 +39,7 @@
     RotateCcw,
     Square,
     SquareTerminal,
+    Trash2,
     X,
   } from '@lucide/svelte';
 
@@ -42,9 +47,16 @@
     open: boolean;
     item: ActivityItem | null;
     isLite: boolean;
+    busy?: boolean;
     onClose: () => void;
     onOpenLogModal: (item: ActivityItem) => void;
+    onActionPause: (item: ActivityItem) => void;
+    onActionResume: (item: ActivityItem) => void;
+    onActionCancel: (item: ActivityItem) => void;
     onActionRetry: (item: ActivityItem) => void;
+    onActionArchive: (item: ActivityItem) => void;
+    onActionRestore: (item: ActivityItem) => void;
+    onActionDelete: (item: ActivityItem) => void;
     onActionQuickDownload: (item: ActivityItem) => void;
     onActionRetryShareDownload: (item: ActivityItem) => void;
     onMutated: (notice?: string) => void;
@@ -54,9 +66,16 @@
     open,
     item,
     isLite,
+    busy = false,
     onClose,
     onOpenLogModal,
+    onActionPause,
+    onActionResume,
+    onActionCancel,
     onActionRetry,
+    onActionArchive,
+    onActionRestore,
+    onActionDelete,
     onActionQuickDownload,
     onActionRetryShareDownload,
     onMutated,
@@ -67,6 +86,7 @@
   let events = $state<Record<string, any>[]>([]);
   let pikpakTasks = $state<PikpakTaskLike[]>([]);
   let loading = $state(false);
+  let pikpakRefreshing = $state(false);
   let actionError = $state('');
   let busyKey = $state('');
   let copiedUrl = $state('');
@@ -80,10 +100,13 @@
   } | null>(null);
 
   const effectiveJob = $derived(fullJob || item?.gatewayJob || null);
+  const pikpakBatchId = $derived(
+    String(effectiveJob?.payload?.batch_id || effectiveJob?.progress?.pikpak?.batch_id || '').trim()
+  );
   const isPikpakJob = $derived(
     item?.source === 'gateway' &&
       item.kind === 'pikpak_download' &&
-      Boolean(item.worker && (effectiveJob?.payload?.batch_id || effectiveJob?.progress?.pikpak?.batch_id))
+      Boolean(item.worker && pikpakBatchId)
   );
   const isSingleJsonDownload = $derived(
     item?.source === 'gateway' &&
@@ -101,6 +124,9 @@
   );
   const publicLinks = $derived(
     effectiveJob ? extractPublicLinks(effectiveJob) : []
+  );
+  const gwProgress = $derived(
+    effectiveJob ? normalizeJobProgress(effectiveJob) : null
   );
   const errorExcerpt = $derived(
     effectiveJob ? extractErrorLogExcerpt(effectiveJob, events, []) : null
@@ -135,10 +161,11 @@
             : api<{ items?: Record<string, any>[] }>(`/jobs/${encodeURIComponent(target.id)}/events`, { quiet: true }).catch(() => ({ items: [] })),
         ]);
         if (seq !== detailSeq) return;
-        fullJob = jobRes;
+        const resolvedJob = jobRes && jobRes.id ? jobRes : (target.gatewayJob || null);
+        fullJob = resolvedJob;
         events = Array.isArray(eventsRes?.items) ? eventsRes.items : [];
 
-        const batchId = String(jobRes?.payload?.batch_id || jobRes?.progress?.pikpak?.batch_id || '').trim();
+        const batchId = String(resolvedJob?.payload?.batch_id || resolvedJob?.progress?.pikpak?.batch_id || '').trim();
         if (target.kind === 'pikpak_download' && target.worker && batchId) {
           const ppRes = await api<{ items?: PikpakTaskLike[] }>(
             `/pikpak/workers/${encodeURIComponent(target.worker)}/tasks?batch_id=${encodeURIComponent(batchId)}`,
@@ -171,6 +198,26 @@
       }
     } finally {
       if (seq === detailSeq) loading = false;
+    }
+  }
+
+  async function refreshPikpakTasks() {
+    if (!item?.worker || !pikpakBatchId) return;
+    const seq = detailSeq;
+    pikpakRefreshing = true;
+    actionError = '';
+    try {
+      const ppRes = await api<{ items?: PikpakTaskLike[] }>(
+        `/pikpak/workers/${encodeURIComponent(item.worker)}/tasks?batch_id=${encodeURIComponent(pikpakBatchId)}`,
+        { quiet: true }
+      );
+      if (seq !== detailSeq) return;
+      pikpakTasks = Array.isArray(ppRes?.items) ? ppRes.items : [];
+    } catch (cause) {
+      if (seq !== detailSeq) return;
+      actionError = cause instanceof Error ? cause.message : 'Gagal memuat ulang daftar file batch.';
+    } finally {
+      if (seq === detailSeq) pikpakRefreshing = false;
     }
   }
 
@@ -232,10 +279,37 @@
     actionError = '';
     try {
       await controlPikpakTask(item.worker, taskKey, action);
-      await loadDetails(item);
+      await refreshPikpakTasks();
       onMutated(`Aksi ${action} diterapkan pada file batch.`);
     } catch (cause) {
       actionError = cause instanceof Error ? cause.message : 'Aksi file gagal.';
+    } finally {
+      busyKey = '';
+    }
+  }
+
+  async function handleAria2RouteSwitch(nextRoute: 'non' | 'tor') {
+    if (!item?.aria2Task) return;
+    busyKey = `route:${item.id}`;
+    actionError = '';
+    try {
+      await controlAria2LinkTask(item.worker, item.id, 'route', { route: nextRoute });
+      onMutated(`Rute jaringan diubah ke ${nextRoute === 'tor' ? 'Tor' : 'Direct'}.`);
+    } catch (cause) {
+      actionError = cause instanceof Error ? cause.message : 'Gagal mengganti rute jaringan.';
+    } finally {
+      busyKey = '';
+    }
+  }
+
+  async function handleReconcileJob(jobId: string) {
+    busyKey = `rec:${jobId}:all`;
+    actionError = '';
+    try {
+      await reconcileGatewayJob(jobId);
+      onMutated('Verifikasi tujuan Storage masuk antrean.');
+    } catch (cause) {
+      actionError = cause instanceof Error ? cause.message : 'Verifikasi Storage gagal.';
     } finally {
       busyKey = '';
     }
@@ -300,7 +374,7 @@
     <div class="min-w-0 flex-1">
       <div class="flex items-center gap-1.5">
         <FileText size={12} class="shrink-0 text-sky-500" />
-        <span class="truncate font-semibold">{task.file_name}</span>
+        <span class="truncate font-semibold" title={task.file_name}>{task.file_name}</span>
       </div>
       <div class="muted font-mono text-[10px]">
         {task.status}
@@ -316,13 +390,40 @@
     </div>
     <div class="flex shrink-0 gap-1">
       {#if isPikpakTaskPausable(task)}
-        <button type="button" class="icon-button !h-6 !w-6" title="Jeda" disabled={Boolean(busyKey)} onclick={() => void handlePikpakTask(task.task_key, 'pause')}><Pause size={11} /></button>
+        <button
+          type="button"
+          class="icon-button !h-6 !w-6"
+          title="Jeda file"
+          aria-label={`Jeda ${task.file_name}`}
+          disabled={Boolean(busyKey)}
+          onclick={() => void handlePikpakTask(task.task_key, 'pause')}
+        >
+          <Pause size={11} />
+        </button>
       {/if}
       {#if isPikpakTaskResumable(task)}
-        <button type="button" class="icon-button !h-6 !w-6" title="Lanjutkan / Retry" disabled={Boolean(busyKey)} onclick={() => void handlePikpakTask(task.task_key, 'resume')}><Play size={11} /></button>
+        <button
+          type="button"
+          class="icon-button !h-6 !w-6"
+          title="Lanjutkan / Retry file"
+          aria-label={`Lanjutkan ${task.file_name}`}
+          disabled={Boolean(busyKey)}
+          onclick={() => void handlePikpakTask(task.task_key, 'resume')}
+        >
+          <Play size={11} />
+        </button>
       {/if}
       {#if !isPikpakTaskTerminal(task)}
-        <button type="button" class="icon-button !h-6 !w-6" title="Batalkan" disabled={Boolean(busyKey)} onclick={() => void handlePikpakTask(task.task_key, 'cancel')}><Square size={11} /></button>
+        <button
+          type="button"
+          class="icon-button !h-6 !w-6"
+          title="Batalkan file"
+          aria-label={`Batalkan ${task.file_name}`}
+          disabled={Boolean(busyKey)}
+          onclick={() => void handlePikpakTask(task.task_key, 'cancel')}
+        >
+          <Square size={11} />
+        </button>
       {/if}
     </div>
   </div>
@@ -349,17 +450,15 @@
               {current.sourceLabel}
             </span>
             <span class={current.badgeClass}>{current.statusLabel}</span>
+            {#each current.extraBadges as badge}
+              <span class="rounded border border-[var(--line)] px-1.5 py-0.5 text-[10px] font-semibold">{badge}</span>
+            {/each}
             <span class="muted font-mono text-[11px]">{current.worker}</span>
           </div>
           <h2 class="mt-1 truncate text-base font-extrabold" title={current.title}>{current.title}</h2>
           <p class="muted truncate font-mono text-[11px]">{current.subtitle}</p>
         </div>
         <div class="flex shrink-0 items-center gap-1.5">
-          {#if current.retryable}
-            <button type="button" class="button primary !px-2.5 !py-1 text-xs" onclick={() => onActionRetry(current)}>
-              <RotateCcw size={13} />Retry
-            </button>
-          {/if}
           {#if current.hasLog && !isLite}
             <button type="button" class="button secondary !px-2.5 !py-1 text-xs" onclick={() => onOpenLogModal(current)}>
               <SquareTerminal size={13} />Log
@@ -370,6 +469,68 @@
           </button>
         </div>
       </header>
+
+      <!-- Consolidated Action Bar -->
+      <div class="flex flex-wrap items-center gap-1.5 border-b border-[var(--line)] bg-[var(--surface-soft)]/40 px-4 py-2 text-xs">
+        {#if current.canPause}
+          <button type="button" class="button secondary !px-2.5 !py-1 text-[11px]" disabled={busy} onclick={() => onActionPause(current)}>
+            <Pause size={12} />Jeda
+          </button>
+        {/if}
+        {#if current.canResume}
+          <button type="button" class="button primary !px-2.5 !py-1 text-[11px]" disabled={busy} onclick={() => onActionResume(current)}>
+            <Play size={12} />Lanjutkan
+          </button>
+        {/if}
+        {#if current.canCancel}
+          <button type="button" class="button danger !px-2.5 !py-1 text-[11px]" disabled={busy} onclick={() => onActionCancel(current)}>
+            <Square size={12} />Hentikan
+          </button>
+        {/if}
+        {#if current.retryable}
+          <button type="button" class="button primary !px-2.5 !py-1 text-[11px]" disabled={busy} onclick={() => onActionRetry(current)}>
+            <RotateCcw size={12} />Retry
+          </button>
+        {/if}
+        {#if current.quickDownloadTarget}
+          <button type="button" class="button primary !px-2.5 !py-1 text-[11px]" disabled={busy} onclick={() => onActionQuickDownload(current)}>
+            <Download size={12} />Download ({current.quickDownloadTarget.serviceLabel})
+          </button>
+        {/if}
+        {#if current.source === 'getlink' && current.shareDownload?.status === 'failed' && current.shareDownload.job_id}
+          <button type="button" class="button secondary !px-2.5 !py-1 text-[11px]" disabled={busy} onclick={() => onActionRetryShareDownload(current)}>
+            <RotateCcw size={12} />Retry Unduhan
+          </button>
+        {/if}
+        {#if current.needsReconcile && current.source === 'gateway'}
+          <button
+            type="button"
+            class="button secondary !px-2.5 !py-1 text-[11px]"
+            disabled={Boolean(busyKey)}
+            onclick={() => void handleReconcileJob(current.id)}
+          >
+            <RefreshCw size={12} />Verifikasi Storage
+          </button>
+        {/if}
+        {#if current.canArchive}
+          <button type="button" class="button secondary !px-2.5 !py-1 text-[11px]" disabled={busy} onclick={() => onActionArchive(current)}>
+            <Archive size={12} />Arsipkan
+          </button>
+        {/if}
+        {#if current.canRestore}
+          <button type="button" class="button secondary !px-2.5 !py-1 text-[11px]" disabled={busy} onclick={() => onActionRestore(current)}>
+            <ArchiveRestore size={12} />Pulihkan
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="button danger !px-2.5 !py-1 text-[11px] ml-auto"
+          disabled={busy}
+          onclick={() => onActionDelete(current)}
+        >
+          <Trash2 size={12} />{current.isActive ? 'Batal & Hapus' : 'Hapus Permanen'}
+        </button>
+      </div>
 
       <!-- Modal Tabs -->
       <div class="flex items-center gap-1 border-b border-[var(--line)] px-4 py-2 text-xs">
@@ -408,15 +569,56 @@
         {#if loading}
           <p class="muted flex items-center gap-2"><RefreshCw size={14} class="animate-spin" />Memuat detail lengkap…</p>
         {:else if tab === 'summary'}
+          <!-- Progress summary card -->
+          <div class="rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/40 p-3 space-y-1.5">
+            <div class="flex items-center justify-between gap-2 text-[11px]">
+              <span class="font-bold">{current.progressText}</span>
+              <span class="muted font-mono">
+                {#if current.speedBps > 0}{formatBytes(current.speedBps)}/dtk{/if}
+                {#if current.etaSeconds !== null && current.etaSeconds !== undefined} · ETA {formatDuration(current.etaSeconds)}{/if}
+              </span>
+            </div>
+            {#if current.progressPercent !== undefined || current.isActive}
+              <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--panel)]/40">
+                {#if current.progressPercent !== undefined}
+                  <div class="h-full rounded-full bg-sky-500 transition-all" style={`width:${current.progressPercent.toFixed(1)}%`}></div>
+                {:else}
+                  <div class="h-full w-1/3 animate-pulse rounded-full bg-sky-500/70"></div>
+                {/if}
+              </div>
+            {/if}
+            <div class="muted flex flex-wrap justify-between gap-1 font-mono text-[10px]">
+              <span>Worker: {current.worker}</span>
+              {#if current.updatedAtMs}<span>Diperbarui: {formatDate(new Date(current.updatedAtMs).toISOString())}</span>{/if}
+            </div>
+          </div>
+
           {#if current.source === 'gateway' && effectiveJob}
-            <p class="text-sm font-semibold">{jobMessage(effectiveJob)}</p>
+            {#if gwProgress}
+              <p class="text-sm font-semibold">
+                <span class="muted font-normal">Fase:</span> {phaseLabel(gwProgress.phase)} · {gwProgress.message || jobMessage(effectiveJob)}
+              </p>
+            {:else}
+              <p class="text-sm font-semibold">{jobMessage(effectiveJob)}</p>
+            {/if}
+
+            {#if effectiveJob.error}
+              <div class="rounded-xl border border-rose-300/70 bg-rose-50/70 p-3 text-rose-900 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-200">
+                <div class="font-bold">Error</div>
+                <p class="mt-0.5 break-words font-mono text-[11px]">
+                  {typeof effectiveJob.error === 'object'
+                    ? [effectiveJob.error.code, effectiveJob.error.message].filter(Boolean).join(': ')
+                    : String(effectiveJob.error)}
+                </p>
+              </div>
+            {/if}
 
             {#if summaryFacts.length}
               <dl class="grid gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface-soft)]/40 p-3 sm:grid-cols-2 lg:grid-cols-3">
                 {#each summaryFacts as fact}
                   <div class="min-w-0">
                     <dt class="muted text-[10px] uppercase">{fact.label}</dt>
-                    <dd class="truncate font-semibold" class:font-mono={fact.mono} title={fact.value}>{fact.value}</dd>
+                    <dd class={`truncate font-semibold ${fact.mono ? 'font-mono' : ''}`} title={fact.value}>{fact.value}</dd>
                   </div>
                 {/each}
               </dl>
@@ -626,10 +828,10 @@
             {/if}
 
             {#if !isLite && errorExcerpt && errorExcerpt.lines.length}
-              <div class="rounded-xl border border-rose-300/70 bg-rose-50/50 p-3 dark:border-rose-900 dark:bg-rose-950/40">
-                <div class="font-bold">{errorExcerpt.title}</div>
+              <details class="rounded-xl border border-rose-300/70 bg-rose-50/50 p-3 dark:border-rose-900 dark:bg-rose-950/40">
+                <summary class="cursor-pointer font-bold">{errorExcerpt.title}</summary>
                 <pre class="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px]">{errorExcerpt.lines.join('\n')}</pre>
-              </div>
+              </details>
             {/if}
 
             {#if !isLite}
@@ -648,7 +850,21 @@
               <div class="sm:col-span-2"><dt class="muted text-[10px]">Path Tujuan</dt><dd class="break-all font-mono">{t.path || '—'}</dd></div>
               <div><dt class="muted text-[10px]">Selesai / Total</dt><dd class="font-mono">{formatBytes(t.completed_bytes)} / {formatBytes(t.total_bytes)}</dd></div>
               <div><dt class="muted text-[10px]">Kecepatan</dt><dd class="font-mono">{t.speed_bytes_per_second > 0 ? `${formatBytes(t.speed_bytes_per_second)}/dtk` : '—'}</dd></div>
+              <div><dt class="muted text-[10px]">Retry Otomatis</dt><dd class="font-semibold">{t.retryable ? 'Tersedia' : 'Tidak tersedia'}</dd></div>
             </dl>
+            {#if t.route_change_allowed}
+              <div class="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] p-3 text-xs">
+                <span>Ganti rute jaringan saat dijeda:</span>
+                <button
+                  type="button"
+                  class="button secondary !px-3 !py-1 text-xs"
+                  disabled={Boolean(busyKey)}
+                  onclick={() => void handleAria2RouteSwitch(t.route === 'tor' ? 'non' : 'tor')}
+                >
+                  Pindah ke {t.route === 'tor' ? 'Direct' : 'Tor'}
+                </button>
+              </div>
+            {/if}
             {#if t.error_message || t.reason_code || t.error_code}
               <div class="rounded-xl border border-rose-300/70 bg-rose-50/70 p-3 font-mono text-[11px] text-rose-900 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-200">
                 {[t.error_message, t.reason_code, t.error_code ? `code=${t.error_code}` : ''].filter(Boolean).join(' · ')}
@@ -668,6 +884,14 @@
                   <a href={finalUrl} target="_blank" rel="noopener noreferrer" class="block break-all font-mono text-sky-600 underline dark:text-sky-300">
                     {finalUrl}
                   </a>
+                  {#if current.shareDownload}
+                    <div class="muted text-[11px]">
+                      Status unduhan: <strong class="text-[var(--ink)]">{current.shareDownload.label || current.shareDownload.status}</strong>
+                      {#if current.shareDownload.file_names?.length}
+                        · {current.shareDownload.file_names.slice(0, 2).join(', ')}
+                      {/if}
+                    </div>
+                  {/if}
                   <div class="flex flex-wrap gap-2">
                     {#if current.quickDownloadTarget}
                       <button type="button" class="button primary !px-3 !py-1 text-xs" onclick={() => onActionQuickDownload(current)}>
@@ -683,6 +907,11 @@
                       <Clipboard size={13} />{copiedUrl === finalUrl ? 'Tersalin' : 'Salin URL'}
                     </button>
                   </div>
+                </div>
+              {/if}
+              {#if !isLite && gl.last_log_line && current.isActive}
+                <div class="rounded-xl border border-[var(--line)] bg-[var(--panel)] p-3 font-mono text-[11px]">
+                  {gl.last_log_line}
                 </div>
               {/if}
               {#if gl.error_message}
@@ -752,6 +981,17 @@
             </div>
           {/if}
         {:else if tab === 'files' && isPikpakJob}
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="font-bold">Pohon File Batch ({pikpakTasks.length})</h3>
+            <button
+              type="button"
+              class="button secondary !px-2.5 !py-1 text-[11px]"
+              disabled={pikpakRefreshing}
+              onclick={() => void refreshPikpakTasks()}
+            >
+              <RefreshCw size={12} class={pikpakRefreshing ? 'animate-spin' : ''} />Muat ulang
+            </button>
+          </div>
           {#if pikpakBatches.length}
             {#each pikpakBatches as batch (batch.id)}
               <div class="space-y-2">

@@ -3,8 +3,9 @@
   import { Modal } from 'flowbite-svelte';
   import { modalMotion } from '$lib/motion';
   import { api, patch, post, put, remove } from '$lib/api';
+  import { scanWorkerOrphans } from '$lib/job-actions';
   import { session } from '$lib/session.svelte';
-  import { CheckCircle2, Pencil, Plus, RefreshCw, Server, Settings2, Trash2 } from '@lucide/svelte';
+  import { CheckCircle2, Pencil, Plus, RefreshCw, ScanSearch, Server, Settings2, Trash2 } from '@lucide/svelte';
 
   type Worker = {
     name: string; url: string; public_url?: string; enabled?: boolean; selected?: boolean;
@@ -90,8 +91,33 @@
   let restartOperation = $state<RestartOperation | null>(null);
   let restartModalOpen = $state(false);
   let restartBusy = $state(false);
+  let orphanScanning = $state<Record<string, boolean>>({});
   let restartPollTimer: number | undefined;
   let restartPollSequence = 0;
+
+  async function runOrphanScan(worker: Worker) {
+    if (orphanScanning[worker.name]) return;
+    orphanScanning = { ...orphanScanning, [worker.name]: true };
+    message = '';
+    try {
+      const res = await scanWorkerOrphans(worker.name);
+      if (res.checked === false || res.ok === false) {
+        message = `Scan Orphan ${worker.name} dilewati (fail-safe): ${res.skipped_reason || res.error || 'Gateway tidak dapat diverifikasi.'}`;
+      } else {
+        const jobsCount = res.cancelled_job_ids?.length || 0;
+        const batchesCount = res.cancelled_pikpak_batch_ids?.length || 0;
+        if (jobsCount === 0 && batchesCount === 0) {
+          message = `Scan Orphan ${worker.name}: bersih, tidak ditemukan job orphan aktif.`;
+        } else {
+          message = `Scan Orphan ${worker.name}: ${jobsCount} job dan ${batchesCount} batch PikPak/TeraBox orphan dibatalkan.`;
+        }
+      }
+    } catch (e) {
+      message = e instanceof Error ? e.message : `Scan Orphan ${worker.name} gagal.`;
+    } finally {
+      orphanScanning = { ...orphanScanning, [worker.name]: false };
+    }
+  }
   function clearRestartPoll() {
     restartPollSequence += 1;
     if (restartPollTimer !== undefined) window.clearTimeout(restartPollTimer);
@@ -496,7 +522,7 @@
       <div class="border-b border-[var(--line)] last:border-0">
         <article class="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
           <div class="min-w-0"><div class="flex items-center gap-2"><b>{worker.name}</b>{#if worker.selected}<span class="badge succeeded">Route aktif</span>{/if}{#if worker.enabled === false}<span class="badge failed">Nonaktif</span>{:else}<span class="badge">Aktif</span>{/if}{#if worker.restart_status}<span class="badge">{restartStatusLabel(worker.restart_status)}</span>{/if}</div><p class="muted mt-1 truncate text-sm">{worker.url}</p><p class="muted mt-1 truncate text-xs">Domain link publik: {worker.public_url || 'belum diatur'}</p><p class="muted mt-1 text-xs">{worker.enabled === false ? 'Tidak menerima job baru; job lama tidak dihentikan.' : `Kesehatan: ${worker.health_status || 'unknown'} · supervisor ${worker.supervisor_online ? 'terhubung' : 'offline'}.`}</p>{#if worker.gateway_origin_update}<p class="muted mt-1 truncate text-xs">Endpoint Gateway {gatewayOriginStatusLabel(worker.gateway_origin_update.status)}: {worker.gateway_origin_update.origin}{worker.gateway_origin_update.error_code ? ` · ${worker.gateway_origin_update.error_code}` : ''}</p>{/if}</div>
-          <div class="flex flex-wrap gap-2"><button class="button secondary" onclick={() => select(worker)} disabled={worker.selected || worker.enabled === false}><CheckCircle2 size={15}/>Pilih</button><button class={`button ${worker.enabled === false ? '' : 'danger'}`} onclick={() => toggle(worker)}>{worker.enabled === false ? 'Aktifkan' : 'Nonaktifkan'}</button><button class="button secondary" onclick={() => prepareRestart(worker)} disabled={restartBusy}>{#if worker.restart_operation_id}<RefreshCw size={15}/>Lihat restart{:else}<RefreshCw size={15}/>Restart worker{/if}</button><button class="button secondary" onclick={() => toggleSettings(worker)}><Settings2 size={15}/>{settingsOpen === worker.name ? 'Tutup' : 'Runtime'}</button><button class="button secondary" onclick={() => { editing = worker; editUrl = worker.url; editPublicUrl = worker.public_url || ''; editToken = ''; editOpen = true; }}><Pencil size={15}/>Edit</button><button class="button ghost text-rose-600" onclick={() => { deleting = worker; deleteOpen = true; }}><Trash2 size={15}/></button></div>
+          <div class="flex flex-wrap gap-2"><button class="button secondary" onclick={() => select(worker)} disabled={worker.selected || worker.enabled === false}><CheckCircle2 size={15}/>Pilih</button><button class={`button ${worker.enabled === false ? '' : 'danger'}`} onclick={() => toggle(worker)}>{worker.enabled === false ? 'Aktifkan' : 'Nonaktifkan'}</button><button class="button secondary" onclick={() => void runOrphanScan(worker)} disabled={worker.enabled === false || Boolean(orphanScanning[worker.name])}><ScanSearch size={15}/>{orphanScanning[worker.name] ? 'Memindai...' : 'Scan Orphan'}</button><button class="button secondary" onclick={() => prepareRestart(worker)} disabled={restartBusy}>{#if worker.restart_operation_id}<RefreshCw size={15}/>Lihat restart{:else}<RefreshCw size={15}/>Restart worker{/if}</button><button class="button secondary" onclick={() => toggleSettings(worker)}><Settings2 size={15}/>{settingsOpen === worker.name ? 'Tutup' : 'Runtime'}</button><button class="button secondary" onclick={() => { editing = worker; editUrl = worker.url; editPublicUrl = worker.public_url || ''; editToken = ''; editOpen = true; }}><Pencil size={15}/>Edit</button><button class="button ghost text-rose-600" onclick={() => { deleting = worker; deleteOpen = true; }}><Trash2 size={15}/></button></div>
         </article>
         {#if settingsOpen === worker.name}
           <section class="border-t border-[var(--line)] bg-[var(--panel)] px-5 py-4">

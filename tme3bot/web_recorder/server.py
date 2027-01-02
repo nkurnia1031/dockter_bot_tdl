@@ -243,17 +243,22 @@ class WebRecorderJobStore:
             params = dict(saved)
         return self.submit(**params)
 
-    def remove_job(self, job_id: str) -> bool | None:
+    def remove_job(self, job_id: str, *, force: bool = True) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
                 return None
-            if job.get("state") in ACTIVE_STATES:
+            was_active = job.get("state") in ACTIVE_STATES
+            if was_active and not force:
                 raise JobRemoveConflictError("Hentikan job rekaman terlebih dahulu sebelum menghapus.")
+            if was_active:
+                ev = self._cancel_events.get(job_id)
+                if ev is not None:
+                    ev.set()
             self._jobs.pop(job_id, None)
             self._cancel_events.pop(job_id, None)
             self._retry_params.pop(job_id, None)
-            return True
+            return {"removed": True, "id": job_id, "cancelled": was_active}
 
     def active_count(self) -> int:
         with self._lock:
@@ -416,14 +421,14 @@ def create_server(
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                     return
                 try:
-                    removed = job_store.remove_job(job_id)
+                    removed = job_store.remove_job(job_id, force=True)
                 except JobRemoveConflictError as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                     return
                 if removed is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "job not found"})
                     return
-                self._send_json(HTTPStatus.OK, {"removed": True, "id": job_id})
+                self._send_json(HTTPStatus.OK, removed)
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 

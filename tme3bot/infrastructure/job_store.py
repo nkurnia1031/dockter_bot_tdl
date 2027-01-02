@@ -2208,6 +2208,54 @@ class SqliteJobRepository:
             ).fetchall()
         return [job for row in rows if (job := self._job(row)) is not None]
 
+    def active_work_for_worker(
+        self, workers: set[str] | tuple[str, ...] | list[str]
+    ) -> tuple[list[str], list[str]]:
+        """Return authoritative active job IDs and PikPak batch IDs for a worker."""
+        normalized = sorted(
+            {
+                str(name or "").strip().lower()
+                for name in workers
+                if str(name or "").strip()
+            }
+        )
+        if not normalized:
+            return [], []
+        placeholders = ",".join("?" for _ in normalized)
+        with self._db() as db:
+            rows = db.execute(
+                f"SELECT id, kind, payload, progress FROM jobs "
+                f"WHERE lower(worker) IN ({placeholders}) "
+                f"AND status IN ('queued', 'dispatched', 'running', 'paused')",
+                normalized,
+            ).fetchall()
+        active_job_ids: set[str] = set()
+        active_pikpak_batch_ids: set[str] = set()
+        for row in rows:
+            job_id = str(row["id"] or "").strip()
+            if job_id:
+                active_job_ids.add(job_id)
+            if str(row["kind"] or "") == "pikpak_download":
+                try:
+                    payload = json.loads(row["payload"] or "{}")
+                except Exception:
+                    payload = {}
+                try:
+                    progress = json.loads(row["progress"] or "{}")
+                except Exception:
+                    progress = {}
+                if isinstance(payload, dict):
+                    bid = str(payload.get("batch_id") or "").strip()
+                    if bid:
+                        active_pikpak_batch_ids.add(bid)
+                if isinstance(progress, dict):
+                    pikpak_info = progress.get("pikpak")
+                    if isinstance(pikpak_info, dict):
+                        bid = str(pikpak_info.get("batch_id") or "").strip()
+                        if bid:
+                            active_pikpak_batch_ids.add(bid)
+        return sorted(active_job_ids), sorted(active_pikpak_batch_ids)
+
     def unconfirmed_worker_cancellations(
         self, *, worker: str | None = None
     ) -> list[Job]:
@@ -2295,16 +2343,18 @@ class SqliteJobRepository:
         assert result is not None
         return result
 
-    def purge(self, job_id: str) -> bool:
+    def purge(self, job_id: str, *, force: bool = False) -> bool:
         with self._db() as db:
             row = db.execute(
                 "SELECT status, archived_at FROM jobs WHERE id = ?", (job_id,)
             ).fetchone()
             if row is None:
                 return False
-            if not JobStatus(str(row["status"])).terminal or not row["archived_at"]:
+            if not force and (not JobStatus(str(row["status"])).terminal or not row["archived_at"]):
                 raise ValueError("Job harus terminal dan diarsipkan sebelum purge.")
             db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+        with self._metrics_cache_lock:
+            self._metrics_cache.clear()
         return True
 
     @staticmethod

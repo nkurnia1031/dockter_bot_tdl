@@ -268,25 +268,45 @@ describe('Unified ActivityManager (#245–#251)', () => {
     expect(quickDownload.autoInspect).toBe(true);
   });
 
-  it('opens Quick Inspector on single-click with PikPak batch file tree controls, and XL Report & Live Log modals', async () => {
+  it('opens consolidated Detail Modal on double-click with PikPak batch file tree, Aria2 route switch, and Live Log modal', async () => {
     setupDefaultMocks();
     render(ActivityManager);
 
-    // Single-click PikPak/TeraBox row -> opens Quick Inspector Drawer & fetches file tree
+    // Single-click toggles checkbox selection (no inspector drawer)
     const ppRow = (await screen.findByText('Episode_01.mp4')).closest('tr')!;
     await fireEvent.click(ppRow);
-    const inspector = await screen.findByTestId('activity-inspector-drawer');
-    expect(await within(inspector).findByText(/Pohon File Batch \(1\)/)).toBeTruthy();
-    expect(within(inspector).getByText('Season 1')).toBeTruthy();
+    expect(ppRow.getAttribute('data-checked')).toBe('true');
+
+    // Double-click PikPak/TeraBox row -> opens consolidated Detail Modal
+    await fireEvent.dblClick(ppRow);
+    const ppModal = await screen.findByTestId('activity-detail-modal');
+    const filesTab = await within(ppModal).findByRole('button', { name: /File & Tree \(1\)/ });
+    await fireEvent.click(filesTab);
+    expect(await within(ppModal).findByText(/Pohon File Batch \(1\)/)).toBeTruthy();
+    expect(within(ppModal).getByText('Season 1')).toBeTruthy();
 
     // Pause individual file inside batch tree
-    await fireEvent.click(within(inspector).getByRole('button', { name: 'Jeda Episode_01.mp4' }));
+    await fireEvent.click(within(ppModal).getByRole('button', { name: 'Jeda Episode_01.mp4' }));
     await waitFor(() =>
       expect(mockApi).toHaveBeenCalledWith(
         '/pikpak/workers/worker-1/tasks/tk-1/pause',
         expect.objectContaining({ method: 'POST' })
       )
     );
+    await fireEvent.click(within(ppModal).getByRole('button', { name: 'Tutup modal report' }));
+
+    // Open Detail Modal for paused Aria2 task -> verify route switcher inside consolidated modal
+    await fireEvent.click(screen.getByRole('button', { name: 'Report bunkr_clip.mp4' }));
+    const aria2Modal = await screen.findByTestId('activity-detail-modal');
+    const switchBtn = await within(aria2Modal).findByRole('button', { name: 'Pindah ke Tor' });
+    await fireEvent.click(switchBtn);
+    await waitFor(() =>
+      expect(mockApi).toHaveBeenCalledWith(
+        '/workers/worker-1/aria2/links/tasks/1122334455667788/route',
+        expect.objectContaining({ method: 'POST', body: JSON.stringify({ route: 'tor' }) })
+      )
+    );
+    await fireEvent.click(within(aria2Modal).getByRole('button', { name: 'Tutup modal report' }));
 
     // Click Report button on failed storage_transfer row -> opens XL Detail Modal
     await fireEvent.click(screen.getByRole('button', { name: 'Report gdrive → telegram' }));
@@ -308,6 +328,106 @@ describe('Unified ActivityManager (#245–#251)', () => {
     const searchInput = screen.getByLabelText('Cari aktivitas');
     await fireEvent.keyDown(searchInput, { key: '1' });
     expect(screen.getByRole('tab', { name: /Resolver & Getlink/ }).getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('supports drag select across rows, adaptive single & bulk right-click context menu, unconditional force-delete, and Scan Orphan', async () => {
+    setupDefaultMocks();
+    const baseImpl = mockApi.getMockImplementation()!;
+    mockApi.mockImplementation(async (path: string, init?: RequestInit) => {
+      const method = (init?.method || 'GET').toUpperCase();
+      if (path === '/workers/orphan-scan' && method === 'POST') {
+        return {
+          workers: [{ worker: 'worker-1', ok: true, checked: true, cancelled_job_ids: ['j-o1'], cancelled_pikpak_batch_ids: [] }],
+          unavailable: [],
+          total_cancelled_jobs: 1,
+          total_cancelled_pikpak_batches: 0,
+        };
+      }
+      return baseImpl(path, init);
+    });
+
+    render(ActivityManager);
+    await screen.findByText('Episode_01.mp4');
+
+    const rows = screen.getAllByTestId('activity-row');
+    expect(rows.length).toBeGreaterThanOrEqual(4);
+
+    // Drag select across first 3 rows (pointerdown -> pointerenter -> pointerup)
+    await fireEvent.pointerDown(rows[0], { button: 0, isPrimary: true, pointerType: 'mouse' });
+    await fireEvent.pointerEnter(rows[1]);
+    await fireEvent.pointerEnter(rows[2]);
+    await fireEvent.pointerUp(window);
+
+    expect(rows[0].getAttribute('data-checked')).toBe('true');
+    expect(rows[1].getAttribute('data-checked')).toBe('true');
+    expect(rows[2].getAttribute('data-checked')).toBe('true');
+    expect(rows[3].getAttribute('data-checked')).toBe('false');
+
+    // Right-click a checked row while >= 2 selected -> opens BULK context menu
+    await fireEvent.contextMenu(rows[1], { clientX: 120, clientY: 160 });
+    const bulkMenu = await screen.findByTestId('activity-context-menu');
+    expect(bulkMenu.getAttribute('data-mode')).toBe('bulk');
+    expect(within(bulkMenu).getByRole('menuitem', { name: /Hapus Permanen \(3\)/ })).toBeTruthy();
+
+    // Right-click an UNCHECKED row -> switches to SINGLE context menu
+    await fireEvent.contextMenu(rows[3], { clientX: 120, clientY: 220 });
+    const singleMenu = await screen.findByTestId('activity-context-menu');
+    expect(singleMenu.getAttribute('data-mode')).toBe('single');
+    expect(within(singleMenu).getByRole('menuitem', { name: /Detail & Report/ })).toBeTruthy();
+    expect(within(singleMenu).getByRole('menuitem', { name: /Hapus Permanen/ })).toBeTruthy();
+
+    // Escape closes context menu
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('activity-context-menu')).toBeNull());
+
+    // Force-delete active Gateway job (Episode_01.mp4) via context menu -> shows active confirmation modal -> calls DELETE /jobs/gw-pp-1
+    const ppRow = screen.getByText('Episode_01.mp4').closest('tr')!;
+    // Clear selection first via toolbar Bersihkan
+    await fireEvent.click(screen.getByRole('button', { name: 'Bersihkan' }));
+    await fireEvent.contextMenu(ppRow, { clientX: 100, clientY: 100 });
+    const ppMenu = await screen.findByTestId('activity-context-menu');
+    await fireEvent.click(within(ppMenu).getByRole('menuitem', { name: /Batal & Hapus Permanen/ }));
+    const confirmModal = await screen.findByTestId('activity-confirm-modal');
+    expect(within(confirmModal).getByText(/masih aktif/i)).toBeTruthy();
+    await fireEvent.click(within(confirmModal).getByRole('button', { name: 'Batalkan & Hapus' }));
+    await waitFor(() =>
+      expect(mockApi).toHaveBeenCalledWith('/jobs/gw-pp-1', expect.objectContaining({ method: 'DELETE' }))
+    );
+    await waitFor(() => expect(screen.queryByTestId('activity-confirm-modal')).toBeNull());
+
+    // Force-delete active Aria2 Links task (bunkr_clip.mp4, paused) -> sends { force: true }
+    await fireEvent.click(screen.getByRole('button', { name: 'Hapus bunkr_clip.mp4' }));
+    const ariaConfirm = await screen.findByTestId('activity-confirm-modal');
+    await fireEvent.click(within(ariaConfirm).getByRole('button', { name: 'Batalkan & Hapus' }));
+    await waitFor(() =>
+      expect(mockApi).toHaveBeenCalledWith(
+        '/workers/worker-1/aria2/links/tasks/1122334455667788/remove',
+        expect.objectContaining({ method: 'POST', body: JSON.stringify({ force: true }) })
+      )
+    );
+    await waitFor(() => expect(screen.queryByTestId('activity-confirm-modal')).toBeNull());
+
+    // Force-delete Getlink job -> calls DELETE /decrypt/getlink/jobs/gl-fail-1
+    await fireEvent.click(screen.getByRole('button', { name: 'Hapus https://droplink.co/broken' }));
+    const glConfirm = await screen.findByTestId('activity-confirm-modal');
+    await fireEvent.click(within(glConfirm).getByRole('button', { name: 'Hapus Permanen' }));
+    await waitFor(() =>
+      expect(mockApi).toHaveBeenCalledWith(
+        '/decrypt/getlink/jobs/gl-fail-1',
+        expect.objectContaining({ method: 'DELETE' })
+      )
+    );
+    await waitFor(() => expect(screen.queryByTestId('activity-confirm-modal')).toBeNull());
+
+    // Click Scan Orphan button -> triggers POST /workers/orphan-scan and shows summary notice
+    await fireEvent.click(screen.getByRole('button', { name: 'Scan job orphan di semua worker' }));
+    await waitFor(() =>
+      expect(mockApi).toHaveBeenCalledWith(
+        '/workers/orphan-scan',
+        expect.objectContaining({ method: 'POST' })
+      )
+    );
+    expect(await screen.findByText(/1 job dan 0 batch PikPak\/TeraBox dibatalkan/)).toBeTruthy();
   });
 
   it('supports bulk multi-select Retry & Stop with confirmation modal across Gateway, Aria2, and Getlink', async () => {
@@ -417,7 +537,7 @@ describe('Unified ActivityManager (#245–#251)', () => {
     );
   });
 
-  it('integrates Web Recorder jobs in Unduhan tab with Quick Inspector, Detail Modal, and Cancel/Retry/Remove actions', async () => {
+  it('integrates Web Recorder jobs in Unduhan tab with consolidated Detail Modal, Cancel, Retry, and Force-Delete actions', async () => {
     const fx = makeFixtures();
     const webRecorderJobs = [
       {
@@ -489,22 +609,23 @@ describe('Unified ActivityManager (#245–#251)', () => {
     expect(within(failedRow).getByText('Rekam Web')).toBeTruthy();
     expect(within(failedRow).getByText('Gagal')).toBeTruthy();
 
-    // Single-click opens Quick Inspector with Web Recorder details
-    await fireEvent.click(activeRow);
-    const inspector = await screen.findByTestId('activity-inspector-drawer');
-    expect(within(inspector).getByText('https://video.example.com/watch/live-1')).toBeTruthy();
-    expect(within(inspector).getAllByText('/workspace/web-recordings/live-stream-demo.mp4').length).toBeGreaterThanOrEqual(2);
-    expect(within(inspector).getAllByText('1920x1080').length).toBeGreaterThanOrEqual(2);
-    expect(within(inspector).getByText('01:20 / 10:00 (13%)')).toBeTruthy();
-    expect(within(inspector).getByText('12.4 MB')).toBeTruthy();
-    expect(within(inspector).getByText('Tor Split-Proxy')).toBeTruthy();
-    expect(within(inspector).getByText('Merekam segmen video…')).toBeTruthy();
+    // Double-click opens consolidated Detail Modal with Web Recorder details
+    await fireEvent.dblClick(activeRow);
+    const activeModal = await screen.findByTestId('activity-detail-modal');
+    expect(within(activeModal).getByText('https://video.example.com/watch/live-1')).toBeTruthy();
+    expect(within(activeModal).getAllByText('/workspace/web-recordings/live-stream-demo.mp4').length).toBeGreaterThanOrEqual(2);
+    expect(within(activeModal).getAllByText('1920x1080').length).toBeGreaterThanOrEqual(2);
+    expect(within(activeModal).getByText('01:20 / 10:00 (13%)')).toBeTruthy();
+    expect(within(activeModal).getByText('12.4 MB')).toBeTruthy();
+    expect(within(activeModal).getByText('Tor Split-Proxy')).toBeTruthy();
+    expect(within(activeModal).getByText('Merekam segmen video…')).toBeTruthy();
+    await fireEvent.click(within(activeModal).getByRole('button', { name: 'Tutup modal report' }));
 
     // Open Detail Modal for failed job -> verifies error details rendered
     await fireEvent.click(within(failedRow).getByRole('button', { name: 'Report Broken Stream' }));
     const detailModal = await screen.findByTestId('activity-detail-modal');
     expect(within(detailModal).getByText('HLS manifest 403 Forbidden')).toBeTruthy();
-    expect(within(detailModal).getByText('Direct')).toBeTruthy();
+    expect(within(detailModal).getAllByText('Direct').length).toBeGreaterThanOrEqual(1);
     await fireEvent.click(within(detailModal).getByRole('button', { name: 'Tutup modal report' }));
 
     // Cancel active Web Recorder job (requires confirmation modal)
@@ -517,6 +638,7 @@ describe('Unified ActivityManager (#245–#251)', () => {
         expect.objectContaining({ method: 'POST', body: '{}' })
       )
     );
+    await waitFor(() => expect(screen.queryByTestId('activity-confirm-modal')).toBeNull());
 
     // Retry failed Web Recorder job
     await fireEvent.click(within(failedRow).getByRole('button', { name: 'Retry Broken Stream' }));
@@ -527,11 +649,14 @@ describe('Unified ActivityManager (#245–#251)', () => {
       )
     );
 
-    // Remove failed Web Recorder job
-    await fireEvent.click(within(failedRow).getByRole('button', { name: 'Hapus Broken Stream' }));
+    // Force-delete active Web Recorder job (confirmation modal with active warning -> DELETE)
+    await fireEvent.click(within(activeRow).getByRole('button', { name: 'Hapus Live Stream Demo' }));
+    const deleteActiveModal = await screen.findByTestId('activity-confirm-modal');
+    expect(within(deleteActiveModal).getByText(/masih aktif/i)).toBeTruthy();
+    await fireEvent.click(within(deleteActiveModal).getByRole('button', { name: 'Batalkan & Hapus' }));
     await waitFor(() =>
       expect(mockApi).toHaveBeenCalledWith(
-        '/web-recorder/jobs/wr-fail-2',
+        '/web-recorder/jobs/wr-rec-1',
         expect.objectContaining({ method: 'DELETE' })
       )
     );

@@ -3531,6 +3531,148 @@ def register_workers(app, context, *, current_actor):
                 details={"worker": name},
             ) from exc
 
+    @app.post("/api/v1/workers/orphan-scan", response_model=ObjectResponse)
+    def scan_all_workers_orphans(actor=Depends(current_actor)):
+        del actor
+        from concurrent.futures import ThreadPoolExecutor
+
+        call = getattr(context.worker_dispatcher, "orphan_scan", None)
+        if not callable(call):
+            raise DomainError(
+                "WORKER_UPDATE_REQUIRED",
+                "Dispatcher belum mendukung pemindaian job orphan.",
+                status_code=409,
+            )
+        worker_names: list[str] = []
+        raw_registry = context.worker_registry.list()
+        entries = raw_registry.items() if isinstance(raw_registry, dict) else []
+        for registered_name, record in entries:
+            if not isinstance(record, dict) or not bool(record.get("enabled", True)):
+                continue
+            wname = str(record.get("name") or registered_name or "").strip()
+            if not wname:
+                continue
+            try:
+                wname = _require_worker_available_in_mode(wname)
+            except DomainError:
+                continue
+            worker_names.append(wname)
+        if not worker_names:
+            return {
+                "workers": [],
+                "unavailable": [],
+                "total_cancelled_jobs": 0,
+                "total_cancelled_pikpak_batches": 0,
+            }
+
+        def _scan_one(wname: str) -> dict[str, Any]:
+            try:
+                res = call(wname, ignore_grace=True)
+                if not isinstance(res, dict):
+                    return {
+                        "worker": wname,
+                        "ok": False,
+                        "checked": False,
+                        "error": "Respons worker tidak valid.",
+                        "cancelled_job_ids": [],
+                        "cancelled_pikpak_batch_ids": [],
+                    }
+                return {
+                    "worker": wname,
+                    "ok": bool(res.get("checked", True)),
+                    **res,
+                }
+            except JsonHttpError as exc:
+                if exc.status == 404:
+                    err_msg = "Worker perlu diperbarui untuk mendukung Scan Orphan."
+                else:
+                    err_msg = f"Worker gagal memindai job orphan (HTTP {exc.status})."
+                return {
+                    "worker": wname,
+                    "ok": False,
+                    "checked": False,
+                    "error": err_msg,
+                    "cancelled_job_ids": [],
+                    "cancelled_pikpak_batch_ids": [],
+                }
+            except Exception:
+                return {
+                    "worker": wname,
+                    "ok": False,
+                    "checked": False,
+                    "error": f"Worker {wname} tidak dapat dihubungi.",
+                    "cancelled_job_ids": [],
+                    "cancelled_pikpak_batch_ids": [],
+                }
+
+        results: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=min(6, len(worker_names))) as pool:
+            for item in pool.map(_scan_one, worker_names):
+                results.append(item)
+        unavailable = sorted(
+            str(item["worker"]) for item in results if not bool(item.get("ok"))
+        )
+        total_cancelled_jobs = sum(
+            len(item.get("cancelled_job_ids") or []) for item in results
+        )
+        total_cancelled_pikpak = sum(
+            len(item.get("cancelled_pikpak_batch_ids") or []) for item in results
+        )
+        return {
+            "workers": results,
+            "unavailable": unavailable,
+            "total_cancelled_jobs": total_cancelled_jobs,
+            "total_cancelled_pikpak_batches": total_cancelled_pikpak,
+        }
+
+    @app.post("/api/v1/workers/{name}/orphan-scan", response_model=ObjectResponse)
+    def scan_worker_orphans(name: str, actor=Depends(current_actor)):
+        del actor
+        name = _require_worker_available_in_mode(name)
+        record = context.worker_registry.get(name)
+        if record is None:
+            raise DomainError("WORKER_NOT_FOUND", "Worker tidak ditemukan.", status_code=404)
+        if not bool(record.get("enabled", True)):
+            raise DomainError("WORKER_DISABLED", "Worker sedang nonaktif.", status_code=409)
+        call = getattr(context.worker_dispatcher, "orphan_scan", None)
+        if not callable(call):
+            raise DomainError(
+                "WORKER_UPDATE_REQUIRED",
+                "Dispatcher belum mendukung pemindaian job orphan.",
+                status_code=409,
+            )
+        try:
+            res = call(name, ignore_grace=True)
+        except JsonHttpError as exc:
+            if exc.status == 404:
+                raise DomainError(
+                    "WORKER_UPDATE_REQUIRED",
+                    "Perbarui aplikasi worker agar Scan Orphan tersedia.",
+                    status_code=409,
+                    details={"worker": name},
+                ) from exc
+            raise DomainError(
+                "WORKER_UNAVAILABLE",
+                f"Worker {name} tidak dapat memindai job orphan.",
+                status_code=503,
+                details={"worker": name},
+            ) from exc
+        except Exception as exc:
+            raise DomainError(
+                "WORKER_UNAVAILABLE",
+                f"Worker {name} tidak dapat dihubungi.",
+                status_code=503,
+                details={"worker": name},
+            ) from exc
+        if not isinstance(res, dict):
+            raise DomainError(
+                "WORKER_UNAVAILABLE",
+                f"Respons Scan Orphan dari worker {name} tidak valid.",
+                status_code=502,
+                details={"worker": name},
+            )
+        return {"worker": name, "ok": bool(res.get("checked", True)), **res}
+
     @app.delete("/api/v1/workers/{name}", response_model=ObjectResponse)
     def remove_worker(name: str, actor=Depends(current_actor)):
         del actor

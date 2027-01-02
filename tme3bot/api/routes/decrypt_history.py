@@ -306,3 +306,14 @@ def register_decrypt_history(app, context, *, current_actor) -> None:
         if item is None:
             raise DomainError("GETLINK_JOB_NOT_FOUND", "Job Getlink tidak ditemukan.", status_code=404)
         return {"item": item}
+
+    @app.delete("/api/v1/decrypt/getlink/jobs/{job_id}")
+    def delete_getlink_job(
+        job_id: str,
+        actor=Depends(current_actor),
+    ):
+        runner, _ = _require_getlink_runner(context)
+        result = runner.delete(actor.telegram_user_id, job_id)
+        if result is None:
+            raise DomainError("GETLINK_JOB_NOT_FOUND", "Job Getlink tidak ditemukan.", status_code=404)
+        return result

@@ -277,6 +277,18 @@ class WorkerJobExecutor(
         )
         self._pikpak_stop = threading.Event()
         self._pikpak_thread: threading.Thread | None = None
+        self._job_first_seen: dict[str, float] = {}
+        self._batch_first_seen: dict[str, float] = {}
+        self._last_dispatched_worker_name: str = ""
+        self._orphan_scan_stop = threading.Event()
+        self._orphan_scan_thread: threading.Thread | None = None
+        self._orphan_scan_lock = threading.Lock()
+        self._orphan_scan_interval = self._parse_env_float(
+            "TME3_ORPHAN_SCAN_INTERVAL_SECONDS", default=60.0, minimum=0.0
+        )
+        self._orphan_scan_grace = self._parse_env_float(
+            "TME3_ORPHAN_SCAN_GRACE_SECONDS", default=30.0, minimum=0.0
+        )
 
         self.command_runner = WorkerCommandRunner(self.command_store, self)
         self.profile_distribution_events = ProfileDistributionEventReporter(
@@ -767,6 +779,267 @@ class WorkerJobExecutor(
                 "link": self._format_public_download_link(created),
             }
 
+    @staticmethod
+    def _parse_env_float(name: str, *, default: float, minimum: float = 0.0) -> float:
+        raw = str(os.getenv(name, "") or "").strip()
+        if not raw:
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            return default
+        if value < minimum:
+            return minimum
+        return value
+
+    def _resolve_orphan_scan_worker_name(self, override: str | None = None) -> str:
+        explicit = str(override or "").strip()
+        if explicit:
+            return explicit
+        remembered = str(getattr(self, "_last_dispatched_worker_name", "") or "").strip()
+        if remembered:
+            return remembered
+        return str(getattr(self.config, "backup_node_name", "") or "").strip()
+
+    def _gateway_internal_credentials(self) -> tuple[str, str]:
+        return self._pikpak_internal_credentials()
+
+    def _fetch_gateway_active_jobs(self, worker_name: str) -> dict[str, Any]:
+        from urllib.parse import quote
+
+        backend_url, internal_token = self._gateway_internal_credentials()
+        if not backend_url or not internal_token:
+            raise RuntimeError("Gateway internal API belum dikonfigurasi pada worker.")
+        path = f"/internal/v1/workers/{quote(str(worker_name), safe='')}/active-jobs"
+        return request_json(backend_url, internal_token, "GET", path, timeout=15)
+
+    @staticmethod
+    def _orphan_scan_result(
+        *,
+        worker: str,
+        checked: bool,
+        skipped_reason: str | None = None,
+        scanned_jobs: int = 0,
+        scanned_pikpak_batches: int = 0,
+        cancelled_job_ids: list[str] | None = None,
+        cancelled_pikpak_batch_ids: list[str] | None = None,
+        skipped_grace_job_ids: list[str] | None = None,
+        skipped_grace_pikpak_batch_ids: list[str] | None = None,
+        errors: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "worker": worker,
+            "checked": checked,
+            "skipped_reason": skipped_reason,
+            "scanned_jobs": scanned_jobs,
+            "scanned_pikpak_batches": scanned_pikpak_batches,
+            "cancelled_job_ids": cancelled_job_ids or [],
+            "cancelled_pikpak_batch_ids": cancelled_pikpak_batch_ids or [],
+            "skipped_grace_job_ids": skipped_grace_job_ids or [],
+            "skipped_grace_pikpak_batch_ids": skipped_grace_pikpak_batch_ids or [],
+            "errors": errors or [],
+        }
+
+    def _active_local_pikpak_batches(self) -> list[dict[str, Any]]:
+        runtime = getattr(self, "aria2_runtime", None)
+        if runtime is None:
+            return []
+        try:
+            payload = runtime.pikpak_downloads_batches()
+        except Exception:
+            LOGGER.warning("Orphan scan could not inspect local PikPak batches", exc_info=True)
+            return []
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            return []
+        active: list[dict[str, Any]] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            bid = str(entry.get("batch_id") or "").strip()
+            if not bid:
+                continue
+            is_active = (
+                not bool(entry.get("all_terminal", False))
+                or bool(entry.get("has_active", False))
+                or int(entry.get("cancellable_count") or 0) > 0
+            )
+            if is_active:
+                active.append(entry)
+        return active
+
+    def scan_orphan_jobs(
+        self,
+        *,
+        worker_name: str | None = None,
+        ignore_grace: bool = False,
+        skip_if_idle: bool = False,
+    ) -> dict[str, Any]:
+        """Fail-safe scan cancelling local Gateway jobs & PikPak batches absent from Gateway."""
+        lock = getattr(self, "_orphan_scan_lock", None)
+        guard = lock if lock is not None else nullcontext()
+        with guard:
+            resolved_worker = self._resolve_orphan_scan_worker_name(worker_name)
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            grace = float(getattr(self, "_orphan_scan_grace", 30.0))
+
+            snapshot = self.active_jobs_snapshot()
+            local_job_ids = [
+                str(jid)
+                for jid in (snapshot.get("active_job_ids") or [])
+                if str(jid).strip()
+            ]
+            local_batches = self._active_local_pikpak_batches()
+            local_batch_ids = [str(b["batch_id"]) for b in local_batches]
+
+            with self._lock:
+                first_seen = getattr(self, "_job_first_seen", {})
+                for jid in local_job_ids:
+                    first_seen.setdefault(jid, now_mono)
+                for key in [k for k in first_seen if k not in local_job_ids]:
+                    first_seen.pop(key, None)
+
+                batch_seen = getattr(self, "_batch_first_seen", {})
+                for bid in local_batch_ids:
+                    batch_seen.setdefault(bid, now_mono)
+                for key in [k for k in batch_seen if k not in local_batch_ids]:
+                    batch_seen.pop(key, None)
+
+            if skip_if_idle and not local_job_ids and not local_batch_ids:
+                return self._orphan_scan_result(
+                    worker=resolved_worker,
+                    checked=True,
+                    skipped_reason="idle",
+                )
+
+            if not resolved_worker:
+                return self._orphan_scan_result(
+                    worker="",
+                    checked=False,
+                    skipped_reason="worker_name_missing",
+                    scanned_jobs=len(local_job_ids),
+                    scanned_pikpak_batches=len(local_batch_ids),
+                )
+
+            try:
+                gateway_state = self._fetch_gateway_active_jobs(resolved_worker)
+            except Exception as exc:
+                LOGGER.warning(
+                    "Orphan scan skipped (fail-safe): Gateway unreachable for worker %s: %s",
+                    resolved_worker,
+                    exc,
+                )
+                return self._orphan_scan_result(
+                    worker=resolved_worker,
+                    checked=False,
+                    skipped_reason=f"gateway_unreachable: {str(exc)[:160]}",
+                    scanned_jobs=len(local_job_ids),
+                    scanned_pikpak_batches=len(local_batch_ids),
+                )
+
+            if (
+                not isinstance(gateway_state, dict)
+                or gateway_state.get("authoritative") is not True
+                or not isinstance(gateway_state.get("active_job_ids"), list)
+                or not isinstance(gateway_state.get("active_pikpak_batch_ids"), list)
+            ):
+                LOGGER.warning(
+                    "Orphan scan skipped (fail-safe): non-authoritative Gateway response for worker %s",
+                    resolved_worker,
+                )
+                return self._orphan_scan_result(
+                    worker=resolved_worker,
+                    checked=False,
+                    skipped_reason="gateway_non_authoritative",
+                    scanned_jobs=len(local_job_ids),
+                    scanned_pikpak_batches=len(local_batch_ids),
+                )
+
+            gateway_job_ids = {
+                str(jid).strip()
+                for jid in gateway_state["active_job_ids"]
+                if str(jid).strip()
+            }
+            gateway_batch_ids = {
+                str(bid).strip()
+                for bid in gateway_state["active_pikpak_batch_ids"]
+                if str(bid).strip()
+            }
+
+            cancelled_job_ids: list[str] = []
+            skipped_grace_job_ids: list[str] = []
+            cancelled_batch_ids: list[str] = []
+            skipped_grace_batch_ids: list[str] = []
+            errors: list[str] = []
+
+            for jid in local_job_ids:
+                if jid in gateway_job_ids:
+                    continue
+                with self._lock:
+                    seen_at = getattr(self, "_job_first_seen", {}).get(jid, now_mono)
+                if not ignore_grace and (now_mono - seen_at) < grace:
+                    skipped_grace_job_ids.append(jid)
+                    continue
+                try:
+                    self.cancel(jid)
+                    cancelled_job_ids.append(jid)
+                except Exception as exc:
+                    errors.append(f"job:{jid}: {str(exc)[:120]}")
+
+            for batch in local_batches:
+                bid = str(batch["batch_id"])
+                if bid in gateway_batch_ids:
+                    continue
+                created_at = float(batch.get("created_at") or 0.0)
+                if created_at > 0:
+                    age = max(0.0, now_wall - created_at)
+                else:
+                    with self._lock:
+                        seen_at = getattr(self, "_batch_first_seen", {}).get(bid, now_mono)
+                    age = max(0.0, now_mono - seen_at)
+                if not ignore_grace and age < grace:
+                    skipped_grace_batch_ids.append(bid)
+                    continue
+                try:
+                    self.aria2_pikpak_batch_control(bid, "cancel")
+                    cancelled_batch_ids.append(bid)
+                except Exception as exc:
+                    errors.append(f"pikpak:{bid}: {str(exc)[:120]}")
+
+            if cancelled_job_ids or cancelled_batch_ids:
+                LOGGER.info(
+                    "Orphan scan cancelled %d job(s) and %d PikPak batch(es) on worker %s",
+                    len(cancelled_job_ids),
+                    len(cancelled_batch_ids),
+                    resolved_worker,
+                )
+
+            return self._orphan_scan_result(
+                worker=resolved_worker,
+                checked=True,
+                scanned_jobs=len(local_job_ids),
+                scanned_pikpak_batches=len(local_batch_ids),
+                cancelled_job_ids=cancelled_job_ids,
+                cancelled_pikpak_batch_ids=cancelled_batch_ids,
+                skipped_grace_job_ids=skipped_grace_job_ids,
+                skipped_grace_pikpak_batch_ids=skipped_grace_batch_ids,
+                errors=errors,
+            )
+
+    def _orphan_scan_loop(self) -> None:
+        interval = max(0.05, float(getattr(self, "_orphan_scan_interval", 60.0)))
+        while not self._orphan_scan_stop.wait(interval):
+            try:
+                self.scan_orphan_jobs(ignore_grace=False, skip_if_idle=True)
+            except Exception:
+                LOGGER.warning("Periodic orphan job scan failed", exc_info=True)
+
+    def stop_orphan_scanner(self) -> None:
+        stop_event = getattr(self, "_orphan_scan_stop", None)
+        if stop_event is not None:
+            stop_event.set()
+
     def start(self) -> None:
         # Vault bundles are distributed only by an explicit operator action.
         # Startup prepares the derived local Upload lane without replacing any
@@ -788,6 +1061,18 @@ class WorkerJobExecutor(
                     name="tme3-pikpak-aria2",
                 )
                 self._pikpak_thread.start()
+        orphan_stop = getattr(self, "_orphan_scan_stop", None)
+        orphan_interval = float(getattr(self, "_orphan_scan_interval", 60.0))
+        if orphan_stop is not None and orphan_interval > 0:
+            orphan_thread = getattr(self, "_orphan_scan_thread", None)
+            if orphan_thread is None or not orphan_thread.is_alive():
+                orphan_stop.clear()
+                self._orphan_scan_thread = threading.Thread(
+                    target=self._orphan_scan_loop,
+                    daemon=True,
+                    name="tme3-orphan-scanner",
+                )
+                self._orphan_scan_thread.start()
         self._publish_storage_upload_recoveries()
         self._publish_command_recoveries()
 
@@ -1838,6 +2123,7 @@ class WorkerJobExecutor(
             self.publisher.begin(job_id, command.get("event_sequence_start"))
             if worker:
                 self.publisher.bind_job_worker(job_id, worker)
+                self._last_dispatched_worker_name = worker
             if command.get("command_id"):
                 self.publisher.bind_command(
                     job_id,
@@ -1848,6 +2134,7 @@ class WorkerJobExecutor(
             if job_id in self._known:
                 return self._jobs.queue_size()
             self._known.add(job_id)
+            self._job_first_seen.setdefault(job_id, time.monotonic())
             if quick_stage_id:
                 self._quick_stage_jobs[job_id] = quick_stage_id
         execution = command.get("execution") or {}

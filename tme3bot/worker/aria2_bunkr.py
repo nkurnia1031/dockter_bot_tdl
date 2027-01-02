@@ -1602,9 +1602,34 @@ class Aria2BunkrLinks:
         self.store.update(gid, status="removed", reason_code="CANCELLED_BY_OPERATOR")
         return {"gid": gid, "status": "removed"}
 
-    def remove(self, gid: str) -> dict[str, Any]:
+    def remove(self, gid: str, *, force: bool = False) -> dict[str, Any]:
         row = self._require_managed_gid(gid)
         stored_status = str(row.get("status") or "").lower()
+        if force:
+            was_active = stored_status in {
+                "queued",
+                "active",
+                "waiting",
+                "paused",
+                "resolving",
+                "held",
+                "refreshing",
+            }
+            try:
+                self.rpc("forceRemove", gid)
+            except Exception:
+                pass
+            try:
+                self.rpc("removeDownloadResult", gid)
+            except Exception:
+                pass
+            self.store.delete(gid)
+            return {
+                "gid": gid,
+                "removed": True,
+                "cancelled": was_active,
+                "file_name": str(row.get("file_name") or ""),
+            }
         if stored_status in {"resolving", "held", "refreshing"}:
             raise BunkrLinkError("Hentikan task terlebih dahulu sebelum menghapus dari daftar.")
         live_status = ""
