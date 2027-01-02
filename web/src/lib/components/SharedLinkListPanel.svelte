@@ -3,13 +3,41 @@
   import {
     ChevronDown,
     ChevronUp,
+    FileText,
+    Folder,
     FolderOpen,
+    Import,
     RefreshCw,
     RotateCcw,
     Trash2,
   } from '@lucide/svelte';
   import { api, post, remove } from '$lib/api';
-  import { formatPikpakBytes } from '$lib/pikpak-explorer-utils';
+  import ExplorerPagination from '$lib/components/ExplorerPagination.svelte';
+  import ExplorerSelectionBar from '$lib/components/ExplorerSelectionBar.svelte';
+  import ExplorerSelectionToolbar from '$lib/components/ExplorerSelectionToolbar.svelte';
+  import PikpakWorkerDownloadModal from '$lib/components/PikpakWorkerDownloadModal.svelte';
+  import { createExplorerSelection } from '$lib/explorer-selection.svelte';
+  import {
+    driveEntryToExplorerEntry,
+    formatPikpakBytes,
+    formatPikpakEntrySize,
+    type Crumb,
+    type SizeFilter,
+    type SortMode,
+  } from '$lib/pikpak-explorer-utils';
+  import {
+    buildSharedLinkFolderEntries,
+    expandSelectedNodesToFileKeys,
+    FAILED_SHARED_STATUSES,
+    matchesStatusFilter,
+    type SharedLinkBadgeKind,
+    type SharedLinkFileItem,
+    type SharedLinkNode,
+    type SharedLinkStatusFilter,
+  } from '$lib/shared-link-tree';
+
+  const PAGE_SIZE = 10;
+  const POLL_INTERVAL_MS = 10_000;
 
   type WorkerSummary = {
     name: string;
@@ -49,29 +77,9 @@
     updated_at: string;
   };
 
-  type SharedLinkFile = {
-    file_key: string;
-    file_name: string;
-    relative_path: string;
-    kind: string;
-    size_bytes: number | null;
-    status: string;
-    worker: string;
-    batch_id: string;
-    task_ref: string;
-    error_message: string;
-    updated_at: string;
-  };
-
   type SharedLinkDetail = SharedLinkSummary & {
-    files: SharedLinkFile[];
+    files: SharedLinkFileItem[];
   };
-
-  type StatusFilter = 'all' | 'failed' | 'active' | 'pending' | 'complete';
-
-  const ACTIVE_STATUSES = new Set(['queued', 'running']);
-  const FAILED_STATUSES = new Set(['failed', 'cancelled']);
-  const POLL_INTERVAL_MS = 10_000;
 
   let {
     workers = [],
@@ -94,32 +102,66 @@
   let loadingDetail = $state(false);
   let syncingDetail = $state(false);
   let detailError = $state('');
-  let statusFilter = $state<StatusFilter>('all');
-  let selectedFileKeys = $state<string[]>([]);
-
-  let retryWorker = $state('');
-  let retryDirectory = $state('');
-  let retryRoute = $state<'non' | 'tor'>('non');
-  let retrying = $state(false);
   let deletingId = $state('');
+
+  // Explorer navigation & filters (matching PikpakShareImportPanel)
+  let breadcrumbs = $state<Crumb[]>([{ id: '', name: 'Root Share' }]);
+  let statusFilter = $state<SharedLinkStatusFilter>('all');
+
+  // Download modal state
+  let downloadModalOpen = $state(false);
+  let downloadTargetKeys = $state<string[]>([]);
+  let downloadSummaryText = $state('');
+  let downloadRoute = $state<'non' | 'tor'>('non');
+  let downloadSubmitting = $state(false);
+  let downloadError = $state('');
 
   let listSeq = 0;
   let detailSeq = 0;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
-  let enabledWorkers = $derived(workers.filter((w) => w.enabled !== false));
+  let currentFolder = $derived(breadcrumbs[breadcrumbs.length - 1] ?? { id: '', name: 'Root Share' });
 
-  let filteredFiles = $derived.by(() => {
-    const items = detail?.files ?? [];
-    if (statusFilter === 'all') return items;
-    if (statusFilter === 'failed') return items.filter((f) => FAILED_STATUSES.has(f.status));
-    if (statusFilter === 'active') return items.filter((f) => ACTIVE_STATUSES.has(f.status));
-    if (statusFilter === 'pending') return items.filter((f) => f.status === 'pending');
-    return items.filter((f) => f.status === 'complete');
+  let folderEntries = $derived.by(() => {
+    if (!detail) return [];
+    const nodes = buildSharedLinkFolderEntries(detail.files ?? [], currentFolder.id);
+    if (statusFilter === 'all') return nodes;
+    return nodes.filter((node) => matchesStatusFilter(node, statusFilter));
   });
 
-  let failedCount = $derived(
-    (detail?.files ?? []).filter((f) => FAILED_STATUSES.has(f.status)).length
+  let explorerEntries = $derived(
+    folderEntries.map((node) => ({
+      ...driveEntryToExplorerEntry(node),
+      raw: node,
+    }))
+  );
+
+  const selection = createExplorerSelection<SharedLinkNode>(() => explorerEntries, {
+    initialPageSize: PAGE_SIZE,
+    initialSortMode: 'name_asc',
+  });
+
+  let pageNodes = $derived(selection.pageEntries.map((item) => item.raw!));
+  let selectedNodes = $derived(selection.selectedEntries.map((item) => item.raw!));
+
+  let failedFileKeys = $derived(
+    (detail?.files ?? [])
+      .filter((f) => FAILED_SHARED_STATUSES.has(f.status))
+      .map((f) => f.file_key)
+  );
+
+  let isAria2Provider = $derived(
+    detail?.provider === 'bunkr' || detail?.provider === 'vidoy' || detail?.provider === 'ucdrive'
+  );
+
+  let modalProvider = $derived<'pikpak' | 'terabox' | 'yandex' | 'bunkr' | 'vidoy' | 'ucdrive'>(
+    detail?.provider === 'terabox' ||
+      detail?.provider === 'yandex' ||
+      detail?.provider === 'bunkr' ||
+      detail?.provider === 'vidoy' ||
+      detail?.provider === 'ucdrive'
+      ? detail.provider
+      : 'pikpak'
   );
 
   function providerLabel(provider: string): string {
@@ -141,20 +183,28 @@
     }
   }
 
-  function statusBadge(status: string): { label: string; cls: string } {
-    switch (status) {
-      case 'complete':
-        return { label: 'Selesai', cls: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200' };
+  function badgeMeta(badge: SharedLinkBadgeKind): { label: string; cls: string } | null {
+    switch (badge) {
+      case 'active':
+        return { label: 'Dalam job', cls: 'badge running' };
+      case 'active_partial':
+        return { label: 'Dalam job · Partial', cls: 'badge queued' };
+      case 'imported':
+        return { label: 'Sudah di-import', cls: 'badge done' };
+      case 'partial':
+        return { label: 'Partial', cls: 'badge queued' };
       case 'failed':
-        return { label: 'Gagal', cls: 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-200' };
+        return {
+          label: 'Gagal',
+          cls: 'rounded px-1.5 py-0.5 font-bold bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-200',
+        };
       case 'cancelled':
-        return { label: 'Batal', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200' };
-      case 'running':
-        return { label: 'Berjalan', cls: 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-200' };
-      case 'queued':
-        return { label: 'Antre', cls: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200' };
+        return {
+          label: 'Batal',
+          cls: 'rounded px-1.5 py-0.5 font-bold bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200',
+        };
       default:
-        return { label: 'Belum', cls: 'bg-slate-200 text-slate-800 dark:bg-slate-800 dark:text-slate-200' };
+        return null;
     }
   }
 
@@ -212,19 +262,16 @@
     if (!quiet) loadingDetail = true;
     detailError = '';
     try {
-      const query = sync ? '?sync=true' : '';
+      const query = sync ? (quiet ? '?sync=true&seed_history=false' : '?sync=true') : '';
       const res = await api<{ item: SharedLinkDetail }>(
         `/shared-links/${encodeURIComponent(linkId)}${query}`
       );
       if (seq !== detailSeq || selectedLinkId !== linkId) return;
       detail = res.item;
-      if (!retryWorker) {
-        retryWorker = res.item.last_worker || enabledWorkers[0]?.name || '';
+      if (breadcrumbs.length === 1) {
+        breadcrumbs = [{ id: '', name: res.item.title || 'Root Share' }];
       }
-      if (!retryDirectory) {
-        retryDirectory = res.item.last_directory || '';
-      }
-      retryRoute = res.item.last_route === 'tor' ? 'tor' : 'non';
+      downloadRoute = res.item.last_route === 'tor' ? 'tor' : 'non';
       links = links.map((l) => (l.link_id === res.item.link_id ? { ...l, ...res.item } : l));
       syncPollingState();
     } catch (cause) {
@@ -241,21 +288,33 @@
   function toggleOpen(link: SharedLinkSummary) {
     actionError = '';
     actionNotice = '';
+    selection.resetForFolderChange({ clearQuery: true });
+    selection.setSizeFilter('all');
+    selection.setSortMode('name_asc');
+    statusFilter = 'all';
     if (selectedLinkId === link.link_id) {
       selectedLinkId = '';
       detail = null;
-      selectedFileKeys = [];
-      statusFilter = 'all';
+      breadcrumbs = [{ id: '', name: 'Root Share' }];
       stopPolling();
       return;
     }
     selectedLinkId = link.link_id;
     detail = null;
-    selectedFileKeys = [];
-    statusFilter = link.failed_files > 0 ? 'failed' : 'all';
-    retryWorker = link.last_worker || enabledWorkers[0]?.name || '';
-    retryDirectory = link.last_directory || '';
-    retryRoute = link.last_route === 'tor' ? 'tor' : 'non';
+    breadcrumbs = [{ id: '', name: link.title || 'Root Share' }];
+    downloadRoute = link.last_route === 'tor' ? 'tor' : 'non';
+  }
+
+  function openFolder(node: SharedLinkNode) {
+    if (node.kind !== 'drive#folder') return;
+    selection.resetForFolderChange({ clearQuery: true });
+    breadcrumbs = [...breadcrumbs, { id: node.folderPath, name: node.name }];
+  }
+
+  function jumpBreadcrumb(index: number) {
+    if (index < 0 || index >= breadcrumbs.length) return;
+    selection.resetForFolderChange({ clearQuery: true });
+    breadcrumbs = breadcrumbs.slice(0, index + 1);
   }
 
   $effect(() => {
@@ -266,25 +325,69 @@
     });
   });
 
-  function toggleFileSelection(fileKey: string) {
-    if (selectedFileKeys.includes(fileKey)) {
-      selectedFileKeys = selectedFileKeys.filter((k) => k !== fileKey);
-    } else {
-      selectedFileKeys = [...selectedFileKeys, fileKey];
-    }
+  function openDownloadDialogForNodes(nodes: SharedLinkNode[]) {
+    if (!detail || nodes.length === 0) return;
+    const keys = expandSelectedNodesToFileKeys(nodes);
+    if (keys.length === 0) return;
+    downloadTargetKeys = keys;
+    downloadSummaryText =
+      nodes.length === 1
+        ? `${nodes[0].name} (${keys.length} file)`
+        : `${nodes.length} item terpilih (${keys.length} file)`;
+    downloadError = '';
+    downloadModalOpen = true;
   }
 
-  let retryableVisibleFiles = $derived(
-    filteredFiles.filter((f) => FAILED_STATUSES.has(f.status))
-  );
+  function openRetryFailedDialog() {
+    if (!detail || failedFileKeys.length === 0) return;
+    downloadTargetKeys = [...failedFileKeys];
+    downloadSummaryText = `${failedFileKeys.length} file gagal / batal dari ${detail.title}`;
+    downloadError = '';
+    downloadModalOpen = true;
+  }
 
-  function toggleSelectAllVisible() {
-    const keys = retryableVisibleFiles.map((f) => f.file_key);
-    const allSelected = keys.length > 0 && keys.every((k) => selectedFileKeys.includes(k));
-    if (allSelected) {
-      selectedFileKeys = selectedFileKeys.filter((k) => !keys.includes(k));
-    } else {
-      selectedFileKeys = Array.from(new Set([...selectedFileKeys, ...keys]));
+  function closeDownloadDialog() {
+    if (downloadSubmitting) return;
+    downloadModalOpen = false;
+    downloadTargetKeys = [];
+    downloadError = '';
+  }
+
+  async function confirmDownload(target: {
+    worker: string;
+    directory: string;
+    includeShareRoot?: boolean;
+  }) {
+    if (!detail || downloadTargetKeys.length === 0 || downloadSubmitting) return;
+    downloadSubmitting = true;
+    downloadError = '';
+    actionError = '';
+    actionNotice = '';
+    try {
+      const payload: Record<string, unknown> = {
+        worker: target.worker,
+        directory: target.directory,
+        route: downloadRoute,
+        file_keys: downloadTargetKeys,
+        include_share_root: Boolean(target.includeShareRoot),
+      };
+      if (detail.provider === 'pikpak' && (detail.account_id || activeAccount?.id)) {
+        payload.account_id = detail.account_id || activeAccount?.id;
+      }
+      const res = await post<{ count: number; worker: string }>(
+        `/shared-links/${encodeURIComponent(detail.link_id)}/retry`,
+        payload
+      );
+      downloadModalOpen = false;
+      downloadTargetKeys = [];
+      selection.clearSelection();
+      actionNotice = `${res.count} file dikirim ke worker ${res.worker} → ${target.directory}.`;
+      onqueued?.({ worker: res.worker, provider: detail.provider, count: res.count });
+      await loadDetail(detail.link_id, false, true);
+    } catch (cause) {
+      downloadError = cause instanceof Error ? cause.message : 'Gagal mengirim unduhan ke worker.';
+    } finally {
+      downloadSubmitting = false;
     }
   }
 
@@ -299,7 +402,6 @@
       if (selectedLinkId === link.link_id) {
         selectedLinkId = '';
         detail = null;
-        selectedFileKeys = [];
         stopPolling();
       }
       actionNotice = `Entry "${link.title}" dihapus dari daftar (file di workspace tidak disentuh).`;
@@ -307,49 +409,6 @@
       actionError = cause instanceof Error ? cause.message : 'Gagal menghapus entry shared link.';
     } finally {
       deletingId = '';
-    }
-  }
-
-  async function triggerRetry(opts: { fileKeys?: string[]; includePending?: boolean }) {
-    if (!detail || retrying) return;
-    const worker = retryWorker.trim() || detail.last_worker;
-    const directory = retryDirectory.trim() || detail.last_directory;
-    if (!worker) {
-      actionError = 'Pilih worker tujuan terlebih dahulu.';
-      return;
-    }
-    if (!directory) {
-      actionError = 'Isi folder tujuan terlebih dahulu.';
-      return;
-    }
-    retrying = true;
-    actionError = '';
-    actionNotice = '';
-    try {
-      const payload: Record<string, unknown> = {
-        worker,
-        directory,
-        route: retryRoute,
-        include_pending: Boolean(opts.includePending),
-      };
-      if (detail.provider === 'pikpak' && (detail.account_id || activeAccount?.id)) {
-        payload.account_id = detail.account_id || activeAccount?.id;
-      }
-      if (opts.fileKeys && opts.fileKeys.length > 0) {
-        payload.file_keys = opts.fileKeys;
-      }
-      const res = await post<{ count: number; worker: string }>(
-        `/shared-links/${encodeURIComponent(detail.link_id)}/retry`,
-        payload
-      );
-      selectedFileKeys = [];
-      actionNotice = `${res.count} file dikirim ulang ke worker ${res.worker}.`;
-      onqueued?.({ worker: res.worker, provider: detail.provider, count: res.count });
-      await loadDetail(detail.link_id, false, true);
-    } catch (cause) {
-      actionError = cause instanceof Error ? cause.message : 'Gagal mengirim ulang file.';
-    } finally {
-      retrying = false;
     }
   }
 
@@ -386,6 +445,12 @@
   });
 </script>
 
+<svelte:window
+  onpointerup={selection.stopDragSelect}
+  onpointercancel={selection.stopDragSelect}
+  onblur={selection.stopDragSelect}
+/>
+
 <section
   aria-label="Daftar Shared Link Tersimpan"
   class="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--panel-strong)] p-3.5 sm:p-4"
@@ -394,7 +459,7 @@
     <div>
       <h2 class="text-base font-extrabold">Shared Link Map (&gt; 6 GB &amp; Manual)</h2>
       <p class="muted text-xs">
-        Folder berestimasi &gt; 6 GiB disimpan otomatis agar status file dan unduh ulang gagal selalu tersedia.
+        Folder berestimasi &gt; 6 GiB disimpan otomatis agar isi folder, status unduhan, dan unduh ulang selalu tersedia.
         Hapus hanya menghapus entry list, tidak menghapus file di workspace.
       </p>
     </div>
@@ -504,201 +569,237 @@
               {/if}
 
               {#if loadingDetail && !detail}
-                <p class="muted text-xs">Memuat isi manifest…</p>
+                <p class="muted py-4 text-sm">Memuat isi link share…</p>
               {:else if detail}
-                <div class="grid gap-2 rounded-lg border border-[var(--line)] bg-[var(--panel-strong)] p-2.5 sm:grid-cols-[11rem_1fr_7rem_auto]">
-                  <label class="block text-[11px] font-bold">
-                    Worker retry
+                <div class="flex flex-wrap items-center gap-2">
+                  <input
+                    class="field !w-auto min-w-[150px] flex-1 text-xs"
+                    aria-label="Cari nama di folder share tersimpan"
+                    placeholder="Cari nama di folder share..."
+                    value={selection.query}
+                    oninput={(event) => selection.setQuery(event.currentTarget.value)}
+                  />
+                  <select
+                    class="field !w-32 text-xs"
+                    aria-label="Filter ukuran share tersimpan"
+                    value={selection.sizeFilter}
+                    onchange={(event) => selection.setSizeFilter(event.currentTarget.value as SizeFilter)}
+                  >
+                    <option value="all">Semua ukuran</option>
+                    <option value="small">&lt; 100 MiB</option>
+                    <option value="medium">100 MiB – 1 GiB</option>
+                    <option value="large">&gt; 1 GiB</option>
+                  </select>
+                  <select
+                    class="field !w-32 text-xs"
+                    aria-label="Filter status share tersimpan"
+                    value={statusFilter}
+                    onchange={(event) => {
+                      statusFilter = event.currentTarget.value as SharedLinkStatusFilter;
+                      selection.resetPage();
+                    }}
+                  >
+                    <option value="all">Semua status</option>
+                    <option value="failed">Gagal ({failedFileKeys.length})</option>
+                    <option value="active">Aktif ({detail.active_files})</option>
+                    <option value="pending">Belum ({detail.pending_files})</option>
+                    <option value="complete">Selesai ({detail.completed_files})</option>
+                  </select>
+                  <select
+                    class="field !w-36 text-xs"
+                    aria-label="Urutkan share tersimpan"
+                    value={selection.sortMode}
+                    onchange={(event) => selection.setSortMode(event.currentTarget.value as SortMode)}
+                  >
+                    <option value="name_asc">Nama A–Z</option>
+                    <option value="name_desc">Nama Z–A</option>
+                    <option value="size_desc">Ukuran terbesar</option>
+                    <option value="size_asc">Ukuran terkecil</option>
+                    <option value="modified_desc">Terbaru</option>
+                    <option value="modified_asc">Terlama</option>
+                  </select>
+                  {#if isAria2Provider}
                     <select
-                      class="field mt-1 text-xs"
-                      aria-label="Worker tujuan download ulang"
-                      bind:value={retryWorker}
+                      class="field !w-24 text-xs"
+                      aria-label="Rute jaringan share tersimpan"
+                      bind:value={downloadRoute}
                     >
-                      {#if detail.last_worker && !enabledWorkers.some((w) => w.name === detail?.last_worker)}
-                        <option value={detail.last_worker} disabled>
-                          {detail.last_worker} (nonaktif)
-                        </option>
-                      {/if}
-                      {#each enabledWorkers as w (w.name)}
-                        <option value={w.name}>{w.name}</option>
-                      {/each}
+                      <option value="non">Direct</option>
+                      <option value="tor">Tor</option>
                     </select>
-                  </label>
-                  <label class="block text-[11px] font-bold">
-                    Folder tujuan
-                    <input
-                      class="field mt-1 text-xs"
-                      type="text"
-                      aria-label="Folder tujuan download ulang"
-                      placeholder="/workspace/..."
-                      bind:value={retryDirectory}
-                    />
-                  </label>
-                  {#if detail.provider === 'bunkr' || detail.provider === 'vidoy' || detail.provider === 'ucdrive'}
-                    <label class="block text-[11px] font-bold">
-                      Rute
-                      <select class="field mt-1 text-xs" aria-label="Rute jaringan" bind:value={retryRoute}>
-                        <option value="non">Direct</option>
-                        <option value="tor">Tor</option>
-                      </select>
-                    </label>
-                  {:else}
-                    <div class="flex items-end text-[11px] muted pb-2">
-                      Default: <code>{detail.last_worker || '—'}</code>
-                    </div>
                   {/if}
-                  <div class="flex items-end gap-1.5">
+                  <button
+                    type="button"
+                    class="button shrink-0 px-2.5 py-1.5 text-xs"
+                    aria-label="Sinkronkan status folder share tersimpan"
+                    disabled={syncingDetail}
+                    onclick={() => detail && void loadDetail(detail.link_id, true, false)}
+                  >
+                    <RefreshCw size={13} />
+                    {syncingDetail ? 'Sync…' : 'Muat ulang'}
+                  </button>
+                  {#if failedFileKeys.length > 0}
                     <button
                       type="button"
-                      class="button secondary px-2 py-1.5 text-xs"
-                      disabled={syncingDetail}
-                      onclick={() => detail && void loadDetail(detail.link_id, true, false)}
+                      class="button primary shrink-0 px-2.5 py-1.5 text-xs"
+                      onclick={openRetryFailedDialog}
                     >
-                      <RefreshCw size={12} />
-                      {syncingDetail ? 'Sync…' : 'Sync'}
+                      <RotateCcw size={13} />
+                      Download ulang gagal ({failedFileKeys.length})
                     </button>
-                  </div>
+                  {/if}
                 </div>
 
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="flex flex-wrap items-center gap-1" role="group" aria-label="Filter status file">
+                <nav aria-label="Breadcrumb Shared Link Tersimpan" class="flex flex-wrap items-center gap-1 text-xs">
+                  {#each breadcrumbs as crumb, index (crumb.id || 'saved-share-root')}
+                    {#if index > 0}<span class="muted">/</span>{/if}
                     <button
                       type="button"
-                      class="button px-2 py-1 text-[11px] {statusFilter === 'all' ? 'primary' : 'secondary'}"
-                      onclick={() => { statusFilter = 'all'; }}
+                      class="rounded px-1.5 py-0.5 font-semibold hover:bg-[var(--panel)] {index ===
+                      breadcrumbs.length - 1
+                        ? 'text-[var(--ink)]'
+                        : 'muted'}"
+                      onclick={() => jumpBreadcrumb(index)}
                     >
-                      Semua ({detail.files.length})
+                      {crumb.name}
                     </button>
-                    <button
-                      type="button"
-                      class="button px-2 py-1 text-[11px] {statusFilter === 'failed' ? 'primary' : 'secondary'}"
-                      onclick={() => { statusFilter = 'failed'; }}
-                    >
-                      Gagal ({failedCount})
-                    </button>
-                    <button
-                      type="button"
-                      class="button px-2 py-1 text-[11px] {statusFilter === 'active' ? 'primary' : 'secondary'}"
-                      onclick={() => { statusFilter = 'active'; }}
-                    >
-                      Aktif ({detail.active_files})
-                    </button>
-                    <button
-                      type="button"
-                      class="button px-2 py-1 text-[11px] {statusFilter === 'pending' ? 'primary' : 'secondary'}"
-                      onclick={() => { statusFilter = 'pending'; }}
-                    >
-                      Belum ({detail.pending_files})
-                    </button>
-                    <button
-                      type="button"
-                      class="button px-2 py-1 text-[11px] {statusFilter === 'complete' ? 'primary' : 'secondary'}"
-                      onclick={() => { statusFilter = 'complete'; }}
-                    >
-                      Selesai ({detail.completed_files})
-                    </button>
+                  {/each}
+                </nav>
+
+                {#if !selection.visibleEntries.length}
+                  <p class="muted py-4 text-sm">
+                    {selection.query.trim() || selection.sizeFilter !== 'all' || statusFilter !== 'all'
+                      ? 'Tidak ada item share yang cocok dengan pencarian/filter.'
+                      : 'Folder share ini kosong.'}
+                  </p>
+                {:else}
+                  <div class="pt-1">
+                    <ExplorerPagination
+                      pagination={selection.pagination}
+                      showJumpToPage
+                      testId="saved-share-pagination"
+                      onpagechange={selection.setPage}
+                    />
                   </div>
 
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    {#if selectedFileKeys.length > 0}
-                      <button
-                        type="button"
-                        class="button secondary px-2.5 py-1 text-xs"
-                        disabled={retrying}
-                        onclick={() => void triggerRetry({ fileKeys: selectedFileKeys })}
+                  <ExplorerSelectionToolbar
+                    pageSelectableCount={selection.pageSelectableEntries.length}
+                    allMatchingCount={selection.selectableEntries.length}
+                    allPageSelected={selection.allPageSelected}
+                    allMatchingSelected={selection.allVisibleSelected}
+                    ontogglepage={selection.toggleSelectCurrentPage}
+                    ontoggleall={selection.toggleSelectAllMatching}
+                  />
+
+                  <ul
+                    data-testid="saved-share-list"
+                    class="divide-y divide-[var(--line)] overflow-hidden rounded-xl border border-[var(--line)] {selection.dragging ? 'select-none' : ''}"
+                  >
+                    {#each pageNodes as node (node.id)}
+                      <li
+                        class="flex items-center gap-2.5 px-2.5 py-2 transition-colors {selection.isSelected(node.id)
+                          ? 'bg-sky-50/75 dark:bg-sky-950/35'
+                          : 'hover:bg-[var(--panel)]'}"
+                        data-testid="saved-share-row"
+                        data-selected={selection.isSelected(node.id) ? 'true' : 'false'}
+                        onpointerdown={(event) => selection.handleRowPointerDown(node.id, event)}
+                        onpointerenter={() => selection.handleRowPointerEnter(node.id)}
                       >
-                        <RotateCcw size={12} />
-                        Download ulang terpilih ({selectedFileKeys.length})
-                      </button>
-                    {/if}
+                        <input
+                          type="checkbox"
+                          class="shrink-0 cursor-pointer"
+                          aria-label={`Pilih ${node.name}`}
+                          checked={selection.isSelected(node.id)}
+                          onclick={(event) => selection.handleCheckboxClick(node.id, event)}
+                        />
+                        <div class="min-w-0 flex-1">
+                          <div class="flex min-w-0 items-center gap-1.5 text-sm">
+                            {#if node.kind === 'drive#folder'}
+                              <button
+                                type="button"
+                                class="inline-flex min-w-0 max-w-full items-center gap-1.5 font-semibold hover:underline"
+                                aria-label={`Buka folder ${node.name}`}
+                                onclick={() => openFolder(node)}
+                              >
+                                <Folder size={15} class="shrink-0 text-amber-600 dark:text-amber-400" />
+                                <span
+                                  class="truncate"
+                                  data-testid="saved-share-entry-name"
+                                  title={node.name}
+                                >
+                                  {node.name}
+                                </span>
+                              </button>
+                            {:else}
+                              <FileText size={15} class="muted shrink-0" />
+                              <span
+                                class="truncate"
+                                data-testid="saved-share-entry-name"
+                                title={node.name}
+                              >
+                                {node.name}
+                              </span>
+                            {/if}
+                            {#if badgeMeta(node.badge)}
+                              <span class="shrink-0 text-[10px] {badgeMeta(node.badge)?.cls}">
+                                {badgeMeta(node.badge)?.label}
+                              </span>
+                            {/if}
+                          </div>
+                          <div class="muted mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px]">
+                            {#if node.kind === 'drive#folder'}
+                              <span>{node.counts.total} file</span>
+                              {#if node.size > 0}
+                                <span>· {formatPikpakBytes(node.size)}</span>
+                              {/if}
+                              {#if node.counts.complete > 0}
+                                <span class="text-emerald-700 dark:text-emerald-300">· {node.counts.complete} selesai</span>
+                              {/if}
+                              {#if node.counts.failed > 0}
+                                <span class="text-rose-700 dark:text-rose-300">· {node.counts.failed} gagal</span>
+                              {/if}
+                            {:else}
+                              <span>{formatPikpakEntrySize(node)}</span>
+                              {#if node.worker}
+                                <span>· {node.worker}</span>
+                              {/if}
+                            {/if}
+                          </div>
+                          {#if node.error_message}
+                            <details class="mt-1 text-[11px] text-rose-700 dark:text-rose-300">
+                              <summary class="cursor-pointer font-semibold">Lihat error</summary>
+                              <p class="mt-0.5 break-words font-mono">{node.error_message}</p>
+                            </details>
+                          {/if}
+                        </div>
+                        <button
+                          type="button"
+                          class="button shrink-0 px-2.5 py-1 text-xs"
+                          aria-label={`Unduh ${node.name}`}
+                          onclick={() => openDownloadDialogForNodes([node])}
+                        >
+                          <Import size={13} /> {detail.provider === 'pikpak' ? 'Import & Unduh' : 'Unduh'}
+                        </button>
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+
+                <ExplorerSelectionBar
+                  summary={selection.selectionSummary}
+                  testId="saved-share-sticky-bar"
+                  onclear={selection.clearSelection}
+                >
+                  {#snippet actions()}
                     <button
                       type="button"
                       class="button primary px-2.5 py-1 text-xs"
-                      disabled={retrying || failedCount === 0}
-                      onclick={() => void triggerRetry({})}
+                      onclick={() => openDownloadDialogForNodes(selectedNodes)}
                     >
-                      <RotateCcw size={12} />
-                      Download ulang gagal ({failedCount})
+                      <Import size={13} /> {detail?.provider === 'pikpak' ? 'Import & Unduh' : 'Unduh'} terpilih ({selectedNodes.length})
                     </button>
-                  </div>
-                </div>
-
-                {#if filteredFiles.length === 0}
-                  <p class="muted rounded-lg border border-dashed border-[var(--line)] p-3 text-center text-xs">
-                    Tidak ada file pada filter ini.
-                  </p>
-                {:else}
-                  <div class="overflow-x-auto rounded-lg border border-[var(--line)]">
-                    <table class="w-full text-left text-xs">
-                      <thead class="bg-[var(--panel-strong)] text-[11px] uppercase tracking-wide muted">
-                        <tr>
-                          <th class="w-8 px-2 py-1.5">
-                            <input
-                              type="checkbox"
-                              aria-label="Pilih semua file gagal terlihat"
-                              disabled={retryableVisibleFiles.length === 0}
-                              checked={retryableVisibleFiles.length > 0 && retryableVisibleFiles.every((f) => selectedFileKeys.includes(f.file_key))}
-                              onchange={toggleSelectAllVisible}
-                            />
-                          </th>
-                          <th class="px-2 py-1.5">File</th>
-                          <th class="px-2 py-1.5">Ukuran</th>
-                          <th class="px-2 py-1.5">Status</th>
-                          <th class="px-2 py-1.5">Worker</th>
-                          <th class="px-2 py-1.5 text-right">Aksi</th>
-                        </tr>
-                      </thead>
-                      <tbody class="divide-y divide-[var(--line)]">
-                        {#each filteredFiles as file (file.file_key)}
-                          <tr class="hover:bg-[var(--panel-strong)]/60">
-                            <td class="px-2 py-1.5 align-top">
-                              {#if FAILED_STATUSES.has(file.status)}
-                                <input
-                                  type="checkbox"
-                                  aria-label={`Pilih ${file.file_name}`}
-                                  checked={selectedFileKeys.includes(file.file_key)}
-                                  onchange={() => toggleFileSelection(file.file_key)}
-                                />
-                              {/if}
-                            </td>
-                            <td class="px-2 py-1.5 align-top">
-                              <div class="font-medium break-all">{file.relative_path || file.file_name}</div>
-                              {#if file.error_message}
-                                <details class="mt-1 text-[11px] text-rose-700 dark:text-rose-300">
-                                  <summary class="cursor-pointer font-semibold">Lihat error</summary>
-                                  <p class="mt-0.5 break-words font-mono">{file.error_message}</p>
-                                </details>
-                              {/if}
-                            </td>
-                            <td class="px-2 py-1.5 align-top whitespace-nowrap font-mono text-[11px]">
-                              {formatBytes(file.size_bytes)}
-                            </td>
-                            <td class="px-2 py-1.5 align-top whitespace-nowrap">
-                              <span class="rounded px-1.5 py-0.5 text-[10px] font-bold {statusBadge(file.status).cls}">
-                                {statusBadge(file.status).label}
-                              </span>
-                            </td>
-                            <td class="px-2 py-1.5 align-top whitespace-nowrap font-mono text-[11px]">
-                              {file.worker || '—'}
-                            </td>
-                            <td class="px-2 py-1.5 align-top text-right whitespace-nowrap">
-                              {#if FAILED_STATUSES.has(file.status)}
-                                <button
-                                  type="button"
-                                  class="button secondary px-2 py-0.5 text-[11px]"
-                                  disabled={retrying}
-                                  onclick={() => void triggerRetry({ fileKeys: [file.file_key] })}
-                                >
-                                  Retry
-                                </button>
-                              {/if}
-                            </td>
-                          </tr>
-                        {/each}
-                      </tbody>
-                    </table>
-                  </div>
-                {/if}
+                  {/snippet}
+                </ExplorerSelectionBar>
               {/if}
             </div>
           {/if}
@@ -707,3 +808,20 @@
     </div>
   {/if}
 </section>
+
+{#if detail}
+  <PikpakWorkerDownloadModal
+    open={downloadModalOpen}
+    title={`Unduh ${providerLabel(detail.provider)} ke Worker`}
+    confirmLabel="Mulai Unduh ke Worker"
+    summaryText={downloadSummaryText}
+    provider={modalProvider}
+    {workers}
+    defaultWorker={detail.last_worker}
+    defaultDirectory={detail.last_directory}
+    submitting={downloadSubmitting}
+    error={downloadError}
+    onclose={closeDownloadDialog}
+    onconfirm={confirmDownload}
+  />
+{/if}

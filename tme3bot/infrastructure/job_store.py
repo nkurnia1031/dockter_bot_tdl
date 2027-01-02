@@ -2171,6 +2171,71 @@ class SqliteJobRepository:
             )
             return [(row["status"], _load(row["selection"], {})) for row in rows]
 
+    def share_download_history(
+        self,
+        provider: str,
+        share_id: str,
+        *,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Read Gateway share download job history (newest first) for initial manifest status seeding."""
+        clean_provider = str(provider or "").strip().lower()
+        clean_share_id = str(share_id or "").strip()
+        if not clean_share_id or clean_provider not in {"pikpak", "terabox", "yandex"}:
+            return []
+        if clean_provider == "pikpak":
+            provider_clause = "lower(trim(coalesce(json_extract(payload, '$.provider'), ''))) IN ('', 'pikpak')"
+        else:
+            provider_clause = "lower(trim(coalesce(json_extract(payload, '$.provider'), ''))) = ?"
+        params: list[Any] = [clean_share_id]
+        if clean_provider != "pikpak":
+            params.append(clean_provider)
+        params.append(max(1, min(int(limit), 500)))
+        with self._db() as db:
+            rows = db.execute(
+                f"""
+                SELECT status, worker, error,
+                       json_object(
+                           'file_ids', json_extract(payload, '$.file_ids'),
+                           'selected_names', json_extract(payload, '$.selected_names'),
+                           'selections', json_extract(payload, '$.selections'),
+                           'directory', json_extract(payload, '$.directory'),
+                           'batch_id', json_extract(payload, '$.batch_id'),
+                           'account_id', json_extract(payload, '$.account_id')
+                       ) AS meta
+                FROM jobs
+                WHERE kind = 'pikpak_download'
+                  AND json_valid(payload)
+                  AND trim(json_extract(payload, '$.share_id')) = ?
+                  AND json_extract(payload, '$.source') = 'share_import'
+                  AND {provider_clause}
+                ORDER BY updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                meta = _load(row["meta"], {})
+                err = _load(row["error"], {})
+                err_msg = ""
+                if isinstance(err, dict):
+                    err_msg = str(err.get("message") or err.get("code") or "").strip()
+                out.append(
+                    {
+                        "status": str(row["status"] or ""),
+                        "worker": str(row["worker"] or ""),
+                        "directory": str(meta.get("directory") or "") if isinstance(meta, dict) else "",
+                        "batch_id": str(meta.get("batch_id") or "") if isinstance(meta, dict) else "",
+                        "account_id": str(meta.get("account_id") or "") if isinstance(meta, dict) else "",
+                        "file_ids": meta.get("file_ids") if isinstance(meta, dict) else None,
+                        "selected_names": meta.get("selected_names") if isinstance(meta, dict) else None,
+                        "selections": meta.get("selections") if isinstance(meta, dict) else None,
+                        "error_message": err_msg,
+                    }
+                )
+            return out
+
     def list(
         self,
         *,

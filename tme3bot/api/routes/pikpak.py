@@ -337,6 +337,7 @@ def register_pikpak(app, context, *, current_actor, require_internal=None) -> No
                     fetch_folder=fetch_folder,
                     pass_code=body.pass_code,
                     pass_code_token=str(result.get("pass_code_token") or body.pass_code_token or ""),
+                    job_store=getattr(getattr(context, "control_plane", None), "jobs", None),
                 )
                 return {**result, "shared_link": shared_meta}
             except Exception as exc:

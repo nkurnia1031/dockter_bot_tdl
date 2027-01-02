@@ -19,6 +19,8 @@
     summaryText = '',
     provider = 'pikpak',
     workers = [],
+    defaultWorker = '',
+    defaultDirectory = '',
     submitting = false,
     error = '',
     onclose,
@@ -28,8 +30,10 @@
     title?: string;
     confirmLabel?: string;
     summaryText?: string;
-    provider?: 'pikpak' | 'terabox' | 'yandex';
+    provider?: 'pikpak' | 'terabox' | 'yandex' | 'bunkr' | 'vidoy' | 'ucdrive';
     workers: WorkerOption[];
+    defaultWorker?: string;
+    defaultDirectory?: string;
     submitting?: boolean;
     error?: string;
     onclose: () => void;
@@ -64,6 +68,10 @@
   }
 
   function pickInitialWorker(list: WorkerOption[]): string {
+    const preferred = defaultWorker.trim();
+    if (preferred && list.some((w) => w.name === preferred && w.enabled !== false)) {
+      return preferred;
+    }
     const saved = readStorage(WORKER_STORAGE_KEY);
     if (saved && list.some((w) => w.name === saved && w.enabled !== false)) {
       return saved;
@@ -84,7 +92,12 @@
 
   function initModalState() {
     const chosenWorker = pickInitialWorker(workers);
-    const savedDir = readSavedFolder(chosenWorker);
+    const preferredDir = defaultDirectory.trim();
+    const checkedPref = preferredDir ? resolvePikpakWorkspaceTarget(preferredDir, '') : null;
+    const savedDir =
+      checkedPref && !checkedPref.error && (!defaultWorker.trim() || chosenWorker === defaultWorker.trim())
+        ? checkedPref.path
+        : readSavedFolder(chosenWorker);
     selectedWorker = chosenWorker;
     selectedFolders = [];
     lastBrowsedFolder = savedDir;
@@ -208,7 +221,7 @@
         <div class="rounded-xl border border-sky-300 bg-sky-50/90 p-3 text-xs text-sky-950 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-100">
           File Yandex Disk diunduh langsung ke Workspace worker tanpa login. Jika unduhan langsung video gagal (limit publik), worker otomatis fallback ke stream HLS (remux <code>.mp4</code> cepat, serial 1/worker).
         </div>
-      {:else}
+      {:else if provider === 'pikpak'}
         <div class="rounded-xl border border-amber-300 bg-amber-50/90 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-100">
           <div class="flex items-start gap-2">
             <AlertTriangle size={16} class="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -218,6 +231,10 @@
               yang sudah kosong ikut dibersihkan. Memerlukan izin token PikPak <code>files:manage</code>.
             </p>
           </div>
+        </div>
+      {:else}
+        <div class="rounded-xl border border-sky-300 bg-sky-50/90 p-3 text-xs text-sky-950 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-100">
+          File dari folder ini diunduh langsung ke Workspace worker via Aria2 Links.
         </div>
       {/if}
 

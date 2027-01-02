@@ -20,10 +20,12 @@ from tme3bot.application.shared_links import (
     evaluate_aria2_album_preview,
     map_worker_task_status,
     scan_share_manifest,
+    seed_shared_link_statuses_from_history,
     sync_shared_link_statuses,
     track_aria2_enqueue,
 )
-from tme3bot.domain.models import Actor, DomainError
+from tme3bot.domain.models import Actor, DomainError, Job, JobStatus
+from tme3bot.infrastructure.job_store import SqliteJobRepository
 from tme3bot.infrastructure.shared_links_store import (
     SHARED_LINK_THRESHOLD_BYTES,
     SqliteSharedLinkStore,
@@ -399,7 +401,7 @@ class SharedLinkRoutesTests(unittest.TestCase):
         self.assertEqual(submit_mock.call_args.kwargs["pass_code"], "9876")
         self.assertNotIn("9876", res.text)
 
-    def test_retry_rejects_non_retryable_status_and_path_traversal(self) -> None:
+    def test_retry_allows_explicit_complete_file_and_rejects_unknown_keys_or_path_traversal(self) -> None:
         saved = self.store.upsert_link(
             provider="bunkr",
             url="https://bunkr.si/a/guards",
@@ -411,17 +413,101 @@ class SharedLinkRoutesTests(unittest.TestCase):
                 {"file_key": "k-fail", "file_name": "fail.mp4", "status": "failed"},
             ],
         )
-        res_running = self.client.post(
+        # Active running file and unknown keys are rejected -> 409
+        res_unknown = self.client.post(
             f"/api/v1/shared-links/{saved['link_id']}/retry",
-            json={"file_keys": ["k-run", "k-done"]},
+            json={"file_keys": ["k-run", "does-not-exist"]},
         )
-        self.assertEqual(res_running.status_code, 409)
+        self.assertEqual(res_unknown.status_code, 409)
 
+        # Explicit complete file is allowed (status is informational)
+        self.dispatcher.aria2_enqueue_response = {
+            "items": [{"file_name": "done.mp4", "gid": "g-redl", "status": "queued"}]
+        }
+        res_complete = self.client.post(
+            f"/api/v1/shared-links/{saved['link_id']}/retry",
+            json={"file_keys": ["k-done"]},
+        )
+        self.assertEqual(res_complete.status_code, 202)
+        self.assertEqual(res_complete.json()["retried_file_keys"], ["k-done"])
+
+        # Path traversal still rejected
         res_traversal = self.client.post(
             f"/api/v1/shared-links/{saved['link_id']}/retry",
             json={"file_keys": ["k-fail"], "directory": "/etc/passwd"},
         )
         self.assertIn(res_traversal.status_code, {400, 422})
+
+    def test_seeds_initial_statuses_from_gateway_job_history_and_persists_to_db(self) -> None:
+        job_repo = SqliteJobRepository(Path(self.tmp.name) / "jobs.db")
+        job_repo.create(
+            Job(
+                id="job-hist-1",
+                kind="pikpak_download",
+                profile="default",
+                actor_user_id=12345,
+                worker="utama",
+                status=JobStatus.SUCCEEDED,
+                payload={
+                    "source": "share_import",
+                    "provider": "terabox",
+                    "share_id": "1hist",
+                    "batch_id": "tb-old-1",
+                    "directory": "/workspace/history-dir",
+                    "selections": [
+                        {"id": "f-done", "name": "done.mkv", "path": "/FolderA/done.mkv"},
+                    ],
+                },
+            )
+        )
+        job_repo.create(
+            Job(
+                id="job-hist-2",
+                kind="pikpak_download",
+                profile="default",
+                actor_user_id=12345,
+                worker="utama",
+                status=JobStatus.FAILED,
+                payload={
+                    "source": "share_import",
+                    "provider": "terabox",
+                    "share_id": "1hist",
+                    "batch_id": "tb-old-2",
+                    "directory": "/workspace/history-dir",
+                    "selections": [
+                        {"id": "f-fail", "name": "bad.mkv", "path": "/FolderA/bad.mkv"},
+                    ],
+                },
+                error={"code": "UPSTREAM_403", "message": "HTTP 403 https://cdn.tb/x?sig=secret"},
+            )
+        )
+        saved = self.store.upsert_link(
+            provider="terabox",
+            url="https://terabox.com/s/1hist",
+            share_id="1hist",
+            total_bytes=8 * GIB,
+            files=[
+                {"file_key": "f-done", "file_name": "done.mkv", "relative_path": "/FolderA/done.mkv", "size_bytes": 4 * GIB},
+                {"file_key": "f-fail", "file_name": "bad.mkv", "relative_path": "/FolderA/bad.mkv", "size_bytes": 2 * GIB},
+                {"file_key": "f-new", "file_name": "new.mkv", "relative_path": "/FolderA/new.mkv", "size_bytes": 2 * GIB},
+            ],
+        )
+        seeded = seed_shared_link_statuses_from_history(self.store, job_repo, saved["link_id"])
+        assert seeded is not None
+        self.assertEqual(seeded["last_worker"], "utama")
+        self.assertEqual(seeded["last_directory"], "/workspace/history-dir")
+        by_key = {f["file_key"]: f for f in seeded["files"]}
+        self.assertEqual(by_key["f-done"]["status"], "complete")
+        self.assertEqual(by_key["f-fail"]["status"], "failed")
+        self.assertNotIn("sig=secret", by_key["f-fail"]["error_message"])
+        self.assertEqual(by_key["f-new"]["status"], "pending")
+
+        # Persisted in DB even without re-running history seed
+        reloaded = self.store.get_link(saved["link_id"])
+        assert reloaded is not None
+        self.assertEqual(reloaded["completed_files"], 1)
+        self.assertEqual(reloaded["failed_files"], 1)
+        self.assertEqual(reloaded["pending_files"], 1)
 
     def test_retry_pikpak_refreshes_expired_token_and_yandex_retries(self) -> None:
         class FakePikpakSvc:

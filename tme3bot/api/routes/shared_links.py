@@ -22,7 +22,11 @@ from tme3bot.application.pikpak_jobs import (
     submit_yandex_share_download_job,
     validate_pikpak_workspace_directory,
 )
-from tme3bot.application.shared_links import scan_share_manifest, sync_shared_link_statuses
+from tme3bot.application.shared_links import (
+    scan_share_manifest,
+    seed_shared_link_statuses_from_history,
+    sync_shared_link_statuses,
+)
 from tme3bot.domain.models import DomainError
 from tme3bot.infrastructure.http_client import JsonHttpError
 from tme3bot.infrastructure.shared_links_store import (
@@ -32,6 +36,7 @@ from tme3bot.infrastructure.shared_links_store import (
 )
 
 LOGGER = logging.getLogger(__name__)
+ACTIVE_STATUSES = frozenset({"queued", "running"})
 RETRYABLE_STATUSES = frozenset({"failed", "cancelled"})
 
 
@@ -66,6 +71,11 @@ class SharedLinkRetryRequest(BaseModel):
     route: str = Field(default="", max_length=16)
     account_id: str = Field(default="", max_length=128)
     file_keys: list[str] | None = Field(default=None, max_length=500)
+    include_share_root: bool = False
+
+
+def _job_store(context):
+    return getattr(getattr(context, "control_plane", None), "jobs", None)
 
 
 def _store(context):
@@ -290,16 +300,25 @@ def register_shared_links(app, context, *, current_actor) -> None:
             account_id=body.account_id,
             files=files,
         )
+        job_store = _job_store(context)
+        if job_store is not None:
+            seeded = seed_shared_link_statuses_from_history(_store(context), job_store, saved["link_id"])
+            if seeded is not None:
+                saved = seeded
         return {"item": saved}
 
     @app.get("/api/v1/shared-links/{link_id}")
     def get_shared_link(
         link_id: str,
         sync: bool = False,
+        seed_history: bool = True,
         actor=Depends(current_actor),
     ):
         del actor
         store = _store(context)
+        job_store = _job_store(context)
+        if seed_history and job_store is not None:
+            seed_shared_link_statuses_from_history(store, job_store, link_id)
         if sync:
             detail = sync_shared_link_statuses(
                 store,
@@ -383,7 +402,7 @@ def register_shared_links(app, context, *, current_actor) -> None:
         if body.file_keys is not None:
             wanted = {str(k).strip() for k in body.file_keys if str(k).strip()}
             targets = [
-                f for f in files if f["file_key"] in wanted and f["status"] in RETRYABLE_STATUSES
+                f for f in files if f["file_key"] in wanted and f["status"] not in ACTIVE_STATUSES
             ]
         else:
             targets = [f for f in files if f["status"] in RETRYABLE_STATUSES]
@@ -486,7 +505,7 @@ def register_shared_links(app, context, *, current_actor) -> None:
                     selections=selections,
                     worker_name=worker_name,
                     directory=clean_dir,
-                    include_share_root=False,
+                    include_share_root=bool(body.include_share_root),
                     dispatch_fn=_dispatch_worker_pikpak,
                     service=_terabox_service(context),
                 )
@@ -499,7 +518,7 @@ def register_shared_links(app, context, *, current_actor) -> None:
                     selections=selections,
                     worker_name=worker_name,
                     directory=clean_dir,
-                    include_share_root=False,
+                    include_share_root=bool(body.include_share_root),
                     dispatch_fn=_dispatch_worker_pikpak,
                     service=_yandex_service(context),
                 )

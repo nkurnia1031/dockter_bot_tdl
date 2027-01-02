@@ -148,6 +148,7 @@ def evaluate_and_maybe_save_share(
     fetch_folder: Callable[[str], dict[str, Any]] | None = None,
     pass_code: str = "",
     pass_code_token: str = "",
+    job_store: Any = None,
 ) -> dict[str, Any]:
     """Estimate total share size recursively and auto-save if > 6 GiB."""
     items = inspect_result.get("items") or []
@@ -224,6 +225,9 @@ def evaluate_and_maybe_save_share(
             )
             saved_link_id = saved["link_id"]
 
+    if store is not None and saved_link_id and job_store is not None:
+        seed_shared_link_statuses_from_history(store, job_store, saved_link_id)
+
     return {
         "saved": bool(saved_link_id),
         "link_id": saved_link_id,
@@ -233,6 +237,116 @@ def evaluate_and_maybe_save_share(
         "size_complete": size_complete,
         "threshold_bytes": SHARED_LINK_THRESHOLD_BYTES,
     }
+
+
+def seed_shared_link_statuses_from_history(
+    store: SqliteSharedLinkStore,
+    job_store: Any,
+    link_id: str,
+) -> dict[str, Any] | None:
+    """Seed pending manifest file statuses and target defaults from Gateway job history."""
+    detail = store.get_link(link_id)
+    if detail is None or job_store is None:
+        return detail
+    provider = str(detail.get("provider") or "").strip().lower()
+    share_id = str(detail.get("share_id") or "").strip()
+    if provider not in CLOUD_PROVIDERS or not share_id:
+        return detail
+    history_fn = getattr(job_store, "share_download_history", None)
+    if not callable(history_fn):
+        return detail
+    try:
+        records = history_fn(provider, share_id)
+    except Exception:
+        return detail
+    if not records:
+        return detail
+
+    files = detail.get("files") or []
+    pending_files = [f for f in files if f.get("status") == "pending"]
+    if not pending_files and detail.get("last_worker") and detail.get("last_directory"):
+        return detail
+
+    # Seed missing target metadata from newest history record
+    newest = records[0]
+    if not detail.get("last_worker") or not detail.get("last_directory") or not detail.get("last_batch_id"):
+        store.update_link_target(
+            link_id,
+            last_worker="" if detail.get("last_worker") else str(newest.get("worker") or ""),
+            last_directory="" if detail.get("last_directory") else str(newest.get("directory") or ""),
+            last_batch_id="" if detail.get("last_batch_id") else str(newest.get("batch_id") or ""),
+            account_id="" if detail.get("account_id") else str(newest.get("account_id") or ""),
+        )
+
+    if not pending_files:
+        return store.get_link(link_id)
+
+    manifest_name_counts = Counter(
+        str(f.get("file_name") or "").strip() for f in files if str(f.get("file_name") or "").strip()
+    )
+    matched_keys: set[str] = set()
+    updates: list[dict[str, Any]] = []
+    # Records are newest-first: first matching job wins for each currently-pending file.
+    for rec in records:
+        mapped_status = map_worker_task_status(str(rec.get("status") or ""))
+        if mapped_status == "pending":
+            continue
+        rec_ids: set[str] = set()
+        rec_names: set[str] = set()
+        rec_paths: set[str] = set()
+        raw_ids = rec.get("file_ids")
+        if isinstance(raw_ids, list):
+            rec_ids.update(str(x).strip() for x in raw_ids if str(x).strip())
+        raw_names = rec.get("selected_names")
+        if isinstance(raw_names, list):
+            rec_names.update(str(x).strip() for x in raw_names if str(x).strip())
+        raw_sels = rec.get("selections")
+        if isinstance(raw_sels, list):
+            for sel in raw_sels:
+                if not isinstance(sel, dict):
+                    continue
+                sid = str(sel.get("id") or "").strip()
+                sname = str(sel.get("name") or "").strip()
+                spath = str(sel.get("path") or "").strip().strip("/")
+                if sid:
+                    rec_ids.add(sid)
+                if sname:
+                    rec_names.add(sname)
+                if spath:
+                    rec_paths.add(spath)
+
+        allow_name_fallback = not rec_ids and not rec_paths
+        for file_row in pending_files:
+            fkey = file_row["file_key"]
+            if fkey in matched_keys:
+                continue
+            fname = str(file_row.get("file_name") or "").strip()
+            rel = str(file_row.get("relative_path") or "").strip().strip("/")
+            rel_parts = [p for p in rel.split("/") if p]
+            path_hit = any(rel == p or rel.startswith(f"{p}/") for p in rec_paths)
+            folder_name_hit = any(seg in rec_names for seg in rel_parts[:-1])
+            unique_file_name_hit = (
+                allow_name_fallback and manifest_name_counts[fname] == 1 and fname in rec_names
+            )
+            if fkey in rec_ids or path_hit or folder_name_hit or unique_file_name_hit:
+                matched_keys.add(fkey)
+                updates.append(
+                    {
+                        "file_key": fkey,
+                        "status": mapped_status,
+                        "worker": str(rec.get("worker") or ""),
+                        "batch_id": str(rec.get("batch_id") or ""),
+                        "error_message": sanitize_error_message(rec.get("error_message"))
+                        if mapped_status == "failed"
+                        else "",
+                    }
+                )
+        if len(matched_keys) == len(pending_files):
+            break
+
+    if updates:
+        store.update_file_statuses(link_id, updates)
+    return store.get_link(link_id)
 
 
 def evaluate_aria2_album_preview(
@@ -474,7 +588,7 @@ def map_worker_task_status(raw_status: str) -> str:
         return "failed"
     if st in {"cancelled", "canceled"}:
         return "cancelled"
-    if st in {"active", "running", "downloading"}:
+    if st in {"active", "running", "downloading", "dispatched"}:
         return "running"
     if st in {"waiting", "queued", "paused", "held", "resolving", "refreshing"}:
         return "queued"

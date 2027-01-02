@@ -46,22 +46,9 @@ const SAMPLE_DETAIL = {
   ...SAMPLE_LINK,
   files: [
     {
-      file_key: 'f1',
-      file_name: 'failed-clip.mp4',
-      relative_path: 'folder/failed-clip.mp4',
-      kind: 'file',
-      size_bytes: 2 * GIB,
-      status: 'failed',
-      worker: 'utama',
-      batch_id: 'batch-1',
-      task_ref: 't1',
-      error_message: 'HTTP 403 Forbidden',
-      updated_at: '2027-01-02T12:00:00Z',
-    },
-    {
-      file_key: 'f2',
-      file_name: 'done-clip.mp4',
-      relative_path: 'folder/done-clip.mp4',
+      file_key: 'f-root',
+      file_name: 'a-root-file.mp4',
+      relative_path: 'a-root-file.mp4',
       kind: 'file',
       size_bytes: 3 * GIB,
       status: 'complete',
@@ -72,9 +59,22 @@ const SAMPLE_DETAIL = {
       updated_at: '2027-01-02T11:30:00Z',
     },
     {
-      file_key: 'f3',
+      file_key: 'f-fail',
+      file_name: 'failed-clip.mp4',
+      relative_path: 'z-folder/failed-clip.mp4',
+      kind: 'file',
+      size_bytes: 2 * GIB,
+      status: 'failed',
+      worker: 'utama',
+      batch_id: 'batch-1',
+      task_ref: 't1',
+      error_message: 'HTTP 403 Forbidden',
+      updated_at: '2027-01-02T12:00:00Z',
+    },
+    {
+      file_key: 'f-pend',
       file_name: 'pending-clip.mp4',
-      relative_path: 'folder/pending-clip.mp4',
+      relative_path: 'z-folder/pending-clip.mp4',
       kind: 'file',
       size_bytes: 3 * GIB,
       status: 'pending',
@@ -93,9 +93,10 @@ describe('SharedLinkListPanel', () => {
     mockApi.mockImplementation(async (path: string) => {
       if (path === '/shared-links') return { items: [SAMPLE_LINK] };
       if (path.startsWith('/shared-links/link-abc')) return { item: SAMPLE_DETAIL };
+      if (path.startsWith('/utility/tree')) return { path: '/workspace/arsip', items: [] };
       return {};
     });
-    mockPost.mockResolvedValue({ count: 1, worker: 'worker2' });
+    mockPost.mockResolvedValue({ count: 1, worker: 'utama' });
     mockRemove.mockResolvedValue({ deleted: true, link_id: 'link-abc' });
   });
 
@@ -103,7 +104,7 @@ describe('SharedLinkListPanel', () => {
     cleanup();
   });
 
-  it('renders saved link, expands detail defaulting to failed filter, collapses errors, and retries with overridden worker', async () => {
+  it('renders folders first before files, navigates into folders, filters status, and allows re-downloading completed files', async () => {
     const onqueued = vi.fn();
     render(SharedLinkListPanel, {
       props: {
@@ -116,32 +117,46 @@ describe('SharedLinkListPanel', () => {
     });
 
     expect(await screen.findByText('Arsip Besar')).toBeTruthy();
-    expect(screen.getByText('> 6 GB')).toBeTruthy();
-    expect(screen.getByText('Selesai: 1')).toBeTruthy();
-    expect(screen.getByText('Gagal: 1')).toBeTruthy();
-
     await fireEvent.click(screen.getByRole('button', { name: /Lihat Isi/i }));
 
-    expect(await screen.findByText('folder/failed-clip.mp4')).toBeTruthy();
-    expect(screen.queryByText('folder/done-clip.mp4')).toBeNull();
+    // Folders must appear before files even when folder name ('z-folder') sorts after file ('a-root-file.mp4')
+    const names = await screen.findAllByTestId('saved-share-entry-name');
+    expect(names.map((el) => el.textContent?.trim())).toEqual(['z-folder', 'a-root-file.mp4']);
+    expect(screen.getByText('Sudah di-import')).toBeTruthy();
+
+    // Even completed file has checkbox and can be downloaded again
+    const completedCheckbox = screen.getByLabelText('Pilih a-root-file.mp4') as HTMLInputElement;
+    expect(completedCheckbox.disabled).toBe(false);
+
+    // Drill down into z-folder
+    await fireEvent.click(screen.getByRole('button', { name: 'Buka folder z-folder' }));
+    expect(await screen.findByText('failed-clip.mp4')).toBeTruthy();
+    expect(screen.getByText('pending-clip.mp4')).toBeTruthy();
     const errorSummary = screen.getByText('Lihat error');
     expect(errorSummary.closest('details')?.open).toBe(false);
 
-    const workerSelect = screen.getByLabelText('Worker tujuan download ulang') as HTMLSelectElement;
-    expect(workerSelect.value).toBe('utama');
-    await fireEvent.change(workerSelect, { target: { value: 'worker2' } });
+    // Filter to failed only
+    const statusSelect = screen.getByLabelText('Filter status share tersimpan') as HTMLSelectElement;
+    await fireEvent.change(statusSelect, { target: { value: 'failed' } });
+    expect(screen.getByText('failed-clip.mp4')).toBeTruthy();
+    expect(screen.queryByText('pending-clip.mp4')).toBeNull();
 
-    await fireEvent.click(screen.getByRole('button', { name: /Download ulang gagal \(1\)/i }));
+    // Open download modal for failed file and confirm
+    await fireEvent.click(screen.getByRole('button', { name: 'Unduh failed-clip.mp4' }));
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: /Mulai Unduh ke Worker/i }));
+
     await waitFor(() => {
       expect(mockPost).toHaveBeenCalledWith(
         '/shared-links/link-abc/retry',
         expect.objectContaining({
-          worker: 'worker2',
+          worker: 'utama',
           directory: '/workspace/arsip',
+          file_keys: ['f-fail'],
         })
       );
     });
-    expect(onqueued).toHaveBeenCalledWith({ worker: 'worker2', provider: 'terabox', count: 1 });
+    expect(onqueued).toHaveBeenCalledWith({ worker: 'utama', provider: 'terabox', count: 1 });
   });
 
   it('deletes entry from list without touching workspace files', async () => {
